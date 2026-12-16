@@ -633,6 +633,12 @@ add_executable(BOOTX64
   src/WordProcessor/Html.cpp
   src/WordProcessor/Markdown.cpp
   src/WordProcessor/Works.cpp
+  src/Bible/BookNames.cpp
+  src/Bible/Library.cpp
+  src/Bible/Markup.cpp
+  src/Bible/Module.cpp
+  src/Bible/Search.cpp
+  src/WordProcessor/Bidi.cpp
   src/WordProcessor/DocumentLayout.cpp
   src/WordProcessor/FontMeasurer.cpp
   src/WordProcessor/PagePainter.cpp
@@ -828,6 +834,7 @@ add_executable(BOOTX64
   src/Font/FontDataSerif.cpp
   src/Font/FontDataMono.cpp
   src/Font/FontDataFallback.cpp
+  src/Font/FontDataScripture.cpp
   src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp
   src/Hardware/GraphicsProcessingUnit/SystemGpu.cpp
   src/Hardware/GraphicsProcessingUnit/Multi/GpuTopology.cpp
@@ -1010,6 +1017,7 @@ add_executable(BOOTX64
   src/Desktop/AssistantApplications.cpp
   src/Desktop/AssistantQuestion.cpp
   src/Desktop/AssistantWindow.cpp
+  src/Desktop/BibleReader.cpp
   src/Desktop/ChatView.cpp
   src/SystemAssistant.cpp
   src/Ai/Assistant.cpp
@@ -1142,6 +1150,7 @@ add_executable(BOOTX64
   src/Gui/Controls/ColorPicker.cpp
   src/Gui/Controls/DatePicker.cpp
   src/Gui/Controls/ScrollBar.cpp
+  src/Gui/Controls/ReadingView.cpp
   src/Gui/Controls/ScrollPanel.cpp
   src/Gui/Controls/GridModel.cpp
   src/Gui/Controls/DataGrid.cpp

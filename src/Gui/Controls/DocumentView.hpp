@@ -68,6 +68,9 @@ class DocumentView : public Control {
   // An empty document; a file's content read as `format` (WordProcessor/Formats.hpp). On failure the document is empty.
   [[nodiscard]] Status new_document();
   [[nodiscard]] Status load(ConstByteView data, wordprocessor::FileFormat format);
+  // A document that the program makes: `fill` adds to an empty one (Document::append_text ...) and returns false if memory ran out. It counts
+  // as saved. On failure the document is empty.
+  [[nodiscard]] Status load(bool (*fill)(void* context, wordprocessor::Document* document), void* context);
   // The document written as `format` into `*out` (emptied first).
   [[nodiscard]] Status save(wordprocessor::FileFormat format, ByteBuffer* out) const;
   bool modified() const { return document_.modified(); }
@@ -125,6 +128,8 @@ class DocumentView : public Control {
   // --- The view
   uint32_t zoom() const { return layout_.zoom(); }
   void set_zoom(uint32_t percent);
+  // The sheet is as large as the view (a note in a side pane) instead of a printer's page.
+  void set_fit_sheet(bool fit) { UiGuard lock(this); fit_sheet_ = fit; invalidate(); }
   // The time (microseconds) double clicks are measured with; read on every click.
   void set_clock(const uint64_t* now_us) { UiGuard lock(this); clock_ = now_us; }
   // Fired when the document changed / the caret or the selection moved / a change failed.
@@ -189,6 +194,7 @@ class DocumentView : public Control {
   void move_by_page(int32_t direction, bool extend);
   Position position_in_document(int32_t x_in_page, int32_t y) const;   // (y in the document's own rows)
   void erase_backwards(bool word);
+  void fit_sheet();                  // sizes the sheet for set_fit_sheet()
   void update_scroll_bars();
   void ensure_caret_visible();
   int32_t page_x() const;            // of a page's left edge, in the body
@@ -222,7 +228,7 @@ class DocumentView : public Control {
   bool has_pending_ = false;
   Status last_failure_ = Status::Ok;
   int32_t scroll_x_ = 0, scroll_y_ = 0;
-  bool show_h_ = false, syncing_ = false, dragging_ = false;
+  bool fit_sheet_ = false, show_h_ = false, syncing_ = false, dragging_ = false;
   bool spelling_ = true, grammar_ = true;
   ScrollBar vscroll_, hscroll_;
   Handler changed_, moved_, failed_;

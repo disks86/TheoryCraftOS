@@ -546,7 +546,7 @@ static void test_fontset_bundled() {
   TestAllocator a;
   {
     FontSet fs(a);
-    CHECK(fs.add_bundled_fonts() && fs.face_count() == 13);
+    CHECK(fs.add_bundled_fonts() && fs.face_count() == 14);
     FontQuery q;
     q.families = "\"Helvetica Neue\", Arial, sans-serif";
     q.size = 16 * kFixedOne;
@@ -604,6 +604,11 @@ static void test_fontset_bundled() {
     CHECK(fs.shape(sans, mixed, ShapeOptions(), &r3) && r3.glyphs.count() == 5);
     CHECK(fs.face_info(r3.glyphs[1].face, &info) && info.family.equals("TCOS Sans"));
     CHECK(fs.face_info(r3.glyphs[2].face, &info) && info.family.equals("TCOS Fallback"));
+    // Hebrew with a point, and Greek with a breathing and an accent: in the scripture face only, the point without an advance
+    GlyphRun hebrew(a);
+    CHECK(fs.shape(sans, "\xD7\x91\xD6\xBC\xE1\xBC\x84", ShapeOptions(), &hebrew) && hebrew.glyphs.count() == 3);
+    for (const ShapedGlyph& g : hebrew.glyphs.view()) CHECK(fs.face_info(g.face, &info) && info.family.equals("TCOS Scripture"));
+    CHECK(hebrew.glyphs[0].advance > 0 && hebrew.glyphs[1].advance == 0 && hebrew.glyphs[2].advance > 0);
     CHECK(r3.glyphs[3].face == FontSet::kFaceTofu && r3.glyphs[3].codepoint == 0x3042 && r3.glyphs[3].advance > 0);
     CHECK(r3.glyphs[4].face != FontSet::kFaceTofu && r3.glyphs[2].cluster == 3 && r3.glyphs[4].cluster == 9);
     const GlyphBitmap* tofu = fs.glyph_bitmap(sans, FontSet::kFaceTofu, 0x3042);
@@ -772,7 +777,7 @@ static void test_bundled_corruption() {
     }
   }
   // every bundled face decodes, parses and has the basic Latin letters
-  const ArrayView<const BundledFontInfo> families[4] = {bundled_sans_faces(), bundled_serif_faces(), bundled_mono_faces(), bundled_fallback_faces()};
+  const ArrayView<const BundledFontInfo> families[5] = {bundled_sans_faces(), bundled_serif_faces(), bundled_mono_faces(), bundled_fallback_faces(), bundled_scripture_faces()};
   for (const ArrayView<const BundledFontInfo>& family : families) {
     for (const BundledFontInfo& info : family) {
       ByteBuffer sfnt(a);
@@ -809,8 +814,9 @@ static void test_font_files() {
       font::TrueTypeFont ttf(a);
       if (got == bytes.size() && ttf.parse(ConstByteView(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size())) && ttf.glyph_count() > 100) ++parsed;
     }
-    const uint64_t faces = font::bundled_sans_faces().size() + font::bundled_serif_faces().size() + font::bundled_mono_faces().size() + font::bundled_fallback_faces().size();
-    CHECK(files == int(faces) && parsed == files && faces == 13);
+    const uint64_t faces = font::bundled_sans_faces().size() + font::bundled_serif_faces().size() + font::bundled_mono_faces().size() + font::bundled_fallback_faces().size() +
+                           font::bundled_scripture_faces().size();
+    CHECK(files == int(faces) && parsed == files && faces == 14);
     filesystem::DirectoryEntry sans;
     CHECK(fs.stat("/Linux/usr/share/fonts/TheoryCraftOS/TCOS-Sans-BoldItalic.ttf", &sans) == filesystem::Status::Ok && sans.size > 10000);
     // again: nothing changes; a file someone put there stays

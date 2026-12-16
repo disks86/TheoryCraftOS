@@ -59,7 +59,8 @@ bool file_name(const BundledFontInfo& face, String* out) {
 bool write_bundled_fonts(allocators::IAllocator& allocator, filesystem::IFileSystem& fs, StringView folder) {
   if (!make_folders(allocator, fs, folder)) return false;
   bool ok = true;
-  const ArrayView<const BundledFontInfo> families[] = {bundled_sans_faces(), bundled_serif_faces(), bundled_mono_faces(), bundled_fallback_faces()};
+  const ArrayView<const BundledFontInfo> families[] = {bundled_sans_faces(), bundled_serif_faces(), bundled_mono_faces(), bundled_fallback_faces(),
+                                                            bundled_scripture_faces()};
   for (const ArrayView<const BundledFontInfo>& faces : families) {
     for (const BundledFontInfo& face : faces) {
       String name(allocator), path(allocator);

@@ -129,6 +129,14 @@ inline constexpr const char* kAssistantChats = "/AppStore/Assistant/Chats";
 inline constexpr const char* kAssistantAttachments = "/AppStore/Assistant/Attachments";      // copies of the pictures and recordings in conversations
 inline constexpr const char* kAssistantModels = "/AppStore/Assistant/Models";
 
+// The Bible program (src/Bible, desktop::BibleReader; the "Bible" application's folder): the e-Sword modules that were added to it, its settings, and
+// the study notes, which are an e-Sword commentary of their own.
+inline constexpr const char* kBibleFolder = "/AppStore/Bible";
+inline constexpr const char* kBibleModules = "/AppStore/Bible/Modules";
+inline constexpr const char* kBibleSettings = "/AppStore/Bible/settings.txt";
+inline constexpr const char* kBibleSettingsNew = "/AppStore/Bible/settings.txt.new";      // (written first, then put in its place)
+inline constexpr const char* kBibleNotes = "/AppStore/Bible/Study Notes.cmtx";
+
 // The name the EFI system partition is mounted under (the folder "/EFI").
 inline constexpr const char* kEfiMountName = "EFI";
 

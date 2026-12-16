@@ -17,6 +17,8 @@
  */
 
 #include "WordProcessor/DocumentLayout.hpp"
+#include "Font/Shaper.hpp"
+#include "WordProcessor/Bidi.hpp"
 
 namespace wordprocessor {
 
@@ -97,6 +99,15 @@ UniquePointer<DocumentLayout::ParagraphLayout> DocumentLayout::set_paragraph(con
     run_start = run.end;
   }
   ArrayView<int32_t> advances = layout.advances.view();
+  if (has_right_to_left(text)) {
+    if (!layout.levels.reserve(size) || !layout.lefts.reserve(size)) [[unlikely]] return Made();
+    for (uint32_t i = 0; i < size; ++i) {
+      (void)layout.levels.push_back(0);
+      (void)layout.lefts.push_back(0);
+    }
+    if (!resolve_levels(allocator_, text, layout.levels.view(), &layout.base_level)) [[unlikely]] return Made();
+  }
+  const bool rtl = layout.base_level != 0;
 
   const bool listed = style.list != ListKind::None;
   const font_fixed full = content_width() * 64;
@@ -124,7 +135,15 @@ UniquePointer<DocumentLayout::ParagraphLayout> DocumentLayout::set_paragraph(con
     line.width = width;
     line.x = origin;
     const font_fixed free = available - width;
-    if (free > 0) {
+    if (rtl) {
+      // The paragraph starts at the right: so does its indent, and the alignment at its start.
+      line.x = free > 0 ? free : 0;
+      if (free > 0 && style.alignment == Alignment::Center) line.x = free / 2;
+      else if (free > 0 && style.alignment == Alignment::Justify && !is_last && !broken && blanks != 0) {
+        line.space_extra = free / static_cast<font_fixed>(blanks);
+        line.x = free - line.space_extra * static_cast<font_fixed>(blanks);
+      }
+    } else if (free > 0) {
       if (style.alignment == Alignment::Center) line.x += free / 2;
       else if (style.alignment == Alignment::Right) line.x += free;
       else if (style.alignment == Alignment::Justify && !is_last && !broken && blanks != 0) line.space_extra = free / static_cast<font_fixed>(blanks);
@@ -148,6 +167,7 @@ UniquePointer<DocumentLayout::ParagraphLayout> DocumentLayout::set_paragraph(con
     line.height = static_cast<int32_t>(box < 1 ? 1 : box);
     // The text stands in the middle of its box: half the leading above, half below.
     line.baseline = static_cast<int32_t>((box * 64 - (ascent + descent)) / 2 + ascent + 32) / 64;
+    if (layout.levels.count() != 0 && !place_visually(paragraph, line, &layout)) [[unlikely]] return false;
     return layout.lines.push_back(line);
   };
 
@@ -189,6 +209,92 @@ UniquePointer<DocumentLayout::ParagraphLayout> DocumentLayout::set_paragraph(con
   }
   if (!finish(start, size, first, true, false)) [[unlikely]] return Made();
   return made;
+}
+
+// Orders the characters of a line of a bidirectional paragraph as they are seen (UAX #9, L1 and L2) and says where each one stands.
+bool DocumentLayout::place_visually(const Paragraph& paragraph, const Line& line, ParagraphLayout* layout) const {
+  struct Cluster {           // a character with the marks on it
+    uint32_t start, end;     // bytes
+    font_fixed width;
+    uint8_t level;
+  };
+  const StringView text = paragraph.text();
+  List<Cluster> clusters(allocator_);
+  uint32_t text_end = line.end;   // without the blanks and the break the line ends in
+  while (text_end > line.start) {
+    const char c = text[text_end - 1];
+    if (c == ' ' || c == '\t') --text_end;
+    else if (text_end - line.start >= 3 && is_line_break(text, text_end - 3)) text_end -= 3;
+    else break;
+  }
+  font_fixed trailing = 0;        // how wide those blanks are
+  for (uint32_t i = line.start; i < line.end;) {
+    uint64_t next = i;
+    const uint32_t cp = font::decode_utf8(text, &next);
+    const font_fixed width = layout->advances[i] + ((layout->kinds[i] & ParagraphLayout::kBlank) ? line.space_extra : 0);
+    const bool joins = clusters.count() != 0 && layout->advances[i] == 0 && is_combining_mark(cp);
+    if (joins) {
+      clusters[clusters.count() - 1].end = static_cast<uint32_t>(next);
+    } else {
+      const uint8_t level = i >= text_end ? layout->base_level : layout->levels[i];
+      for (uint64_t byte = i; byte < next; ++byte) layout->levels[byte] = level;
+      if (i >= text_end) trailing += width;
+      if (!clusters.push_back(Cluster{i, static_cast<uint32_t>(next), width, level})) [[unlikely]] return false;
+    }
+    i = static_cast<uint32_t>(next);
+  }
+  // L2: turn round every run of a level and above, from the highest down to the lowest odd one (levels go up to 2).
+  const uint32_t count = static_cast<uint32_t>(clusters.count());
+  for (uint8_t level = 2; level >= 1; --level) {
+    for (uint32_t i = 0; i < count;) {
+      if (clusters[i].level < level) {
+        ++i;
+        continue;
+      }
+      uint32_t end = i;
+      while (end < count && clusters[end].level >= level) ++end;
+      for (uint32_t a = i, b = end - 1; a < b; ++a, --b) {
+        const Cluster held = clusters[a];
+        clusters[a] = clusters[b];
+        clusters[b] = held;
+      }
+      i = end;
+    }
+  }
+  // (the blanks at the end of a right-to-left line stand to the left of its text)
+  font_fixed pen = line.x - (layout->base_level ? trailing : 0);
+  for (const Cluster& cluster : clusters.view()) {
+    // Hebrew marks are drawn about their origin: on the middle of the letter, at its corner, or side by side when several share a side.
+    uint32_t above = 0, below = 0;
+    uint64_t at = cluster.start;
+    (void)font::decode_utf8(text, &at);
+    const uint32_t marks = static_cast<uint32_t>(at);
+    while (at < cluster.end) {
+      const MarkPlace place = hebrew_mark_place(font::decode_utf8(text, &at));
+      above += place == MarkPlace::Above;
+      below += place == MarkPlace::Below;
+    }
+    for (uint32_t i = cluster.start; i < marks; ++i) layout->lefts[i] = pen;
+    uint32_t above_seen = 0, below_seen = 0;
+    for (at = marks; at < cluster.end;) {
+      const uint32_t start = static_cast<uint32_t>(at);
+      font_fixed x = pen + cluster.width;   // (other marks reach back over the letter before the pen)
+      switch (hebrew_mark_place(font::decode_utf8(text, &at))) {
+        case MarkPlace::Centre: x = pen + cluster.width / 2; break;
+        case MarkPlace::Right: x = pen + cluster.width * 7 / 8; break;
+        case MarkPlace::Left: x = pen + cluster.width / 8; break;
+        case MarkPlace::Above: x = pen + static_cast<font_fixed>(int64_t{cluster.width} * (above - above_seen++) / (above + 1)); break;
+        case MarkPlace::Below: x = pen + static_cast<font_fixed>(int64_t{cluster.width} * (below - below_seen++) / (below + 1)); break;
+        case MarkPlace::None: break;
+      }
+      for (uint64_t i = start; i < at; ++i) {
+        layout->lefts[i] = x;
+        layout->levels[i] = cluster.level;
+      }
+    }
+    pen += cluster.width;
+  }
+  return true;
 }
 
 bool DocumentLayout::stack(const Document& document) {
@@ -288,6 +394,18 @@ int32_t DocumentLayout::x_of(const PlacedLine& placed, uint32_t offset) const {
   const ParagraphLayout& layout = *layouts_[placed.paragraph];
   const Line& line = layout.lines[placed.line];
   const uint32_t end = offset < line.end ? offset : line.end;
+  if (layout.levels.count() != 0) {
+    if (line.start == line.end) return line.x;
+    const auto edge = [&](uint32_t at, bool trailing) {
+      const int32_t advance = layout.advances[at] + ((layout.kinds[at] & ParagraphLayout::kBlank) ? line.space_extra : 0);
+      return layout.lefts[at] + (((layout.levels[at] & 1) != 0) != trailing ? advance : 0);
+    };
+    if (end < line.end) return edge(end, false);
+    // After the last character: the far edge of the last one that takes room.
+    uint32_t last = line.end - 1;
+    while (last > line.start && ((layout.kinds[last] & ParagraphLayout::kContinuation) || (layout.advances[last] == 0 && !(layout.kinds[last] & ParagraphLayout::kBreak)))) --last;
+    return edge(last, true);
+  }
   int32_t x = line.x;
   // (on a justified line every blank is wider by the line's share)
   for (uint32_t i = line.start; i < end; ++i) x += layout.advances[i] + ((layout.kinds[i] & ParagraphLayout::kBlank) ? line.space_extra : 0);
@@ -301,14 +419,36 @@ Position DocumentLayout::position_on_line(uint32_t line_index, int32_t x) const 
   const Line& line = layout.lines[placed.line];
   int32_t pen = line.x;
   uint32_t at = line.start;
-  while (at < line.end) {
-    // (the bytes of one character: the first carries the advance, the rest carry none)
-    uint32_t next = at + 1;
-    while (next < line.end && (layout.kinds[next] & ParagraphLayout::kContinuation)) ++next;
-    const int32_t advance = layout.advances[at] + ((layout.kinds[at] & ParagraphLayout::kBlank) ? line.space_extra : 0);
-    if ((layout.kinds[at] & ParagraphLayout::kBreak) || x < pen + advance / 2) break;
-    pen += advance;
-    at = next;
+  if (layout.levels.count() != 0) {
+    // The character whose box the point is in, else the end of the line it is nearer to.
+    int32_t left_edge = INT32_MAX;
+    at = line.end;
+    bool found = false;
+    for (uint32_t i = line.start; i < line.end && !found; ++i) {
+      const int32_t advance = layout.advances[i] + ((layout.kinds[i] & ParagraphLayout::kBlank) ? line.space_extra : 0);
+      if (advance <= 0) continue;
+      const int32_t left = layout.lefts[i];
+      left_edge = left < left_edge ? left : left_edge;
+      if (x < left || x >= left + advance) continue;
+      found = true;
+      const bool first_half = (x < left + advance / 2) != ((layout.levels[i] & 1) != 0);
+      at = i;
+      if (first_half) break;
+      // (past the character with its marks)
+      for (++at; at < line.end && ((layout.kinds[at] & ParagraphLayout::kContinuation) || (layout.advances[at] == 0 && !(layout.kinds[at] & ParagraphLayout::kBreak)));) ++at;
+    }
+    if (!found && (x < left_edge) != (layout.base_level != 0)) at = line.start;
+    if (at == line.end && at > line.start && at - line.start >= 3 && (layout.kinds[at - 3] & ParagraphLayout::kBreak)) at -= 3;
+  } else {
+    while (at < line.end) {
+      // (the bytes of one character: the first carries the advance, the rest carry none)
+      uint32_t next = at + 1;
+      while (next < line.end && (layout.kinds[next] & ParagraphLayout::kContinuation)) ++next;
+      const int32_t advance = layout.advances[at] + ((layout.kinds[at] & ParagraphLayout::kBlank) ? line.space_extra : 0);
+      if ((layout.kinds[at] & ParagraphLayout::kBreak) || x < pen + advance / 2) break;
+      pen += advance;
+      at = next;
+    }
   }
   // The end of a line that goes on in the next one shows as the start of that one: stay before the blank the line was broken at.
   const bool last = placed.line + 1 == layout.lines.count();

@@ -255,8 +255,10 @@ void TabControl::describe(ControlDescription* out) const {
   out->is("tabs");
   const Rect2D row{kBorder, 0, static_cast<uint32_t>(row_width() > 0 ? row_width() : 0), static_cast<uint32_t>(kTabHeight)};
   for (uint32_t i = 0; i < pages_.count() && out->wants_more(); ++i) {
-    if (ControlDescription::Part* p = out->add(titles_[i], intersect(tab_rect(i), overflows() ? row : Rect2D{0, 0, bounds_.width, static_cast<uint32_t>(kTabHeight)}), i)) p->selected = static_cast<int32_t>(i) == selected_;
-    if (closable_) (void)out->add(titles_[i], overflows() ? intersect(close_rect(i), row) : close_rect(i), i, StringView(), "close");
+    // (a tab that is scrolled out of the row has no place until reveal_part() brings it there)
+    const auto shown = [](const Rect2D& area) { return area.width ? area : Rect2D{}; };
+    if (ControlDescription::Part* p = out->add(titles_[i], shown(intersect(tab_rect(i), overflows() ? row : Rect2D{0, 0, bounds_.width, static_cast<uint32_t>(kTabHeight)})), i)) p->selected = static_cast<int32_t>(i) == selected_;
+    if (closable_) (void)out->add(titles_[i], overflows() ? shown(intersect(close_rect(i), row)) : close_rect(i), i, StringView(), "close");
   }
 }
 

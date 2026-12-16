@@ -24,14 +24,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
 #include "Font/FontSet.hpp"
 #include "Proofing/TextScanner.hpp"
+#include "WordProcessor/Bidi.hpp"
 #include "WordProcessor/Document.hpp"
 #include "WordProcessor/DocumentLayout.hpp"
 #include "WordProcessor/FontMeasurer.hpp"
+#include "WordProcessor/PagePainter.hpp"
 #include "WordProcessor/Rtf.hpp"
 
 using namespace wordprocessor;
@@ -1085,6 +1088,163 @@ void test_out_of_memory(TestAllocator& a) {
   CHECK(fresh.update(d, fixed) && same_layouts(layout, fresh));
 }
 
+// --- Right-to-left text
+
+// The level of every character, as digits.
+std::string levels_of(TestAllocator& a, const std::string& text, uint8_t* base) {
+  std::vector<uint8_t> levels(text.size());
+  CHECK(resolve_levels(a, sv(text), ArrayView<uint8_t>(levels.data(), levels.size()), base));
+  std::string out;
+  for (size_t i = 0; i < text.size(); ++i)
+    if ((static_cast<uint8_t>(text[i]) & 0xC0) != 0x80) out += static_cast<char>('0' + levels[i]);
+  return out;
+}
+
+// What a line shows from left to right, with the marks left out.
+std::string seen(const DocumentLayout& layout, const Document& document, uint32_t line_index) {
+  const PlacedLine& placed = layout.placed(line_index);
+  const Line& line = layout.line(placed);
+  const std::string text = str(document.paragraph(placed.paragraph).text());
+  std::vector<std::pair<int32_t, std::string>> parts;
+  for (uint32_t i = line.start; i < line.end;) {
+    uint32_t next = i + 1;
+    while (next < line.end && (static_cast<uint8_t>(text[next]) & 0xC0) == 0x80) ++next;
+    if (layout.advance_of(placed, i) > 0) parts.push_back({layout.visual_x_of(placed, i), text.substr(i, next - i)});
+    i = next;
+  }
+  std::sort(parts.begin(), parts.end(), [](const auto& x, const auto& y) { return x.first < y.first; });
+  std::string out;
+  for (const auto& part : parts) out += part.second;
+  return out;
+}
+
+// Like FixedMeasurer, with the marks of Hebrew taking no room.
+struct MarkMeasurer final : ITextMeasurer {
+  FixedMeasurer fixed;
+  FontMetrics metrics(const TextStyle& style, uint32_t zoom) override { return fixed.metrics(style, zoom); }
+  bool measure(const TextStyle& style, uint32_t zoom, StringView text, ArrayView<int32_t> advances) override {
+    if (!fixed.measure(style, zoom, text, advances)) return false;
+    for (uint64_t at = 0; at < text.size();) {
+      const uint64_t start = at;
+      if (hebrew_mark_place(font::decode_utf8(text, &at)) != MarkPlace::None) advances[start] = 0;
+    }
+    return true;
+  }
+};
+
+void test_right_to_left(TestAllocator& a) {
+  const std::string alef = "\xD7\x90", bet = "\xD7\x91", gimel = "\xD7\x92", dagesh = "\xD6\xBC", qamats = "\xD6\xB8", shin_dot = "\xD7\x81";
+  uint8_t base = 9;
+  CHECK(!has_right_to_left("plain text \xC3\xA9 \xE2\x80\x9Cquoted\xE2\x80\x9D") && has_right_to_left(sv("x" + alef)) && !has_right_to_left(""));
+  CHECK(levels_of(a, "ab 12", &base) == "00000" && base == 0);
+  CHECK(levels_of(a, "a " + alef + " " + bet + " c", &base) == "0011100" && base == 0);
+  CHECK(levels_of(a, alef + " 12, b" , &base) == "1122112" && base == 1);
+  CHECK(levels_of(a, "1 " + alef + "(b)" + gimel, &base) == "2111211" && base == 1);
+  CHECK(levels_of(a, "a (" + alef + ") b", &base) == "0001000" && base == 0);
+  CHECK(levels_of(a, alef + dagesh + "1.5%", &base) == "112222" && base == 1);
+  CHECK(levels_of(a, "", &base).empty() && base == 0);
+  CHECK(mirrored('(') == ')' && mirrored('x') == 'x' && mirrored(0xAB) == 0xBB);
+  CHECK(hebrew_mark_place(0x05BC) == MarkPlace::Centre && hebrew_mark_place(0x05B8) == MarkPlace::Below && hebrew_mark_place(0x05D0) == MarkPlace::None);
+
+  MarkMeasurer measurer;
+  {
+    // A verse number, a pointed word, and a word.
+    Document d(a);
+    const std::string text = "7 " + bet + dagesh + qamats + alef + " " + gimel;
+    CHECK(d.append_text(sv(text), TextStyle()) == Status::Ok);
+    DocumentLayout layout(a);
+    CHECK(layout.update(d, measurer) && layout.is_bidirectional(0) && layout.is_right_to_left(0));
+    const PlacedLine& placed = layout.placed(0);
+    CHECK(seen(layout, d, 0) == gimel + " " + alef + bet + " 7");
+    // It ends at the right edge, and starts there for the caret.
+    const int32_t width = layout.content_width() * 64, one = layout.advance_of(placed, 0);
+    CHECK(layout.x_of(placed, 0) == width || layout.x_of(placed, 0) == width - one);   // (a number reads from left to right)
+    CHECK(layout.x_of(placed, 2) == layout.visual_x_of(placed, 2) + one);
+    // The dagesh stands in the letter, the vowel under its middle.
+    CHECK(layout.visual_x_of(placed, 4) == layout.visual_x_of(placed, 2) + one / 2 && layout.visual_x_of(placed, 6) == layout.visual_x_of(placed, 2) + one / 2);
+    // Every place on the line gives the character that is there.
+    for (uint32_t at : {2u, 8u, 10u, 11u}) {
+      const int32_t left = layout.visual_x_of(placed, at);
+      CHECK((layout.position_on_line(0, left + one - 1) == Position{0, at}));
+    }
+    CHECK((layout.position_on_line(0, layout.visual_x_of(placed, 2) + 1) == Position{0, 8}));   // (the left half: after the letter and its marks)
+    CHECK((layout.position_on_line(0, 0) == Position{0, static_cast<uint32_t>(text.size())}));
+    CHECK(layout.x_of(placed, static_cast<uint32_t>(text.size())) == layout.visual_x_of(placed, 11));
+  }
+  {
+    // Text that wraps: each line is turned round on its own, and the words keep their order from line to line.
+    Document d(a);
+    std::string text;
+    for (int i = 0; i < 60; ++i) text += alef + bet + gimel + " ";
+    text += "end";
+    CHECK(d.append_text(sv(text), TextStyle()) == Status::Ok);
+    DocumentLayout layout(a);
+    CHECK(layout.update(d, measurer) && layout.line_count() > 2);
+    uint32_t end = 0;
+    for (uint32_t i = 0; i < layout.line_count(); ++i) {
+      const Line& line = layout.line(layout.placed(i));
+      CHECK(line.start == end);
+      end = line.end;
+      if (i + 1 < layout.line_count()) CHECK(layout.x_of(layout.placed(i), line.start) == layout.content_width() * 64);
+    }
+    CHECK(end == text.size());
+    CHECK(seen(layout, d, layout.line_count() - 1).substr(0, 3) == "end");
+  }
+  {
+    // Left-to-right text around a Hebrew word, with selection drawn in the stretches it is seen in, and every allocation failing.
+    Document d(a);
+    const std::string text = "word " + alef + bet + " (" + shin_dot + ") more";
+    CHECK(d.append_text(sv(text), TextStyle()) == Status::Ok);
+    starve(a, "bidirectional layout", [&] {
+      DocumentLayout layout(a);
+      return layout.update(d, measurer) ? Status::Ok : Status::OutOfMemory;
+    });
+    DocumentLayout layout(a);
+    CHECK(layout.update(d, measurer) && !layout.is_right_to_left(0));
+    CHECK(seen(layout, d, 0).find(bet + alef) == 5);
+    font::FontSet fonts(a);
+    FontMeasurer real(a, fonts);
+    DocumentLayout drawn(a);
+    CHECK(drawn.update(d, real));
+    struct Sink final : IPageSink {
+      std::vector<graphics::Rect2D> rects;
+      std::vector<std::pair<int64_t, std::string>> glyphs;
+      void glyph(const PageGlyph& g) override { glyphs.push_back({g.x, str(g.text)}); }
+      void fill_rect(const graphics::Rect2D& rect, uint32_t) override { rects.push_back(rect); }
+    } sink;
+    PagePainter painter(a, real);
+    PagePainter::Selection selection;
+    selection.range = Range{Position{0, 2}, Position{0, 7}};   // "rd " and the alef: two stretches, since the bet is seen between them
+    painter.paint(sink, d, drawn, 0, 0, 0, 0, 10000, selection);
+    CHECK(sink.rects.size() == 2 && sink.rects[0].x + int32_t(sink.rects[0].width) < sink.rects[1].x);
+    int64_t alef_x = -1, bet_x = -1;
+    for (const auto& g : sink.glyphs) {
+      if (g.second == alef) alef_x = g.first;
+      if (g.second == bet) bet_x = g.first;
+    }
+    CHECK(bet_x >= 0 && alef_x > bet_x);
+  }
+  // Any bytes at all: nothing is read or written outside, and every place on a line gives a position on it.
+  uint32_t seed = 99;
+  const std::string pieces[] = {alef, bet, dagesh, qamats, shin_dot, " ", "(", ")", "a", "1", ".", "\t", "\xE2\x80\xA8", "\xD8\xA7", "\xD9\xA1", "\xE1\xBC\x84", "-", "[", "]"};
+  for (int round = 0; round < 300; ++round) {
+    std::string text;
+    for (uint32_t n = (seed = seed * 1664525u + 1013904223u) >> 24; n != 0; --n) text += pieces[((seed = seed * 1664525u + 1013904223u) >> 8) % (sizeof(pieces) / sizeof(pieces[0]))];
+    Document d(a);
+    CHECK(d.append_text(sv(text), TextStyle()) == Status::Ok);
+    DocumentLayout layout(a);
+    CHECK(layout.update(d, measurer));
+    check_layout(layout, d);
+    for (uint32_t i = 0; i < layout.line_count(); ++i) {
+      const Line& line = layout.line(layout.placed(i));
+      for (int32_t x = -64; x < layout.content_width() * 64 + 640; x += 333) {
+        const Position p = layout.position_on_line(i, x);
+        CHECK(p.paragraph == layout.placed(i).paragraph && p.offset >= line.start && p.offset <= line.end);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -1097,6 +1257,7 @@ int main() {
   test_rtf(a);
   test_layout(a);
   test_fonts(a);
+  test_right_to_left(a);
   test_out_of_memory(a);
   if (g_failed) {
     printf("WordProcessorTest: %d checks FAILED\n", g_failed);

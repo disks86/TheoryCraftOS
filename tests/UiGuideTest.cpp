@@ -33,6 +33,7 @@
 #include "UiGuide/Battery.inc"
 #include "UiGuide/Assistant.inc"
 #include "UiGuide/AssistantApplications.inc"
+#include "UiGuide/Bible.inc"
 
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);  // a crash must not lose the report of the checks that failed before it
@@ -48,6 +49,7 @@ int main() {
   ui_guide_battery();
   ui_guide_assistant();
   ui_guide_assistant_applications();
+  ui_guide_bible();
   if (g_failed) {
     printf("UiGuideTest: %d checks FAILED\n", g_failed);
     return 1;

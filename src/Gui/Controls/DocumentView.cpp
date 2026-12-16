@@ -121,6 +121,18 @@ DocumentView::Status DocumentView::load(ConstByteView data, wordprocessor::FileF
   return status;
 }
 
+DocumentView::Status DocumentView::load(bool (*fill)(void* context, wordprocessor::Document* document), void* context) {
+  UiGuard lock(this);
+  Status status = document_.reset();
+  if (status == Status::Ok && !fill(context, &document_)) [[unlikely]] {
+    (void)document_.reset();
+    status = Status::OutOfMemory;
+  }
+  document_.mark_saved();
+  loaded();
+  return status;
+}
+
 DocumentView::Status DocumentView::save(wordprocessor::FileFormat format, ByteBuffer* out) const {
   UiGuard lock(this);
   return wordprocessor::write_document(document_, format, out);
@@ -306,7 +318,20 @@ void DocumentView::scrolled(void* self, Control&) {
   view->invalidate();
 }
 
+void DocumentView::fit_sheet() {
+  constexpr int32_t kSheetMargin = 8;
+  const int32_t w = static_cast<int32_t>(bounds_.width) - 2 * kBorder - ScrollBar::kThickness - 2 * kPageGap;
+  const int32_t h = static_cast<int32_t>(bounds_.height) - 2 * kBorder - 2 * kPageGap;
+  const auto twips = [&](int32_t pixels) { return static_cast<uint32_t>(uint64_t{static_cast<uint32_t>(pixels > 1 ? pixels : 1)} * 1500 / layout_.zoom()); };
+  wordprocessor::PageSetup page;
+  page.width = twips(w);
+  page.height = twips(h);
+  page.margin_left = page.margin_right = page.margin_top = page.margin_bottom = twips(kSheetMargin);
+  layout_.set_page(page);   // (which keeps it within what a sheet can be)
+}
+
 void DocumentView::layout() {
+  if (fit_sheet_) fit_sheet();
   (void)sync();
   update_scroll_bars();
   const int32_t w = static_cast<int32_t>(bounds_.width), h = static_cast<int32_t>(bounds_.height);
@@ -890,7 +915,10 @@ bool DocumentView::on_key(const KeyArgs& args) {
     switch (args.usage) {
       case key::kA: select_all(); return true;
       case key::kA + 1: toggle(TextStyle::kBold); return true;        // B
-      case key::kA + 2: copy_selection(); return true;                // C
+      case key::kA + 2:                                               // C
+        if (args.modifiers & modifier::kShift) break;                 // (the application's)
+        copy_selection();
+        return true;
       case key::kA + 8: toggle(TextStyle::kItalic); return true;      // I
       case key::kA + 20: toggle(TextStyle::kUnderline); return true;  // U
       case key::kA + 21: paste(); return true;                        // V
