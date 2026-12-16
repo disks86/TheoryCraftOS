@@ -591,6 +591,7 @@ LayoutUnit LayoutContext::layout_inline_content(BoxId id, LayoutUnit content_wid
     info.width = x;
     info.height = line_height;
     info.baseline = baseline_pos;
+    info.broken = forced;
     info.first_fragment = static_cast<uint32_t>(c.fragments.count());
     for (uint64_t k = 0; k < placed.count(); ++k) {
       const Placed& p = placed[k];

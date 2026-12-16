@@ -100,7 +100,7 @@ ZimResult Book::open(StringView name, UniquePointer<media::IByteSource> source) 
     allocators::IAllocator& allocator = archive_.allocator();
     String note(allocator), folded(allocator);
     // (what the index was written for counts, not what the archive says)
-    english_ = is_english(text_->note("language", &note) && !note.empty() ? note.view() : language_.view());
+    stemming_ = stemming_of(text_->note("language", &note) && !note.empty() ? note.view() : language_.view());
     if (text_->note("stopwords", &note)) {
       StringView rest = note, word;
       while (rest.next_token('\n', &word)) {

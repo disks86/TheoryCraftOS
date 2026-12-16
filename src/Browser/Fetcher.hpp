@@ -43,6 +43,8 @@ struct FetchOptions {
   Credentials credentials = Credentials::SameOrigin;
   Redirect redirect = Redirect::Follow;
   StringView page_address;   // the address of the page asking ("" for the address bar: nothing is cross-origin then)
+  // The origin of the page a Subresource is for (which has no page_address: see `mode`), told to the loader (NetRequest::initiator). Other modes have that of page_address.
+  StringView initiator;
   uint64_t now_ms = 0;       // for cookie expiry
   uint32_t timeout_ms = 0;
   uint32_t max_redirects = 20;

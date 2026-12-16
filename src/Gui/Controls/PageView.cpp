@@ -17,6 +17,8 @@
  */
 
 #include "Gui/Controls/PageView.hpp"
+#include "Gui/ClipboardText.hpp"
+#include "Gui/Window.hpp"
 #include "Hardware/Keyboard/KeyCodes.hpp"
 #include "Paint/DisplayPainter.hpp"
 
@@ -26,12 +28,19 @@ namespace {
 constexpr uint32_t kPaper = 0xFFFFFFFFu, kInk = 0xFF000000u, kHeadingInk = 0xFF000080u, kLinkInk = 0xFF0000EEu, kHoverInk = 0xFFCC0000u;
 constexpr uint32_t kCodeShade = 0xFFEAEAEAu, kCodeShadeDark = 0xFF303030u, kRuleInk = 0xFF808080u;
 constexpr uint32_t kInkDark = 0xFFE8E8E8u, kLinkInkDark = 0xFF8AB4FFu, kHeadingInkDark = 0xFFB0B0FFu;
+constexpr uint32_t kFoundMark = 0x70FFC800u;      // over the words that were looked for
 constexpr uint8_t kPageUp = 0x4B, kPageDown = 0x4E, kHome = 0x4A, kEnd = 0x4D, kSpace = hardware::key::kSpace, kUp = hardware::key::kUp, kDown = hardware::key::kDown;
+
+// Is the colour dark enough that text on it should be light?
+bool is_dark(uint32_t color) {
+  const uint32_t r = (color >> 16) & 0xFF, g = (color >> 8) & 0xFF, b = color & 0xFF;
+  return (r * 299 + g * 587 + b * 114) / 1000 < 128;
+}
 }  // namespace
 
 PageView::PageView(allocators::IAllocator& allocator)
     : Control(allocator), layout_(allocator), scroll_bar_(allocator, Orientation::Vertical), clicked_link_(allocator), hovered_link_(allocator),
-      raster_(allocator) {
+      raster_(allocator), text_(allocator), find_words_(allocator), fallback_(allocator), found_(allocator) {
   scroll_bar_.on_value_changed(Handler::immediate(&PageView::scroll_changed, this));
   add(&scroll_bar_);
   static uint64_t next_layer_key = 0;
@@ -60,7 +69,15 @@ void PageView::raster_ready(void* self) { static_cast<PageView*>(self)->invalida
 
 void PageView::set_picture(UniquePointer<browser::PagePicture> picture, bool keep_scroll) {
   UiGuard lock(this);
+  const int64_t old_height = picture_ ? picture_->height() : 0;
+  const uint32_t old_zoom = picture_zoom();
+  String before(allocator());
+  const bool had_selection = has_selection(), had_text = keep_scroll && had_selection && before.assign(text_.text());
   picture_ = SharedPointer<browser::PagePicture>::from(util::move(picture));
+  text_.clear();
+  text_made_ = false;
+  // (in another size, the same part of the page stays on show)
+  if (keep_scroll && picture_ && picture_->zoom != old_zoom && old_height > 0) scroll_y_ = static_cast<int32_t>(int64_t{scroll_y_} * picture_->height() / old_height);
   ++content_version_;
   changed_object_count_ = 0;
   document_ = UniquePointer<browser::HtmlDocument>();
@@ -75,13 +92,39 @@ void PageView::set_picture(UniquePointer<browser::PagePicture> picture, bool kee
   hovered_link_.clear();
   // (the same page drawn again - the press itself changed how it looks, as :active does - keeps the press: its node serials still mean the same, and the click is
   // decided when the button comes up)
-  if (!keep_scroll) press_link_ = -1, press_node_ = 0;
+  if (!keep_scroll) press_link_ = -1, press_node_ = 0, pressed_text_ = selecting_ = false;
+  // What is selected stays selected while the page says the same.
+  if (had_selection && !(had_text && page_text() && text_.text() == before)) {
+    anchor_ = caret_ = 0;
+    pressed_text_ = selecting_ = false;
+    fire(selection_handler_);
+  }
+  search_page();
   measure();
   sync_scroll_bar();
   invalidate();
 }
 
-void PageView::scroll_to_y(int32_t y) {
+void PageView::set_zoom(uint32_t percent) {
+  UiGuard lock(this);
+  percent = percent < kMinZoom ? kMinZoom : percent > kMaxZoom ? kMaxZoom : percent;
+  if (percent == zoom_) return;
+  zoom_ = percent;
+  if (picture_mode_) fire(resize_handler_);
+}
+
+uint32_t PageView::next_zoom(uint32_t percent, bool larger) {
+  static constexpr uint32_t kSizes[] = {50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200, 250, 300};
+  static_assert(kSizes[0] == kMinZoom && kSizes[sizeof(kSizes) / sizeof(kSizes[0]) - 1] == kMaxZoom);
+  uint32_t smaller = kMinZoom;
+  for (const uint32_t size : kSizes) {
+    if (larger && size > percent) return size;
+    if (size < percent) smaller = size;
+  }
+  return larger ? kMaxZoom : smaller;
+}
+
+void PageView::scroll_to_row(int32_t y) {
   UiGuard lock(this);
   const int32_t content = picture_ ? picture_->height() : 0;
   const int32_t max_y = content > viewport_h_ ? content - viewport_h_ : 0;
@@ -91,8 +134,6 @@ void PageView::scroll_to_y(int32_t y) {
   invalidate();
   if (scroll_y_ != before) fire(scroll_handler_);
 }
-
-void PageView::scroll_by_y(int32_t dy) { scroll_to_y(scroll_y_ + dy); }
 
 bool PageView::hit(int32_t x, int32_t y, paint::HitResult* result) const {
   if (!picture_ || x < 0 || x >= viewport_w_ || y < 0) return false;
@@ -199,7 +240,7 @@ void PageView::scroll_changed(void* self, Control&) {
 
 void PageView::scroll_to_line(uint32_t line) {
   if (picture_mode_) {
-    scroll_to_y(static_cast<int32_t>(line) * kLineHeight);
+    scroll_to_row(static_cast<int32_t>(line) * kLineHeight);
     return;
   }
   UiGuard lock(this);
@@ -294,12 +335,33 @@ void PageView::on_mouse_down(const MouseArgs& args) {
   if (args.button == MouseButton::Left) set_pointer(pointer_node_ ? pointer_node_ : node_at(args.x, args.y), true);
   press_link_ = args.button == MouseButton::Left ? link_index_at(args.x, args.y) : -1;
   press_node_ = args.button == MouseButton::Left && node_handler_.function ? node_at(args.x, args.y) : 0;
+  if (args.button != MouseButton::Left || !picture_mode_) return;
+  pressed_text_ = selecting_ = false;
+  const uint64_t now = clock_ ? __atomic_load_n(clock_, __ATOMIC_ACQUIRE) : 0;
+  const bool twice = clock_ && press_time_ && now - press_time_ < 500 && args.x - press_x_ < 5 && press_x_ - args.x < 5 && args.y - press_y_ < 5 && press_y_ - args.y < 5;
+  press_x_ = args.x, press_y_ = args.y;
+  press_time_ = twice ? 0 : now;
+  uint32_t at = 0;
+  if (selects_at(args.x, args.y) && text_position(args.x, args.y, &at)) {
+    paint::HitResult under;
+    if (twice && hit(args.x, args.y, &under) && under.text) {      // (the second press of a double click: the word)
+      const TextRange word = text_.word_at(at);
+      select(word.from, word.to);
+      selecting_ = true;
+      return;
+    }
+    select(at, at);
+    pressed_text_ = true;
+  } else {
+    clear_selection();
+  }
 }
 
 void PageView::on_mouse_move(const MouseArgs& args) {
   UiGuard lock(this);
   if (picture_mode_) {
     paint::HitResult r;
+    if (pressed_text_) drag_selection(args.x, args.y);
     const bool found = hit(args.x, args.y, &r);
     set_hover_node(found ? r.link : 0);
     set_pointer(found ? r.node : 0, pointer_pressed_);
@@ -316,10 +378,14 @@ void PageView::on_mouse_up(const MouseArgs& args) {
   set_pointer(pointer_node_, false);
   press_link_ = -1;
   press_node_ = 0;
+  const bool selected = selecting_ && pressed_text_;
+  pressed_text_ = selecting_ = false;
+  if (selected && args.button == MouseButton::Left) return;      // (the end of a selection is not a click)
   if (pressed_node != 0 && args.button == MouseButton::Left && node_at(args.x, args.y) == pressed_node) {
     clicked_node_ = pressed_node;
-    clicked_x_ = picture_mode_ ? args.x : args.x - kMargin;
-    clicked_y_ = picture_mode_ ? args.y + scroll_y_ : args.y + static_cast<int32_t>(top_) * kLineHeight;
+    const uint32_t zoom = picture_zoom();
+    clicked_x_ = picture_mode_ ? to_css(args.x, zoom) : args.x - kMargin;
+    clicked_y_ = picture_mode_ ? to_css(args.y + scroll_y_, zoom) : args.y + static_cast<int32_t>(top_) * kLineHeight;
     clicked_object_ = 0;
     uint32_t piece_index;
     int32_t ox, oy;
@@ -327,10 +393,10 @@ void PageView::on_mouse_up(const MouseArgs& args) {
     if (picture_mode_) {
       if (hit(args.x, args.y, &found) && found.object) {
         clicked_object_ = 1;
-        clicked_local_x_ = args.x - found.rect.x;
-        clicked_local_y_ = args.y + scroll_y_ - found.rect.y;
-        clicked_w_ = static_cast<uint32_t>(found.rect.width);
-        clicked_h_ = static_cast<uint32_t>(found.rect.height);
+        clicked_local_x_ = to_css(args.x - found.rect.x, zoom);
+        clicked_local_y_ = to_css(args.y + scroll_y_ - found.rect.y, zoom);
+        clicked_w_ = static_cast<uint32_t>(to_css(found.rect.width, zoom));
+        clicked_h_ = static_cast<uint32_t>(to_css(found.rect.height, zoom));
       }
     } else if (object_at(args.x, args.y, &piece_index, &ox, &oy)) {
       const browser::Piece& piece = layout_.piece(piece_index);
@@ -353,6 +419,210 @@ void PageView::on_mouse_leave() {
   if (picture_mode_) set_hover_node(0);
   set_hover(-1);
   set_pointer(0, false);
+}
+
+CursorShape PageView::cursor_shape(int32_t x, int32_t y) const {
+  if (!picture_mode_) return CursorShape::Arrow;
+  if (pressed_text_ && selecting_) return CursorShape::IBeam;
+  paint::HitResult r;
+  if (!hit(x, y, &r)) return CursorShape::Arrow;
+  return r.link ? CursorShape::Hand : r.text && selects_at(x, y) ? CursorShape::IBeam : CursorShape::Arrow;
+}
+
+// --- Text: selecting and finding -----------------------------------------------------------------------------------------------
+
+PageText* PageView::page_text() {
+  if (!picture_mode_ || !picture_ || !fonts_) return nullptr;
+  if (!text_made_) text_made_ = text_.build(picture_->list);
+  return text_made_ && text_.size() ? &text_ : nullptr;
+}
+
+void PageView::select(uint32_t anchor, uint32_t caret) {
+  const bool same = (anchor == caret && anchor_ == caret_) || (anchor == anchor_ && caret == caret_);
+  anchor_ = anchor, caret_ = caret;
+  if (same) return;
+  invalidate();
+  fire(selection_handler_);
+}
+
+void PageView::clear_selection() {
+  UiGuard lock(this);
+  select(caret_, caret_);
+}
+
+void PageView::select_all() {
+  UiGuard lock(this);
+  if (page_text()) select(0, text_.size());
+}
+
+bool PageView::selected_text(String* out) const {
+  UiGuard lock(this);
+  out->clear();
+  const TextRange s = selection();
+  return !has_selection() || out->assign(text_.text().substr(s.from, s.to - s.from));
+}
+
+bool PageView::copy_selection() {
+  String text(allocator());
+  return selected_text(&text) && clipboard_put_text(window() ? window()->clipboard() : nullptr, &fallback_, text);
+}
+
+bool PageView::text_position(int32_t x, int32_t y, uint32_t* position) {
+  return page_text() && text_.position_at(picture_->list, *fonts_, x, y + scroll_y_, position);
+}
+
+// Anywhere but on a picture or something that is worked with the mouse or typed in.
+bool PageView::selects_at(int32_t x, int32_t y) const {
+  if (!picture_ || x < 0 || x >= viewport_w_) return false;
+  paint::HitResult r;
+  if (!hit(x, y, &r)) return true;
+  if (r.object) return false;
+  const dom::Node* n = picture_->document ? picture_->document->by_serial(r.node) : nullptr;
+  for (; n; n = n->parent)
+    if (n->is_tag("button") || n->is_tag("input") || n->is_tag("textarea") || n->is_tag("select")) return false;
+  return true;
+}
+
+void PageView::drag_selection(int32_t x, int32_t y) {
+  constexpr int32_t kSlack = 4;      // (a hand that shakes during a click selects nothing)
+  if (!selecting_ && x - press_x_ < kSlack && press_x_ - x < kSlack && y - press_y_ < kSlack && press_y_ - y < kSlack) return;
+  selecting_ = true;
+  if (y < 0) scroll_by_y(y < -40 ? -40 : y);
+  else if (y >= viewport_h_) scroll_by_y(y - viewport_h_ > 39 ? 40 : y - viewport_h_ + 1);
+  uint32_t at = 0;
+  if (text_position(x, y, &at)) select(anchor_, at);
+}
+
+bool PageView::selection_key(const KeyArgs& args) {
+  namespace key = hardware::key;
+  constexpr uint8_t kInsert = 0x49;
+  const bool control = args.modifiers & hardware::modifier::kControl, shift = args.modifiers & hardware::modifier::kShift;
+  if (!picture_mode_ || (args.modifiers & (hardware::modifier::kLeftAlt | hardware::modifier::kRightAlt))) return false;
+  if (control && !shift) {
+    if (args.usage == key::kA) return select_all(), true;
+    if (args.usage == key::kA + 2 || args.usage == kInsert) return has_selection() && (static_cast<void>(copy_selection()), true);
+    return false;
+  }
+  if (!shift || (args.usage != key::kLeft && args.usage != key::kRight && args.usage != kUp && args.usage != kDown && args.usage != kHome && args.usage != kEnd) || !page_text()) return false;
+  if (!has_selection()) {      // (from the first text on show)
+    uint32_t top = 0;
+    if (!text_position(0, 0, &top)) return false;
+    anchor_ = caret_ = top;
+  }
+  uint32_t to = caret_;
+  if (args.usage == key::kLeft || args.usage == key::kRight) {
+    to = text_.step(caret_, args.usage == key::kRight, control);
+  } else if (control) {      // (Ctrl+Shift+Home and End: the ends of the page)
+    if (args.usage == kUp || args.usage == kDown) return false;
+    to = args.usage == kHome ? 0 : text_.size();
+  } else {
+    // A row further, or an end of this one: where it is on the page, and what is there.
+    const bool at_end = caret_ >= text_.size();
+    const uint32_t from = at_end ? text_.step(caret_, false, false) : caret_;
+    paint::IRect area;
+    uint32_t place = from;
+    while (place > 0 && !text_.area_of(picture_->list, *fonts_, {place, text_.step(place, true, false)}, &area)) place = text_.step(place, false, false);
+    if (area.empty()) return true;
+    const int32_t x = args.usage == kHome ? INT32_MIN / 2 : args.usage == kEnd ? INT32_MAX / 2 : at_end ? area.right() : area.x;
+    int32_t y = area.y + area.height / 2;
+    if (args.usage == kUp || args.usage == kDown) {
+      const bool down = args.usage == kDown;
+      for (uint32_t tries = 0; tries < 40 && to == caret_; ++tries) {
+        y += down ? area.height / 2 + 1 : -(area.height / 2 + 1);
+        if (y < 0 || y > picture_->height() || !text_.position_at(picture_->list, *fonts_, x, y, &to)) break;
+        if (down ? to < caret_ : to > caret_) to = caret_;      // (beside it, not behind it)
+      }
+    } else if (!text_.position_at(picture_->list, *fonts_, x, y, &to)) {
+      return true;
+    }
+  }
+  select(anchor_, to);
+  reveal(to < text_.size() ? TextRange{to, text_.step(to, true, false)} : TextRange{text_.step(to, false, false), to});
+  return true;
+}
+
+void PageView::reveal(TextRange range) {
+  paint::IRect area;
+  if (!page_text() || !text_.area_of(picture_->list, *fonts_, range, &area)) return;
+  measure();
+  if (area.y < scroll_y_ || area.bottom() > scroll_y_ + viewport_h_) scroll_to_row(area.y + area.height / 2 - viewport_h_ / 2);
+}
+
+void PageView::search_page() {
+  const uint64_t before = found_at_;
+  found_.clear();
+  found_at_ = 0;
+  if (find_words_.empty() || !page_text() || !text_.find(find_words_, &found_)) return;
+  found_at_ = before < found_.count() ? before : 0;
+  const TextRange s = selection();
+  for (uint64_t i = 0; i < found_.count(); ++i)
+    if (found_[i] == s) found_at_ = i;
+}
+
+void PageView::go_to_found(uint64_t index) {
+  found_at_ = index;
+  select(found_[index].from, found_[index].to);
+  reveal(found_[index]);
+  invalidate();
+}
+
+bool PageView::find(StringView words) {
+  UiGuard lock(this);
+  if (!find_words_.assign(words)) [[unlikely]] return false;
+  search_page();
+  invalidate();
+  if (found_.empty()) {
+    if (has_selection()) clear_selection();
+    return false;
+  }
+  uint32_t from = selection().from;
+  if (!has_selection() && !text_position(0, 0, &from)) from = 0;
+  uint64_t i = 0;
+  while (i < found_.count() && found_[i].from < from) ++i;
+  go_to_found(i % found_.count());      // (round the end)
+  return true;
+}
+
+bool PageView::find_next(bool forward) {
+  UiGuard lock(this);
+  const uint64_t count = found_.count();
+  if (count == 0) return false;
+  if (at_found()) return go_to_found((found_at_ + (forward ? 1 : count - 1)) % count), true;
+  // From the selection, or from what is on show.
+  uint32_t from = selection().from;
+  if (!has_selection() && !text_position(0, 0, &from)) from = 0;
+  uint64_t i = 0;
+  while (i < count && found_[i].from < from) ++i;
+  go_to_found(forward ? i % count : (i + count - 1) % count);
+  return true;
+}
+
+void PageView::stop_finding() {
+  UiGuard lock(this);
+  find_words_.clear();
+  found_.clear();
+  found_at_ = 0;
+  invalidate();
+}
+
+// What was found and what is selected, laid over the page.
+void PageView::paint_marks(graphics::IRenderer2D& r, const Painter& painter, int32_t left, int32_t top, uint32_t paper) {
+  if ((found_.empty() && !has_selection()) || !page_text()) return;
+  const int32_t row = scroll_y_, end = scroll_y_ + viewport_h_;
+  const Rect2D view{left, top, static_cast<uint32_t>(viewport_w_), static_cast<uint32_t>(viewport_h_)};
+  r.set_blend(graphics::BlendMode::Alpha);
+  const auto mark = [&](TextRange range, uint32_t color) {
+    text_.areas(picture_->list, *fonts_, range, row, end, [&](const paint::IRect& a) {
+      const Rect2D shown = intersect({left + a.x, top + a.y - row, static_cast<uint32_t>(a.width), static_cast<uint32_t>(a.height)}, view);
+      if (shown.width && shown.height) r.fill_rect(shown, color);
+    });
+  };
+  const TextRange s = selection();
+  for (const TextRange& f : found_)
+    if (!has_selection() || !(f == s)) mark(f, kFoundMark);
+  // (over the letters, so that they can still be read: a light veil on a dark page)
+  const uint32_t ink = is_dark(paper) ? painter.theme().selection_text : painter.theme().selection;
+  if (has_selection()) mark(s, (ink & 0xFFFFFF) | 0x60000000u);
 }
 
 bool PageView::on_key(const KeyArgs& args) {
@@ -382,6 +652,10 @@ bool PageView::take_key(KeyArgs* out) {
 }
 
 bool PageView::scroll_key(const KeyArgs& args) {
+  {
+    UiGuard lock(this);
+    if (selection_key(args)) return true;
+  }
   const bool shift = args.modifiers & hardware::modifier::kShift;
   if (picture_mode_) {
     const int32_t step = 40, screen = viewport_h_ > 80 ? viewport_h_ - 40 : viewport_h_;
@@ -391,8 +665,8 @@ bool PageView::scroll_key(const KeyArgs& args) {
       case kPageUp: scroll_by_y(-screen); return true;
       case kPageDown: scroll_by_y(screen); return true;
       case kSpace: scroll_by_y(shift ? -screen : screen); return true;
-      case kHome: scroll_to_y(0); return true;
-      case kEnd: scroll_to_y(picture_ ? picture_->height() : 0); return true;
+      case kHome: scroll_to_row(0); return true;
+      case kEnd: scroll_to_row(picture_ ? picture_->height() : 0); return true;
       default: return false;
     }
   }
@@ -410,12 +684,6 @@ bool PageView::scroll_key(const KeyArgs& args) {
 }
 
 // --- Painting ---------------------------------------------------------------------------------------
-
-// Is the colour dark enough that text on it should be light?
-static bool is_dark(uint32_t color) {
-  const uint32_t r = (color >> 16) & 0xFF, g = (color >> 8) & 0xFF, b = color & 0xFF;
-  return (r * 299 + g * 587 + b * 114) / 1000 < 128;
-}
 
 bool PageView::update_layer(graphics::IRenderer2D& r, const graphics::Rect2D& layer, int32_t left, int32_t top, uint32_t paper, bool full) {
   graphics::Rect2D area = layer;
@@ -513,17 +781,18 @@ void PageView::paint(Painter& painter) {
     graphics::IRenderer2D& r = painter.renderer();
     const graphics::Rect2D layer{left, top, static_cast<uint32_t>(usable), bounds_.height};
     const uint32_t opaque_paper = paper | 0xFF000000u;   // (the layer is laid on as it is: it must be opaque)
-    if (paint_from_thread(r, layer, opaque_paper)) return;
+    if (paint_from_thread(r, layer, opaque_paper)) return paint_marks(r, painter, left, top, opaque_paper);
     const bool full = drawn_version_ != content_version_ || drawn_scroll_ != scroll_y_;
     bool laid = false;
     if (update_layer(r, layer, left, top, opaque_paper, full)) {
       laid = r.draw_retained(layer_key_, layer);
       if (!laid && update_layer(r, layer, left, top, opaque_paper, true)) laid = r.draw_retained(layer_key_, layer);   // (the layer was dropped, or the renderer is new)
     }
-    if (laid) return;
+    if (laid) return paint_marks(r, painter, left, top, opaque_paper);
     graphics::Rect2D view{x0, y0, static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)};
     paint::DisplayPainter page_painter(allocator(), *fonts_, objects_);
     page_painter.paint(r, picture_->list, left, top - scroll_y_, view);
+    paint_marks(r, painter, left, top, opaque_paper);
     return;
   }
   const uint32_t paper = document_ && document_->page_background() ? document_->page_background() : kPaper;
@@ -685,7 +954,7 @@ void PageView::reveal_part(uint32_t key) {
   String text(allocator());
   if (!picture_mode_ || !page_elements(&elements, &text)) return;
   for (const PageElement& e : elements)
-    if (e.node == key) scroll_to_y(e.area.y + e.area.height / 2 - viewport_h_ / 2);
+    if (e.node == key) scroll_to_row(e.area.y + e.area.height / 2 - viewport_h_ / 2);
 }
 
 void PageView::describe(ControlDescription* out) const {

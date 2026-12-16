@@ -50,6 +50,7 @@ constexpr StringView kBlank =
     "<p>Reads libraries that are kept on this computer. They work without a network.</p>"
     "<h2>To read</h2><ul><li>Choose a library in the list above the page to see its first page.</li>"
     "<li>Or type what you want to know in the Search box and press Enter. Choose a page in the list at the left.</li></ul>"
+    "<p>Words in quotation marks are found as they stand: \"running water\". To find words on the page you are reading, press F3. Ctrl+Plus and Ctrl+Minus make the page larger and smaller.</p>"
     "<h2>To get a library</h2><ol><li>Choose the Library page.</li><li>Choose a library in the list, then choose Download. "
     "Download Set gets everything a subject needs at once.</li></ol>"
     "<p>Medical libraries are works of reference. They do not take the place of a doctor. In an emergency, call for help first.</p></body></html>";
@@ -97,12 +98,20 @@ KnowledgeWindow::KnowledgeWindow(allocators::IAllocator& allocator)
     file->add_item("Exit", {&KnowledgeWindow::on_exit, this});
   }
   if (Menu* edit = menu_.add_menu("Edit")) {
-    edit->add_item("Find", {&KnowledgeWindow::on_find, this}, "Ctrl+F");
-    clear_item_ = edit->add_item("Clear Search", {&KnowledgeWindow::on_clear, this});
-    edit->add_separator();
+    copy_selection_item_ = edit->add_item("Copy", {&KnowledgeWindow::on_copy, this}, "Ctrl+C");
     copy_item_ = edit->add_item("Copy Text of Page", {&KnowledgeWindow::on_copy_text, this});
+    edit->add_separator();
+    edit->add_item("Find in Libraries", {&KnowledgeWindow::on_find, this}, "Ctrl+F");
+    clear_item_ = edit->add_item("Clear Search", {&KnowledgeWindow::on_clear, this});
+    find_on_page_item_ = edit->add_item("Find on Page...", {&KnowledgeWindow::on_find_on_page, this}, "F3");
   }
-  if (Menu* view = menu_.add_menu("View")) dark_item_ = view->add_item("Dark Colors", {&KnowledgeWindow::on_dark, this});
+  if (Menu* view = menu_.add_menu("View")) {
+    zoom_in_item_ = view->add_item("Zoom In", {&KnowledgeWindow::on_zoom_in, this}, "Ctrl+Plus");
+    zoom_out_item_ = view->add_item("Zoom Out", {&KnowledgeWindow::on_zoom_out, this}, "Ctrl+Minus");
+    zoom_reset_item_ = view->add_item("Actual Size", {&KnowledgeWindow::on_zoom_reset, this}, "Ctrl+0");
+    view->add_separator();
+    dark_item_ = view->add_item("Dark Colors", {&KnowledgeWindow::on_dark, this});
+  }
   if (Menu* go = menu_.add_menu("Go")) {
     back_item_ = go->add_item("Back", {&KnowledgeWindow::on_back, this}, "Alt+Left");
     forward_item_ = go->add_item("Forward", {&KnowledgeWindow::on_forward, this}, "Alt+Right");
@@ -168,6 +177,8 @@ KnowledgeWindow::KnowledgeWindow(allocators::IAllocator& allocator)
   viewer.context = this;
   viewer.blank = kBlank;
   reader_.set_viewer(viewer);
+  page_copy_selection_item_ = page_menu_.add_item("Copy", {&KnowledgeWindow::on_copy, this});
+  page_menu_.add_separator();
   page_back_item_ = page_menu_.add_item("Back", {&KnowledgeWindow::on_back, this});
   page_forward_item_ = page_menu_.add_item("Forward", {&KnowledgeWindow::on_forward, this});
   page_menu_.add_separator();
@@ -244,6 +255,7 @@ void KnowledgeWindow::set_host(const knowledge::KnowledgeHost& host) {
   bool any = false;
   made->with_books([&](ArrayView<const UniquePointer<KnowledgeRecord>> books) { any = !books.empty(); });
   const bool dark = made->dark();
+  reader_.set_zoom(made->zoom());      // (before the service is there: what the reader says from then on is kept)
   {
     UiGuard lock(this);
     network_ = host.network != nullptr;
@@ -396,6 +408,7 @@ void KnowledgeWindow::refresh() {
   if (!service_) return;
   knowledge::KnowledgeStatus now(allocator_);
   if (!service_->status(&now)) [[unlikely]] return;
+  service_->set_zoom(reader_.zoom());      // (it can be changed from in the page too)
   UiGuard lock(this);
   const bool first = first_;
   first_ = false;
@@ -563,11 +576,13 @@ void KnowledgeWindow::show_status() {
   } else if (reading && listed_ == Listed::Found) {
     const uint64_t shown = listings_.count(), all = s.text_matches > shown ? s.text_matches : shown;
     if (shown == 0) {
-      (void)text.assign("No page has these words. Try fewer or other words, or get more libraries on the Library page.");
+      if (s.more_unread) (void)text.assign("None of the pages looked at has these words in this order. Try more words in the quotation marks, or none.");
+      else (void)text.assign("No page has these words. Try fewer or other words, or get more libraries on the Library page.");
     } else {
       (void)(a.append_uint(all) && b.append_uint(shown));
       (void)format_message(&text, all == 1 ? "1 page found." : all > shown ? "%1 pages found. The best %2 are listed." : "%1 pages found.", a, b);
       if (s.some_words) (void)text.append(" No page has all the words: these have some of them.");
+      if (s.more_unread) (void)text.append(" There may be more: add words to find them.");
     }
   } else if (!s.job.empty()) {
     switch (s.phase) {
@@ -674,6 +689,12 @@ void KnowledgeWindow::update_controls() {
   set(&bookmarks_, bookmarks_item_, nullptr, there);
   set(nullptr, remove_item_, results_remove_item_, bookmark_chosen);
   set(nullptr, copy_item_, page_copy_item_, page);
+  const bool reading = tabs_.selected_page() == kRead;
+  set(nullptr, copy_selection_item_, page_copy_selection_item_, reading && reader_.page().has_selection());
+  set(nullptr, find_on_page_item_, nullptr, reading);
+  set(nullptr, zoom_in_item_, nullptr, reading && reader_.zoom() < PageView::kMaxZoom);
+  set(nullptr, zoom_out_item_, nullptr, reading && reader_.zoom() > PageView::kMinZoom);
+  set(nullptr, zoom_reset_item_, nullptr, reading && reader_.zoom() != 100);
   set(&import_, import_item_, nullptr, there && file_dialog_ != nullptr);
   set(&open_, open_item_, list_open_item_, row && row->kind == Row::Kind::Here);
   set(&download_, download_item_, list_download_item_, there && network_ && get);
@@ -873,6 +894,14 @@ void KnowledgeWindow::on_dark(void* self, Control&) {
   KnowledgeWindow& w = window_of(self);
   w.set_dark(!w.reader_.dark());
 }
+void KnowledgeWindow::on_copy(void* self, Control&) { (void)window_of(self).reader_.page().copy_selection(); }
+void KnowledgeWindow::on_find_on_page(void* self, Control&) {
+  KnowledgeWindow& w = window_of(self);
+  if (w.tabs_.selected_page() == kRead) w.reader_.show_find();
+}
+void KnowledgeWindow::on_zoom_in(void* self, Control&) { window_of(self).reader_.zoom_step(true); }
+void KnowledgeWindow::on_zoom_out(void* self, Control&) { window_of(self).reader_.zoom_step(false); }
+void KnowledgeWindow::on_zoom_reset(void* self, Control&) { window_of(self).reader_.set_zoom(100); }
 void KnowledgeWindow::on_find(void* self, Control&) {
   KnowledgeWindow& w = window_of(self);
   const bool read = w.tabs_.selected_page() == kRead;
@@ -978,6 +1007,7 @@ bool KnowledgeWindow::on_key(const KeyArgs& args) {
     if (args.usage == key::kRight && forward_.enabled()) return fire({&KnowledgeWindow::on_forward, this}), true;
     if (args.usage == kHomeKey && start_.enabled()) return fire({&KnowledgeWindow::on_start_page, this}), true;
   }
+  if (tabs_.selected_page() == kRead && reader_.view_key(args)) return true;
   if (!alt && !control) {
     if (args.usage == key::kDelete && list_.focused() && delete_.enabled()) return fire({&KnowledgeWindow::on_delete, this}), true;
     if (args.usage == key::kDelete && results_.focused() && remove_item_ && remove_item_->enabled()) return fire({&KnowledgeWindow::on_remove_bookmark, this}), true;

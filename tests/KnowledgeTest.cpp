@@ -79,7 +79,7 @@ void test_archive() {
   SharedPointer<Book> book = open_bytes(knowledge_test::field_guide());
   CHECK(book);
   if (!book) return;
-  CHECK(book->title() == "Field Guide" && book->description() == "First aid and plants, made up for tests" && book->language() == "eng" && book->date() == "2026-01-15" && book->english());
+  CHECK(book->title() == "Field Guide" && book->description() == "First aid and plants, made up for tests" && book->language() == "eng" && book->date() == "2026-01-15" && book->stemming() == Stemming::English);
   CHECK(book->host().size() == 32 && book->text_index() && book->title_index());
   ZimArchive& z = book->archive();
   ZimEntry e(g_a);
@@ -149,6 +149,21 @@ void test_search() {
   CHECK(found(*book, "").empty() && found(*book, "  ?! ").empty() && found(*book, "xylophone").empty() && found(*book, "zebrawood").empty());
   hits = found(*book, "burn", nullptr, true);
   CHECK(hits.size() == 2);
+  // Words in quotation marks: as they are written, one behind the other, over tags and line ends, in the title or the text.
+  hits = found(*book, "\"running water\"", &o);
+  CHECK(hits.size() == 1 && hits[0] == "Burns" && o.text_matches == 1 && !o.more_unread);
+  CHECK(found(*book, "water running").size() == 1 && found(*book, "\"water running\"", &o).empty() && !o.some_words && o.text_matches == 0);
+  CHECK(found(*book, "\"Running  WATER for twenty\" burn").size() == 1 && found(*book, "\"running water\" \"clean dressing\"").size() == 1 && found(*book, "\"running water\" \"rolling boil\"").empty());
+  CHECK(found(*book, "\"run water\"").empty());                 // (not another form of a word)
+  CHECK(found(*book, "\xE2\x80\x9C" "running water\xE2\x80\x9D").size() == 1 && found(*book, "\xC2\xAB" "running water\xC2\xBB").size() == 1);
+  hits = found(*book, "\"burn creams\"");
+  CHECK(hits.size() == 1 && hits[0] == "Burn creams");
+  CHECK(found(*book, "\"cr\xC3\xA8me br\xC3\xBBl\xC3\xA9" "e\"").size() == 1 && found(*book, "\"\"").empty() && found(*book, "\"").empty() && found(*book, "burns \"").size() >= 4);
+  {
+    List<String> phrases(g_a);
+    String plain(g_a);
+    CHECK(take_phrases("a \"b  C\"d \"e, f", g_a, &phrases, &plain) && phrases.count() == 2 && phrases[0] == " b c " && phrases[1] == " e f" && plain == "a b  C d e, f");
+  }
   // What a stopped search has found stays in the list.
   List<Hit> some(g_a);
   CHECK(!search(ArrayView<const SharedPointer<Book>>(&book, 1), g_a, "burns water", 100, false, Stop{[](void*) { return true; }, nullptr}, &some).ended);
@@ -157,6 +172,7 @@ void test_search() {
   String text(g_a);
   CHECK(book->archive().find('C', "burns", &e) == ZimResult::Ok && make_excerpt(*book, e.index, "dressings", 80, &text) && text.view().contains("clean dressing & get") && !text.view().contains("zebrawood"));
   CHECK(make_excerpt(*book, e.index, "nothing here", 60, &text) && text.view().contains("Cool the burn") && text.size() < 100);
+  CHECK(book->archive().find('C', "water/boiling", &e) == ZimResult::Ok && make_excerpt(*book, e.index, "\"boil it for three\"", 30, &text) && text.view().contains("boil it for"));
   CHECK(book->archive().find('C', "picture.png", &e) == ZimResult::Ok && make_excerpt(*book, e.index, "red", 60, &text) && text.empty());
 
   const auto plain = [](const char* html) {
@@ -179,12 +195,36 @@ void test_words() {
   const char* const pairs[][2] = {{"consistency", "consist"}, {"knightly", "knight"}, {"knots", "knot"}, {"happy", "happi"}, {"dying", "die"}, {"generously", "generous"}, {"medicines", "medicin"}, {"ties", "tie"}, {"cries", "cri"},
                                   {"gas", "gas"}, {"kiwis", "kiwi"}, {"hopping", "hop"}, {"hoping", "hope"}, {"luxuriated", "luxuri"}, {"news", "news"}, {"skis", "ski"}, {"a", "a"}, {"", ""}};
   for (const auto& p : pairs) CHECK(stem(p[0]) == p[1]);
+  // Other languages: what the reference implementation (libstemmer, and libzim's indexes) makes of the folded words.
+  struct Language {
+    const char *code, *words, *stems;
+  };
+  for (const Language& l : {Language{"fr", "continuellement royaume généralités chevaux pieuses mangerions", "continuel royaum generalit cheval pieus mang"},
+                            {"de", "aufeinanderfolgenden Häuser gründlichkeiten größte Verhältnissen", "aufeinanderfolg haus grundlich grosst verhaltnis"},
+                            {"es", "generalidades dándoselo trabajábamos instituciones sigue", "general dandosel trabajab institu sig"},
+                            {"pt", "constitucionais felizmente quiséssemos maneiras cheguei", "constitucion feliz quisess maneir chegu"},
+                            {"it", "abbandonandola pronunciazione continuamente qualche acqua", "abbandon pronunc continu qualc acqua"},
+                            {"nl", "lichamelijkheden gemeenten lopend maan opglimpende", "licham gemeent lopend man opglimp"},
+                            {"sv", "jaktkarlarne klokheten fullt möjligheterna", "jaktkarl klok fullt moj"},
+                            {"nb", "havnedistriktene opning betydelige forsiktigheten", "havnedistrikt opning betyd forsikt"},
+                            {"da", "indtægterne undersøgelsernes løst kontorer", "indtæg undersøg løst kontor"},
+                            {"ru", "важнейшими пациентов пользовавшись здоровье лекарственный ёлками", "важнеиш пациент пользова здоров лекарственны елк"}}) {
+    StringView words_left = l.words, stems_left = l.stems, word, wanted;
+    while (words_left.next_token(' ', &word) && stems_left.next_token(' ', &wanted)) {
+      String small(g_a), got(g_a);
+      CHECK(fold_text(word, &small) && stem_word(stemming_of(l.code), small, &got));
+      if (got != wanted) printf("%s: %s is %s, not %s\n", l.code, str(word).c_str(), got.c_str(), str(wanted).c_str());
+      CHECK(got == wanted);
+      // (cut short, and as bytes that are no letters)
+      for (uint64_t n = 0; n <= small.size(); ++n) CHECK(stem_word(stemming_of(l.code), small.view().first(n), &got) && stem_word(stemming_of(l.code), small.view().substr(n), &got));
+    }
+  }
   String folded(g_a);
   List<String> words(g_a);
   CHECK(fold_text("Époque ÅNGSTRÖM Straße", &folded) && str(folded).substr(0, 15) == "epoque angstrom");
   CHECK(split_words("o'clock at&t 3.14, c++ (x) 水を沸かす", g_a, &words) && words.count() >= 7 && words[0] == "o'clock" && words[1] == "at&t" && words[2] == "3.14" && words[3] == "c++" && words[4] == "x");
   CHECK(fold_text("\xFF\xC3", &folded));
-  CHECK(is_english("eng") && is_english("en_US") && is_english("eng,fra") && !is_english("deu") && !is_english(""));
+  CHECK(stemming_of("eng") == Stemming::English && stemming_of("en_US") == Stemming::English && stemming_of("eng,fra") == Stemming::English && stemming_of("deu") == Stemming::German && stemming_of("jpn") == Stemming::None && stemming_of("") == Stemming::None);
 }
 
 struct Shelf final : IBookShelf {
@@ -249,6 +289,32 @@ void test_pages() {
   request.url = view(page);
   request.method = "POST";
   CHECK(!pages.exchange(request, &response) || response.status >= 400);
+  // What is part of a page comes from the page's own library, whoever asks; another one's pages can only be gone to.
+  const std::string own = base.substr(0, base.size() - 1), own_picture = "https://view-" + own.substr(8), other = "https://0123456789abcdef0123456789abcdef.zim.internal";
+  const std::string red = base + "picture.png";
+  request.method = "GET";
+  request.url = view(red);
+  for (const std::string& mine : {std::string(), own, own_picture}) {
+    request.initiator = view(mine);
+    CHECK(pages.exchange(request, &response) && response.status == 200 && response.body.size() > 0);
+    const UniquePointer<media::IByteSource> source = pages.open_source(request);
+    ByteBuffer read(g_a);
+    CHECK(source && source->size() == response.body.size() && read.put_zeros(source->size() + 9) && source->read(0, read.writable_view()) == source->size() && read.view().first(source->size()).equals(response.body.view()));
+    uint8_t three[3] = {};
+    CHECK(source && source->read(source->size() - 2, three) == 2 && three[1] == response.body.view()[response.body.size() - 1] && source->read(source->size(), three) == 0 && source->read(UINT64_MAX, three) == 0);
+  }
+  for (const std::string& stranger : {other, std::string("null"), std::string("https://example.org"), own + ".example.org"}) {
+    request.initiator = view(stranger);
+    CHECK(pages.exchange(request, &response) && response.status == 403 && response.body.size() == 0);
+    CHECK(!pages.open_source(request));
+  }
+  // What is compressed, or not there, is no source.
+  for (const char* path : {"burns", "nowhere", ""}) {
+    const std::string address_text = base + path;
+    request.initiator = view(own);
+    request.url = view(address_text);
+    CHECK(!pages.open_source(request));
+  }
   String escaped(g_a);
   CHECK(append_escaped("<a \"b\" & c>", &escaped) && escaped == "&lt;a &quot;b&quot; &amp; c&gt;");
 }

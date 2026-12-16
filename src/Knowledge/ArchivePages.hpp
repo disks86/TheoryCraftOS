@@ -20,8 +20,9 @@
 //
 //   https://<32 hexadecimal digits of the archive>.zim.internal/<path of the entry>
 //
-// so that links, pictures, style sheets and scripts of an archive work as their makers wrote them, and no library sees what another one keeps. Nothing else can
-// be reached through this: every other address is refused, whatever a page asks for, so reading never touches the network.
+// so that links, pictures, style sheets and scripts of an archive work as their makers wrote them. A page gets what is in its own library only: not what is in another
+// one, which it could otherwise show or run, if it knew that library's number, and so learn what is on this computer. (A link to a page of another library works.)
+// Nothing else can be reached through this: every other address is refused, whatever a page asks for, so reading never touches the network.
 #pragma once
 #include "Browser/IPageLoader.hpp"
 #include "Knowledge/Book.hpp"
@@ -72,13 +73,17 @@ struct ArchiveAddress {
 // For the page view. May be called from several threads at once.
 class ArchivePages final : public browser::IPageLoader {
  public:
-  static constexpr uint64_t kMaxBodyBytes = 96u << 20;      // what the page view takes of a video
+  static constexpr uint64_t kMaxBodyBytes = 96u << 20;      // of what is handed over whole; sounds and videos are read while they play (open_source)
 
   ArchivePages(IBookShelf& shelf, allocators::IAllocator& allocator) : shelf_(shelf), allocator_(allocator) {}
   bool exchange(const browser::NetRequest& request, browser::NetResponse* response) override;
   bool fetch(StringView address, browser::PageResult* result) override;
+  UniquePointer<media::IByteSource> open_source(const browser::NetRequest& request) override;
 
  private:
+  // Whether the page that asks, if one does, is of the library the address is in.
+  bool is_allowed(const browser::NetRequest& request, const ArchiveAddress& address) const;
+
   IBookShelf& shelf_;
   allocators::IAllocator& allocator_;
 };

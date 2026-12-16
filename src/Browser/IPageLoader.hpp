@@ -20,6 +20,7 @@
 // system's loader speaks HTTP over the network stacks; a test hands out canned pages). fetch() waits for the answer, so it is called from the
 // handler thread and not the input thread.
 #pragma once
+#include "Media/ByteSource.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/String.hpp"
 #include "Utility/UniquePointer.hpp"
@@ -46,6 +47,9 @@ struct NetRequest {
   StringView url;
   StringView headers;       // "Name: value\r\n" lines
   ConstByteView body;       // for POST, PUT and PATCH
+  // The origin ("https://example.com") of the page that asks for this as a part of itself, whatever its headers say; "null" for a page without one. Empty when a
+  // page is being opened, or nobody knows.
+  StringView initiator;
   uint32_t timeout_ms = 0;  // 0: the loader's own
 };
 
@@ -127,6 +131,12 @@ class IPageLoader {
     response->headers.append("\r\n");
     response->body.clear();
     return response->body.append(page.body.view());
+  }
+  // The content of an address as something that is read while it is used, for a video too big to be fetched whole. Null if it is not there, or has to be fetched
+  // with exchange(). Reads may come from several threads at once; what the loader works on must outlive the source.
+  virtual UniquePointer<media::IByteSource> open_source(const NetRequest& request) {
+    (void)request;
+    return UniquePointer<media::IByteSource>();
   }
   // Fetches `address` (an http:// or https:// address). True if an answer arrived - whatever its status; false (with `error` set) if not.
   virtual bool fetch(StringView address, PageResult* result) = 0;
