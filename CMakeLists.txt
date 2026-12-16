@@ -1052,15 +1052,20 @@ add_executable(BOOTX64
   src/Knowledge/ArchivePages.cpp
   src/Knowledge/Book.cpp
   src/Knowledge/CompressedLength.cpp
+  src/Knowledge/DrugLabels.cpp
   src/Knowledge/KnowledgeCatalog.cpp
   src/Knowledge/KnowledgeDownload.cpp
   src/Knowledge/KnowledgeSearch.cpp
   src/Knowledge/KnowledgeService.cpp
   src/Knowledge/KnowledgeStore.cpp
+  src/Knowledge/LabelDownload.cpp
+  src/Knowledge/LabelLibrary.cpp
   src/Knowledge/SearchText.cpp
   src/Knowledge/Stemmers.cpp
   src/Knowledge/XapianIndex.cpp
+  src/Knowledge/XapianWriter.cpp
   src/Knowledge/ZimArchive.cpp
+  src/Knowledge/ZimWriter.cpp
   src/Desktop/MapsWindow.cpp
   src/Maps/Coverage.cpp
   src/Maps/MapArchive.cpp
@@ -1243,6 +1248,7 @@ add_executable(BOOTX64
   src/Media/CabinetService.cpp
   src/Media/Lzx.cpp
   src/Media/Zstd.cpp
+  src/Media/ZstdEncoder.cpp
   src/Media/Xxh3.cpp
   src/Media/Xz.cpp
   src/Media/Lz4.cpp

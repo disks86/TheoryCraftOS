@@ -87,8 +87,21 @@ class ZipReader {
   // Appends the member's contents to `out`. False if it is larger than `max_size`, encrypted, packed in a way this reader does not know, damaged (the
   // CRC-32 is checked), or memory ran out; `out` is then as it was.
   [[nodiscard]] bool extract(const ZipEntry& entry, uint64_t max_size, ByteBuffer* out);
+  // Hands the member's contents to `sink` piece by piece, however large it is. False as for extract(), or if the sink said so: what was handed over until then
+  // is then not to be trusted (the CRC-32 is known only at the end).
+  class ISink {
+   public:
+    [[nodiscard]] virtual bool take(ConstByteView bytes) = 0;
+
+   protected:
+    ~ISink() = default;
+  };
+  [[nodiscard]] bool extract_to(const ZipEntry& entry, ISink& sink);
 
  private:
+  // Where the member's data starts, behind its local header.
+  [[nodiscard]] bool data_offset(const ZipEntry& entry, uint64_t* offset);
+
   allocators::IAllocator& allocator_;
   IZipSource& source_;
   List<ZipEntry> entries_;

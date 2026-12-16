@@ -15,6 +15,9 @@ window says so where it offers medical ones.
   megabytes to more than 100 GB. *Download Set...* gets everything of a subject: *Essential*, *Standard* (with the Essential ones) or *Comprehensive*
   (everything). It says how much that is first. *Refresh List* (F5) fetches the collections of today; a library with a newer version says so, and *Download*
   puts that in its place.
+- *Drug Labels (openFDA)*, with the Medicine collection: the labels of about 266,000 medicines sold in the United States, as their makers filed them with the
+  [FDA](https://open.fda.gov/data/downloads/) (public domain, CC0). Uses, doses, warnings, interactions, side effects, with lists by product and by substance.
+  This is a download of 1.8 GB that the computer makes into a library itself; see below.
 - *Search Kiwix* looks in the whole Kiwix library (thousands of archives in many languages) for what is in the search box.
 - *Import File...* (Ctrl+O), a file dropped on the window or opened in the file explorer: a `.zim` file of your own, or the first part (`.zimaa`) of a split one.
 
@@ -41,11 +44,13 @@ them (as copies); what no program here can show can be saved to the Documents fo
 | `/AppStore/KnowledgeBase/<library>.zim`, `.json` | a library and what it is (`KnowledgeRecord`). A `.zim` file put there by hand is shown too |
 | `/AppStore/KnowledgeBase/<library>.zimaa`, `.zimab`, ... | a library of more than 4 GB, which the disk's file system (FAT32) does not take as one file: parts of 2 GB, named as Kiwix names them |
 | `/AppStore/KnowledgeBase/<library>.part`, `.partaa`, ... | a download that is not finished |
+| `/AppStore/KnowledgeBase/<library>.made`, `.runs`, `.index` | only while the drug labels are made into a library: the library as it grows, and what its indexes are made of |
+| `/AppStore/KnowledgeBase/drug-labels.json` | which drug labels openFDA has, as last seen |
 | `/AppStore/KnowledgeBase/collections.json`, `wikipedia.json`, `settings.json` | the lists as they were last fetched; bookmarks and the choice of colours |
 | `/AppStore/KnowledgeBase/Opened` | copies of documents that were opened in another program |
 
 Servers: `raw.githubusercontent.com` (N.O.M.A.D.'s collections), `opds.library.kiwix.org` (the Kiwix library: what is searched for with *Search Kiwix* is sent there)
-and `download.kiwix.org` with its mirrors (the archives). Requests say `TheoryCraftOS-KnowledgeBase/1.0` and nothing about the user.
+`download.kiwix.org` with its mirrors (the archives), `api.fda.gov` (the list of the FDA's files, asked for with *Refresh List*) and `download.open.fda.gov` (the drug labels). Requests say `TheoryCraftOS-KnowledgeBase/1.0` and nothing about the user.
 
 ## How it works
 
@@ -59,6 +64,10 @@ and `download.kiwix.org` with its mirrors (the archives). Requests say `TheoryCr
 | `Book` | an open archive with its two indexes and its description |
 | `KnowledgeCatalog` | the built-in collections, N.O.M.A.D.'s published ones, the Kiwix library (an OPDS feed) and the checksums (Metalink) |
 | `KnowledgeStore`, `KnowledgeDownload` | the folder, split archives, imports; downloads that go on, and the newest version when the one in the list is gone from the server |
+| `LabelDownload` | openFDA's files, one after the other, each checked before the next; then the library |
+| `DrugLabels` | the labels in such a file, read as it is unpacked, and the page of each |
+| `LabelLibrary` | the pages, the lists by product and substance, and the two indexes, as a ZIM archive |
+| `ZimWriter`, `XapianWriter`, `media::ZstdCompressor` | write ZIM archives, Xapian indexes and zstd; other programs (Kiwix) can read what they write |
 | `ArchivePages` | an archive as something the page view can load: `https://<archive's id>.zim.internal/<path>`. It answers no other address, so reading a page never reaches the network, whatever its scripts ask for. A page gets pictures, scripts and data only from its own library (`NetRequest::initiator`). Videos and sounds are read from the archive while they play (`open_source`) |
 | `gui::PageText`, `desktop::PageFindBar` | the text of a page that is shown as a picture, for selecting and finding; `paint::DisplayList::zoom` makes a page larger |
 | `KnowledgeService` | all of it on threads that exist only while there is something to do (`knowledge-fetch`, `knowledge-lists`, `knowledge-find`) |
@@ -67,11 +76,24 @@ and `download.kiwix.org` with its mirrors (the archives). Requests say `TheoryCr
 Everything that comes from a file or a server is checked: offsets, counts, sizes after unpacking, redirections that go round in circles, names that become
 file names.
 
+### The drug labels
+
+openFDA has no archive but some fourteen zip files with JSON, 24 times as large when unpacked, which are all replaced at every update. They are fetched into
+one `.part` file, and the record beside it says which ones were checked, so that a stop costs at most the rest of one file. A file is good if its checksum is right, its labels
+are as many as it says, and it is of the same day as the others; a damaged one is fetched once more, and when openFDA has newer ones the download begins anew with those.
+
+Then the library is made, without holding more than a small part in memory: the files are unpacked as a stream, each label becomes a page, and the words go
+into sorted runs on the disk that are merged into the index. The openFDA files are deleted only when the library is in its place. Stopping here, or
+turning the computer off, loses no download: the library is made anew from the files. During that time about 5 GB of the disk are needed.
+
+openFDA's texts are the labels' without most of their layout. The headings of sections, the lists and the usual phrases of labels are found again where that is
+safe; tables are kept; pictures are not in the data.
+
 ## Limits
 
 - Some collections (the small "zimgit" libraries on water, food, knots and medicine) are lists of PDF files. The lists can be searched; the text of the files can be
   searched only in the PDF Viewer, one file at a time.
-- N.O.M.A.D.'s openFDA drug data is not an archive but a database of its own, and is not offered.
+- Of openFDA's data only the drug labels are offered, not its reports of side effects, recalls or devices. An update of the labels fetches all of them again.
 - Word forms are known in English, French, German, Spanish, Portuguese, Italian, Dutch, Swedish, Norwegian, Danish and Russian; in other languages only the exact words
   are found (without regard to case and accents).
 - For words in quotation marks, the pages that have all the words are read, the best 400 of each library; the status line says when there may be more.
@@ -82,5 +104,8 @@ file names.
 
 - `tests/run_host_tests.sh KnowledgeTest KnowledgeThreadTest`: archive, index, search, catalogs, store, downloads and service, with the library
   `tests/data/knowledge.zim` written by the reference implementation (`tests/make_knowledge_data.py`), also cut short and with bits flipped.
+- `KnowledgeWriterTest`: the writers, and the drug labels with made-up ones (`tests/LabelTestData.hpp`): damaged and cut files, downloads that stop everywhere, newer
+  files meanwhile. `tests/check_made_library.py <file.zim> <words>...` checks a library that was made with the reference implementation (Python's `libzim`).
 - `UiGuideTest` (`tests/UiGuide/Knowledge.inc`): the window.
-- `tests/knowledge_qemu.sh`: in the real kernel under QEMU, on the real network: gets NHS Medicines A to Z (17 MB), searches it and shows a page.
+- `tests/knowledge_qemu.sh`: in the real kernel under QEMU, on the real network: gets NHS Medicines A to Z (17 MB), searches it and shows a page. With `openfda_en_drug-labels` the
+  kernel makes a library of a few made-up labels instead, without the network.

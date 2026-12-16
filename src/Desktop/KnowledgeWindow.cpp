@@ -413,7 +413,7 @@ void KnowledgeWindow::refresh() {
   const bool first = first_;
   first_ = false;
   const bool books = first || now.books_serial != shown_.books_serial;
-  const bool rows = books || now.offers_serial != shown_.offers_serial || now.job_file != shown_.job_file.view() || now.waiting != shown_.waiting;
+  const bool rows = books || now.offers_serial != shown_.offers_serial || now.job_file != shown_.job_file.view() || now.waiting != shown_.waiting || (now.phase == Phase::Preparing) != (shown_.phase == Phase::Preparing);
   const bool listing = listed_ == Listed::Found ? now.found_serial != shown_.found_serial : listed_ == Listed::Bookmarks && (books || now.bookmarks_serial != shown_.bookmarks_serial);
   shown_ = util::move(now);
   if (books) show_choice();
@@ -472,6 +472,7 @@ void KnowledgeWindow::show_list() {
     if (list_.add_item(cells, 5, ItemIcon::File) < 0 || !rows_.push_back(util::move(row))) [[unlikely]] return;
   };
   service_->with_everything([&](ArrayView<const UniquePointer<KnowledgeRecord>> books, ArrayView<const UniquePointer<BookOffer>> offers, ArrayView<const UniquePointer<BookOffer>> library, const auto& waiting) {
+    const char* const at_work = shown_.phase == Phase::Preparing ? "Preparing" : "Downloading";
     // First what is here, then what is on its way, then what there is to get.
     for (uint32_t pass = 0; pass < 2; ++pass)
       for (const UniquePointer<KnowledgeRecord>& r : books) {
@@ -480,7 +481,7 @@ void KnowledgeWindow::show_list() {
         if (!offer) offer = find_offer(library, r->offer);
         const bool newer = r->finished && offer && r->version.view() < offer->version.view(), busy = !r->offer.empty() && waiting(r->offer), now = shown_.job_file == r->file.view();
         const StringView group = offer ? offer->group.view() : r->group.empty() ? StringView("Imported file") : r->group.view();
-        const StringView status = r->broken ? StringView("Damaged") : now || (busy && newer) ? StringView(now ? "Downloading" : "Update waiting") : busy ? StringView("Waiting") : newer ? StringView("Update available") : r->finished ? StringView("On this computer") : StringView("Stopped");
+        const StringView status = r->broken ? StringView("Damaged") : now || (busy && newer) ? StringView(now ? at_work : "Update waiting") : busy ? StringView("Waiting") : newer ? StringView("Update available") : r->finished ? StringView("On this computer") : StringView("Stopped");
         put(r->broken ? Row::Kind::Damaged : r->finished ? Row::Kind::Here : Row::Kind::Stopped, r->file, r->offer, r->title, r->description, group, offer ? offer->tier : Tier::None, r->finished || !r->bytes ? r->have : r->bytes, false, newer, busy, status, false);
       }
     const auto here = [&](StringView id) {
@@ -492,7 +493,7 @@ void KnowledgeWindow::show_list() {
     const auto offer = [&](const BookOffer& o, bool always) {
       if (here(o.id)) return;
       const bool busy = waiting(o.id), now = busy && shown_.job == o.title.view();
-      put(Row::Kind::Offered, {}, o.id, o.title, o.description, o.group, o.tier, o.bytes, true, false, busy, now ? StringView("Downloading") : busy ? StringView("Waiting") : StringView(), always);
+      put(Row::Kind::Offered, {}, o.id, o.title, o.description, o.group, o.tier, o.bytes, true, false, busy, now ? StringView(at_work) : busy ? StringView("Waiting") : StringView(), always);
     };
     for (const UniquePointer<BookOffer>& o : offers) offer(*o, false);
     for (const UniquePointer<BookOffer>& o : library)
@@ -599,6 +600,10 @@ void KnowledgeWindow::show_status() {
           (void)(format_message(&more, minutes ? ", %1 a second, about %2 min left" : ", %1 a second, about %2 s left", a, b) && text.append(more));
         }
         break;
+      case Phase::Preparing:
+        (void)a.append_uint(s.total ? (s.done < s.total ? s.done : s.total) * 100 / s.total : 0);
+        (void)format_message(&text, "%1: preparing it for reading and searching, %2 % done", s.job, a);
+        break;
       default: (void)format_message(&text, "%1: asking the server...", s.job); break;
     }
     if (s.waiting) {
@@ -616,7 +621,7 @@ void KnowledgeWindow::show_status() {
     (void)text.assign("The libraries on this computer work without a network.");
   }
   status_.set_text(text);
-  const bool counts = !s.job.empty() && s.total && (s.phase == Phase::Downloading || s.phase == Phase::Copying || s.phase == Phase::Checking);
+  const bool counts = !s.job.empty() && s.total && (s.phase == Phase::Downloading || s.phase == Phase::Copying || s.phase == Phase::Checking || s.phase == Phase::Preparing);
   progress_.set_value(counts ? (s.done >= s.total ? 1000 : s.done / (s.total / 1000 + 1)) : 0);
   // What the chosen page says.
   const int32_t i = results_.selected_item();

@@ -16,6 +16,10 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#ifdef TCOS_KNOWLEDGE_SELFTEST
+#include "Knowledge/LabelDownload.hpp"
+#include "Media/Zip.hpp"
+#endif
 #include "Process/WindowsSystem.hpp"
 #include "Proofing/ProofingService.hpp"
 #include "Process/WindowsRegistry.hpp"
@@ -3278,6 +3282,53 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     knowledge::KnowledgeHost knowledge_host;
     knowledge_host.network = &knowledge_network;
     knowledge_host.lists = &knowledge_lists;
+#ifdef TCOS_KNOWLEDGE_SELFTEST
+    // The real drug labels are 1.8 GB: the self test makes its library of a few made-up ones, which come from here instead of from openFDA.
+    struct PretendedLabels final : maps::IMapNetwork {
+      enum : uint32_t { kFiles = 3, kEach = 400 };
+      explicit PretendedLabels(allocators::IAllocator& a) : allocator(a) {}
+      allocators::IAllocator& allocator;
+      static void print_id(uint32_t n, String* out) {
+        for (int shift = 28; shift >= 0; shift -= 4) (void)out->push_back("0123456789abcdef"[(n >> shift) & 15]);
+        (void)out->append("-0000-0000-0000-000000000000");
+      }
+      bool make(uint32_t part, ByteBuffer* zipped) const {
+        String t(allocator);
+        bool ok = t.append("{\"meta\":{\"last_updated\":\"2026-12-30\",\"results\":{\"skip\":") && t.append_uint(part * kEach) && t.append(",\"limit\":") && t.append_uint(kEach) && t.append(",\"total\":") &&
+                  t.append_uint(kFiles * kEach) && t.append("}},\"results\":[");
+        for (uint32_t i = 0; i < kEach && ok; ++i) {
+          const uint32_t n = part * kEach + i;
+          ok = t.append(i ? ",{\"set_id\":\"" : "{\"set_id\":\"");
+          print_id(n, &t);
+          ok = ok && t.append("\",\"version\":\"1\",\"effective_time\":\"20260101\",\"dosage_and_administration\":[\"Dosage and administration ") &&
+               t.append(n % 100 == 7 ? StringView("Give paracetamol every 4 to 6 hours to children, not more than four times in 24 hours.") : StringView("One tablet a day with water.")) &&
+               t.append("\"],\"openfda\":{\"brand_name\":[\"") && t.append(n % 100 == 7 ? StringView("Paracetamol for Children ") : StringView("Remedy ")) && t.append_uint(n) &&
+               t.append("\"],\"generic_name\":[\"") && t.append(n % 100 == 7 ? StringView("PARACETAMOL") : StringView("REMEDINE")) && t.append("\"],\"manufacturer_name\":[\"A Maker\"]}}");
+        }
+        media::ZipWriter zip(allocator, zipped);
+        return ok && t.append("]}") && zip.add("labels.json", t.view().bytes()) && zip.finish();
+      }
+      bool fetch(StringView url, uint64_t, String* body, uint32_t* status) override {
+        *status = 404, body->clear();
+        if (url != knowledge::kLabelListUrl) return false;
+        *status = 200;
+        bool ok = body->append("{\"results\":{\"drug\":{\"label\":{\"export_date\":\"2026-12-30\",\"partitions\":[");
+        for (uint32_t i = 0; i < kFiles; ++i)
+          ok = ok && body->append(i ? ",{\"file\":\"https://download.open.fda.gov/" : "{\"file\":\"https://download.open.fda.gov/") && body->append_uint(i) && body->append(".json.zip\",\"size_mb\":\"0.1\"}");
+        return ok && body->append("]}}}}");
+      }
+      bool download(StringView url, uint64_t offset, uint64_t, uint64_t* start, Sink sink, void* context, const bool*) override {
+        ByteBuffer zipped(allocator);
+        const uint32_t part = static_cast<uint32_t>(url.without_suffix(9).last(1)[0] - '0');
+        if (part >= kFiles || !make(part, &zipped) || offset > zipped.size()) return false;
+        *start = offset;
+        return sink(context, zipped.view().dropped(offset));
+      }
+      StringView last_error() const override { return "the pretended server does not have it"; }
+    };
+    static PretendedLabels pretended_labels(shared_allocator);
+    if (knowledge::kLabelOffer == TCOS_KNOWLEDGE_SELFTEST) knowledge_host.network = knowledge_host.lists = &pretended_labels;
+#endif
     desktop.set_knowledge_host(knowledge_host);
     desktop.set_file_system(&explorer_files.file_system());
     // "Install TheoryCraftOS" (docs/Installer.md): the wizard's disks, the copy and the firmware's boot entry; Restart Now restarts the machine

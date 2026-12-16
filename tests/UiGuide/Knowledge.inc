@@ -19,6 +19,7 @@
 // libraries, reading and searching with the keys and the mouse, links to what is not a page, bookmarks, importing, deleting and an update. No threads run here,
 // so everything asked for is there when the key was pressed.
 #include "../KnowledgeTestData.hpp"
+#include "../LabelTestData.hpp"
 
 namespace knowledge_ui_test {
 
@@ -93,7 +94,7 @@ static void ui_guide_knowledge() {
     CHECK(k.list().item_count() > 60 && !k.open_button().enabled() && !k.download_button().enabled() && !k.set_button().enabled() && !k.delete_button().enabled() && !k.stop_button().enabled());
     battery_test::shot(screen, w, "knowledge-library");
     press(w, key::kF1 + 4);      // (the list is fetched anew)
-    CHECK(k.list().item_count() == 5);
+    CHECK(k.list().item_count() == 6);      // (with the drug labels)
     // One book, from the keyboard.
     w.set_focus(&k.list());
     k.list().select_item(kt::row(a, k, "Book of burns_en"));
@@ -350,6 +351,27 @@ static void ui_guide_knowledge() {
     CHECK(!w.drop_at(into.x, into.y, "/Desktop/Letter.txt") && w.drop_at(into.x, into.y, "/Desktop/Other.zim") && k.list().item_count() == before + 2);
     CHECK(d.open_path("/Desktop/Third.zim"));
     CHECK(k.list().item_count() == before + 3);
+
+    // The drug labels: downloaded, made into a library while the status line says how far that is, and read like the others.
+    label_test::publish(a, server, "2026-12-30", 2, 12);
+    k.show_page(desktop::KnowledgeWindow::kLibrary);
+    k.list().select_item(kt::row(a, k, "Drug Labels (openFDA)"));
+    CHECK(k.download_button().enabled() && k.details().contains("266,000") && k.details().contains("doctor"));
+    layout_checked(w);
+    battery_test::shot(screen, w, "knowledge-labels-offer");
+    CHECK(k.download_selected() && kt::state(a, k, "Drug Labels (openFDA)") == "On this computer");
+    k.list().select_item(kt::row(a, k, "Drug Labels (openFDA)"));
+    CHECK(k.open_selected());
+    layout_checked(w);
+    CHECK(page.address().ends_with("/index") && page.page_title() == StringView("Drug labels"));
+    battery_test::shot(screen, w, "knowledge-labels");
+    CHECK(k.search_box().set_text("nordine receptor"));
+    w.set_focus(&k.search_box());
+    press(w, key::kEnter);
+    layout_checked(w);
+    CHECK(k.results().item_count() > 3 && page.page_title().contains("Nordin"));
+    battery_test::shot(screen, w, "knowledge-label");
+    k.show_page(desktop::KnowledgeWindow::kLibrary);
 
     // Several at once.
     k.list().select_all();

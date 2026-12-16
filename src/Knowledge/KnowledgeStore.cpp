@@ -38,20 +38,23 @@ using maps::plain_name;
 namespace {
 
 constexpr uint64_t kCopyPiece = 1u << 20, kMaxRecordBytes = 64u << 10, kSpareBytes = 16u << 20;
-constexpr StringView kArchive = ".zim", kPart = ".part", kJson = ".json";
+constexpr StringView kArchive = ".zim", kJson = ".json";
+constexpr StringView kEndings[] = {kArchive, ".part", ".made", ".runs", ".index"};      // by State
 
 // "aa", "ab", ... behind the ending of a split archive's files.
 bool is_part_letters(StringView s) { return s.size() == 2 && static_cast<uint8_t>(s[0] - 'a') < 26 && static_cast<uint8_t>(s[1] - 'a') < 26; }
 
 // "x.zim" and "x.zimab" are files of "x". False if the name is something else.
 bool archive_file(StringView name, StringView* file, KnowledgeStore::State* state, bool* split) {
-  *split = name.size() > 2 && is_part_letters(name.last(2)) && (name.without_suffix(2).ends_with(kArchive) || name.without_suffix(2).ends_with(kPart));
-  const StringView whole = *split ? name.without_suffix(2) : name;
-  const bool archive = whole.ends_with(kArchive);
-  if (!archive && !whole.ends_with(kPart)) return false;
-  *state = archive ? KnowledgeStore::State::Finished : KnowledgeStore::State::Unfinished;
-  *file = whole.without_suffix(archive ? kArchive.size() : kPart.size());
-  return plain_name(*file);
+  for (uint32_t s = 0; s < sizeof(kEndings) / sizeof(kEndings[0]); ++s) {
+    *split = name.size() > 2 && is_part_letters(name.last(2)) && name.without_suffix(2).ends_with(kEndings[s]);
+    const StringView whole = *split ? name.without_suffix(2) : name;
+    if (!whole.ends_with(kEndings[s])) continue;
+    *state = static_cast<KnowledgeStore::State>(s);
+    *file = whole.without_suffix(kEndings[s].size());
+    return plain_name(*file);
+  }
+  return false;
 }
 
 }  // namespace
@@ -91,13 +94,19 @@ Result archive_result(ZimResult r) {
 // ---- descriptions -------------------------------------------------------------------------------------------------------------------------------------
 
 bool copy_record(const KnowledgeRecord& f, KnowledgeRecord* t) {
-  t->bytes = f.bytes, t->part_bytes = f.part_bytes, t->finished = f.finished, t->broken = f.broken, t->have = f.have;
+  t->bytes = f.bytes, t->part_bytes = f.part_bytes, t->finished = f.finished, t->broken = f.broken, t->have = f.have, t->part_count = f.part_count;
+  t->part_ends.clear();
+  if (!t->part_ends.append(f.part_ends.view())) [[unlikely]] return false;
   return t->file.assign(f.file) && t->title.assign(f.title) && t->description.assign(f.description) && t->group.assign(f.group) && t->offer.assign(f.offer) && t->version.assign(f.version) &&
          t->language.assign(f.language) && t->url.assign(f.url) && t->digest.assign(f.digest);
 }
 
 bool write_record(const KnowledgeRecord& r, String* out) {
   ai::Value v = ai::Value::object(out->allocator());
+  ai::Value ends = ai::Value::array(out->allocator());
+  for (const uint64_t end : r.part_ends)
+    if (!ends.push(ai::Value::integer(static_cast<int64_t>(end)))) [[unlikely]] return false;
+  if (r.part_count && !(v.set("part_count", ai::Value::integer(r.part_count)) && v.set("part_ends", ends))) [[unlikely]] return false;
   out->clear();
   return v.set_text("title", r.title) && v.set_text("description", r.description) && v.set_text("group", r.group) && v.set_text("offer", r.offer) && v.set_text("version", r.version) &&
          v.set_text("language", r.language) && v.set_text("url", r.url) && v.set_text("digest", r.digest) && v.set("bytes", ai::Value::integer(static_cast<int64_t>(r.bytes))) &&
@@ -110,6 +119,17 @@ bool parse_record(StringView text, StringView file, KnowledgeRecord* r) {
   const int64_t bytes = v.get("bytes").as_int(), part = v.get("part_bytes").as_int();
   r->bytes = bytes > 0 ? static_cast<uint64_t>(bytes) : 0;
   r->part_bytes = part > 0 ? static_cast<uint64_t>(part) : 0;
+  // (places that do not come one after the other are none)
+  const int64_t count = v.get("part_count").as_int();
+  const ai::Value& ends = v.get("part_ends");
+  r->part_count = count > 0 && count < 10000 ? static_cast<uint32_t>(count) : 0;
+  r->part_ends.clear();
+  for (uint64_t i = 0, before = 0; i < ends.size() && i < r->part_count; ++i) {
+    const int64_t end = ends.at(i).as_int();
+    if (end <= 0 || static_cast<uint64_t>(end) <= before) break;
+    before = static_cast<uint64_t>(end);
+    if (!r->part_ends.push_back(before)) [[unlikely]] return false;
+  }
   const StringView title = v.get("title").as_text(), url = v.get("url").as_text();
   return r->file.assign(file) && r->title.assign(title.empty() ? file : title) && r->description.assign(v.get("description").as_text()) && r->group.assign(v.get("group").as_text()) &&
          r->offer.assign(v.get("offer").as_text()) && r->version.assign(v.get("version").as_text()) && r->language.assign(v.get("language").as_text()) &&
@@ -120,7 +140,7 @@ bool parse_record(StringView text, StringView file, KnowledgeRecord* r) {
 
 bool KnowledgeStore::path_of(StringView file, State state, uint32_t part, String* out) const {
   if (!plain_name(file) || (part != kWhole && part >= kMaxParts)) [[unlikely]] return false;
-  if (!out->assign(layout::kKnowledgeFolder) || !out->push_back('/') || !out->append(file) || !out->append(state == State::Finished ? kArchive : kPart)) [[unlikely]] return false;
+  if (!out->assign(layout::kKnowledgeFolder) || !out->push_back('/') || !out->append(file) || !out->append(kEndings[static_cast<uint32_t>(state)])) [[unlikely]] return false;
   return part == kWhole || (out->push_back(static_cast<char>('a' + part / 26)) && out->push_back(static_cast<char>('a' + part % 26)));
 }
 
@@ -191,6 +211,7 @@ bool KnowledgeStore::list(KnowledgeRecords* out) const {
     bool split = false;
     // (a split archive is found by its first file)
     if (entry.type != filesystem::NodeType::File || !archive_file(entry.name, &file, &state, &split) || (split && !StringView(entry.name).ends_with("aa"))) continue;
+    if (state > State::Unfinished || (state == State::Unfinished && size_of(file, State::Finished))) continue;      // (only of use while a library is made, and afterwards not any more)
     UniquePointer<KnowledgeRecord> r = UniquePointer<KnowledgeRecord>::make(allocator_, allocator_);
     String path(allocator_), text(allocator_);
     if (!r || !record_path(file, &path)) [[unlikely]] return false;
@@ -215,22 +236,22 @@ bool KnowledgeStore::save(const KnowledgeRecord& record) {
   return shared::make_folders(files_, layout::kKnowledgeFolder) && record_path(record.file, &path) && write_record(record, &text) && shared::write_text_file(files_, path, text);
 }
 
-Result KnowledgeStore::finish(const KnowledgeRecord& record) {
+Result KnowledgeStore::finish(const KnowledgeRecord& record, State state) {
   {
     UniquePointer<media::IByteSource> source;
-    if (const Status s = open_source(record.file, State::Unfinished, &source); s != Status::Ok) [[unlikely]] return file_result(s);
+    if (const Status s = open_source(record.file, state, &source); s != Status::Ok) [[unlikely]] return file_result(s);
     ZimArchive archive(allocator_);
     if (const Result r = archive_result(archive.open(util::move(source))); r != Result::Ok) return r;
   }
   if (!save(record)) [[unlikely]] return Result::FileError;
   String from(allocator_), to(allocator_);
   const auto rename = [&](uint32_t part) {
-    return path_of(record.file, State::Unfinished, part, &from) && path_of(record.file, State::Finished, part, &to) ? files_.rename(from, to) : Status::OutOfMemory;
+    return path_of(record.file, state, part, &from) && path_of(record.file, State::Finished, part, &to) ? files_.rename(from, to) : Status::OutOfMemory;
   };
   Status s = rename(kWhole);
   if (s != Status::NotFound) return file_result(s);
   uint32_t parts = 0;
-  while (parts < kMaxParts && path_of(record.file, State::Unfinished, parts, &from) && file_size(from) > 0) ++parts;
+  while (parts < kMaxParts && path_of(record.file, state, parts, &from) && file_size(from) > 0) ++parts;
   // (the first file last: a set is seen only when it is complete)
   for (uint32_t part = parts; part-- > 0;)
     if (s = rename(part); s != Status::Ok) [[unlikely]] return file_result(s);
@@ -270,7 +291,23 @@ bool KnowledgeStore::remove_files(StringView file, State state) const {
 
 bool KnowledgeStore::remove(StringView file) {
   String path(allocator_);
-  return remove_files(file, State::Finished) && remove_files(file, State::Unfinished) && record_path(file, &path) && remove_file(path);      // the description last: without it the rest is nothing
+  for (uint32_t state = 0; state < sizeof(kEndings) / sizeof(kEndings[0]); ++state)
+    if (!remove_files(file, static_cast<State>(state))) return false;
+  return record_path(file, &path) && remove_file(path);      // the description last: without it the rest is nothing
+}
+
+Status KnowledgeStore::write_start(StringView file, State state, ConstByteView bytes) {
+  String path(allocator_);
+  UniquePointer<filesystem::IFile> handle;
+  if (!path_of(file, state, kWhole, &path)) [[unlikely]] return Status::OutOfMemory;
+  Status s = files_.open_file(path, OpenMode::ReadWrite, &handle);
+  if (s == Status::NotFound && path_of(file, state, 0, &path)) s = files_.open_file(path, OpenMode::ReadWrite, &handle);
+  if (s != Status::Ok) [[unlikely]] return s;
+  uint64_t written = 0;
+  if (handle->size() < bytes.size()) [[unlikely]] return Status::Corrupt;
+  s = handle->write(0, bytes, &written);
+  if (s == Status::Ok) s = written == bytes.size() ? handle->flush() : Status::IoError;
+  return s;
 }
 
 Status KnowledgeStore::undo_finish(StringView file) {
@@ -361,17 +398,18 @@ Result KnowledgeStore::import_file(StringView path, KnowledgeRecord* r, Progress
 
 // ---- writing ------------------------------------------------------------------------------------------------------------------------------------------
 
-Status ArchiveAppender::open(const KnowledgeRecord& record, uint64_t keep) {
-  if (!name_.assign(record.file)) [[unlikely]] return Status::OutOfMemory;
-  part_bytes_ = record.part_bytes;
+Status ArchiveAppender::open(StringView file, KnowledgeStore::State state, uint64_t part_bytes, uint64_t keep) {
+  if (!name_.assign(file)) [[unlikely]] return Status::OutOfMemory;
+  state_ = state;
+  part_bytes_ = part_bytes;
   part_ = part_bytes_ ? keep / part_bytes_ : 0;
   // (begun anew, it may be split where it was whole, or the other way round: the old files must not be taken for the new ones)
-  if (keep == 0 && !store_.remove_files(name_, KnowledgeStore::State::Unfinished)) [[unlikely]] return Status::IoError;
+  if (keep == 0 && !store_.remove_files(name_, state_)) [[unlikely]] return Status::IoError;
   // Files behind the one to go on with are of no use.
   String path(store_.allocator());
   if (part_bytes_)
     for (uint64_t part = part_ + 1; part < KnowledgeStore::kMaxParts; ++part) {
-      if (!store_.path_of(name_, KnowledgeStore::State::Unfinished, static_cast<uint32_t>(part), &path)) [[unlikely]] return Status::OutOfMemory;
+      if (!store_.path_of(name_, state_, static_cast<uint32_t>(part), &path)) [[unlikely]] return Status::OutOfMemory;
       if (store_.files().remove(path) != Status::Ok) break;
     }
   return open_part(keep - part_ * part_bytes_);
@@ -380,7 +418,7 @@ Status ArchiveAppender::open(const KnowledgeRecord& record, uint64_t keep) {
 Status ArchiveAppender::open_part(uint64_t keep) {
   String path(store_.allocator());
   if (part_bytes_ && part_ >= KnowledgeStore::kMaxParts) [[unlikely]] return Status::NoSpace;
-  if (!store_.path_of(name_, KnowledgeStore::State::Unfinished, part_bytes_ ? static_cast<uint32_t>(part_) : KnowledgeStore::kWhole, &path)) [[unlikely]] return Status::OutOfMemory;
+  if (!store_.path_of(name_, state_, part_bytes_ ? static_cast<uint32_t>(part_) : KnowledgeStore::kWhole, &path)) [[unlikely]] return Status::OutOfMemory;
   return file_.open(store_.files(), path, keep);
 }
 
