@@ -594,8 +594,8 @@ void service() {
   CHECK(s.service->search("long str", near) && s.found().find("Long Street") == 0 && s.service->search("pharmacy", near) && s.found() == "Harbor Pharmacy|");
   CHECK(s.service->search("21.3 N, 157.9 W", near) && s.found() == "21.3 N, 157.9 W|" && s.service->search("nowhere at all", near) && s.found().empty() && s.service->search("", near) && s.found().empty());
 
-  CHECK(s.service->search("zurich", near));      // (12 480 km by air)
-  s.service->with_found([](ArrayView<const UniquePointer<FoundPlace>> all) { CHECK(all.size() == 1 && all[0]->metres > 12.3e6 && all[0]->metres < 12.6e6); });
+  CHECK(s.service->search("zurich", near));      // (12 259 km by the law of cosines, on a globe of the mean radius)
+  s.service->with_found([](ArrayView<const UniquePointer<FoundPlace>> all) { CHECK(all.size() == 1 && all[0]->metres > 12.25e6 && all[0]->metres < 12.27e6); });
 
   // A map cannot be deleted from under the one who draws it: that is said, and it works once it is let go.
   {
