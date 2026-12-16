@@ -60,6 +60,7 @@ class File {
   const Dictionary* catalog() const { return catalog_.as_dictionary(); }
   bool encrypted() const { return encrypted_; }
   bool may_copy() const { return !encrypted_ || decryption_.may_copy(); }
+  bool may_print() const { return !encrypted_ || decryption_.may_print(); }
   // The tables were damaged, and the objects were searched for.
   bool repaired() const { return repaired_; }
   uint64_t object_count() const { return entries_.count(); }

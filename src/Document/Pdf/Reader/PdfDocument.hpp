@@ -129,6 +129,7 @@ class PdfDocument final : public IVisibility {
   [[nodiscard]] bool outline(List<OutlineItem>* out);
   [[nodiscard]] bool links(uint32_t page, List<Link>* out);
   bool may_copy() const { return file_.may_copy(); }
+  bool may_print() const { return file_.may_print(); }
   bool repaired() const { return file_.repaired(); }
   bool encrypted() const { return file_.encrypted(); }
   File& file() { return file_; }

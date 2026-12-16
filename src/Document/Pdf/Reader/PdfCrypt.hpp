@@ -37,8 +37,9 @@ class Decryption final : public Parser::IStringDecrypter {
   // `metadata`: the stream is the document's XMP metadata, which a file may leave readable.
   bool decrypt_stream(Reference owner, bool metadata, ByteBuffer* data) const { return (metadata && !encrypt_metadata_) || decrypt(stream_method_, owner, data); }
 
-  // What the author allows those who do not have the owner's password (Table 22): copying text (bit 5).
+  // What the author allows those who do not have the owner's password (Table 22): copying text (bit 5) and printing (bit 3).
   bool may_copy() const { return owner_ || (permissions_ & (1u << 4)) != 0; }
+  bool may_print() const { return owner_ || (permissions_ & (1u << 2)) != 0; }
 
  private:
   enum class Method : uint8_t { None, Rc4, Aes128, Aes256 };
