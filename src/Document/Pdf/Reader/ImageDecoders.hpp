@@ -47,15 +47,15 @@ struct FaxParameters {
 
 // A picture out of a .jp2 file or a bare codestream.
 struct Jpeg2000Image {
-  explicit Jpeg2000Image(allocators::IAllocator& allocator) : samples(allocator), palette(allocator) {}
+  explicit Jpeg2000Image(allocators::IAllocator& allocator) : samples(allocator) {}
   enum class Colors : uint8_t { Unknown, Gray, Rgb, Ycc, Cmyk };
   uint32_t width = 0, height = 0;
   uint32_t components = 0;        // those of colour come first
   int32_t alpha = -1;             // which component is opacity; -1: none
   bool alpha_multiplied = false;
   Colors colors = Colors::Unknown;   // what the file says about its colour space
+  uint32_t bits = 8;              // of the first component in the file; the samples are scaled to 8
   List<uint8_t> samples;          // 8 bits each, the components of a pixel next to each other
-  List<uint8_t> palette;          // (used while decoding)
 };
 // `reduce`: leaves out that many of the finest resolutions where there are enough (each halves the size), for a picture that is shown small.
 [[nodiscard]] bool decode_jpeg2000(allocators::IAllocator& allocator, ConstByteView data, uint32_t reduce, Jpeg2000Image* out);

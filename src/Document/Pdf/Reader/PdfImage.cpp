@@ -153,7 +153,11 @@ bool Source::open(const Object& object, const ConstByteView* raw, const Dictiona
       data_.clear();
       const uint32_t colors = jp2_.components - (jp2_.alpha >= 0);
       if (!space_ && !stencil) {
-        space_ = ColorSpace::device(allocator_, gray || colors < 3 ? 1 : colors == 4 || jp2_.colors == Jpeg2000Image::Colors::Cmyk ? 4 : 3);
+        // What the file says, as long as it has the components for that.
+        using Colors = Jpeg2000Image::Colors;
+        uint32_t wanted = jp2_.colors == Colors::Gray ? 1 : jp2_.colors == Colors::Rgb || jp2_.colors == Colors::Ycc ? 3 : colors == 4 ? 4 : colors < 3 ? 1 : 3;
+        if (gray || wanted > jp2_.components) wanted = 1;
+        space_ = ColorSpace::device(allocator_, wanted);
         if (!space_) [[unlikely]] return !(no_memory = true);
         components_ = space_->components();
         if (jp2_.colors == Jpeg2000Image::Colors::Ycc && components_ == 3) transform_ = Transform::Ycc;
@@ -254,6 +258,9 @@ void Source::row(uint32_t y, ArrayView<uint32_t> out) {
     const uint64_t at = uint64_t{y} * width * jp2_.components;
     for (uint32_t x = 0; x < width; ++x)
       for (uint32_t c = 0; c < components_; ++c) row_[uint64_t{x} * components_ + c] = jp2_.samples[at + uint64_t{x} * jp2_.components + c];
+    // (numbers of colours are not to be scaled)
+    if (jp2_.bits < 8 && space_ && space_->kind() == ColorSpace::Kind::Indexed)
+      for (uint8_t& v : row_.view()) v = static_cast<uint8_t>((v * ((1u << jp2_.bits) - 1) + 127) / 255);
   }
   if (transform_ != Transform::None) {
     const ArrayView<uint8_t> r = row_.view();
