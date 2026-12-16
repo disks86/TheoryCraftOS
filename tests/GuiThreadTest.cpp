@@ -730,6 +730,72 @@ static void test_desktop_threads() {
   CHECK(a.live == 0);
 }
 
+// The assistant's tools work applications from its own thread while the desktop is drawn, its handlers run on theirs, and the user moves the mouse: every click and
+// key arrives once and in order, also where one opens a dialog that the next is for.
+static void test_desktop_assistant_tools_threads() {
+  TestAllocator a;
+  {
+    Screen screen(a, 1024, 768);
+    filesystem::RamFileSystem ram(a);
+    for (const char* f : {"/Desktop", "/Desktop/Documents", "/AppStore"}) CHECK(ram.create_directory(f) == filesystem::Status::Ok);
+    FakeKeyboard kb;
+    FakeMouse mouse;
+    desktop::Desktop d(a, screen.renderer, &kb, &mouse);
+    d.set_file_system(&ram);
+    CHECK(d.start());
+    struct Job {
+      allocators::IAllocator* a;
+      desktop::Desktop* d;
+      int failed = 0, done = 0;
+      void use(ai::ApplicationAction action, const char* wanted) {
+        String out(*a);
+        const bool works = d->assistant_applications().run(action, 8000, nullptr, &out);
+        if (works && out.view().contains(wanted)) return;
+        printf("  expected \"%s\", got: %s\n", wanted, out.c_str());
+        ++failed;
+      }
+      static void main(void* self) {
+        Job& j = *static_cast<Job*>(self);
+        using Kind = ai::ApplicationAction::Kind;
+        const auto action = [](Kind kind, const char* window, const char* control, const char* text = "") {
+          ai::ApplicationAction x;
+          x.kind = kind, x.window = window, x.control = control, x.text = text;
+          return x;
+        };
+        for (int round = 0; round < 5; ++round) {
+          String out(*j.a);
+          for (const char* name : {"Calculator", "Text Editor"}) j.failed += !j.d->assistant_applications().open(name, &out);
+          for (const char* key : {"C", "1", "2", "*", "1", "2", "="}) j.use(action(Kind::Click, "Calculator", key), "Clicked.");
+          j.use(action(Kind::Look, "Calculator", ""), "value \"144\"");
+          j.use(action(Kind::Type, "Text Editor", "", "The quick brown fox\njumps"), "The quick brown fox jumps");
+          j.use(action(Kind::Press, "Text Editor", "", "ctrl+s"), "a dialog that must be answered first");
+          j.use(action(Kind::Press, "Save", "", "escape"), "The window is closed now.");
+          out.clear();
+          j.failed += j.d->assistant_applications().run(action(Kind::Close, "Text Editor", ""), 8000, nullptr, &out) || !out.view().contains("it asks something first");
+          const StringView answer = out.view();      // "..., in [123] Document 2."
+          const uint64_t from = answer.rfind('['), to = answer.rfind(']');
+          String dialog(*j.a);
+          if (from == StringView::npos || to == StringView::npos || to < from || !dialog.assign(answer.substr(from, to + 1 - from))) return (void)(++j.failed, __atomic_store_n(&j.done, 1, __ATOMIC_RELEASE));
+          j.use(action(Kind::Click, dialog.c_str(), "Don't Save"), "Clicked.");
+          j.use(action(Kind::Close, "Calculator", ""), "Closed.");
+        }
+        __atomic_store_n(&j.done, 1, __ATOMIC_RELEASE);
+      }
+    } job{&a, &d};
+    kernel::Thread* worker = kernel::spawn(&Job::main, &job, "tools");
+    CHECK(worker != nullptr);
+    uint32_t at = 0;
+    CHECK(wait_until(d, 60000000, [&](desktop::Desktop&) {
+      if (++at % 4 == 0 && at / 4 < 24) mouse.at(16000 + at * 8, 20000, 0);
+      return __atomic_load_n(&job.done, __ATOMIC_ACQUIRE) != 0;
+    }));
+    kernel::join(worker);
+    CHECK(job.failed == 0);
+    d.stop();
+  }
+  CHECK(a.live == 0);
+}
+
 // The Start menu's installed applications are looked for on a thread of their own while the desktop runs: opening and closing the menu
 // over and over while applications come and go leaves it listing what is on the disk, and choosing one starts it in a terminal.
 static void put_file(filesystem::IFileSystem& fs, const char* path, ConstByteView data) {
@@ -820,6 +886,7 @@ int main(int argc, char** argv) {
     test_destroying_controls();
   }
   test_desktop_threads();
+  test_desktop_assistant_tools_threads();
   test_database_threads();
   test_desktop_installed_apps_threads();
   if (g_failed) { printf("%d checks failed\n", g_failed.load()); return 1; }

@@ -142,4 +142,11 @@ void ScrollBar::on_mouse_wheel(const MouseArgs& args) {
   else if (args.wheel < 0) set_value(value_ + 3 * step_);
 }
 
+void ScrollBar::describe(ControlDescription* out) const {
+  out->is("scroll bar");
+  out->plumbing = true;
+  out->holds_number(value_);
+  out->ranges(0, maximum_value());
+}
+
 }  // namespace gui

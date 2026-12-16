@@ -71,4 +71,8 @@ bool Button::on_key(const KeyArgs& args) {
   return false;
 }
 
+void Button::describe(ControlDescription* out) const {
+  out->is("button", text_);
+}
+
 }  // namespace gui

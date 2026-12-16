@@ -52,4 +52,9 @@ void UniformPanel::layout() {
   }
 }
 
+void Panel::describe(ControlDescription* out) const {
+  out->is("panel");
+  out->plumbing = true;
+}
+
 }  // namespace gui

@@ -198,4 +198,10 @@ bool Accordion::on_key(const KeyArgs& args) {
   }
 }
 
+void Accordion::describe(ControlDescription* out) const {
+  out->is("sections");
+  for (int32_t i = 0; i < section_count() && out->wants_more(); ++i)
+    if (ControlDescription::Part* p = out->add(section_title(i), intersect(header_rect(i), {0, 0, bounds_.width, bounds_.height}), static_cast<uint32_t>(i))) p->opens = expanded(i) ? ControlDescription::Opens::Open : ControlDescription::Opens::Closed;
+}
+
 }  // namespace gui

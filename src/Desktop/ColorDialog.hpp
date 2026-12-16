@@ -77,6 +77,7 @@ class ColorDialog : public gui::Frame {
     explicit Swatch(allocators::IAllocator& allocator) : Control(allocator) {}
     void paint(gui::Painter& painter) override;
     uint32_t color = 0xFF000000;
+    void describe(gui::ControlDescription* out) const override;
 
    protected:
     gui::Size default_size() const override { return {60, 30}; }

@@ -166,4 +166,10 @@ bool Knob::on_key(const KeyArgs& args) {
   }
 }
 
+void Knob::describe(ControlDescription* out) const {
+  out->is("knob");
+  out->holds_number(value_);
+  out->ranges(min_, max_);
+}
+
 }  // namespace gui

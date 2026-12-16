@@ -230,4 +230,10 @@ bool SlideShowView::on_key(const KeyArgs& args) {
   }
 }
 
+void SlideShowView::describe(ControlDescription* out) const {
+  out->is("slide show");
+  out->holds_number(int64_t{slide_} + 1);
+  out->ranges(1, deck_.slide_count());
+}
+
 }  // namespace gui

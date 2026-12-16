@@ -511,4 +511,15 @@ bool TerminalView::on_key(const KeyArgs& args) {
   return true;
 }
 
+void TerminalView::describe(ControlDescription* out) const {
+  out->is("terminal");
+  // Only as many of the last lines as will be told.
+  String all(allocator());
+  uint64_t first = lines_.count(), size = 0;
+  while (first > 0 && size <= out->max_value()) size += lines_[--first].size() + 1;
+  bool fine = true;
+  for (uint64_t i = first; fine && i < lines_.count(); ++i) fine = all.append(lines_[i]) && all.append("\n");
+  if (fine && all.append(prompt_) && all.append(input_)) out->holds(all, true);
+}
+
 }  // namespace gui

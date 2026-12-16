@@ -20,9 +20,11 @@
 //
 // A model is not to be trusted with more than the user lets it: it may have read a text that tells it what to do. So a tool that changes something, that looks
 // outside the user's own files (/Desktop), or that sends anything over the network asks every time, with the exact file or address in the question, and
-// where the assistant keeps its own files it has no business at all.
+// where the assistant keeps its own files it has no business at all. Working an application is asked about as IApplications says: once for a whole answer
+// where an application only works on what the user sees in it, for each click and text where it can do more than that.
 #pragma once
 #include <stdint.h>
+#include "Ai/Applications.hpp"
 #include "Ai/ModelDownload.hpp"
 #include "Ai/Template.hpp"
 #include "Ai/Value.hpp"
@@ -38,8 +40,7 @@ struct ToolHost {
   void* context = nullptr;
   bool (*now)(void* context, TemplateClock* out) = nullptr;
   bool (*describe_system)(void* context, String* out) = nullptr;                              // the computer and what it runs, as a few lines
-  bool (*open_application)(void* open_context, StringView name, String* result) = nullptr;    // false: there is none of that name (*result: which there are)
-  void* open_context = nullptr;
+  IApplications* applications = nullptr;
 };
 
 // Which the user allows at all.
@@ -61,7 +62,8 @@ class ToolBox {
 
   enum class Ask : uint8_t { No, Yes, Refused };
   // Whether the user must agree to this call. Yes: *question is what to ask. Refused: it can never be done (or makes no sense), and *question says why, for the model.
-  [[nodiscard]] Ask check(const ToolChoice& choice, StringView name, const Value& arguments, String* question) const;
+  // `granted`: the windows the user let the assistant use for this answer; if they agree to this too, *grants (if not 0) is one more.
+  [[nodiscard]] Ask check(const ToolChoice& choice, StringView name, const Value& arguments, String* question, ArrayView<const uint32_t> granted = {}, uint32_t* grants = nullptr) const;
   // Does it. *result is what the model is told; false: it did not work (and *result says why).
   bool run(StringView name, const Value& arguments, const bool* cancel, String* result) const;
 

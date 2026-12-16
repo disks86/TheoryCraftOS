@@ -138,4 +138,9 @@ bool SplitView::on_key(const KeyArgs& args) {
   return true;
 }
 
+void SplitView::describe(ControlDescription* out) const {
+  out->is("split view");
+  out->plumbing = true;
+}
+
 }  // namespace gui

@@ -797,4 +797,9 @@ void Win32Windows::tap_mouse(const hardware::MouseEvent& event, int32_t* x, int3
   *y = origin.y + cy;
 }
 
+void Win32WindowView::describe(gui::ControlDescription* out) const {
+  out->is("picture of a program");
+  out->foreign = true;
+}
+
 }  // namespace desktop

@@ -74,6 +74,7 @@ class VideoPlayerControl : public Control {
 
   void layout() override;
   void paint(Painter& painter) override;
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {400, 300}; }

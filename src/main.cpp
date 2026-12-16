@@ -3650,7 +3650,46 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         if (!s.error.empty()) say("error: ", s.error);
         return found && s.error.empty();
       }
+      // The tools for applications, without a model: a calculation is clicked, a text typed and thrown away.
+      bool use(const ai::ApplicationAction& action, StringView wanted) {
+        String out(*allocator);
+        const bool works = shell->assistant_applications().run(action, 6000, nullptr, &out);
+        if (works && out.view().contains(wanted)) return true;
+        say("an application did not do what it should: ", out);
+        return false;
+      }
+      bool work_applications() {
+        using Action = ai::ApplicationAction;
+        const auto action = [](Action::Kind kind, StringView window, StringView control = StringView(), StringView text = StringView()) {
+          Action a;
+          a.kind = kind, a.window = window, a.control = control, a.text = text;
+          return a;
+        };
+        ai::IApplications& applications = shell->assistant_applications();
+        String out(*allocator);
+        if (!applications.list_available(&out) || !out.view().contains("Calculator\n")) return say("no applications"), false;
+        out.clear();
+        if (!applications.open("Calculator", &out)) return say("the calculator did not open: ", out), false;
+        for (const StringView key : {"1", "2", "*", "1", "2", "="})
+          if (!use(action(Action::Kind::Click, "Calculator", key), "Clicked.")) return false;
+        if (!use(action(Action::Kind::Look, "Calculator"), "value \"144\"") || !use(action(Action::Kind::Press, "Calculator", StringView(), "escape 9 - 2 enter"), "Pressed.") ||
+            !use(action(Action::Kind::Look, "Calculator"), "value \"7\"") || !use(action(Action::Kind::Close, "Calculator"), "Closed."))
+          return false;
+        out.clear();
+        if (!applications.open("Text Editor", &out)) return say("the editor did not open: ", out), false;
+        if (!use(action(Action::Kind::Type, "Text Editor", StringView(), "Typed by the assistant.\nTwo lines."), "Typed by the assistant. Two lines.")) return false;
+        out.clear();
+        if (applications.run(action(Action::Kind::Close, "Text Editor"), 6000, nullptr, &out)) return say("the editor threw a text away without asking"), false;
+        const uint64_t from = out.view().rfind('['), to = out.view().rfind(']');
+        if (from == StringView::npos || to == StringView::npos || to < from) return say("no question: ", out), false;
+        if (!use(action(Action::Kind::Click, out.view().substr(from, to + 1 - from), "Don't Save"), "Clicked.")) return false;
+        out.clear();
+        if (!applications.list_open(&out)) return false;
+        say("applications: worked; open now: ", out);
+        return true;
+      }
       bool run() {
+        if (!work_applications()) return false;
         shell->open_assistant();
         ai::Assistant* assistant = shell->assistant().assistant();
         if (!assistant) return say("no assistant"), false;

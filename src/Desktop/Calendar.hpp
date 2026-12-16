@@ -74,6 +74,7 @@ class MonthGrid final : public gui::Control {
   void paint(gui::Painter& painter) override;
   void on_mouse_down(const gui::MouseArgs& args) override;
   bool on_key(const gui::KeyArgs& args) override;
+  void describe(gui::ControlDescription* out) const override;
 
  protected:
   gui::Size default_size() const override { return {kWidth, kHeight}; }

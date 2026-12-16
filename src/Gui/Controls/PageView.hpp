@@ -139,6 +139,8 @@ class PageView : public Control {
   void on_mouse_up(const MouseArgs& args) override;
   void on_mouse_leave() override;
   bool on_key(const KeyArgs& args) override;
+  void describe(ControlDescription* out) const override;
+  void reveal_part(uint32_t key) override;
 
  protected:
   Size default_size() const override { return {320, 200}; }
@@ -153,6 +155,15 @@ class PageView : public Control {
   bool object_at(int32_t x, int32_t y, uint32_t* piece, int32_t* ox, int32_t* oy) const;
   void set_hover(int32_t link);
   void set_hover_node(uint32_t link_node);
+  // Something on the page that can be clicked or typed in (describe()).
+  struct PageElement {
+    explicit PageElement(allocators::IAllocator& allocator) : name(allocator), text(allocator) {}
+    uint32_t node = 0;         // its serial
+    StringView kind;
+    String name, text;
+    paint::IRect area;         // page coordinates
+  };
+  bool page_elements(List<PageElement>* elements, String* text) const;
   bool hit(int32_t x, int32_t y, paint::HitResult* result) const;   // the picture's thing at a point of this control
   static void scroll_changed(void* self, Control&);
   // The page into the retained layer: all of `layer` (frame coordinates) when `full`, else where the changed objects are; false if the renderer

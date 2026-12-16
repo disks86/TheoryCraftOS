@@ -73,6 +73,8 @@ class TabControl : public Control {
   void on_mouse_wheel(const MouseArgs& args) override;
   void layout() override;
   bool on_key(const KeyArgs& args) override;
+  void describe(ControlDescription* out) const override;
+  void reveal_part(uint32_t key) override;
 
  protected:
   Size default_size() const override { return {320, 200}; }

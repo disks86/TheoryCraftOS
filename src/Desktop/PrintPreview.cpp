@@ -183,4 +183,10 @@ void PrintPreview::paint(Painter& painter) {
   }
 }
 
+void PrintPreview::describe(gui::ControlDescription* out) const {
+  out->is("print preview");
+  out->holds_number(int64_t{page_} + 1);
+  out->ranges(1, page_count());
+}
+
 }  // namespace desktop

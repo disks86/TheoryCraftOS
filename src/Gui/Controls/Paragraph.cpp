@@ -64,16 +64,19 @@ void Paragraph::paint(Painter& painter) {
     uint32_t color;
     int32_t y;
   } d{&painter, enabled() ? painter.theme().text : painter.theme().disabled_text, 1};
-  const int32_t width = static_cast<int32_t>(bounds_.width) - 8;
-  const uint32_t columns = width > Painter::kGlyphWidth ? static_cast<uint32_t>(width / Painter::kGlyphWidth) : 1;
+  const uint32_t columns = columns_in(static_cast<int32_t>(bounds_.width));
   const uint32_t fit = static_cast<uint32_t>(bounds_.height) / kLineHeight;
   wrap(text_.view(), columns, fit,
        [](void* context, StringView piece) {
          Drawing& draw = *static_cast<Drawing*>(context);
-         draw.painter->text(4, draw.y, piece, draw.color);
+         draw.painter->text(kSide, draw.y, piece, draw.color);
          draw.y += kLineHeight;
        },
        &d);
+}
+
+void Paragraph::describe(ControlDescription* out) const {
+  out->is("label", text_);
 }
 
 }  // namespace gui

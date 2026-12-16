@@ -40,6 +40,8 @@ class ScrollPanel : public Panel {
   void layout() override;
   void on_mouse_wheel(const MouseArgs& args) override { bar_.on_mouse_wheel(args); }
   bool wheel_to_parent() const override { return false; }   // (it takes the wheel itself)
+  void describe(ControlDescription* out) const override;
+  void reveal_area(const Rect2D& at) override;
 
  private:
   static void on_scrolled(void* self, Control&);

@@ -78,6 +78,7 @@ class HeatMap : public Control {
   bool on_key(const KeyArgs& args) override;
 
   static constexpr int32_t kMargin = 4, kLabelHeight = 18, kMaxLabelWidth = 96, kMaxDimension = 1024, kMaxCells = 1 << 18;
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {260, 160}; }

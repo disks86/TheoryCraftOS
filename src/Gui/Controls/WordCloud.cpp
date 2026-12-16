@@ -225,4 +225,10 @@ bool WordCloud::on_key(const KeyArgs& args) {
   return false;
 }
 
+void WordCloud::describe(ControlDescription* out) const {
+  out->is("word cloud");
+  for (int32_t i = 0; i < word_count() && out->wants_more(); ++i)
+    if (ControlDescription::Part* p = out->add(word_text(i), word_rect(i), static_cast<uint32_t>(i))) p->selected = i == selected_;
+}
+
 }  // namespace gui

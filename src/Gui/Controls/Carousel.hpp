@@ -67,6 +67,7 @@ class Carousel : public Control {
   void paint(Painter& painter) override;
   void on_mouse_down(const MouseArgs& args) override;
   bool on_key(const KeyArgs& args) override;
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {320, 200}; }

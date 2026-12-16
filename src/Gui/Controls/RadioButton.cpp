@@ -192,4 +192,9 @@ bool RadioButton::on_key(const KeyArgs& args) {
   }
 }
 
+void RadioButton::describe(ControlDescription* out) const {
+  out->is("radio button", text_);
+  out->mark = checked_ ? ControlDescription::Mark::On : ControlDescription::Mark::Off;
+}
+
 }  // namespace gui

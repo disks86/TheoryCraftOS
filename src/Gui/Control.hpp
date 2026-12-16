@@ -32,6 +32,7 @@
 // so they are never deleted through Control*.
 #pragma once
 #include "Allocators/IAllocator.hpp"
+#include "Gui/ControlDescription.hpp"
 #include "Gui/GuiTypes.hpp"
 #include "Gui/Painter.hpp"
 #include "Kernel/Sync.hpp"
@@ -185,6 +186,15 @@ class Control {
   virtual void on_drag_over(StringView /*text*/, int32_t /*x*/, int32_t /*y*/, const Control* /*source*/) {}
   virtual void on_drag_leave() {}
 
+  // --- What the control is, for a program that works the interface in the user's place (see ControlDescription.hpp). With the UI lock held.
+  virtual void describe(ControlDescription* out) const { (void)out; }
+  // Brings a part (ControlDescription::Part::key) that is not on show into view, as the keyboard would; nothing if that is not possible.
+  virtual void reveal_part(uint32_t /*key*/) {}
+  // The same for a part of its area where a control inside it is (a scrolling panel); this control's coordinates.
+  virtual void reveal_area(const Rect2D& /*area*/) {}
+  // A number no other control has had since the system started, by which one that may be gone can be asked for.
+  uint32_t serial() const { return serial_; }
+
   // --- Access keys (see AccessKey.hpp). A control with a text label has one: the frame it is in hands the letters out (Frame::assign_access_keys),
   // the control underlines the letter it was given, and Alt+letter runs access_activate(). Most controls have one label (access_text());
   // a menu bar has one per title and overrides the indexed functions.
@@ -214,7 +224,7 @@ class Control {
   virtual bool handler_lane() const { return false; }
 
  protected:
-  explicit Control(allocators::IAllocator& allocator) : allocator_(allocator), children_(allocator) {}
+  explicit Control(allocators::IAllocator& allocator) : allocator_(allocator), children_(allocator), serial_(__atomic_add_fetch(&last_serial_, 1, __ATOMIC_RELAXED)) {}
   // Tells the window (if any) that this control is gone, so nothing queued for it runs afterwards.
   ~Control();
 
@@ -241,6 +251,8 @@ class Control {
 
   allocators::IAllocator& allocator_;
   List<Control*> children_;
+  static inline uint32_t last_serial_ = 0;      // (atomic)
+  const uint32_t serial_;
   Control* parent_ = nullptr;
   ContextMenu* context_menu_ = nullptr;
   Window* attached_ = nullptr;  // the window whose tree this control is in (also set on a window's popup)

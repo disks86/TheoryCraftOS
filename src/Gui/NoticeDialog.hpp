@@ -42,6 +42,7 @@ class NoticeIcon : public Control {
   void set_kind(NoticeKind kind) { UiGuard lock(this); kind_ = kind; invalidate(); }
   NoticeKind kind() const { return kind_; }
   void paint(Painter& painter) override;
+  void describe(ControlDescription* out) const override;
 
  private:
   NoticeKind kind_ = NoticeKind::Information;

@@ -128,4 +128,15 @@ bool ColorSpectrum::on_key(const KeyArgs& args) {
   return true;
 }
 
+void ColorSpectrum::describe(ControlDescription* out) const {
+  out->is("color field");
+  const auto code_of = [](uint32_t argb, char* text) {
+    text[0] = '#';
+    for (uint32_t i = 0; i < 6; ++i) text[i + 1] = "0123456789ABCDEF"[(argb >> (20 - 4 * i)) & 15];
+    return StringView(text, 7);
+  };
+  char code[7];
+  out->holds(code_of(color(), code));
+}
+
 }  // namespace gui

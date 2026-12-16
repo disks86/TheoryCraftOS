@@ -31,6 +31,7 @@ class Panel : public Control {
   void set_style(PanelStyle style) { UiGuard lock(this); style_ = style; invalidate(); }
   void paint(Painter& painter) override;
   bool wheel_to_parent() const override { return true; }
+  void describe(ControlDescription* out) const override;
 
  private:
   PanelStyle style_ = PanelStyle::Flat;

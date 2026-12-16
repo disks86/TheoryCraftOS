@@ -105,6 +105,7 @@ class TerminalView : public Control {
   void on_mouse_up(const MouseArgs& args) override;
   void on_mouse_leave() override { UiGuard lock(this); clear_hover(); }
   bool on_key(const KeyArgs& args) override;
+  void describe(ControlDescription* out) const override;
 
  private:
   void measure();                            // columns_, rows_ and the scroll bar from the size

@@ -56,6 +56,7 @@ class MenuButton : public Control, public MenuHost {
   void switch_menu(int32_t) override {}
   void activate(MenuItem* item) override;
   void close_menu() override;
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {Painter::text_width(text_.view()) + 24, Painter::kControlHeight}; }

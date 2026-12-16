@@ -179,4 +179,23 @@ bool DropDown::on_key(const KeyArgs& args) {
   }
 }
 
+void DropDownList::describe(ControlDescription* out) const {
+  out->is("open list");
+  for (int32_t i = 0; i < owner_.item_count() && out->wants_more(); ++i) {
+    const Rect2D row{1, 2 + i * kRowHeight, bounds_.width > 2 ? bounds_.width - 2 : 0, static_cast<uint32_t>(kRowHeight)};
+    if (ControlDescription::Part* p = out->add(owner_.item(i), intersect(row, {0, 0, bounds_.width, bounds_.height}), static_cast<uint32_t>(i))) p->selected = i == owner_.selected_index();
+  }
+}
+
+void DropDown::describe(ControlDescription* out) const {
+  out->is("drop-down list");
+  out->holds(selected_text());
+  for (int32_t i = 0; i < items_.count() && out->wants_more(); ++i) {
+    ControlDescription::Part* p = out->add(items_.at(i), {}, static_cast<uint32_t>(i));
+    if (!p) continue;
+    p->from = ControlDescription::Part::kControl;
+    p->selected = i == selected_;
+  }
+}
+
 }  // namespace gui

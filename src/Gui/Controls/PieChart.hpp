@@ -65,6 +65,7 @@ class PieChart : public Control {
   bool on_key(const KeyArgs& args) override;
 
   static constexpr int32_t kMargin = 4, kRowHeight = 18, kSwatch = 10;
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {240, 140}; }

@@ -112,6 +112,7 @@ class TextEditor : public Control {
   void prepare_context_menu(int32_t x, int32_t y) override;
   void on_mouse_wheel(const MouseArgs& args) override;
   bool on_key(const KeyArgs& args) override;
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {320, 200}; }

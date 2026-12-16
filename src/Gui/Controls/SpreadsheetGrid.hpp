@@ -118,6 +118,8 @@ class SpreadsheetGrid : public Control {
   void on_mouse_up(const MouseArgs& args) override;
   void on_mouse_wheel(const MouseArgs& args) override;
   bool on_key(const KeyArgs& args) override;
+  void describe(ControlDescription* out) const override;
+  void reveal_part(uint32_t key) override { if (columns()) ensure_visible(key % columns(), key / columns()); }
 
  protected:
   Size default_size() const override { return {400, 240}; }

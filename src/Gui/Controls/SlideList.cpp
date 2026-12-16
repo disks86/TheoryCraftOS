@@ -367,4 +367,14 @@ bool SlideList::on_key(const KeyArgs& args) {
   }
 }
 
+void SlideList::describe(ControlDescription* out) const {
+  out->is("slide list");
+  String name(allocator());
+  const Rect2D body = body_rect();
+  for (uint32_t i = 0; i < deck_.slide_count() && out->wants_more(); ++i) {
+    if (!name.assign("Slide ") || !name.append_uint(uint64_t{i} + 1)) continue;
+    if (ControlDescription::Part* p = out->add(name, intersect(item_rect(i), body), i)) p->selected = i == selected_;
+  }
+}
+
 }  // namespace gui

@@ -696,9 +696,9 @@ bool Window::lane_busy(const Control* lane) const {
   return false;
 }
 
-bool Window::any_busy() const {
+bool Window::any_busy(const Control* except) const {
   for (const Worker& worker : workers_)
-    if (worker.busy) return true;
+    if (worker.busy && (!except || worker.lane != except)) return true;
   return false;
 }
 
@@ -788,11 +788,13 @@ void Window::dispatch(const Handler& handler, Control& sender) {
   else handler(sender);  // stopping, or out of memory: run it here rather than lose it
 }
 
-bool Window::wait_for_handlers(uint64_t timeout_us) {
+bool Window::wait_for_handlers(uint64_t timeout_us, const Control* except) {
   for (uint64_t waited = 0;; waited += 500) {
     {
       kernel::ScopedMutex lock(queue_mutex_);
-      if (pending_.count() == 0 && !any_busy()) return true;
+      bool waiting = false;
+      for (const Pending& p : pending_) waiting |= !except || p.lane != except;
+      if (!waiting && !any_busy(except)) return true;
     }
     if (waited >= timeout_us) return false;
     kernel::sleep_us(500);

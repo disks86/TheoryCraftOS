@@ -89,4 +89,9 @@ bool CheckBox::on_key(const KeyArgs& args) {
   return false;
 }
 
+void CheckBox::describe(ControlDescription* out) const {
+  out->is("check box", text_);
+  out->mark = checked_ ? ControlDescription::Mark::On : ControlDescription::Mark::Off;
+}
+
 }  // namespace gui

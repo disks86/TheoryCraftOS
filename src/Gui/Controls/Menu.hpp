@@ -150,6 +150,8 @@ class MenuPopup final : public Control {
   bool on_key(const KeyArgs& args) override;
   bool shows_caret() const override { return searchable_; }
   void highlight_first() { step(1, -1); }
+  void describe(ControlDescription* out) const override;
+  void reveal_part(uint32_t key) override { scroll_into_view(static_cast<int32_t>(key)); }
 
  protected:
   Size default_size() const override;
@@ -220,6 +222,7 @@ class MenuBar : public Control, public MenuHost {
   int32_t access_index(uint32_t label) const override { return label < menus_.count() ? menus_[label]->title_access_index_ : -1; }
   void access_activate(uint32_t label) override;
   bool enter_menu() override;
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {0, 22}; }

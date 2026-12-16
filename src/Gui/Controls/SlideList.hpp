@@ -79,6 +79,8 @@ class SlideList : public Control {
   bool on_key(const KeyArgs& args) override;
   void on_focus_changed(bool) override { invalidate(); }
   void prepare_context_menu(int32_t x, int32_t y) override;
+  void describe(ControlDescription* out) const override;
+  void reveal_part(uint32_t key) override { ensure_visible(key); }
 
  protected:
   Size default_size() const override { return {kNumberWidth + kThumbWidth + 2 * kPad + 2 * kBorder + ScrollBar::kThickness, 240}; }

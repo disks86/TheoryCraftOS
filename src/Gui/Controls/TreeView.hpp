@@ -114,6 +114,8 @@ class TreeView : public Control {
   void on_mouse_down(const MouseArgs& args) override;
   void on_mouse_wheel(const MouseArgs& args) override;
   bool on_key(const KeyArgs& args) override;
+  void describe(ControlDescription* out) const override;
+  void reveal_part(uint32_t key) override { ensure_visible(static_cast<int32_t>(key)); }
 
  private:
   struct Node {

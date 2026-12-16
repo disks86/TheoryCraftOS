@@ -252,4 +252,11 @@ void BreadcrumbBar::commit_edit() {
   request(typed.view());
 }
 
+void BreadcrumbBar::describe(ControlDescription* out) const {
+  out->is("path bar");
+  out->holds(path_);
+  for (uint32_t i = 0; !editing_ && i < segments_.count() && out->wants_more(); ++i)
+    (void)out->add(segment_label(i), {segments_[i].x, 0, static_cast<uint32_t>(segments_[i].width > 0 ? segments_[i].width : 0), bounds_.height}, i);
+}
+
 }  // namespace gui

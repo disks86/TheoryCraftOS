@@ -309,6 +309,7 @@ class Desktop {
   // Opens the assistant (there is one: a model fills the memory of most machines), or brings it to the front.
   AssistantWindow* open_assistant(gui::TabFrame* into = nullptr);
   AssistantWindow& assistant() { return assistant_; }
+  AssistantApplications& assistant_applications() { return assistant_applications_; }      // (what its tools do with the other windows)
   uint32_t todo_count() const;
   // Opens a File Transfer window (docs/FileTransfer.md): the first one is transfer_client() (when that is closed), further ones are made as needed.
   TransferClient* open_transfer_client(gui::TabFrame* into = nullptr);
@@ -490,8 +491,6 @@ class Desktop {
   static void on_remote_desktop(void* self, gui::Control&);
   static void on_app_manager(void* self, gui::Control&);
   static void on_assistant(void* self, gui::Control&);
-  // Runs the Start menu's entry of that name (any case), for the assistant. False: there is none; *result says which there are.
-  static bool open_by_name(void* self, StringView name, String* result);
   static int64_t calendar_time(void* self);
   static void on_explorer_properties(void* self, gui::Control&);
   static void on_new_terminal(void* self, gui::Control&);
@@ -658,6 +657,7 @@ class Desktop {
   appman::ISetupHost* appman_setup_ = nullptr;
   AppManager app_manager_;
   ai::AssistantHost assistant_host_;
+  AssistantApplications assistant_applications_{allocator_, window_, windows_, start_.menu(), start_};      // (before the window whose thread uses it)
   AssistantWindow assistant_;
   MediaPlayer media_player_;
   Graphics3DTest graphics_test_;

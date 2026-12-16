@@ -104,7 +104,55 @@ int main(int argc, char** argv) {
     *out = ai::TemplateClock{now.tm_year + 1900, now.tm_mon + 1, now.tm_mday, now.tm_wday, now.tm_hour, now.tm_min, now.tm_sec};
     return true;
   };
-  host.tools.open_application = [](void*, StringView name, String* result) { return result->append(name) && result->append(" is open."); };
+  // A desktop with a calculator, whose buttons do nothing.
+  // A calculator that does one sum at a time, to see whether a model finds its way with the tools.
+  static constexpr const char* kKeys = "0123456789+-*/=C";
+  struct Applications final : ai::IApplications {
+    int64_t shown = 0, first = 0;
+    char sign = 0;
+    bool fresh = true, is_open = false;
+    bool press(char c) {
+      if (c >= '0' && c <= '9') shown = (fresh ? 0 : shown) * 10 + (c - '0'), fresh = false;
+      else if (c == 'C') shown = first = 0, sign = 0, fresh = true;
+      else if (c == '=') {
+        if (sign) shown = sign == '+' ? first + shown : sign == '-' ? first - shown : sign == '*' ? first * shown : shown ? first / shown : 0;
+        sign = 0, fresh = true;
+      } else if (c && strchr(kKeys, c)) first = shown, sign = c, fresh = true;
+      else return false;
+      return true;
+    }
+    bool list_available(String* out) override { return out->append("File Explorer\nText Editor\nCalculator\nCalendar\n"); }
+    bool list_open(String* out) override { return out->append(is_open ? "[12] Calculator (in front)\n" : "No application is open."); }
+    bool open(StringView name, String* out) override {
+      if (!name.equals_ignore_case("Calculator")) return (void)out->append("There is no application of that name. There are:\nFile Explorer\nText Editor\nCalculator\nCalendar\n"), false;
+      is_open = true;
+      return out->append("In front now: [12] Calculator. list_controls tells what is in it.");
+    }
+    Consent check(const ai::ApplicationAction&, ArrayView<const uint32_t>, String*, uint32_t*) override { return Consent::NotNeeded; }
+    bool run(const ai::ApplicationAction& a, uint64_t, const bool*, String* out) override {
+      using Kind = ai::ApplicationAction::Kind;
+      if (!is_open || !(a.window.contains("12") || a.window.equals_ignore_case("Calculator"))) return (void)out->append("There is no open window of that name. list_open_applications tells which there are."), false;
+      if (a.kind == Kind::Close) return is_open = false, out->append("Closed.");
+      if (a.kind == Kind::Click) {
+        const StringView wanted = a.item.empty() ? a.control : a.item;
+        uint64_t number = 0;
+        const char key = wanted.size() == 1 ? wanted[0] : wanted.parse_uint(&number) && number >= 14 && number < 30 ? kKeys[number - 14] : '\0';
+        if (!press(key)) return (void)out->append("There is no such control in this window now. list_controls tells which there are."), false;
+        return out->append("Clicked. The display shows now: \"") && out->append_int(shown) && out->append("\"");
+      }
+      if (a.kind == Kind::Type || a.kind == Kind::Press) {
+        for (const char c : a.text)
+          if (c != ' ') (void)press(c == '\n' ? '=' : c);
+        return out->append("Typed. The display shows now: \"") && out->append_int(shown) && out->append("\"");
+      }
+      if (!out->append("[12] Calculator:\n[13] display, value \"") || !out->append_int(shown) || !out->append("\"")) return false;
+      for (uint32_t i = 0; i < 16; ++i)
+        if (!out->append("\n[") || !out->append_uint(14 + i) || !out->append("] button \"") || !out->push_back(kKeys[i]) || !out->append("\"")) return false;
+      return true;
+    }
+  };
+  static Applications applications;
+  host.tools.applications = &applications;
   host.hardware = [](void* self, ai::ComputeHardware* out) {
     Host& h = *static_cast<Host*>(self);
     if (h.gpu) out->tensor_unit = &h.gpu->tensor_device();

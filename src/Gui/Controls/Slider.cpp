@@ -148,4 +148,10 @@ bool Slider::on_key(const KeyArgs& args) {
   }
 }
 
+void Slider::describe(ControlDescription* out) const {
+  out->is("slider");
+  out->holds_number(value_);
+  out->ranges(min_, max_);
+}
+
 }  // namespace gui

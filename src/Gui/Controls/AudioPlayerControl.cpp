@@ -194,4 +194,9 @@ void AudioPlayerControl::service_main(void* self) {
   }
 }
 
+void AudioPlayerControl::describe(ControlDescription* out) const {
+  out->is("player");
+  out->holds(combined_);
+}
+
 }  // namespace gui

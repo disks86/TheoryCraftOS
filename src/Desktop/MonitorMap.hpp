@@ -69,6 +69,7 @@ class MonitorMap : public gui::Control {
   bool on_key(const gui::KeyArgs& args) override;
   bool accepts_context_menu(int32_t x, int32_t y) const override;
   void prepare_context_menu(int32_t x, int32_t y) override;
+  void describe(gui::ControlDescription* out) const override;
 
  protected:
   gui::Size default_size() const override { return {320, 160}; }

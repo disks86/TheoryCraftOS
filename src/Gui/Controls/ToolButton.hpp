@@ -64,6 +64,7 @@ class ToolButton : public Control {
   void on_mouse_enter() override { hovering_ = true; fire(hint_); }
   void on_mouse_leave() override { hovering_ = false; fire(hint_); }
   void on_focus_changed(bool) override { invalidate(); fire(hint_); }
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {kSize, kSize}; }
