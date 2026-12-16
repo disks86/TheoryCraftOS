@@ -87,6 +87,7 @@ CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 # Where the installer puts the EFI system partition (src/Install/DiskLayout): 512 MiB at 1 MiB. Only so much is read back for the log's copy.
 ESP_START, ESP_BYTES = 1 << 20, 512 << 20
 REBOOT_GRACE = 5                               # (seconds from the end of the connection to the drive being taken away: the last writes)
+POWER_ON_WAIT = 15            # seconds for the power board to say that the machine is on (about 7 were seen)
 
 
 class HilError(Exception):
@@ -296,7 +297,23 @@ class Kvm:
         return self.is_on(self.atx() or {})
 
     def atx_power(self, action):
-        """on, off, off_hard or reset_hard; returns when the button was released. (Not with wait=1: GLKVM answers that with an internal error.)"""
+        """on, off, off_hard or reset_hard; returns when the button was released, and after "on" when the machine is on."""
+        if action != "on":
+            return self.press_atx_button(action)
+        # (a real machine let a press go by without starting, so the state decides. The board tells it some seconds late: no second press before that)
+        for attempt in range(3):
+            if attempt:
+                say("  (the machine did not switch on: pressing the power button again)")
+            self.press_atx_button(action)
+            give_up = time.monotonic() + POWER_ON_WAIT
+            while time.monotonic() < give_up:
+                if self.powered():
+                    return
+                time.sleep(0.5)
+        raise HilError("the machine does not switch on: the KVM pressed its power button 3 times")
+
+    def press_atx_button(self, action):
+        """(Not with wait=1: GLKVM answers that with an internal error.)"""
         self.call("POST", "/atx/power", {"action": action})
         give_up = time.monotonic() + 15
         while time.monotonic() < give_up:

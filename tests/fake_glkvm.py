@@ -125,6 +125,7 @@ class FakeKvm(http.server.ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), Handler)
         self.folder, self.machine, self.user, self.password, self.free = folder, machine, user, password, free
         self.atx_asked = 0
+        self.deaf_presses = 0               # (so many presses of the power button do not switch the machine on)
         self.gl_board = True                 # (False: a PiKVM's power board)
         self.tokens = set()
         self.images = {}                  # (name: complete)
@@ -322,7 +323,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         machine, action = self.server.machine, self.query["action"]
         if self.server.gl_board and self.flag("wait"):
             raise Refused(500, "InternalError", "500 Internal Server Error")     # (so does a real GLKVM)
-        if (action == "on" and not machine.on()) or (action == "reset_hard" and machine.on()):
+        if action == "on" and self.server.deaf_presses:
+            self.server.deaf_presses -= 1
+        elif (action == "on" and not machine.on()) or (action == "reset_hard" and machine.on()):
             machine.start()
         elif action == "off_hard":
             machine.stop()
