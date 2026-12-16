@@ -18,6 +18,7 @@
 
 #include "Paint/PaintBuilder.hpp"
 #include "Dom/Form.hpp"
+#include "Font/BidiClass.hpp"
 #include "Paint/Raster.hpp"
 #include "Paint/Tiling.hpp"
 
@@ -979,7 +980,8 @@ class Builder {
     return in_link(text) ? kLinkInk : kDefaultInk;
   }
 
-  void emit_text(const Box& text_box, StringView text, LayoutUnit x, LayoutUnit y, LayoutUnit width, LayoutUnit height, uint32_t node, uint32_t color, TextJoint joint = TextJoint::Break) {
+  void emit_text(const Box& text_box, StringView text, LayoutUnit x, LayoutUnit y, LayoutUnit width, LayoutUnit height, uint32_t node, uint32_t color, TextJoint joint, font::TextOrder order,
+                 bool join_before = false, bool join_after = false) {
     const Style& s = text_box.style;
     if (s.visibility != browser::Visibility::Visible || text.empty()) return;
     const layout::TextMetrics m = measurer_.metrics(s);
@@ -993,6 +995,9 @@ class Builder {
     op.color = color;
     op.node = node;
     op.joint = joint;
+    op.order = order;
+    op.join_before = join_before;
+    op.join_after = join_after;
     failed_ |= !out_.add_font(measurer_.query_for(s), &op.font);
     op.text_x64 = x.raw();
     op.baseline = (y + m.ascent).round();
@@ -1057,7 +1062,8 @@ class Builder {
       }
       if (fb.kind == BoxKind::Text) {
         const StringView words = fb.text.view().substr(f.text_offset, f.text_length);
-        emit_text(fb, words, ax + f.x, ay + f.y, f.width, f.height, fb.node, text_color(fb), joint);
+        emit_text(fb, words, ax + f.x, ay + f.y, f.width, f.height, fb.node, text_color(fb), joint, f.right_to_left ? font::TextOrder::RightToLeft : font::TextOrder::LeftToRight, f.join_before,
+                  f.join_after);
         if (!words.trimmed().empty()) joint = TextJoint::Same;
         else if (joint == TextJoint::Same) joint = TextJoint::Space;
         before = &f;
@@ -1110,12 +1116,12 @@ class Builder {
     const layout::TextMetrics tm = measurer_.metrics(m.style);
     if (li.inline_content && li.lines.count() > 0) baseline_y = ay + li.lines[0].y + li.lines[0].baseline - tm.ascent;
     else baseline_y = ay + m.y;
-    if (options_.sheet && !m.style.list_style_image.empty()) {   // list-style-image: url(): the picture stands in the marker's box, at its right edge, centred on the line
+    if (options_.sheet && !m.style.list_style_image.empty()) {   // list-style-image: url(): the picture stands in the marker's box, at the edge beside the item, centred on the line
       const StringView url = url_in(options_.sheet->text(m.style.list_style_image));
       if (!url.empty()) {
         ImageLayerData d;
         d.origin = d.clip = snap(ax + m.x, baseline_y, m.width, tm.height());
-        d.pos_x_percent_x100 = 10000;
+        d.pos_x_percent_x100 = m.style.direction == browser::Direction::Rtl ? 0 : 10000;
         d.pos_y_percent_x100 = 5000;
         d.repeat_x = d.repeat_y = kNoRepeat;
         Op op;
@@ -1128,7 +1134,7 @@ class Builder {
         return;
       }
     }
-    emit_text(m, m.text.view(), ax + m.x, baseline_y, m.width, tm.height(), 0, ink_of(m.style));
+    emit_text(m, m.text.view(), ax + m.x, baseline_y, m.width, tm.height(), 0, ink_of(m.style), TextJoint::Break, layout::FontMeasurer::line_order(m.style));
   }
 
   // The address in `url(...)` (unquoted); empty if the text is not a url() (a gradient marker is not drawn).
@@ -1266,16 +1272,23 @@ class Builder {
       const layout::TextMetrics m = measurer_.metrics(s);
       const LayoutUnit width = measurer_.width(s, value);
       LayoutUnit x = LayoutUnit::from_px(content.x + inset);
+      if (control_runs_left(s, value)) x = LayoutUnit::from_px(content.right() - inset) - width;
       if (button) x = LayoutUnit::from_px(content.x) + (LayoutUnit::from_px(content.width) - width) / 2;
       const LayoutUnit y = LayoutUnit::from_px(content.y) + (LayoutUnit::from_px(content.height) - m.height()) / 2;
       Op clip;
       clip.kind = OpKind::PushClip;
       clip.rect = content;
       add(clip);
-      emit_text(b, value, x, y, width, m.height(), b.node, hint ? 0xFF757575u : ink_of(s));
+      emit_text(b, value, x, y, width, m.height(), b.node, hint ? 0xFF757575u : ink_of(s), TextJoint::Break, layout::FontMeasurer::line_order(s));
       pop_clip();
     }
     paint_caret(b, n, content, current.view(), hint || value.empty(), type, inset);
+  }
+
+  // Does the text of a control begin at its right edge?
+  static bool control_runs_left(const Style& s, StringView text) {
+    if (s.unicode_bidi == browser::UnicodeBidi::Plaintext) return font::bidi::first_strong_direction(text) == 1;
+    return s.direction == browser::Direction::Rtl;
   }
 
   // The caret of the focused text field: a one pixel bar between two characters (none while text is selected or in the hidden half of its blink).
@@ -1290,16 +1303,27 @@ class Builder {
     const Style& s = b.style;
     const layout::TextMetrics m = measurer_.metrics(s);
     const bool password = n->is_tag("input") && type.equals_ignore_case("password");
+    const bool rtl = control_runs_left(s, text);
     LayoutUnit before;
-    if (!password && !nothing_drawn && caret <= text.size()) before = measurer_.width(s, text.first(caret));   // (a password is not drawn, so the caret stays at the start)
+    const bool drawn = !password && !nothing_drawn && caret <= text.size();   // (a password is not drawn, so the caret stays at the start)
+    if (drawn && (rtl || font::bidi::may_run_right_to_left(text))) {   // where the character is seen, not how wide what is before it is
+      font::GlyphRun run(allocator());
+      if (!measurer_.shape_line(s, text, &run)) [[unlikely]] {
+        failed_ = true;
+        return;
+      }
+      before = LayoutUnit::from_raw(font::caret_position(run, caret) - (rtl ? run.width : 0));
+    } else if (drawn) {
+      before = measurer_.width(s, text.first(caret));
+    }
     Op bar;
     bar.kind = OpKind::FillRect;
-    bar.rect.x = content.x + inset + before.round();
+    bar.rect.x = rtl ? content.right() - inset - 1 + before.round() : content.x + inset + before.round();
     bar.rect.y = content.y + (content.height - m.height().round()) / 2;
     bar.rect.width = 1;
     bar.rect.height = m.height().round();
     bar.color = ink_of(s);
-    if (bar.rect.x >= content.x + static_cast<int32_t>(content.width)) return;
+    if (bar.rect.x >= content.right() || bar.rect.x < content.x) return;
     add(bar);
   }
 

@@ -516,6 +516,14 @@ static void test_live_ranges() {
   CHECK(a.live == 0);
 }
 
+// :dir() with the directionality of HTML: the nearest dir attribute, the first strong letter for auto and <bdi>, the value of a control.
+static void test_dir_selector() {
+  const char* page = "<div id=a dir=rtl><p id=b><i id=c dir=ltr><u id=d></u></i></p></div><p id=e dir=auto>12 <span dir=ltr>a</span><script>a</script>\xD7\x90 b</p>"
+                     "<bdi id=f>\xD8\xA8</bdi><input id=g dir=auto value='\xD7\x90'><input id=h dir=auto type=checkbox value='\xD7\x90'><p id=i dir=auto>\xFF\xD7</p>";
+  CHECK(select(page, "p:dir(rtl),div:dir(rtl),bdi:dir(rtl),input:dir(rtl)") == "a,b,e,f,g");
+  CHECK(select(page, "i:dir(ltr),u:dir(ltr),input:dir(ltr),p:dir(ltr)") == "c,d,h,i");
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   test_builder();
@@ -523,6 +531,7 @@ int main() {
   test_tree_operations();
   test_live_ranges();
   test_selectors();
+  test_dir_selector();
   test_entities();
   test_media_queries();
   test_forms();

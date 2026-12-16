@@ -20,17 +20,15 @@
 
 namespace paint {
 
-void DisplayPainter::draw_text(graphics::IRenderer2D& r, font::FontHandle font, StringView text, int32_t x64, int32_t baseline, uint32_t color, int32_t letter64,
-                               int32_t word64) {
+void DisplayPainter::draw_text(graphics::IRenderer2D& r, font::FontHandle font, StringView text, int32_t x64, int32_t baseline, uint32_t color,
+                               const font::ShapeOptions& options) {
   font::GlyphRun& run = run_;
-  font::ShapeOptions options;
-  options.letter_spacing = letter64;
-  options.word_spacing = word64;
   if (!fonts_.shape(font, text, options, &run)) return;
   int32_t pen = x64;
   for (uint64_t i = 0; i < run.glyphs.count(); ++i) {
     const font::ShapedGlyph& g = run.glyphs[i];
-    const uint32_t subpixel = static_cast<uint32_t>(((pen % 64) + 64) % 64) / 16;
+    const int32_t at = pen + g.x_offset;
+    const uint32_t subpixel = static_cast<uint32_t>(((at % 64) + 64) % 64) / 16;
     const font::GlyphBitmap* bitmap = fonts_.glyph_bitmap(font, g.face, g.glyph, subpixel);
     if (bitmap && !bitmap->empty()) {
       graphics::MaskView mask;
@@ -38,12 +36,12 @@ void DisplayPainter::draw_text(graphics::IRenderer2D& r, font::FontHandle font, 
       mask.width = bitmap->width;
       mask.height = bitmap->height;
       mask.pitch = bitmap->pitch();
-      const int32_t whole = (pen >= 0 ? pen / 64 : -((-pen + 63) / 64));
+      const int32_t whole = (at >= 0 ? at / 64 : -((-at + 63) / 64));
       // (the glyph's identity - which font set, face, glyph, size, phase - lets a renderer keep its picture)
       uint64_t id = fonts_.serial();
       const uint64_t parts[4] = {g.face, g.glyph, static_cast<uint32_t>(font.size), subpixel};
       for (const uint64_t part : parts) id = (id ^ part) * 1099511628211ull + 0x9E3779B97F4A7C15ull;
-      r.draw_glyph(id, mask, whole + bitmap->left, baseline - bitmap->top, color);
+      r.draw_glyph(id, mask, whole + bitmap->left, baseline - font::fixed_round(g.y_offset) - bitmap->top, color);
     }
     pen += g.advance;
   }

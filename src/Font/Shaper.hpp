@@ -19,29 +19,49 @@
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
 #include "Font/FontTypes.hpp"
+#include "Font/Utf8Decode.hpp"
 #include "ObjectContainer/List.hpp"
 #include "Utility/StringView.hpp"
 
-// Text -> positioned glyphs. The shaper is deliberately simple: UTF-8 is decoded to code points, each code point
-// is mapped to a glyph of the first font in the CSS fallback chain that has one, advances come from the font,
-// adjacent glyphs of the same font are kerned from its 'kern' table, and letter-spacing / word-spacing are added.
-// There is no ligature, mark-positioning, complex-script or bidi handling (a later phase). The entry points are
-// FontSet::shape() and FontSet::measure() (FontSet.hpp).
+// Text -> positioned glyphs. UTF-8 is decoded to code points, each code point is mapped to a glyph of the first font in the CSS fallback chain that has
+// one, advances come from the font, adjacent glyphs of the same font are kerned from its 'kern' table, and letter-spacing / word-spacing are added.
+// Text with characters that run from right to left goes another way (ComplexShaper.cpp): Arabic letters take the form their neighbours ask for, lam and
+// alef become one glyph, the marks of Arabic and Hebrew sit on their letter, and the glyphs come out in the order they are seen in. There is no
+// support for other complex scripts (the Indic ones, Thai's marks, Syriac) and none for the contextual features of a font.
+// The entry points are FontSet::shape() and FontSet::measure() (FontSet.hpp).
 namespace font {
+
+// How the characters of a text follow each other.
+enum class TextOrder : uint8_t {
+  LeftToRight,       // one run from left to right (or a piece of text whose place the caller finds himself)
+  RightToLeft,       // one run from right to left: an odd level of the bidirectional algorithm
+  LineLeftToRight,   // a whole line, put in order by the bidirectional algorithm: of a left-to-right paragraph,
+  LineRightToLeft,   // ... of a right-to-left one,
+  LineAuto,          // ... of one that runs as its first strong character does
+};
 
 struct ShapeOptions {
   Fixed letter_spacing = 0;  // CSS letter-spacing, added after every glyph (can be negative)
   Fixed word_spacing = 0;    // CSS word-spacing, added after every U+0020 and U+00A0
   bool kerning = true;       // font-kerning: normal (true) / none (false)
+  TextOrder order = TextOrder::LeftToRight;
+  bool join_before = false;  // the text goes on from a letter that joins its first one (a word in several pieces)
+  bool join_after = false;   // ... and the letter behind its end joins its last one
 };
 
-// One glyph of a run. The glyph is drawn with its origin at the sum of the advances before it.
+// One glyph of a run, from left to right. The glyph is drawn with its origin at the sum of the advances before it, moved by its offsets.
 struct ShapedGlyph {
   uint32_t face = 0;       // FontSet face id, or FontSet::kFaceBitmap / FontSet::kFaceTofu
   uint32_t glyph = 0;      // glyph index in that face (for the two special faces: the code point)
   uint32_t codepoint = 0;  // the Unicode scalar this glyph stands for
   uint32_t cluster = 0;    // byte offset of that character in the UTF-8 text (for caret and selection mapping)
   Fixed advance = 0;       // distance to the next glyph: font advance + kerning + letter/word-spacing
+  Fixed x_offset = 0;      // to the right
+  Fixed y_offset = 0;      // up
+  static constexpr uint8_t kRightToLeft = 1;   // the character starts at the right edge of its advance
+  static constexpr uint8_t kMark = 2;          // a mark on the character before it: no place of its own for the caret
+  static constexpr uint8_t kLigature = 4;      // it shows the next character too, whose own glyph is FontSet::kFaceNone
+  uint8_t flags = 0;
 };
 
 class GlyphRun {
@@ -55,8 +75,12 @@ class GlyphRun {
   Fixed width = 0;  // sum of the advances
 };
 
-// Decodes the Unicode scalar at `*pos` and advances past it. Malformed input (stray continuation byte, overlong
-// form, surrogate, beyond U+10FFFF, truncation) yields U+FFFD and consumes one byte. Returns 0xFFFFFFFF at the end.
-uint32_t decode_utf8(StringView text, uint64_t* pos);
+// Where the caret stands, from the left edge of a run, in front of the character at byte `offset` (or behind the last one).
+Fixed caret_position(const GlyphRun& run, uint64_t offset);
+// The place between characters nearest to `x`: the byte offset of the character behind it. `size` is the length of the text.
+uint64_t offset_at(const GlyphRun& run, Fixed x, uint64_t size);
+
+// Code points that produce no glyph and no advance: controls and invisible formatting characters.
+bool is_invisible(uint32_t codepoint);
 
 }  // namespace font

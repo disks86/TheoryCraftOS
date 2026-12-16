@@ -17,6 +17,7 @@
  */
 
 #include "Browser/RendererInternal.hpp"
+#include "Dom/Directionality.hpp"
 
 namespace browser {
 
@@ -38,6 +39,16 @@ namespace {
 // The defaults of an element's kind (what a browser's own style sheet and the page's old-style attributes say).
 void ua_defaults(const dom::Node* n, Style* s) {
   StringView value;
+  // The dir attribute, <bdi> and <bdo>. (What runs along the line below - the room for list markers - goes by the direction.)
+  const dom::DirAttribute dir = dom::dir_attribute(n);
+  const bool bdi = n->is_tag("bdi"), automatic = dir == dom::DirAttribute::Auto || (bdi && dir == dom::DirAttribute::None);
+  if (automatic) s->direction = dom::auto_direction_is_rtl(n) ? Direction::Rtl : Direction::Ltr;
+  else if (dir != dom::DirAttribute::None) s->direction = dir == dom::DirAttribute::Rtl ? Direction::Rtl : Direction::Ltr;
+  else if (n->is_tag("input") && dom::input_type(n) == dom::InputType::Tel) s->direction = Direction::Ltr;
+  if (dir != dom::DirAttribute::None || bdi || n->is_tag("output")) s->unicode_bidi = UnicodeBidi::Isolate;
+  if (dir == dom::DirAttribute::Auto && (n->is_tag("pre") || dom::has_auto_direction_value(n))) s->unicode_bidi = UnicodeBidi::Plaintext;
+  if (n->is_tag("bdo")) s->unicode_bidi = UnicodeBidi::IsolateOverride;
+  const int line_start = s->direction == Direction::Rtl ? 1 : 3;   // the side: right or left
   if (tag_in(n, {"head", "title", "meta", "link", "base", "script", "style", "noscript", "template", "datalist", "object",
                  "area", "param", "source", "track", "noembed", "noframes"}))
     s->display = Display::None;
@@ -57,9 +68,9 @@ void ua_defaults(const dom::Node* n, Style* s) {
   if (tag_in(n, {"ul", "ol", "menu", "dir"})) {
     if (s->in_list) s->margin[0] = s->margin[2] = Length::px(0);
     s->in_list = true;
-    s->padding[3] = Length::px(2400);   // (three columns)
+    s->padding[line_start] = Length::px(2400);   // (three columns)
   }
-  if (tag_in(n, {"blockquote", "dd"})) s->margin[3] = Length::px(3200);   // (four columns)
+  if (tag_in(n, {"blockquote", "dd"})) s->margin[line_start] = Length::px(3200);   // (four columns)
   if (tag_in(n, {"b", "strong", "th"})) s->bold = true;
   if (tag_in(n, {"code", "tt", "kbd", "samp"})) s->code = true;
   if (tag_in(n, {"pre", "listing", "xmp"})) {
@@ -80,14 +91,14 @@ void ua_defaults(const dom::Node* n, Style* s) {
   if (n->is_tag("sup")) s->vertical_align = 5;
   if (tag_in(n, {"u", "ins"})) s->underline = true;
   if (tag_in(n, {"s", "strike", "del"})) s->strike = true;
-  if (tag_in(n, {"center", "caption", "th", "button"})) s->align = 1;   // (a button centres its label, as the browsers' own style sheets say)
-  if (n->is_tag("table") && n->owner && n->owner->quirks_mode) s->align = 0;   // (in quirks mode a table does not pass on the text alignment it is in)
+  if (tag_in(n, {"center", "caption", "th", "button"})) s->align = 1, s->text_align_kw = 0;   // (a button centres its label, as the browsers' own style sheets say)
+  if (n->is_tag("table") && n->owner && n->owner->quirks_mode) s->align = 0, s->text_align_kw = 0;   // (in quirks mode a table does not pass on the text alignment it is in)
   if (tag_in(n, {"a"}) && dom::has_attribute(n, "href")) s->underline = true;
   if (dom::has_attribute(n, "hidden")) s->display = Display::None;
   if (dom::get_attribute(n, "align", &value)) {
-    if (value.equals_ignore_case("center") || value.equals_ignore_case("middle")) s->align = 1;
-    else if (value.equals_ignore_case("right")) s->align = 2;
-    else if (value.equals_ignore_case("left")) s->align = 0;
+    if (value.equals_ignore_case("center") || value.equals_ignore_case("middle")) s->align = 1, s->text_align_kw = 0;
+    else if (value.equals_ignore_case("right")) s->align = 2, s->text_align_kw = 0;
+    else if (value.equals_ignore_case("left")) s->align = 0, s->text_align_kw = 4;
   }
   uint32_t color;
   if (tag_in(n, {"font"}) && dom::get_attribute(n, "color", &value) && parse_css_color(value, &color) && color) {

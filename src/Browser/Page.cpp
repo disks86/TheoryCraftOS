@@ -2655,7 +2655,9 @@ bool Page::press_key(dom::Node* n, FormKey k, char ch, uint8_t modifiers) {
         return true;
       }
       if (k == FormKey::Left || k == FormKey::Right) {
-        dom::move_caret(n, k == FormKey::Left ? -1 : 1, shift);
+        Style style;   // (in text from right to left, what is further on is to the left)
+        const bool rtl = computed_style(n, &style) && style.direction == Direction::Rtl;
+        dom::move_caret(n, (k == FormKey::Left) != rtl ? -1 : 1, shift);
         return true;
       }
       if (k == FormKey::Home || k == FormKey::End) {

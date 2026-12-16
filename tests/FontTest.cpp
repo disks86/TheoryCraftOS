@@ -21,7 +21,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <initializer_list>
 #include <string>
+#include <vector>
 #include "FileSystem/Ram/RamFileSystem.hpp"
 #include "Font/FontFiles.hpp"
 #include "Font/FontSet.hpp"
@@ -546,7 +548,7 @@ static void test_fontset_bundled() {
   TestAllocator a;
   {
     FontSet fs(a);
-    CHECK(fs.add_bundled_fonts() && fs.face_count() == 15);
+    CHECK(fs.add_bundled_fonts() && fs.face_count() == 17);
     FontQuery q;
     q.families = "\"Helvetica Neue\", Arial, sans-serif";
     q.size = 16 * kFixedOne;
@@ -838,7 +840,7 @@ static void test_bundled_corruption() {
     }
   }
   // every bundled face decodes, parses and has the basic Latin letters (the symbols' one has dingbats)
-  const ArrayView<const BundledFontInfo> families[6] = {bundled_sans_faces(), bundled_serif_faces(), bundled_mono_faces(), bundled_fallback_faces(), bundled_scripture_faces(), bundled_symbols_faces()};
+  const ArrayView<const BundledFontInfo> families[7] = {bundled_sans_faces(), bundled_serif_faces(), bundled_mono_faces(), bundled_fallback_faces(), bundled_scripture_faces(), bundled_symbols_faces(), bundled_arabic_faces()};
   for (const ArrayView<const BundledFontInfo>& family : families) {
     for (const BundledFontInfo& info : family) {
       ByteBuffer sfnt(a);
@@ -847,6 +849,16 @@ static void test_bundled_corruption() {
       if (StringView(info.family).equals("TCOS Symbols")) {   // dingbats, no letters
         Outline star(a);
         CHECK(f.has_codepoint(0x2713) && f.has_codepoint(0x2736) && f.load_outline(f.glyph_for_codepoint(0x2736), &star) && star.points.count() > 10);
+        continue;
+      }
+      if (StringView(info.family).equals("TCOS Arabic")) {
+        // Every letter of Arabic, Persian and Urdu, the marks, both kinds of digits, the punctuation and the ligatures.
+        static const uint32_t kPersianUrdu[] = {0x67E, 0x686, 0x698, 0x6A9, 0x6AF, 0x6CC, 0x679, 0x688, 0x691, 0x6BA, 0x6BE, 0x6C1, 0x6C0, 0x6C2, 0x6C3, 0x6D2, 0x6D3, 0x6D4, 0x60C, 0x61B, 0x61F, 0x66A, 0x670, 0xFEFB, 0xFEFC};
+        for (uint32_t cp = 0x621; cp <= 0x652; ++cp) CHECK((cp >= 0x63B && cp <= 0x63F) || f.has_codepoint(cp));
+        for (uint32_t d = 0; d < 10; ++d) CHECK(f.has_codepoint(0x660 + d) && f.has_codepoint(0x6F0 + d));
+        Outline o(a);
+        for (const uint32_t cp : kPersianUrdu) CHECK(f.has_codepoint(cp) && f.load_outline(f.glyph_for_codepoint(cp), &o) && o.points.count() >= 4);
+        CHECK(f.advance_units(f.glyph_for_codepoint(0x64E)) == 0 && !f.table(0x47535542).empty());
         continue;
       }
       CHECK(f.has_codepoint('A') && f.has_codepoint('z') && f.has_codepoint('0') && f.has_codepoint(0x20));
@@ -881,8 +893,8 @@ static void test_font_files() {
       if (got == bytes.size() && ttf.parse(ConstByteView(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size())) && ttf.glyph_count() > 100) ++parsed;
     }
     const uint64_t faces = font::bundled_sans_faces().size() + font::bundled_serif_faces().size() + font::bundled_mono_faces().size() + font::bundled_fallback_faces().size() +
-                           font::bundled_scripture_faces().size() + font::bundled_symbols_faces().size();
-    CHECK(files == int(faces) && parsed == files && faces == 15);
+                           font::bundled_scripture_faces().size() + font::bundled_symbols_faces().size() + font::bundled_arabic_faces().size();
+    CHECK(files == int(faces) && parsed == files && faces == 17);
     filesystem::DirectoryEntry sans;
     CHECK(fs.stat("/Linux/usr/share/fonts/TheoryCraftOS/TCOS-Sans-BoldItalic.ttf", &sans) == filesystem::Status::Ok && sans.size > 10000);
     // again: nothing changes; a file someone put there stays
@@ -904,8 +916,217 @@ static void test_font_files() {
   CHECK(a.live == 0);
 }
 
+static void append_utf8(std::string* out, uint32_t cp) {
+  if (cp < 0x80) { *out += char(cp); return; }
+  if (cp < 0x800) *out += char(0xC0 | cp >> 6);
+  else if (cp < 0x10000) { *out += char(0xE0 | cp >> 12); *out += char(0x80 | (cp >> 6 & 63)); }
+  else { *out += char(0xF0 | cp >> 18); *out += char(0x80 | (cp >> 12 & 63)); *out += char(0x80 | (cp >> 6 & 63)); }
+  *out += char(0x80 | (cp & 63));
+}
+static std::string utf8_of(std::initializer_list<uint32_t> cps) {
+  std::string s;
+  for (const uint32_t cp : cps) append_utf8(&s, cp);
+  return s;
+}
+
+// Arabic letters join, lam takes its alef in, marks sit on their letter, and the glyphs come from left to right.
+static void test_arabic() {
+  TestAllocator a;
+  {
+    FontSet fs(a);
+    CHECK(fs.add_bundled_fonts());
+    FontQuery q;
+    q.families = "sans-serif";
+    q.size = 32 * kFixedOne;
+    const FontHandle font = fs.match(q);
+    GlyphRun run(a);
+    ShapeOptions rtl;
+    rtl.order = TextOrder::RightToLeft;
+    const auto shape = [&](const std::string& s, const ShapeOptions& o) {
+      CHECK(fs.shape(font, StringView(s.data(), s.size()), o, &run));
+      int64_t sum = 0;
+      for (const ShapedGlyph& g : run.glyphs.view()) sum += g.advance;
+      CHECK(sum == run.width && fs.measure(font, StringView(s.data(), s.size()), o) == run.width);   // measured as it is painted
+    };
+    // Is glyph `i` the one the font has for that (presentation form) code point?
+    const auto is = [&](uint64_t i, uint32_t cp) {
+      if (i >= run.glyphs.count()) return false;
+      const TrueTypeFont* tt = fs.font_of(run.glyphs[i].face);
+      return tt && run.glyphs[i].glyph == tt->glyph_for_codepoint(cp);
+    };
+    shape(utf8_of({0x628, 0x628, 0x628}), rtl);          // beh three times: initial on the right, medial, final
+    CHECK(run.glyphs.count() == 3 && is(0, 0xFE90) && is(1, 0xFE92) && is(2, 0xFE91));
+    CHECK(run.glyphs[0].cluster == 4 && run.glyphs[1].cluster == 2 && run.glyphs[2].cluster == 0 && (run.glyphs[0].flags & ShapedGlyph::kRightToLeft));
+    FaceInfo info;
+    CHECK(fs.face_info(run.glyphs[0].face, &info) && info.family.equals("TCOS Arabic") && info.weight == 400);
+    shape(utf8_of({0x628}), rtl);
+    CHECK(run.glyphs.count() == 1 && is(0, 0x628));
+    ShapeOptions inside = rtl;                           // the middle piece of a word
+    inside.join_before = inside.join_after = true;
+    shape(utf8_of({0x628}), inside);
+    CHECK(is(0, 0xFE92));
+    shape(utf8_of({0x62F, 0x628}), rtl);                 // dal does not join what comes after it
+    CHECK(is(1, 0x62F) && is(0, 0x628));
+    shape(utf8_of({0x67E, 0x6A9, 0x6CC}), rtl);          // Persian: peh, keheh, yeh
+    CHECK(is(2, 0xFB58) && is(1, 0xFB91) && is(0, 0xFBFD));
+    shape(utf8_of({0x6C1, 0x6D2}), rtl);                 // Urdu: heh goal, yeh barree
+    CHECK(is(1, 0xFBA8) && is(0, 0xFBAF));
+    shape(utf8_of({0x67C, 0x67C}), rtl);                 // Pashto teh with ring: its forms have no code point, only the font's table knows them
+    CHECK(run.glyphs.count() == 2 && run.glyphs[0].glyph != run.glyphs[1].glyph && !is(0, 0x67C) && !is(1, 0x67C) && run.glyphs[0].glyph && run.glyphs[1].glyph);
+    shape(utf8_of({0x628, 0x200C, 0x628}), rtl);         // a ZWNJ keeps them apart, and is not seen
+    CHECK(run.glyphs.count() == 2 && is(0, 0x628) && is(1, 0x628));
+    shape(utf8_of({0x628, 0x200D}), rtl);
+    CHECK(run.glyphs.count() == 1 && is(0, 0xFE91));
+
+    // Lam with alef: one glyph, in two places for the caret.
+    const uint32_t alefs[4][3] = {{0x627, 0xFEFB, 0xFEFC}, {0x622, 0xFEF5, 0xFEF6}, {0x623, 0xFEF7, 0xFEF8}, {0x625, 0xFEF9, 0xFEFA}};
+    for (const auto& alef : alefs) {
+      shape(utf8_of({0x644, alef[0]}), rtl);
+      CHECK(run.glyphs.count() == 2 && run.glyphs[0].face == FontSet::kFaceNone && run.glyphs[0].cluster == 2 && is(1, alef[1]) && run.glyphs[1].cluster == 0);
+      CHECK((run.glyphs[1].flags & ShapedGlyph::kLigature) && run.glyphs[1].x_offset == -run.glyphs[0].advance && !fs.glyph_bitmap(font, run.glyphs[0].face, run.glyphs[0].glyph));
+      const Fixed width = run.width;
+      CHECK(width == fs.font_of(run.glyphs[1].face)->advance(run.glyphs[1].glyph, font.size));
+      CHECK(caret_position(run, 0) == width && caret_position(run, 4) == 0 && caret_position(run, 2) > width / 3 && caret_position(run, 2) < width * 2 / 3);
+      shape(utf8_of({0x628, 0x644, alef[0]}), rtl);
+      CHECK(run.glyphs.count() == 3 && is(1, alef[2]) && is(2, 0xFE91));
+    }
+    shape(utf8_of({0x644, 0x200D, 0x627}), rtl);         // not with something between them
+    CHECK(run.glyphs.count() == 2 && is(1, 0xFEDF) && is(0, 0xFE8E));
+    shape(utf8_of({0x644, 0x628}), rtl);
+    CHECK(is(1, 0xFEDF));
+
+    // Marks: no width, over or under the middle of their letter, on top of each other.
+    const auto box = [&](uint64_t i) {                   // in 1/64 px, from the run's left edge
+      int64_t pen = 0;
+      for (uint64_t k = 0; k < i; ++k) pen += run.glyphs[k].advance;
+      const ShapedGlyph& g = run.glyphs[i];
+      GlyphBox b;
+      const TrueTypeFont* tt = fs.font_of(g.face);
+      CHECK(tt && tt->glyph_box(g.glyph, &b));
+      const auto s = [&](int32_t v) { return int32_t(scale_units(v, font.size, tt->units_per_em())); };
+      GlyphBox r;
+      r.left = int32_t(pen) + g.x_offset + s(b.left);
+      r.right = int32_t(pen) + g.x_offset + s(b.right);
+      r.bottom = g.y_offset + s(b.bottom);
+      r.top = g.y_offset + s(b.top);
+      return r;
+    };
+    const auto middle = [](const GlyphBox& b) { return (b.left + b.right) / 2; };
+    shape(utf8_of({0x628}), rtl);
+    const Fixed plain = run.width;
+    shape(utf8_of({0x628, 0x64E, 0x651, 0x650}), rtl);   // beh with fatha, shadda and kasra
+    CHECK(run.glyphs.count() == 4 && run.width == plain && is(0, 0x628) && is(1, 0x64E) && is(2, 0x651) && is(3, 0x650));
+    CHECK(run.glyphs[1].cluster == 2 && run.glyphs[3].cluster == 6 && (run.glyphs[1].flags & ShapedGlyph::kMark));
+    for (uint64_t i = 1; i < 4; ++i) CHECK(abs(middle(box(i)) - middle(box(0))) <= 2 && run.glyphs[i].advance == 0);
+    CHECK(box(2).bottom >= box(0).top && box(1).bottom >= box(2).top && box(3).top <= box(0).bottom);   // shadda, then fatha over it; kasra below
+    CHECK(caret_position(run, 0) == run.width && caret_position(run, 8) == 0 && caret_position(run, 2) == 0);
+    shape(utf8_of({0x628, 0x64E, 0x628, 0x64E}), rtl);   // a mark does not keep letters from joining, and stays with its own
+    CHECK(run.glyphs.count() == 4 && is(0, 0xFE90) && is(1, 0x64E) && is(2, 0xFE91) && is(3, 0x64E) && abs(middle(box(1)) - middle(box(0))) <= 2 && abs(middle(box(3)) - middle(box(2))) <= 2);
+    shape(utf8_of({0x644, 0x64E, 0x627, 0x64B}), rtl);   // marks on both halves of a ligature
+    CHECK(run.glyphs.count() == 4 && run.glyphs[0].face == FontSet::kFaceNone && is(1, 0x64B) && is(2, 0xFEFB) && is(3, 0x64E));
+    CHECK(middle(box(1)) < run.width / 2 && middle(box(3)) > run.width / 2 && box(1).left >= -64 * 4 && box(3).right <= run.width + 64 * 4);
+
+    // Letter-spacing does not pull joined letters apart; it goes to the left of those that do not join.
+    ShapeOptions spaced = rtl;
+    spaced.letter_spacing = 640;
+    shape(utf8_of({0x628, 0x628}), rtl);
+    const Fixed joined = run.width;
+    shape(utf8_of({0x628, 0x628}), spaced);
+    CHECK(run.width == joined + 640 && run.glyphs[0].x_offset == 640 && run.glyphs[1].x_offset == 0);
+
+    // A line: Latin, numbers and brackets in Arabic text.
+    ShapeOptions line;
+    line.order = TextOrder::LineAuto;
+    shape(utf8_of({0x628, ' ', '(', 'a', 'b', ')', ' ', '1', '2'}), line);
+    std::string seen;
+    for (const ShapedGlyph& g : run.glyphs.view()) seen += g.codepoint < 0x80 ? char(g.codepoint) : '*';
+    CHECK(seen == "12 (ab) *");
+    line.order = TextOrder::LineLeftToRight;
+    shape(utf8_of({0x628, ' ', 0x628, ' ', 'a'}), line);
+    CHECK(run.glyphs.count() == 5 && run.glyphs[0].cluster == 3 && run.glyphs[4].codepoint == 'a');
+    // Every place between characters is found again from where the caret stands there.
+    shape(utf8_of({0x628, 0x644, 0x627, 0x64E, ' ', 0x62F}), rtl);
+    for (const uint64_t at : {0, 2, 4, 8, 9, 11}) CHECK(offset_at(run, caret_position(run, at), 11) == at);
+    CHECK(offset_at(run, -1000, 11) == 11 && offset_at(run, run.width + 1000, 11) == 0);
+
+    // Hebrew: from right to left, with the dagesh inside its letter.
+    shape(utf8_of({0x5D1, 0x5BC, 0x5D0}), rtl);
+    CHECK(run.glyphs.count() == 3 && run.glyphs[0].codepoint == 0x5D0 && run.glyphs[1].codepoint == 0x5D1 && run.glyphs[2].codepoint == 0x5BC && run.glyphs[2].advance == 0 && run.glyphs[2].x_offset < 0);
+
+    // Text from left to right is not touched, whatever the line it is in.
+    ShapeOptions plain_line;
+    plain_line.order = TextOrder::LineAuto;
+    GlyphRun other(a);
+    CHECK(fs.shape(font, "AVA To (x)", ShapeOptions(), &run) && fs.shape(font, "AVA To (x)", plain_line, &other) && run.width == other.width && run.glyphs.count() == other.glyphs.count());
+    const std::string mixed = "AVA To (x) " + utf8_of({0x628});   // ... nor the Latin in a line that has Arabic
+    CHECK(fs.shape(font, StringView(mixed.data(), mixed.size()), plain_line, &other));
+    for (uint64_t i = 0; i < run.glyphs.count() && i < other.glyphs.count(); ++i) CHECK(run.glyphs[i].glyph == other.glyphs[i].glyph && run.glyphs[i].advance == other.glyphs[i].advance && other.glyphs[i].x_offset == 0);
+
+    // Broken UTF-8 and random text: the widths add up, the clusters stay inside, and every character is there once.
+    uint32_t seed = 99;
+    const auto rnd = [&](uint32_t n) { seed = seed * 1103515245u + 12345u; return (seed >> 8) % n; };
+    for (int round = 0; round < 3000; ++round) {
+      static const uint32_t kPool[] = {0x628, 0x644, 0x627, 0x623, 0x64E, 0x651, 0x650, 0x640, 0x200D, 0x200C, ' ', 'a', '1', 0x661, '(', 0x5D0, 0x5BC, 0x301, 0x6D2, 0x202E, 0x2067, 0x2069, 0x67C, 0x7C5, 0x1F600};
+      std::string s;
+      for (uint32_t n = rnd(14); n > 0; --n) append_utf8(&s, kPool[rnd(sizeof(kPool) / sizeof(kPool[0]))]);
+      if (!s.empty() && rnd(3) == 0) s[rnd(uint32_t(s.size()))] = char(rnd(256));
+      if (!s.empty() && rnd(3) == 0) s.resize(rnd(uint32_t(s.size())));
+      ShapeOptions o;
+      o.order = static_cast<TextOrder>(rnd(5));
+      o.join_before = rnd(2);
+      o.join_after = rnd(2);
+      o.letter_spacing = rnd(2) ? 0 : int32_t(rnd(200)) - 100;
+      shape(s, o);
+      std::string used(s.size(), '0');
+      for (const ShapedGlyph& g : run.glyphs.view()) {
+        if (g.cluster >= s.size() || used[g.cluster] != '0') {
+          CHECK(!"a cluster of its own");
+          break;
+        }
+        used[g.cluster] = '1';
+      }
+      for (uint64_t at = 0; at <= s.size(); ++at) (void)caret_position(run, at);
+      (void)offset_at(run, Fixed(rnd(20000)) - 5000, s.size());
+      if (g_failed) break;
+    }
+  }
+  CHECK(a.live == 0);
+
+  // The GSUB reader on tables that are cut short and have flipped bits.
+  ByteBuffer sfnt(a);
+  TrueTypeFont f(a);
+  CHECK(font_to_sfnt(bundled_arabic_faces()[0].woff, &sfnt, 4 << 20) && f.parse(sfnt.view()));
+  const ConstByteView gsub = f.table(0x47535542);
+  const auto use = [&](ConstByteView table) {
+    JoiningForms forms;
+    forms.parse(table);
+    for (uint32_t g = 0; g < f.glyph_count(); g += 7) {
+      for (uint32_t k = 0; k < 4; ++k) (void)forms.form(static_cast<JoiningForm>(k), g);
+      (void)forms.ligature(g, f.glyph_for_codepoint(0xFE8E));
+    }
+    return forms.form(JoiningForm::Initial, f.glyph_for_codepoint(0x628)) == f.glyph_for_codepoint(0xFE91) &&
+           forms.ligature(f.glyph_for_codepoint(0xFEDF), f.glyph_for_codepoint(0xFE8E)) == f.glyph_for_codepoint(0xFEFB);
+  };
+  CHECK(use(gsub));
+  CHECK(!use(ConstByteView()));
+  for (uint64_t size = 0; size < gsub.size(); size += size < 200 ? 1 : 13) {
+    // (a copy of exactly that size, so that a read past it is seen)
+    std::vector<uint8_t> cut(gsub.data(), gsub.data() + size);
+    cut.shrink_to_fit();
+    use(ConstByteView(cut.data(), cut.size()));
+  }
+  ByteBuffer flipped(a);
+  CHECK(flipped.append(gsub));
+  for (uint64_t bit = 0; bit < gsub.size() * 8; bit += bit < 1600 ? 1 : 37) {
+    flipped.writable_view()[bit / 8] ^= uint8_t(1 << (bit % 8));
+    use(flipped.view());
+    flipped.writable_view()[bit / 8] ^= uint8_t(1 << (bit % 8));
+  }
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
+  test_arabic();
   test_font_files();
   test_parse_and_metrics();
   test_outlines();

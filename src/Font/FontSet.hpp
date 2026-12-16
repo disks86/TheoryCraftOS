@@ -18,9 +18,11 @@
 #pragma once
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
+#include "Font/Bidi.hpp"
 #include "Font/BundledFonts.hpp"
 #include "Font/FontTypes.hpp"
 #include "Font/GlyphCache.hpp"
+#include "Font/JoiningForms.hpp"
 #include "Font/Shaper.hpp"
 #include "Font/TrueType.hpp"
 #include "Font/WebFonts.hpp"
@@ -101,6 +103,7 @@ class FontSet {
  public:
   static constexpr uint32_t kFaceBitmap = 0xFFFFFFFEu;  // ShapedGlyph::face for the Font8x16 console font
   static constexpr uint32_t kFaceTofu = 0xFFFFFFFFu;    // ... for the "no glyph" box
+  static constexpr uint32_t kFaceNone = 0xFFFFFFFCu;    // ... for a character that another glyph shows (the alef of a lam-alef): nothing to draw
   static constexpr uint32_t kMaxFaces = 4096;
   static constexpr uint64_t kMaxWebFontBytes = 32ull * 1024 * 1024;  // all web fonts together (decoded)
   static constexpr uint64_t kMaxSingleFontBytes = 8ull * 1024 * 1024;
@@ -165,6 +168,7 @@ class FontSet {
     SharedPointer<const WebFontFile> file;  // ... or the page's file it is in
     ConstByteView sfnt() const { return file ? file->sfnt.view() : storage.view(); }
     TrueTypeFont font;
+    JoiningForms forms;  // (views into `storage` too)
   };
   struct Face {
     explicit Face(allocators::IAllocator& a) : family(a), ranges(a) {}
@@ -207,8 +211,30 @@ class FontSet {
   uint32_t pick(const Instance& instance, uint32_t begin, uint32_t end, uint32_t codepoint, uint32_t* glyph);
   uint32_t primary_face(Instance& instance);
   uint32_t resolve(Instance& instance, uint32_t codepoint, uint32_t* glyph);
-  Fixed shape_into(FontHandle font, StringView utf8, const ShapeOptions& options, GlyphRun* run, bool* ok);
+  enum class Shaped : uint8_t { Done, OutOfMemory, Complex };   // (Complex: it has text that runs from right to left, which is shape_complex()'s)
+  Fixed shape_into(FontHandle font, StringView utf8, const ShapeOptions& options, GlyphRun* run, Shaped* outcome);
   Fixed advance_of(uint32_t face, uint32_t glyph, Fixed size);
+  // Text that joins or runs from right to left (ComplexShaper.cpp).
+  struct Item {
+    uint32_t codepoint, cluster;
+  };
+  struct ComplexText {   // kept between calls, so that shaping a word does not allocate
+    explicit ComplexText(allocators::IAllocator& a) : items(a), codepoints(a), links(a), levels(a), piece_starts(a), piece_levels(a), piece_order(a), paragraph(a), piece(a), scratch(a) {}
+    List<Item> items;
+    List<uint32_t> codepoints;
+    List<uint8_t> links, levels;
+    List<uint32_t> piece_starts;
+    List<uint8_t> piece_levels;
+    List<uint32_t> piece_order;
+    bidi::Paragraph paragraph;
+    List<ShapedGlyph> piece;
+    GlyphRun scratch;
+  };
+  [[nodiscard]] bool shape_complex(FontHandle font, StringView utf8, const ShapeOptions& options, GlyphRun* run);
+  [[nodiscard]] bool shape_piece(Instance& instance, Fixed size, uint64_t begin, uint64_t end, bool rtl, const ShapeOptions& options);
+  uint32_t joined_glyph(uint32_t face, uint32_t glyph, uint32_t codepoint, uint8_t links);
+  uint32_t lam_alef_glyph(uint32_t face, uint32_t lam_glyph, uint32_t alef_glyph, uint32_t alef, bool joins_previous);
+  void place_marks(Fixed size, ArrayView<ShapedGlyph> cell);
   const GlyphBitmap* special_bitmap(const GlyphKey& key, uint32_t codepoint, Fixed size);
 
   allocators::IAllocator& allocator_;
@@ -217,6 +243,7 @@ class FontSet {
   Dictionary<uint64_t, uint32_t> instance_index_;
   GlyphCache cache_;
   Instance fallback_;  // plain sans-serif: the handle of a request that could not get an instance of its own
+  ComplexText complex_;
   uint64_t serial_ = 0;
   uint32_t generation_ = 0;
   uint64_t web_font_bytes_ = 0;

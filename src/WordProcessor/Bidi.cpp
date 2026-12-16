@@ -183,16 +183,6 @@ constexpr bool is_neutral(Class c) { return c == Class::S || c == Class::WS || c
 
 bool is_combining_mark(uint32_t code_point) { return class_of(code_point) == Class::NSM; }
 
-MarkPlace hebrew_mark_place(uint32_t cp) {
-  if (cp < 0x0591 || cp > 0x05C7 || class_of(cp) != Class::NSM) return cp == 0xFB1E ? MarkPlace::Above : MarkPlace::None;
-  if (cp == 0x05BC) return MarkPlace::Centre;                     // dagesh, inside the letter
-  if (cp == 0x05C1) return MarkPlace::Right;                      // shin dot
-  if (cp == 0x05C2 || cp == 0x05B9 || cp == 0x05BA) return MarkPlace::Left;   // sin dot, holam
-  const bool accent_below = cp == 0x0591 || cp == 0x0596 || cp == 0x059A || cp == 0x059B || (cp >= 0x05A2 && cp <= 0x05A7) || cp == 0x05AA || cp == 0x05AD;
-  const bool point_below = (cp >= 0x05B0 && cp <= 0x05B8) || cp == 0x05BB || cp == 0x05BD || cp == 0x05C5 || cp == 0x05C7;
-  return accent_below || point_below ? MarkPlace::Below : MarkPlace::Above;
-}
-
 uint32_t mirrored(uint32_t cp) {
   for (const Mirror& m : kMirrors) {
     if (cp == m.open) return m.close;

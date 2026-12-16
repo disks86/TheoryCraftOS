@@ -60,7 +60,7 @@ bool write_bundled_fonts(allocators::IAllocator& allocator, filesystem::IFileSys
   if (!make_folders(allocator, fs, folder)) return false;
   bool ok = true;
   const ArrayView<const BundledFontInfo> families[] = {bundled_sans_faces(), bundled_serif_faces(), bundled_mono_faces(), bundled_fallback_faces(),
-                                                            bundled_scripture_faces(), bundled_symbols_faces()};
+                                                            bundled_scripture_faces(), bundled_symbols_faces(), bundled_arabic_faces()};
   for (const ArrayView<const BundledFontInfo>& faces : families) {
     for (const BundledFontInfo& face : faces) {
       String name(allocator), path(allocator);

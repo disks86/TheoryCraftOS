@@ -994,7 +994,7 @@ void DisplayPainter::draw_decoration(graphics::IRenderer2D& r, int32_t x, int32_
 }
 
 void DisplayPainter::draw_text_run(graphics::IRenderer2D& r, const DisplayList& list, const Op& op, const IRect& rect, int32_t dx, int32_t dy, uint32_t color) {
-  draw_text(r, font_of(list, op.font), list.text(op), op.text_x64 + dx * 64, op.baseline + dy, color, op.letter_spacing64, op.word_spacing64);
+  draw_text(r, font_of(list, op.font), list.text(op), op.text_x64 + dx * 64, op.baseline + dy, color, op.shape_options());
   if (!op.decorations) return;
   const uint32_t line_color = op.decoration_color ? op.decoration_color : color;
   const DecorationStyle style = static_cast<DecorationStyle>(op.decoration_style);

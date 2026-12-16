@@ -731,7 +731,7 @@ bool PageView::selection_key(const KeyArgs& args) {
   }
   uint32_t to = caret_;
   if (args.usage == key::kLeft || args.usage == key::kRight) {
-    to = text_.step(caret_, args.usage == key::kRight, control);
+    to = text_.step(caret_, (args.usage == key::kRight) != text_.runs_left(picture_->list, caret_), control);
   } else if (control) {      // (Ctrl+Shift+Home and End: the ends of the page)
     if (args.usage == kUp || args.usage == kDown) return false;
     to = args.usage == kHome ? 0 : text_.size();

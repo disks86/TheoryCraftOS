@@ -19,6 +19,8 @@
 // Inline formatting (CSS 2.1 section 9.4.2 and chapter 10.8): the inline content of a block container is cut into tokens (words, spaces, the
 // edges of inline boxes, atomic inlines, forced breaks), the tokens are broken into lines greedily, and each line gets its fragments, its
 // height from the line-height of everything on it and the baselines of what sits on it, and its alignment.
+#include "Font/BidiClass.hpp"
+#include "Font/Utf8Decode.hpp"
 #include "Layout/LayoutInternal.hpp"
 
 namespace layout {
@@ -77,6 +79,7 @@ struct InlineCollector {
   uint8_t valign = 0;
   LayoutUnit raise;        // how far above the baseline of the line things are put (vertical-align of the inline boxes around)
   int32_t parent_px = 16;  // the font size of the box around (what sub and super go by)
+  bool ordered = false;    // there is text that may run from right to left, or a box that does: InlineBidi.cpp goes on
   bool ok = true;
 
   InlineCollector(LayoutContext& c, LayoutUnit avail, TokenMode m, List<Token>* out) : ctx(c), tree(c.tree_), available(avail), mode(m), tokens(out) {}
@@ -132,10 +135,13 @@ struct InlineCollector {
     const int32_t saved_px = parent_px;
     align(b);
     parent_px = b.style.font_px;
+    const bool rtl = b.style.direction == browser::Direction::Rtl;   // (it starts with its right edge)
+    ordered |= rtl;
+    const LayoutUnit left = b.margin.left + b.border.left + b.padding.left, right = b.margin.right + b.border.right + b.padding.right;
     Token open;
     open.type = Token::Type::Open;
     open.box = id;
-    open.width = b.margin.left + b.border.left + b.padding.left;
+    open.width = rtl ? right : left;
     open.vertical_align = valign;
     open.raise = raise;
     push(open);
@@ -143,7 +149,7 @@ struct InlineCollector {
     Token close;
     close.type = Token::Type::Close;
     close.box = id;
-    close.width = b.margin.right + b.border.right + b.padding.right;
+    close.width = rtl ? left : right;
     close.vertical_align = valign;
     close.raise = raise;
     push(close);
@@ -202,8 +208,10 @@ struct InlineCollector {
       emit_word(id, out, word_start, out.size() - word_start, break_after && ws.wrap, !ws.wrap);
     };
     const StringView src = source.view();
+    bool foreign = false;   // a byte that a character from right to left could start with
     for (uint64_t i = 0; i < src.size(); ++i) {
       const char c = src[i];
+      foreign |= static_cast<uint8_t>(c) >= 0xD6;
       if (is_space_char(c)) {
         if (c == '\n' && ws.preserve_newlines) {
           flush_word(false);
@@ -240,7 +248,12 @@ struct InlineCollector {
         const uint64_t spaces = c == '\t' ? 8 - (out.size() % 8) : 1;
         const uint64_t at = out.size();
         for (uint64_t k = 0; k < spaces; ++k) out.push_back(' ');
+        const uint64_t first = tokens->count();
         emit_word(id, out, at, spaces, ws.wrap, !ws.wrap);
+        for (uint64_t k = first; k < tokens->count(); ++k) {
+          (*tokens)[k].spaces = true;
+          (*tokens)[k].tab = c == '\t';
+        }
         last_space = false;
         word_initial = true;
         continue;
@@ -274,7 +287,27 @@ struct InlineCollector {
       if (c == '-' && i + 1 < src.size() && i > 0 && is_alnum(src[i - 1]) && is_alnum(src[i + 1])) flush_word(true);   // a line may end after a hyphen
     }
     flush_word(false);
+    ordered = ordered || (foreign && font::bidi::may_run_right_to_left(out.view()));
     b.text = util::move(out);
+  }
+
+  // Where the character at `at` ends (a UTF-8 character is kept whole); with `joined`, with the marks on it, and with the alef that makes one shape with a lam.
+  static uint64_t piece_end(StringView text, uint64_t at, bool joined) {
+    if (!joined) {
+      ++at;
+      while (at < text.size() && (static_cast<uint8_t>(text[at]) & 0xC0) == 0x80) ++at;
+      return at;
+    }
+    bool lam = font::decode_utf8(text, &at) == 0x644;
+    while (at < text.size()) {
+      uint64_t next = at;
+      const uint32_t c = font::decode_utf8(text, &next);
+      const bool mark = font::bidi::class_of(c) == font::bidi::Class::NSM, alef = lam && (c == 0x622 || c == 0x623 || c == 0x625 || c == 0x627);
+      if (!mark && !alef) break;
+      lam = lam && mark;
+      at = next;
+    }
+    return at;
   }
 
   // A word of the box's text at [offset, offset + length): measured, and cut into pieces that fit when the style lets words break anywhere.
@@ -283,14 +316,18 @@ struct InlineCollector {
     const StringView whole = text.view().substr(offset, length);
     LayoutUnit width = ctx.measurer_.width(s, whole);
     if (s.word_break && mode == TokenMode::Layout && width > available && length > 1 && available > LayoutUnit()) {
+      // (the same measure as below for text from left to right; in other text the letters of the pieces stay joined)
+      const bool joined = font::bidi::may_run_right_to_left(whole);
+      auto piece_width = [&](uint64_t from, uint64_t to) {
+        const StringView piece = whole.substr(from, to - from);
+        return joined ? ctx.measurer_.run_width(s, piece, {true, from > 0, to < length}) : ctx.measurer_.width(s, piece);
+      };
       uint64_t start = 0;
       while (start < length) {
-        uint64_t end = start + 1;   // at least one character per piece (a UTF-8 character is kept whole)
-        while (end < length && (static_cast<uint8_t>(whole[end]) & 0xC0) == 0x80) ++end;
-        for (;;) {
-          uint64_t next = end + 1;
-          while (next < length && (static_cast<uint8_t>(whole[next]) & 0xC0) == 0x80) ++next;
-          if (next > length || ctx.measurer_.width(s, whole.substr(start, next - start)) > available) break;
+        uint64_t end = piece_end(whole, start, joined);   // at least one character per piece
+        while (end < length) {
+          const uint64_t next = piece_end(whole, end, joined);
+          if (piece_width(start, next) > available) break;
           end = next;
         }
         Token t;
@@ -298,7 +335,7 @@ struct InlineCollector {
         t.box = id;
         t.offset = static_cast<uint32_t>(offset + start);
         t.length = static_cast<uint32_t>(end - start);
-        t.width = ctx.measurer_.width(s, whole.substr(start, end - start));
+        t.width = piece_width(start, end);
         t.break_after = end < length || break_after;
         t.no_break = no_break;
         t.vertical_align = valign;
@@ -322,11 +359,13 @@ struct InlineCollector {
   }
 };
 
-bool LayoutContext::collect_tokens(BoxId container, LayoutUnit available, TokenMode mode, List<Token>* tokens) {
+bool LayoutContext::collect_tokens(BoxId container, LayoutUnit available, TokenMode mode, List<Token>* tokens, bool* ordered) {
   InlineCollector collector(*this, available, mode, tokens);
   collector.parent_px = tree_.box(container).style.font_px;
   const uint64_t count = tree_.box(container).children.count();
   for (uint64_t i = 0; i < count && collector.ok; ++i) collector.walk(tree_.box(container).children[i]);
+  if (collector.ok && (collector.ordered || tree_.box(container).style.direction == browser::Direction::Rtl)) collector.ok = order_tokens(container, tokens);
+  if (ordered) *ordered = collector.ordered || tree_.box(container).style.direction == browser::Direction::Rtl;
   return collector.ok;
 }
 
@@ -334,7 +373,8 @@ LayoutUnit LayoutContext::layout_inline_content(BoxId id, LayoutUnit content_wid
   Box& c = tree_.box(id);
   const Style& style = c.style;
   List<Token> tokens(tree_.allocator());
-  if (!collect_tokens(id, content_width, TokenMode::Layout, &tokens)) {
+  bool ordered = false;   // it has text that runs from right to left: the tokens have levels, and their order in a line is not the one they are in
+  if (!collect_tokens(id, content_width, TokenMode::Layout, &tokens, &ordered)) {
     failed_ = true;
     return LayoutUnit();
   }
@@ -347,22 +387,6 @@ LayoutUnit LayoutContext::layout_inline_content(BoxId id, LayoutUnit content_wid
   const LayoutUnit content_left = origin_x_ + c.content_left();
   const LayoutUnit content_top = origin_y_ + c.content_top();
 
-  struct OpenBox {
-    BoxId box;
-    LayoutUnit start;
-    LayoutUnit raise;
-    uint8_t valign;
-    bool starts;
-  };
-  struct Placed {
-    uint8_t kind;   // 0 text, 1 inline box, 2 atomic
-    BoxId box;
-    uint32_t offset, length;
-    LayoutUnit x, width, above, below, lh_height;
-    LayoutUnit raise;   // how far above its usual place (below: negative)
-    uint8_t valign;
-    bool starts, ends;
-  };
   List<OpenBox> open(tree_.allocator());
   List<BoxId> deferred(tree_.allocator());   // floats met on a line that already has content: they go at the top of the next line
   const TextMetrics strut_metrics = measurer_.metrics(style);
@@ -492,7 +516,7 @@ LayoutUnit LayoutContext::layout_inline_content(BoxId id, LayoutUnit content_wid
     }
     if (!any) {   // a line of nothing but the edges of inline boxes: no line box (the boxes stay open for the next line)
       for (uint64_t j = line_start; j < end; ++j)   // (positioned boxes on it still need their place)
-        if (tokens[j].type == Token::Type::Abs) register_absolute(tokens[j].box, id, c.content_left() + line_offset, c.content_top() + cursor_y);
+        if (tokens[j].type == Token::Type::Abs) register_absolute(tokens[j].box, id, c.content_left() + line_offset + (tokens[j].base_level ? avail_width : LayoutUnit()), c.content_top() + cursor_y, tokens[j].base_level);
       next_line = end;
       continue;
     }
@@ -500,8 +524,10 @@ LayoutUnit LayoutContext::layout_inline_content(BoxId id, LayoutUnit content_wid
     // --- its fragments
     List<Placed> placed(tree_.allocator());
     LayoutUnit x;
+    const bool rtl = tokens[line_start].base_level & 1;
+    if (ordered) failed_ |= !place_ordered_line(tokens, line_start, end, &open, &placed, &x);
     for (uint64_t k = 0; k < open.count(); ++k) open[k].start = LayoutUnit();
-    for (uint64_t k = line_start; k < end; ++k) {
+    for (uint64_t k = ordered ? end : line_start; k < end; ++k) {
       const Token& t = tokens[k];
       if (t.hidden) continue;
       switch (t.type) {
@@ -584,7 +610,7 @@ LayoutUnit LayoutContext::layout_inline_content(BoxId id, LayoutUnit content_wid
       }
     }
     // inline boxes still open at the end of the line carry on in the next one
-    for (uint64_t k = 0; k < open.count(); ++k) {
+    for (uint64_t k = ordered ? open.count() : 0; k < open.count(); ++k) {
       if (x > open[k].start || open[k].starts) {
         Placed p{};
         p.kind = 1;
@@ -648,10 +674,13 @@ LayoutUnit LayoutContext::layout_inline_content(BoxId id, LayoutUnit content_wid
 
     // --- its alignment within the room beside the floats (justified text is left aligned for now)
     const LayoutUnit room = avail_width - x;
-    LayoutUnit shift = line_offset + (line_number == 0 ? indent : LayoutUnit());
+    LayoutUnit shift = line_offset + (line_number == 0 && !rtl ? indent : LayoutUnit());   // (a line from right to left is indented at its right)
     if (room > LayoutUnit()) {
-      if (style.align == 1) shift += room / 2;
-      else if (style.align == 2) shift += room;
+      const uint8_t side = style.line_side(rtl);
+      if (side == 1) shift += room / 2;
+      else if (side == 2) shift += room;
+    } else if (rtl) {
+      shift += room;   // (what does not fit sticks out where the line ends: at the left)
     }
 
     LineInfo info;
@@ -666,7 +695,7 @@ LayoutUnit LayoutContext::layout_inline_content(BoxId id, LayoutUnit content_wid
       const Placed& p = placed[k];
       Box& pb = tree_.box(p.box);
       if (p.kind == 3) {   // a positioned box: no fragment; where it would have been is where this line is
-        register_absolute(p.box, id, info.x + p.x, info.y);
+        register_absolute(p.box, id, info.x + p.x, info.y, rtl);
         continue;
       }
       Fragment f;
@@ -677,6 +706,9 @@ LayoutUnit LayoutContext::layout_inline_content(BoxId id, LayoutUnit content_wid
       f.width = p.width;
       f.starts_box = p.starts;
       f.ends_box = p.ends;
+      f.right_to_left = p.right_to_left;
+      f.join_before = p.join_before;
+      f.join_after = p.join_after;
       LayoutUnit top;   // the top of the fragment's line-height box, from the top of the line
       if (p.valign == 1) top = LayoutUnit();
       else if (p.valign == 3) top = line_height - p.lh_height;

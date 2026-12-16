@@ -40,6 +40,7 @@ struct ShapedChar {
   uint32_t face = 0, glyph = 0, codepoint = 0;
   double advance = 0;   // ems
   bool underline = false;   // (a hot key)
+  double x_offset = 0, y_offset = 0;   // ems, to the right and up: how far from the pen it is drawn (marks on Arabic and Hebrew letters)
 };
 
 struct FaceMetrics {

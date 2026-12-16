@@ -2169,6 +2169,56 @@ static void test_streamed_video() {
   CHECK(a.live == 0);
 }
 
+// Text from right to left in a drawn page: it is kept in reading order, and places in it agree with where the letters are drawn.
+static void test_page_text_right_to_left() {
+  TestAllocator a;
+  {
+    FakeEnvironment env(a);
+    MediaEnvironment media;
+    media.width = 400, media.height = 300;
+    font::FontSet fonts(a);
+    fonts.add_bundled_fonts();
+    Page page(a, env, "http://example.com/", media, true);
+    const std::string salam = "\xD8\xB3\xD9\x84\xD8\xA7\xD9\x85", bayt = "\xD8\xA8\xD9\x8E\xD9\x8A\xD8\xAA", shalom = "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D";   // (bayt has a fatha)
+    page.load(("<body dir=rtl style='margin:0;font:20px sans-serif'><p>" + salam + " <b>" + bayt + "</b> 123 abc " + shalom + "</p><table><tr><td>A1</td><td>B1</td></tr></table></body>").c_str());
+    PagePicture picture(a);
+    CHECK(page.render_picture(&picture, fonts));
+    gui::PageText text(a);
+    CHECK(text.build(picture.list));
+    const std::string line = salam + " " + bayt + " 123 abc " + shalom;
+    CHECK(text.text() == StringView((line + "\nA1\tB1").c_str()));   // (the cells, too: the first one is the rightmost)
+    const auto area = [&](size_t from, size_t to) {
+      paint::IRect r;
+      CHECK(text.area_of(picture.list, fonts, {static_cast<uint32_t>(from), static_cast<uint32_t>(to)}, &r));
+      return r;
+    };
+    // the first letter is at the right edge, each further one to its left; inside the number and the Latin word it is the other way
+    CHECK(area(0, 2).right() >= 399 && area(0, 2).x < 400 && area(2, 4).right() <= area(0, 2).x + 1 && area(4, 6).right() <= area(2, 4).x + 1);
+    const size_t digits = line.find("123"), latin = line.find("abc"), last = line.find(shalom);
+    CHECK(area(digits, digits + 1).right() <= area(digits + 1, digits + 2).x + 1 && area(latin, latin + 1).x < area(latin + 2, latin + 3).x);
+    CHECK(area(digits, digits + 3).right() < area(0, 2).x && area(latin, latin + 3).right() <= area(digits, digits + 1).x && area(last, last + 2).right() <= area(latin, latin + 1).x);
+    CHECK(area(0, salam.size()).width > area(0, 2).width && area(0, salam.size()).right() == area(0, 2).right());   // a selection grows to the left
+    // from a place to the page and back (a letter with its mark is one place; the two letters of a lam-alef are two)
+    for (size_t at = 0; at < line.size();) {
+      size_t next = text.step(static_cast<uint32_t>(at), true, false);
+      if (line.compare(at, 4, bayt.substr(0, 4)) == 0) next += 2;
+      if (line[at] != ' ') {
+        const paint::IRect r = area(at, next);
+        const bool rtl = static_cast<uint8_t>(line[at]) >= 0x80;
+        uint32_t back = 0;
+        CHECK(r.width > 1 && text.position_at(picture.list, fonts, rtl ? r.right() - 1 : r.x + 1, r.y + r.height / 2, &back) && back == at);
+        CHECK(text.runs_left(picture.list, static_cast<uint32_t>(at)) == rtl);
+      }
+      at = next;
+    }
+    uint32_t place = 0;
+    CHECK(text.position_at(picture.list, fonts, 1000, 5, &place) && place == 0);
+    List<gui::TextRange> found(a);
+    CHECK(text.find(StringView("\xD8\xA8\xD9\x8A\xD8\xAA"), &found) && found.count() == 1 && found[0].from == salam.size() + 1);   // (found without its mark)
+  }
+  CHECK(a.live == 0);
+}
+
 // The text of a drawn page (PageText): how its runs are put together, finding in it, its places, and the same page drawn larger (DisplayList::zoom).
 static void test_page_text() {
   TestAllocator a;
@@ -8184,6 +8234,7 @@ int main(int argc, char** argv) {
   test_webgl_compressed();
   test_webgl_bptc_astc();
   test_page_text();
+  test_page_text_right_to_left();
   test_streamed_video();
   test_video();
   test_audio();

@@ -29,7 +29,8 @@
 // so truncated or corrupt data makes parse() or the individual lookups fail - it never reads outside the file.
 //
 // Supported: head, maxp, hhea, hmtx, cmap (formats 4 and 12), loca, glyf (simple and composite glyphs), kern
-// (format 0 pair tables), OS/2 and name. CFF/OpenType-PostScript outlines, GPOS/GSUB and variations are not.
+// (format 0 pair tables), OS/2 and name. CFF/OpenType-PostScript outlines, GPOS and variations are not
+// (of GSUB, Font/JoiningForms.hpp reads the joining forms of Arabic).
 // The font file bytes are not copied: the view given to parse() must outlive the TrueTypeFont.
 namespace font {
 
@@ -78,6 +79,10 @@ struct ScaledMetrics {
   Fixed line_spacing() const { return ascent + descent + line_gap; }
 };
 
+struct GlyphBox {
+  int32_t left = 0, bottom = 0, right = 0, top = 0;
+};
+
 class TrueTypeFont {
  public:
   static constexpr uint32_t kMaxPoints = 20000;       // per glyph, composites included
@@ -122,6 +127,9 @@ class TrueTypeFont {
   // Loads the outline of a glyph (composites expanded) in font units. An empty glyph (space) succeeds with no
   // points. False if the glyph does not exist or its data is corrupt; `out` is then cleared.
   bool load_outline(uint32_t glyph, Outline* out) const;
+
+  // The box of a glyph's outline in font units (y up); false if it has none.
+  bool glyph_box(uint32_t glyph, GlyphBox* out) const;
 
   // Names from the 'name' table (empty if absent).
   StringView family_name() const { return family_.view(); }

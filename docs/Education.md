@@ -76,7 +76,10 @@ round in circles, names, sizes after unpacking.
   as lessons to finish.
 - Khan Academy questions whose answer is checked by a program on the Internet (programs to write, embedded pages) are not supported; such a question says so and is not counted. Videos, simulations and Python
   programs that are not in the course are named where they would stand, and the rest of the question counts. An answer in words cannot be checked: a question with nothing else lets the learner go on.
-- The system's fonts have no Arabic letters yet: courses in that script can be downloaded, but not read.
+- Courses in Arabic, Persian and Urdu are shown with joined letters from right to left, in one plain style (not the sloping Nastaliq of
+  printed Urdu). Some letters of other languages (one of Pashto's, U+06CD, and all of U+0750 to 077F
+  and U+08A0 to 08FF) and Quranic reading marks are missing. Titles in the window's own lists and labels use the system's fixed-width font, which has no Arabic:
+  they show question marks there.
 - Kolibri's tools for a class (lessons and quizzes put together by a teacher, reports for coaches, sharing with other devices on the network) are not here.
 - Apps that write on a canvas do so with the system's bitmap font, so their text looks coarse. Some that need newer features of a browser may not run.
 

@@ -616,6 +616,7 @@ add_executable(BOOTX64
   src/Dom/LiveRanges.cpp
   src/Dom/Selector.cpp
   src/Dom/Form.cpp
+  src/Dom/Directionality.cpp
   src/Dom/Entities.cpp
   src/Dom/LegacyEncodings.cpp
   src/Dom/HtmlBuilder.cpp
@@ -704,6 +705,7 @@ add_executable(BOOTX64
   src/Layout/BoxBuilder.cpp
   src/Layout/Layout.cpp
   src/Layout/Inline.cpp
+  src/Layout/InlineBidi.cpp
   src/Layout/Intrinsic.cpp
   src/Layout/Positioned.cpp
   src/Layout/FontMeasurer.cpp
@@ -866,6 +868,10 @@ add_executable(BOOTX64
   src/Font/FontDataFallback.cpp
   src/Font/FontDataScripture.cpp
   src/Font/FontDataSymbols.cpp
+  src/Font/FontDataArabic.cpp
+  src/Font/Bidi.cpp
+  src/Font/JoiningForms.cpp
+  src/Font/ComplexShaper.cpp
   src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp
   src/Hardware/GraphicsProcessingUnit/SystemGpu.cpp
   src/Hardware/GraphicsProcessingUnit/Multi/GpuTopology.cpp
