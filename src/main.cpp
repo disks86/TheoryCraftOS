@@ -251,6 +251,8 @@
 #include "SystemBattery.hpp"
 #include "Hardware/Battery/ChargeLimitControls.hpp"
 #include "FileSystem/SystemLayout.hpp"
+#include "Desktop/Format.hpp"
+#include "Maps/HttpMapNetwork.hpp"
 #include "SystemAssistant.hpp"
 #include "SystemPrintService.hpp"
 #include "uefi.hpp"
@@ -3250,6 +3252,10 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     assistant_parts.unix_seconds = wall_clock_seconds;
     SystemAssistant system_assistant(allocator, assistant_parts);
     desktop.set_assistant_host(system_assistant.host());
+    maps::HttpMapNetwork maps_network(shared_allocator, &web_tls);      // Maps' downloads (docs/Maps.md)
+    maps::MapHost maps_host;
+    maps_host.network = &maps_network;
+    desktop.set_maps_host(maps_host);
     desktop.set_file_system(&explorer_files.file_system());
     // "Install TheoryCraftOS" (docs/Installer.md): the wizard's disks, the copy and the firmware's boot entry; Restart Now restarts the machine
     // the way the Start menu's Shut Down ends it (windows with unsaved changes are asked first).
@@ -3733,6 +3739,107 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     };
     static AssistantSelfTest assistant_selftest{&shared_allocator, &desktop};
     kernel::detach(kernel::spawn(&AssistantSelfTest::main, &assistant_selftest, "assistant-selftest"));
+#endif
+#ifdef TCOS_MAPS_SELFTEST
+    // The build asked for the whole path of Maps to be tried (tests/maps_qemu.sh): once the network is up, the overview of the world, the map TCOS_MAPS_SELFTEST
+    // and a small area cut out of the map of the world are fetched (or found on the disk, from a run before), shown and searched, and the area is deleted again.
+    struct MapsSelfTest {
+      allocators::IAllocator* allocator;
+      desktop::Desktop* shell;
+      static void say(StringView a, StringView b = StringView(), StringView c = StringView()) {
+        console::puts("maps-selftest: ");
+        for (StringView t : {a, b, c}) console::puts(t);
+        console::puts("\n");
+      }
+      // The finished map of that title: its file's name.
+      bool find(StringView title, String* file) {
+        bool there = false;
+        shell->maps().service()->with_maps([&](ArrayView<const UniquePointer<maps::MapRecord>> all) {
+          for (const UniquePointer<maps::MapRecord>& r : all)
+            if (r->finished && (r->title == title || r->offer == title)) there = file->assign(r->file);
+        });
+        return there;
+      }
+      // Until nothing is being done any more. False after `seconds`.
+      bool wait(uint32_t seconds) {
+        for (uint32_t i = 0; i < seconds * 4; ++i) {
+          maps::MapStatus s(*allocator);
+          if (!shell->maps().service()->status(&s)) return false;
+          if (i >= 2 && s.job.empty() && s.waiting == 0 && !s.searching && !s.measuring && !shell->maps().map().painting()) return true;
+          if (i % 40 == 39) {
+            String done(*allocator), total(*allocator);
+            (void)(desktop::format_size(s.done, &done) && desktop::format_size(s.total, &total));
+            say("... ", s.job, done), say("    of ", total);
+          }
+          kernel::sleep_ms(250);
+        }
+        return false;
+      }
+      bool fetch(StringView title, bool (*ask)(maps::MapService&)) {
+        String file(*allocator);
+        for (uint32_t attempt = 0; attempt < 10 && !find(title, &file); ++attempt) {      // (DHCP may take a while)
+          kernel::sleep_ms(3000);
+          if (!ask(*shell->maps().service())) return say("not taken: ", title), false;
+          if (!wait(1800)) return say("the download did not end: ", title), false;
+          maps::MapStatus s(*allocator);
+          if (shell->maps().service()->status(&s)) say(s.result, " ", s.detail);
+        }
+        return find(title, &file);
+      }
+      bool look_for(StringView name) {
+        desktop::MapsWindow& w = shell->maps();
+        (void)w.search_box().set_text(name);
+        if (!w.search() || !wait(60)) return say("no search: ", name), false;
+        kernel::sleep_ms(500);      // (the window goes there)
+        (void)wait(60);
+        String first(*allocator), names(*allocator);
+        const bool found = w.results().item_text(0, 0, &first);
+        (void)w.map().names(&names);
+        const bool shown = names.view().contains(name);
+        say(name, found ? " found: " : " not found", first);
+        say(shown ? "on the map: " : "not on the map: ", name);
+        return found && first.view().contains(name) && shown;
+      }
+      bool run() {
+        desktop::MapsWindow& w = shell->maps();
+        shell->open_maps();
+        if (!w.service()) return say("no service"), false;
+        if (!fetch("World overview", [](maps::MapService& s) { return s.download_world(); })) return false;
+        if (!fetch(TCOS_MAPS_SELFTEST, [](maps::MapService& s) { return s.download_offer(TCOS_MAPS_SELFTEST); })) return false;
+        // Vaduz and around, out of the map of the world.
+        static constexpr maps::GeoBounds kArea{9.49, 47.12, 9.55, 47.16};
+        String file(*allocator);
+        if (find("Vaduz", &file) && (!w.service()->remove(file) || !wait(30))) return false;
+        if (!w.service()->measure(kArea) || !wait(120)) return say("the area was not measured"), false;
+        const maps::AreaSizes sizes = w.service()->sizes();
+        String size(*allocator);
+        (void)desktop::format_size(sizes.bytes[sizes.max_zoom], &size);
+        say("the area: ", sizes.result == maps::MapResult::Ok ? StringView("measured, ") : maps::result_text(sizes.result), size);
+        if (!fetch("Vaduz", [](maps::MapService& s) { return s.download_area("Vaduz", kArea, 15); })) return false;
+        bool passed = look_for("Vaduz");
+        // It can be deleted although it is on the screen.
+        if (!find("Vaduz", &file) || !w.service()->remove(file)) return false;
+        kernel::sleep_ms(1000);
+        (void)wait(30);
+        String path(*allocator);
+        filesystem::DirectoryEntry info;
+        (void)(path.assign(filesystem::layout::kMapsFolder) && path.append("/") && path.append(file) && path.append(".pmtiles"));
+        const bool gone = files->stat(path, &info) != filesystem::Status::Ok;
+        say(gone ? "deleted" : "still on the disk");
+        passed = look_for("Honolulu") && passed && gone;
+        return passed;
+      }
+      filesystem::IFileSystem* files;
+      static void main(void* argument) {
+        MapsSelfTest& t = *static_cast<MapsSelfTest*>(argument);
+        const bool passed = t.run();
+        kernel::sleep_ms(1500);      // (the window shows the end, for a picture of it)
+        say(passed ? "PASSED" : "FAILED");
+        end_unattended_run(*t.shell, passed);
+      }
+    };
+    static MapsSelfTest maps_selftest{&shared_allocator, &desktop, &explorer_files.file_system()};
+    kernel::detach(kernel::spawn(&MapsSelfTest::main, &maps_selftest, "maps-selftest"));
 #endif
 #ifdef TCOS_VPN_SELFTEST
     // The build asked for the VPN's whole path to be tried (tests/vpn_qemu.sh): a WireGuard configuration for the test server on this machine's

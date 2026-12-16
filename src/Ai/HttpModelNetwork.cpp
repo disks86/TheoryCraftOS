@@ -75,7 +75,7 @@ bool HttpModelNetwork::prepare(network::HttpClient& http) {
   if (tls_) http.set_tls(tls_);
   http.set_max_redirects(10);      // (a download goes through two or three, to the server that really has the file)
   http.set_timeouts(kConnectTimeoutMs, kStallTimeoutMs);
-  return http.add_header("User-Agent", "TheoryCraftOS-Assistant/1.0");
+  return http.add_header("User-Agent", agent_);
 }
 
 bool HttpModelNetwork::fetch(StringView url, StringView accept, uint64_t max_bytes, String* body, uint32_t* status) {
@@ -97,7 +97,7 @@ bool HttpModelNetwork::fetch(StringView url, StringView accept, uint64_t max_byt
   return body->assign(StringView(http.body())) || fail("out of memory");
 }
 
-bool HttpModelNetwork::download(StringView url, uint64_t offset, uint64_t* start, Sink sink, void* context, const bool* cancel) {
+bool HttpModelNetwork::download_part(StringView url, uint64_t offset, uint64_t bytes, uint64_t* start, Sink sink, void* context, const bool* cancel) {
   *start = 0;
   network::INetworkStack* stack = connected_stack();
   if (!stack) return fail("no network connection");
@@ -105,9 +105,10 @@ bool HttpModelNetwork::download(StringView url, uint64_t offset, uint64_t* start
   Transfer transfer{http, sink, context, start};
   http.set_body_sink(&forward, &transfer);
   if (!prepare(http)) [[unlikely]] return fail("out of memory");
-  if (offset) {
+  if (offset || bytes) {
     String range(allocator_);
-    if (!range.append("bytes=") || !range.append_uint(offset) || !range.push_back('-') || !http.add_header("Range", range)) [[unlikely]] return fail("out of memory");
+    if (bytes > UINT64_MAX - offset) [[unlikely]] return fail("no such part");
+    if (!range.append("bytes=") || !range.append_uint(offset) || !range.push_back('-') || (bytes && !range.append_uint(offset + bytes - 1)) || !http.add_header("Range", range)) [[unlikely]] return fail("out of memory");
   }
   if (!http.start(network::HttpMethod::Get, url)) return fail(network::http_error_name(http.error()));
   // HttpClient::run() without its time limit (a model takes as long as it takes; a connection that stalls ends by itself) and with an eye on `cancel`.

@@ -129,6 +129,12 @@ inline constexpr const char* kAssistantChats = "/AppStore/Assistant/Chats";
 inline constexpr const char* kAssistantAttachments = "/AppStore/Assistant/Attachments";      // copies of the pictures and recordings in conversations
 inline constexpr const char* kAssistantModels = "/AppStore/Assistant/Models";
 
+// The Maps application (src/Maps; the "Maps" application's folder): the downloaded maps, each a PMTiles file with a .json beside it that says what it is, the
+// list of what can be downloaded, and where the map was when the window was last closed.
+inline constexpr const char* kMapsFolder = "/AppStore/Maps";
+inline constexpr const char* kMapsCatalog = "/AppStore/Maps/catalog.json";
+inline constexpr const char* kMapsSettings = "/AppStore/Maps/settings.json";
+
 // The name the EFI system partition is mounted under (the folder "/EFI").
 inline constexpr const char* kEfiMountName = "EFI";
 
