@@ -61,6 +61,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
       spreadsheet_(allocator),
       word_processor_(allocator),
       presenter_(allocator),
+      pdf_viewer_(allocator),
       database_query_(allocator),
       cookie_jar_(allocator),
       local_storage_(allocator),
@@ -111,6 +112,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
       extra_sheets_(allocator),
       extra_writers_(allocator),
       extra_presenters_(allocator),
+      extra_pdfs_(allocator),
       extra_queries_(allocator),
       extra_browsers_(allocator),
       extra_terminals_(allocator),
@@ -140,6 +142,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   start_.menu().add_item("Text Editor", {&Desktop::on_text_editor, this});
   start_.menu().add_item("Word Processor", {&Desktop::on_word_processor, this});
   start_.menu().add_item("Presenter", {&Desktop::on_presenter, this});
+  start_.menu().add_item("PDF Viewer", {&Desktop::on_pdf_viewer, this});
   start_.menu().add_item("Spreadsheet", {&Desktop::on_spreadsheet, this});
   start_.menu().add_item("Database", {&Desktop::on_database_query, this});
   start_.menu().add_item("Web Browser", {&Desktop::on_web_browser, this});
@@ -242,6 +245,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   setup_spreadsheet(spreadsheet_);
   setup_word_processor(word_processor_);
   setup_presenter(presenter_);
+  setup_pdf_viewer(pdf_viewer_);
   setup_database_query(database_query_);
   setup_web_browser(web_browser_);
   service_workers_.set_host(&web_browser_.environment());
@@ -495,6 +499,7 @@ void Desktop::set_file_system(filesystem::IFileSystem* fs) {
     spreadsheet_.set_file_system(fs);
     word_processor_.set_file_system(fs);
     presenter_.set_file_system(fs);
+    pdf_viewer_.set_file_system(fs);
     database_query_.set_file_system(fs);
     web_browser_.set_file_system(fs);
     terminal_.set_file_system(fs);
@@ -504,6 +509,7 @@ void Desktop::set_file_system(filesystem::IFileSystem* fs) {
     for (auto& s : extra_sheets_) s->set_file_system(fs);
     for (auto& w : extra_writers_) w->set_file_system(fs);
     for (auto& p : extra_presenters_) p->set_file_system(fs);
+    for (auto& p : extra_pdfs_) p->set_file_system(fs);
     for (auto& q : extra_queries_) q->set_file_system(fs);
     for (auto& b : extra_browsers_) b->set_file_system(fs);
     for (auto& t : extra_terminals_) t->set_file_system(fs);
@@ -714,6 +720,19 @@ void Desktop::setup_presenter(Presenter& presenter) {
   presenter.set_color_dialog(&color_dialog_);
   presenter.set_clock(&now_us_);
   presenter.set_file_system(fs_);
+}
+
+void Desktop::setup_pdf_viewer(PdfViewer& viewer) {
+  viewer.set_app_kind(kAppPdf);
+  viewer.question().set_app_kind(kAppPdf);
+  viewer.password_dialog().set_app_kind(kAppPdf);
+  viewer.set_notices(&notice_dialog_);
+  viewer.set_file_dialog(&file_dialog_);
+  viewer.set_print_dialog(&print_dialog_);
+  viewer.set_clock(&now_us_);
+  viewer.on_open_web({&Desktop::on_pdf_web, this});
+  viewer.on_open_file({&Desktop::on_pdf_file, this});
+  viewer.set_file_system(fs_);
 }
 
 void Desktop::setup_database_query(DatabaseQuery& query) {
@@ -994,6 +1013,7 @@ void Desktop::on_new_tab(void* self, Control& sender) {
     case kAppSheet: d->open_spreadsheet(host); break;
     case kAppWriter: d->open_word_processor(host); break;
     case kAppPresenter: d->open_presenter(host); break;
+    case kAppPdf: d->open_pdf_viewer(host); break;
     case kAppDatabase: d->open_database_query(host); break;
     case kAppBrowser: d->open_web_browser(host); break;
     case kAppTerminal: d->open_terminal(host); break;
@@ -1046,6 +1066,12 @@ void Desktop::reap_closed() {
     sweep(extra_sheets_);
     sweep(extra_writers_);
     sweep(extra_presenters_);
+    // (a PDF Viewer may still be drawing a page: the same)
+    for (uint64_t i = extra_pdfs_.count(); i > 0; --i) {
+      if (extra_pdfs_[i - 1]->manager()) continue;
+      if (extra_pdfs_[i - 1]->idle()) extra_pdfs_.remove_at(i - 1);
+      else __atomic_store_n(&reap_needed_, true, __ATOMIC_RELEASE);
+    }
     // (a Database window may still wait for a server: it goes as soon as that has ended, so that nobody waits here)
     for (uint64_t i = extra_queries_.count(); i > 0; --i) {
       if (extra_queries_[i - 1]->manager()) continue;
@@ -1356,6 +1382,8 @@ WordProcessor* Desktop::open_word_processor(TabFrame* into) { return open_instan
 
 Presenter* Desktop::open_presenter(TabFrame* into) { return open_instance(presenter_, extra_presenters_, &Desktop::setup_presenter, into); }
 
+PdfViewer* Desktop::open_pdf_viewer(TabFrame* into) { return open_instance(pdf_viewer_, extra_pdfs_, &Desktop::setup_pdf_viewer, into); }
+
 DatabaseQuery* Desktop::open_database_query(TabFrame* into) { return open_instance(database_query_, extra_queries_, &Desktop::setup_database_query, into); }
 
 WebBrowser* Desktop::open_web_browser(TabFrame* into) { return open_instance(web_browser_, extra_browsers_, &Desktop::setup_web_browser, into); }
@@ -1439,6 +1467,30 @@ Presenter* Desktop::presenter_for(StringView path) {
     look(presenter_);
     for (auto& e : extra_presenters_) look(*e);
     if (!found) found = blank ? blank : open_presenter();
+    if (found) found->activate();
+  });
+  return found;
+}
+
+uint32_t Desktop::pdf_viewer_count() const {
+  uint32_t n = pdf_viewer_.manager() ? 1 : 0;
+  for (const auto& e : extra_pdfs_) n += e->manager() ? 1 : 0;
+  return n;
+}
+
+// The PDF Viewer window to open a file in: the one that already shows it, an open one without a document, or a new one.
+PdfViewer* Desktop::pdf_viewer_for(StringView path) {
+  PdfViewer* found = nullptr;
+  window_.locked([&] {
+    PdfViewer* blank = nullptr;
+    auto look = [&](PdfViewer& p) {
+      if (!p.manager()) return;
+      if (p.path().equals(path)) found = &p;
+      else if (!blank && p.path().empty()) blank = &p;
+    };
+    look(pdf_viewer_);
+    for (auto& e : extra_pdfs_) look(*e);
+    if (!found) found = blank ? blank : open_pdf_viewer();
     if (found) found->activate();
   });
   return found;
@@ -1984,6 +2036,25 @@ void Desktop::on_text_editor(void* self, Control&) { static_cast<Desktop*>(self)
 void Desktop::on_spreadsheet(void* self, Control&) { static_cast<Desktop*>(self)->open_spreadsheet(); }
 void Desktop::on_word_processor(void* self, Control&) { static_cast<Desktop*>(self)->open_word_processor(); }
 void Desktop::on_presenter(void* self, Control&) { static_cast<Desktop*>(self)->open_presenter(); }
+void Desktop::on_pdf_viewer(void* self, Control&) { static_cast<Desktop*>(self)->open_pdf_viewer(); }
+void Desktop::on_pdf_web(void* self, Control& sender) {      // (only PDF Viewers fire this and the next one)
+  auto* d = static_cast<Desktop*>(self);
+  String address(d->allocator_);
+  d->window_.locked([&] { (void)address.assign(static_cast<PdfViewer&>(sender).address_to_open()); });
+  if (WebBrowser* web = address.empty() ? nullptr : d->open_web_browser()) (void)web->navigate(address);
+}
+void Desktop::on_pdf_file(void* self, Control& sender) {
+  auto* d = static_cast<Desktop*>(self);
+  String path(d->allocator_);
+  uint32_t page = 0;
+  d->window_.locked([&] {
+    (void)path.assign(static_cast<PdfViewer&>(sender).file_to_open());
+    page = static_cast<PdfViewer&>(sender).page_to_open();
+  });
+  if (path.empty()) return;
+  if (!PdfViewer::is_pdf_name(path)) (void)d->open_path(path);
+  else if (PdfViewer* viewer = d->pdf_viewer_for(path)) (void)viewer->open_file(path, page);
+}
 void Desktop::on_database_query(void* self, Control&) { static_cast<Desktop*>(self)->open_database_query(); }
 void Desktop::on_web_browser(void* self, Control&) { static_cast<Desktop*>(self)->open_web_browser(); }
 void Desktop::on_explorer_file(void* self, Control& sender) {
@@ -1992,7 +2063,7 @@ void Desktop::on_explorer_file(void* self, Control& sender) {
 }
 
 bool Desktop::can_show(StringView name) {
-  if (Paint::is_picture_name(name) || Spreadsheet::is_sheet_name(name) || WordProcessor::is_document_name(name) || Presenter::is_presentation_name(name) || MediaPlayer::is_media_name(name)) return true;
+  if (Paint::is_picture_name(name) || Spreadsheet::is_sheet_name(name) || WordProcessor::is_document_name(name) || Presenter::is_presentation_name(name) || PdfViewer::is_pdf_name(name) || MediaPlayer::is_media_name(name)) return true;
   constexpr StringView kTexts[] = {".txt", ".md", ".sql", ".ini", ".log", ".xml", ".json", ".c", ".h", ".cpp", ".py", ".js", ".css"};
   for (const StringView ending : kTexts)
     if (name.size() > ending.size() && name.last(ending.size()).equals_ignore_case(ending)) return true;
@@ -2030,6 +2101,10 @@ void Desktop::open_file(StringView file) {
   }
   if (Presenter::is_presentation_name(file)) {   // PowerPoint presentations open in Presenter
     if (Presenter* presenter = presenter_for(file)) presenter->open_file(file);
+    return;
+  }
+  if (PdfViewer::is_pdf_name(file)) {
+    if (PdfViewer* viewer = pdf_viewer_for(file)) (void)viewer->open_file(file);
     return;
   }
   if (bible::is_module_name(file)) {   // e-Sword modules are added to the Bible program
@@ -2076,6 +2151,8 @@ Desktop::~Desktop() {
   assistant_.shut_down();      // (its thread opens applications through this object)
   maps_.shut_down();
   knowledge_.shut_down();
+  pdf_viewer_.shut_down();
+  for (const UniquePointer<PdfViewer>& viewer : extra_pdfs_) viewer->shut_down();
   copy_progress_.cancel();
   copy_progress_.wait_until_idle(30000000);
   window_.wait_for_background(30000000);
@@ -2154,6 +2231,8 @@ void Desktop::stop() {
   web_browser_.stop_work();
   for (const UniquePointer<WebBrowser>& browser : extra_browsers_) browser->stop_work();
   knowledge_.shut_down();
+  pdf_viewer_.shut_down();
+  for (const UniquePointer<PdfViewer>& viewer : extra_pdfs_) viewer->shut_down();
 }
 
 bool Desktop::step(uint64_t uptime_us) {

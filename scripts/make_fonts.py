@@ -43,6 +43,12 @@ FALLBACK = [(0x20, 0x7E), (0xA0, 0x24F), (0x250, 0x2FF), (0x300, 0x36F), (0x370,
 SCRIPTURE = [(0x20, 0x7E), (0xA0, 0xA0), (0x300, 0x36F), (0x370, 0x3FF), (0x590, 0x5FF), (0x1F00, 0x1FFF), (0xFB1D, 0xFB4F)]
 
 
+# Dingbats (the set of ITC Zapf Dingbats, a standard font of PDF), and the pieces of tall brackets that the Symbol font has.
+SYMBOLS = [(0x239B, 0x23AE), (0x2460, 0x2469), (0x25A0, 0x25A0), (0x25B2, 0x25B2), (0x25BC, 0x25BC), (0x25C6, 0x25C6), (0x25CF, 0x25CF),
+           (0x25D7, 0x25D7), (0x2605, 0x2605), (0x2610, 0x2612), (0x260E, 0x260E), (0x261B, 0x261B), (0x261E, 0x261E), (0x2660, 0x2667),
+           (0x2701, 0x27BE)]
+
+
 def u16(d, o): return struct.unpack_from(">H", d, o)[0]
 def i16(d, o): return struct.unpack_from(">h", d, o)[0]
 def u32(d, o): return struct.unpack_from(">I", d, o)[0]
@@ -314,7 +320,8 @@ def main():
     ap.add_argument("--liberation", default="/usr/share/fonts/liberation")
     ap.add_argument("--noto", default="/usr/share/fonts/noto")
     ap.add_argument("--out", default=os.path.join(os.path.dirname(__file__), "..", "src", "Font"))
-    ap.add_argument("--only", choices=["scripture"], help="make only src/Font/FontDataScripture.cpp (needs no Noto fonts)")
+    ap.add_argument("--only", choices=["scripture", "symbols"], help="make only src/Font/FontDataScripture.cpp or FontDataSymbols.cpp (needs no Noto fonts)")
+    ap.add_argument("--dejavu", default="/usr/share/fonts/truetype/dejavu")
     a = ap.parse_args()
     lib_copy = "Digitized data copyright (c) 2010 Google Corporation. Copyright (c) 2012 Red Hat, Inc. Liberation is a trademark of Red Hat, Inc."
     noto_copy = "Copyright 2022 The Noto Project Authors (https://github.com/notofonts/latin-greek-cyrillic). Noto is a trademark of Google LLC."
@@ -325,6 +332,15 @@ def main():
                 ("Serif", "TCOS Serif", "LiberationSerif", BASIC + LATIN_EXT + GREEK_CYR + PUNCT, "Liberation Serif 2.1"),
                 ("Mono", "TCOS Mono", "LiberationMono", BASIC + LATIN_EXT + GREEK_CYR + PUNCT, "Liberation Mono 2.1")]
     total = 0
+    if a.only != "scripture":
+        copy = "Copyright (c) 2003 by Bitstream, Inc. All Rights Reserved. Copyright (c) 2006 by Tavmjong Bah. DejaVu changes are in public domain."
+        tabs, n, nc = subset("%s/DejaVuSans.ttf" % a.dejavu, SYMBOLS, "TCOS Symbols", "Regular", copy, "Fonts are (c) Bitstream. DejaVu changes are in public domain.",
+                             "https://dejavu-fonts.github.io/License.html", want_kern=False)
+        woff = to_woff(tabs)
+        print("TCOS Symbols glyphs", n, "codepoints", nc, "woff bytes", len(woff))
+        emit(os.path.join(a.out, "FontDataSymbols.cpp"), "// DejaVu Sans 2.37, Copyright (c) 2003 Bitstream, Inc. (see LICENSE-DejaVu.txt), renamed \"TCOS Symbols\" as its licence requires: dingbats.",
+             "bundled_symbols_faces", [("kSymbolsRegular", woff, "TCOS Symbols", 400, False)])
+        if a.only: return
     tabs, n, nc = subset("%s/LiberationSerif-Regular.ttf" % a.liberation, SCRIPTURE, "TCOS Scripture", "Regular", lib_copy, ofl, url, want_kern=False)
     woff = to_woff(tabs)
     print("TCOS Scripture glyphs", n, "codepoints", nc, "woff bytes", len(woff))

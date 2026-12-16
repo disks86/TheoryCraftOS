@@ -47,7 +47,8 @@ class CredentialsDialog : public gui::Frame {
   // else 65534), shown in plain text. Style::PasswordOnly (a VNC server): only a password is asked for; the user name box is disabled and may
   // stay empty. Style::NewPassword: see above; `server` is named in the heading, `user` is the account (shown, not edited); new_password() is
   // the answer.
-  enum class Style { Login, UnixIds, PasswordOnly, NewPassword };
+  // Style::Document: the password of a protected file; `server` is the file's name.
+  enum class Style { Login, UnixIds, PasswordOnly, NewPassword, Document };
   bool show(gui::WindowManager& manager, StringView server, StringView note, StringView user, gui::Handler result, Style style = Style::Login,
             StringView password = StringView());
   bool showing() const { return manager() != nullptr; }

@@ -861,6 +861,7 @@ The toolkit is in `src/Gui` and the built-in applications in `src/Desktop`. Befo
 | Choice controls | `Button`, `CheckBox`, `Toggle`, `RadioButton`, `DropDown`, `ListView`, `TreeView`, `DataGrid`, `SpinBox`, `Slider`, `TabControl`, `DatePicker` |
 | Text | `TextBox` (single field), `TextEditor` (multi-line) |
 | Formatted text to read, with links | `ReadingView` (lines as wide as the control); `DocumentView` to edit formatted text |
+| Pages of a PDF document, with selection, search and links | `PdfView` |
 | Scrolling | `ScrollPanel`, `ScrollBar` |
 | Pointer shapes | `gui::CursorShape` via `Control::cursor_shape()` |
 | Drag and drop | `Control::accepts_drop`, `on_drag_over`, `on_drop`, `on_drag_ended` |

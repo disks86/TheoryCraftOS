@@ -145,6 +145,8 @@ struct Pen {
   LineCap start_cap = LineCap::Flat, end_cap = LineCap::Flat, dash_cap = LineCap::Flat;
   LineJoin join = LineJoin::Miter;
   double miter_limit = 10;                    // the miter's length over half the thickness
+  bool drop_long_miters = false;              // beyond the limit, a bevel takes the miter's place (PDF) instead of the part up to the limit (XPS)
+  bool only_round_dots = false;               // a figure without length shows round caps only (PDF)
   double dashes[32] = {};                     // in multiples of the thickness
   uint32_t dash_count = 0;
   double dash_offset = 0;                     // in multiples of the thickness

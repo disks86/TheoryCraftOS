@@ -357,7 +357,7 @@ void test_facts(const std::vector<Face>& faces) {
     if (face.family == "TCOS Serif") CHECK(facts.serif);
     if (face.family == "TCOS Sans" || face.family == "TCOS Fallback") CHECK(!facts.serif);
     if (face.italic) CHECK(facts.italic_angle < -5 * 65536 && facts.italic_angle > -20 * 65536);
-    CHECK(facts.cap_height > 0 && facts.cap_height < facts.ascent);
+    CHECK((facts.cap_height > 0 || face.font->glyph_for_codepoint(0x48) == 0) && facts.cap_height < facts.ascent);      // (the symbols font has no capitals)
   }
   // The licence bits.
   pdf::TrueTypeFacts facts;
@@ -380,6 +380,7 @@ void test_subset(font::FontSet& fonts, const std::vector<Face>& faces) {
       const uint32_t g = face.font->glyph_for_codepoint(c);
       if (g != 0) glyphs.push_back(g);
     }
+    for (uint32_t g = 1; glyphs.size() < 2; ++g) glyphs.push_back(g);      // (the symbols font has none of them)
     glyphs.push_back(glyphs[0]);   // (repeats do not matter)
     ByteBuffer subset(a);
     CHECK(pdf::subset_truetype(face.sfnt, ArrayView<const uint32_t>(glyphs.data(), glyphs.size()), a, &subset) == pdf::Status::Ok);

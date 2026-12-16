@@ -24,7 +24,8 @@ namespace hardware {
 
 // A JPEG decoder (ITU T.81, Huffman coded, 8-bit samples) with integer arithmetic: sequential (baseline) and progressive
 // files, one component (grey) or three (YCbCr) with any sampling up to 2x2 per component, restart markers, any number
-// of scans. Arithmetic-coded, 12-bit, lossless, hierarchical and four-component (CMYK) files are refused.
+// of scans. Arithmetic-coded, 12-bit, lossless and hierarchical files are refused, and files of other numbers of components unless decode() is asked for
+// the components themselves.
 class JpegDecoder {
  public:
   explicit JpegDecoder(allocators::IAllocator& allocator) : allocator_(allocator) {}
@@ -33,7 +34,9 @@ class JpegDecoder {
   JpegDecoder& operator=(const JpegDecoder&) = delete;
 
   // Decodes a whole JFIF/JPEG file. False for anything it cannot decode (the picture is then not available).
-  bool decode(ConstByteView data);
+  // `components`: the caller wants the components as they are (output_components()), for the JPEG data inside documents: files of one to four components
+  // (CMYK) with sampling up to 4x4 are taken, and one that is cut short or damaged in the middle gives what it has.
+  bool decode(ConstByteView data, bool components = false);
   // The size of the last picture decoded.
   uint32_t width() const { return width_; }
   uint32_t height() const { return height_; }
@@ -42,6 +45,13 @@ class JpegDecoder {
   bool output(const VideoFrameBuffer& out) const;
   // The same into a Bgra8888 picture held elsewhere (`pitch` in pixels, at least the width).
   bool output_bgra(uint32_t* dest, uint32_t pitch) const;
+
+  uint32_t component_count() const { return component_count_; }
+  uint8_t component_id(uint32_t i) const { return i < component_count_ ? components_[i].id : 0; }
+  // What an Adobe marker says about the colours: 0 nothing was converted, 1 YCbCr, 2 YCCK. -1: there is none.
+  int32_t adobe_transform() const { return adobe_transform_; }
+  // The samples of row `y` as they were coded, the components of a pixel next to each other (width() * component_count() bytes). False if it does not fit.
+  bool output_components(uint32_t y, ByteView out) const;
 
  private:
   struct Component {
@@ -78,7 +88,7 @@ class JpegDecoder {
   uint16_t quant_[4][64];
   bool quant_defined_[4] = {false, false, false, false};
   Huffman dc_[4], ac_[4];
-  Component components_[3];
+  Component components_[4];
   uint32_t component_count_ = 0;
   uint32_t width_ = 0, height_ = 0;
   uint32_t max_h_ = 1, max_v_ = 1;
@@ -86,6 +96,8 @@ class JpegDecoder {
   bool decoded_ = false;
   bool frame_seen_ = false;
   bool progressive_ = false;
+  bool any_components_ = false;
+  int32_t adobe_transform_ = -1;
 };
 
 // A baseline JPEG encoder: 4:2:0 YCbCr (or one grey component never - always colour), quality 1-100 (libjpeg's
