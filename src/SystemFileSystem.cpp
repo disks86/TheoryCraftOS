@@ -73,8 +73,8 @@ class MemoryVolume final : public IVolume {
 
 }  // namespace
 
-SystemFileSystem::SystemFileSystem(allocators::IAllocator& allocator, SystemStorageDevices& storage)
-    : allocator_(allocator), storage_(storage), table_(allocator) {
+SystemFileSystem::SystemFileSystem(allocators::IAllocator& allocator, SystemStorageDevices& storage, bool boot_disk_only)
+    : allocator_(allocator), storage_(storage), table_(allocator), boot_disk_only_(boot_disk_only) {
   // The boot disk first: it takes "/EFI" and "/" before any other disk can.
   uint32_t boot = storage.count();
   for (uint32_t d = 0; d < storage.count() && boot == storage.count(); ++d)
@@ -109,7 +109,7 @@ bool SystemFileSystem::is_boot_disk(IStorageDevice& device) {
 }
 
 uint32_t SystemFileSystem::mount_device(uint32_t id, const SharedPointer<IStorageDevice>& device, bool boot_disk) {
-  if (!device) return 0;
+  if (!device || (boot_disk_only_ && !boot_disk)) return 0;
   List<PartitionInfo> partitions(allocator_);
   PartitionScheme scheme = PartitionScheme::None;
   if (!scan_partitions(*device, allocator_, &partitions, &scheme)) return 0;

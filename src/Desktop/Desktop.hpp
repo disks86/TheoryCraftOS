@@ -18,7 +18,7 @@
 
 // The desktop shell: a full-screen root window holding the desktop surface - where the window manager
 // stacks application windows - and a taskbar along the bottom with the Start button (its menu opens
-// upwards), the window switcher in the space in between, and the clock. The Start menu offers "File Explorer", "Computer Manager", "Text Editor", "Terminal", "Calculator", "Calendar", "To-Do", "Paint", "Media Player", "3D Test",
+// upwards), the window switcher in the space in between, and the clock. The Start menu offers "File Explorer", "Computer Manager", "Text Editor", "Terminal", "Calculator", "Calendar", "To-Do", "Maps", "Paint", "Media Player", "3D Test",
 // then the Windows and Linux applications installed on the system as "Name (Windows)" / "Name (Linux)" (InstalledApps.hpp: their Start menu
 // shortcuts and desktop entries, looked for again each time the menu opens; one starts in a new Terminal window),
 // "Notifications" (what the toasts said, for whoever missed one) and "About TheoryCraftOS" (ordinary windows; a second File Explorer, Text Editor or Paint opens a new window next to the first, as many as wanted,
@@ -48,6 +48,7 @@
 #include "Desktop/CalendarStore.hpp"
 #include "Desktop/AppManager.hpp"
 #include "Desktop/AssistantWindow.hpp"
+#include "Desktop/MapsWindow.hpp"
 #include "Desktop/BibleReader.hpp"
 #include "Desktop/Todo.hpp"
 #include "Desktop/TodoStore.hpp"
@@ -117,7 +118,7 @@ class Desktop {
  public:
   static constexpr int32_t kTaskbarHeight = 32;
   // What gui::Frame::app_kind() says about a program's windows.
-  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter, kAppTransfer, kAppRemote, kAppAssistant, kAppBible };
+  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter, kAppTransfer, kAppRemote, kAppAssistant, kAppMaps, kAppBible };
 
   // The devices may be null (a machine without a mouse still shows the desktop).
   Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& renderer, hardware::IKeyboard* keyboard,
@@ -310,6 +311,11 @@ class Desktop {
   // Opens the assistant (there is one: a model fills the memory of most machines), or brings it to the front.
   AssistantWindow* open_assistant(gui::TabFrame* into = nullptr);
   AssistantWindow& assistant() { return assistant_; }
+  // What Maps fetches maps through and its clock (docs/Maps.md); the desktop adds the file system. Set it before set_file_system().
+  void set_maps_host(const maps::MapHost& host) { maps_host_ = host; }
+  // Opens Maps (there is one), or brings it to the front.
+  MapsWindow* open_maps(gui::TabFrame* into = nullptr);
+  MapsWindow& maps() { return maps_; }
   // Opens the Bible program (docs/Bible.md; there is one: its modules and notes are open in one place), or brings it to the front.
   BibleReader* open_bible(gui::TabFrame* into = nullptr);
   BibleReader& bible() { return bible_; }
@@ -461,7 +467,7 @@ class Desktop {
   // (every setter is thread-safe, see UiGuard).
   // Starts the render and handler threads; false if threads are unavailable (then use step()).
   bool start();
-  // Ends both threads (what was queued still runs).
+  // Ends both threads (what was queued still runs), and those of the App Manager and the browsers. Before anything the desktop was given goes away.
   void stop();
   // Where the desktop reports trouble it can see but not fix (no screen output: the screen may be what is stuck).
   void set_diagnostic_output(void (*write)(StringView text)) { diagnostic_ = write; }
@@ -495,6 +501,7 @@ class Desktop {
   static void on_remote_desktop(void* self, gui::Control&);
   static void on_app_manager(void* self, gui::Control&);
   static void on_assistant(void* self, gui::Control&);
+  static void on_maps(void* self, gui::Control&);
   static void on_bible(void* self, gui::Control&);
   static int64_t calendar_time(void* self);
   static void on_explorer_properties(void* self, gui::Control&);
@@ -664,6 +671,8 @@ class Desktop {
   ai::AssistantHost assistant_host_;
   AssistantApplications assistant_applications_{allocator_, window_, windows_, start_.menu(), start_};      // (before the window whose thread uses it)
   AssistantWindow assistant_;
+  maps::MapHost maps_host_;
+  MapsWindow maps_;
   BibleReader bible_;
   MediaPlayer media_player_;
   Graphics3DTest graphics_test_;

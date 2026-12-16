@@ -217,6 +217,23 @@ struct LoadedImage {
 constexpr Guid kLoadedImageGuid = {
     0x5B1B31A1, 0x9562, 0x11d2, {0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};
 
+// EFI_SIMPLE_FILE_SYSTEM_PROTOCOL and EFI_FILE_PROTOCOL: the firmware's own FAT driver. Only what reading a file needs is declared.
+struct File {
+  uint64_t revision;
+  Status (*open)(File*, File** opened, const Char16* path, uint64_t mode, uint64_t attributes);
+  Status (*close)(File*);
+  void* remove;
+  Status (*read)(File*, Uintn* size, void* buffer);
+};
+constexpr uint64_t kFileModeRead = 1;
+
+struct SimpleFileSystem {
+  uint64_t revision;
+  Status (*open_volume)(SimpleFileSystem*, File** root);
+};
+constexpr Guid kSimpleFileSystemGuid = {
+    0x964e5b22, 0x6459, 0x11d2, {0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}};
+
 // EFI_DEVICE_PATH_PROTOCOL: the interface is the device path itself, a list of nodes ended by an End node.
 constexpr Guid kDevicePathGuid = {
     0x09576E91, 0x6D3F, 0x11D2, {0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};

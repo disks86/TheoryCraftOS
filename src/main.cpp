@@ -172,6 +172,7 @@
 #include "Media/CabinetService.hpp"
 #include "Media/MediaCodecs.hpp"
 #include "Hardware/Guest/QemuTestExit.hpp"
+#include "HardwareTest/HardwareTestService.hpp"
 #include "Hardware/StorageDevice/BootPartition.hpp"
 #include "Install/EfiBootOption.hpp"
 #include "Hardware/Guest/SystemGuestServices.hpp"
@@ -251,6 +252,8 @@
 #include "SystemBattery.hpp"
 #include "Hardware/Battery/ChargeLimitControls.hpp"
 #include "FileSystem/SystemLayout.hpp"
+#include "Desktop/Format.hpp"
+#include "Maps/HttpMapNetwork.hpp"
 #include "SystemAssistant.hpp"
 #include "SystemPrintService.hpp"
 #include "uefi.hpp"
@@ -861,11 +864,13 @@ uint64_t g_boot_stack = 0;   // its lowest address; 0 while the firmware's stack
 }  // namespace
 
 // An unattended test run (scripts/qemu-run.py asked for it through fw_cfg: hardware::QemuTestExit) ends when its program or selftest has: the
-// machine shuts down in order, so what was written reaches the disk, and QEMU's exit status then says whether it passed. Nothing happens otherwise.
+// machine shuts down in order, so what was written reaches the disk, and QEMU's exit status then says whether it passed. A test on a real machine
+// (scripts/hil-run.py: hardware_test::Service) ends the same way, and its runner reads the result from the line. Nothing happens otherwise.
 [[maybe_unused]] static void end_unattended_run(desktop::Desktop& shell, bool passed) {
-  if (!hardware::QemuTestExit::probe()) return;
+  if (!hardware::QemuTestExit::probe() && !hardware_test::service()) return;
   console::puts(passed ? "test-exit: passed, shutting down\n" : "test-exit: failed, shutting down\n");
   hardware::QemuTestExit::set_pending(passed ? hardware::QemuTestExit::kPassed : hardware::QemuTestExit::kFailed);
+  if (hardware_test::Service* test = hardware_test::service()) test->request_end();
   shell.request_shutdown();
 }
 
@@ -931,6 +936,10 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       }
     }
   }
+
+  // A test on a real machine: its request is read, and the log captured for it, before the first line is printed.
+  hardware_test::Service hardware_test;
+  if (li) hardware_test.read_request(st, li->device_handle);
 
   // Line parsed by scripts/tcos.gdb to relocate symbols.
   console::puts("TCOS_IMAGE_BASE=");
@@ -1829,6 +1838,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     if (stacks.count() > 0) {
       stacks.start_service();  // one thread keeps every stack polled
       network::set_system_network_stacks(&stacks);
+      if (!hardware_test.start_network(stacks)) Entry(Level::Warning, "Hardware test").text("the log's thread could not be started");
       process::set_system_sockets(&sockets);  // Windows sockets (ws2_32.dll): see src/Process/Sockets.hpp
 #ifndef TCOS_SELFTESTS
       stacks.start_dhcp();     // (the network self-check does this itself)
@@ -2099,6 +2109,10 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     console::puts("test-exit: wine test program ended\n");
     (void)hardware::QemuTestExit::exit(wine_test_ran ? hardware::QemuTestExit::kPassed : hardware::QemuTestExit::kFailed);
   }
+  if (hardware_test.active()) {   // (the machine shuts down as soon as the desktop is up)
+    console::puts(wine_test_ran ? "test-exit: passed, shutting down\n" : "test-exit: failed, shutting down\n");
+    hardware_test.request_end();
+  }
 #endif
 
   // MIDI (set up before the desktop, which is gone first: songs on the hardware are silenced when the player closes): an MPU-401 port if the machine has one, and the USB MIDI devices (keyboards, controllers, synthesizers). A song is played on the hardware
@@ -2315,7 +2329,12 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     desktop.set_transfer_random(&smb_random);
     sync_wall_clock(st);
     filesystem::set_unix_clock(wall_clock_seconds, nullptr);   // before the volumes are mounted: they stamp what they create
-    SystemFileSystem explorer_files(shared_allocator, storage);
+    SystemFileSystem explorer_files(shared_allocator, storage, hardware_test.boot_disk_only());
+    struct HardwareTestFile {   // (the log's copy on the boot volume ends before the volumes do)
+      hardware_test::Service& test;
+      ~HardwareTestFile() { test.stop_file(); }
+    } hardware_test_file{hardware_test};
+    if (!hardware_test.start_file(explorer_files.file_system())) Entry(Level::Warning, "Hardware test").text("the log's copy on the boot volume could not be started");
     if (proofing::ProofingService* proofing_service = proofing::service()) {
       // (no file yet means no words taught yet; a file that cannot be read leaves the dictionary empty)
       if (proofing_service->load_user_dictionary(explorer_files.file_system()) == proofing::Status::Ok) {
@@ -3250,6 +3269,10 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     assistant_parts.unix_seconds = wall_clock_seconds;
     SystemAssistant system_assistant(allocator, assistant_parts);
     desktop.set_assistant_host(system_assistant.host());
+    maps::HttpMapNetwork maps_network(shared_allocator, &web_tls);      // Maps' downloads (docs/Maps.md)
+    maps::MapHost maps_host;
+    maps_host.network = &maps_network;
+    desktop.set_maps_host(maps_host);
     desktop.set_file_system(&explorer_files.file_system());
     // "Install TheoryCraftOS" (docs/Installer.md): the wizard's disks, the copy and the firmware's boot entry; Restart Now restarts the machine
     // the way the Start menu's Shut Down ends it (windows with unsaved changes are asked first).
@@ -3733,6 +3756,107 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     };
     static AssistantSelfTest assistant_selftest{&shared_allocator, &desktop};
     kernel::detach(kernel::spawn(&AssistantSelfTest::main, &assistant_selftest, "assistant-selftest"));
+#endif
+#ifdef TCOS_MAPS_SELFTEST
+    // The build asked for the whole path of Maps to be tried (tests/maps_qemu.sh): once the network is up, the overview of the world, the map TCOS_MAPS_SELFTEST
+    // and a small area cut out of the map of the world are fetched (or found on the disk, from a run before), shown and searched, and the area is deleted again.
+    struct MapsSelfTest {
+      allocators::IAllocator* allocator;
+      desktop::Desktop* shell;
+      static void say(StringView a, StringView b = StringView(), StringView c = StringView()) {
+        console::puts("maps-selftest: ");
+        for (StringView t : {a, b, c}) console::puts(t);
+        console::puts("\n");
+      }
+      // The finished map of that title: its file's name.
+      bool find(StringView title, String* file) {
+        bool there = false;
+        shell->maps().service()->with_maps([&](ArrayView<const UniquePointer<maps::MapRecord>> all) {
+          for (const UniquePointer<maps::MapRecord>& r : all)
+            if (r->finished && (r->title == title || r->offer == title)) there = file->assign(r->file);
+        });
+        return there;
+      }
+      // Until nothing is being done any more. False after `seconds`.
+      bool wait(uint32_t seconds) {
+        for (uint32_t i = 0; i < seconds * 4; ++i) {
+          maps::MapStatus s(*allocator);
+          if (!shell->maps().service()->status(&s)) return false;
+          if (i >= 2 && s.job.empty() && s.waiting == 0 && !s.searching && !s.measuring && !shell->maps().map().painting()) return true;
+          if (i % 40 == 39) {
+            String done(*allocator), total(*allocator);
+            (void)(desktop::format_size(s.done, &done) && desktop::format_size(s.total, &total));
+            say("... ", s.job, done), say("    of ", total);
+          }
+          kernel::sleep_ms(250);
+        }
+        return false;
+      }
+      bool fetch(StringView title, bool (*ask)(maps::MapService&)) {
+        String file(*allocator);
+        for (uint32_t attempt = 0; attempt < 10 && !find(title, &file); ++attempt) {      // (DHCP may take a while)
+          kernel::sleep_ms(3000);
+          if (!ask(*shell->maps().service())) return say("not taken: ", title), false;
+          if (!wait(1800)) return say("the download did not end: ", title), false;
+          maps::MapStatus s(*allocator);
+          if (shell->maps().service()->status(&s)) say(s.result, " ", s.detail);
+        }
+        return find(title, &file);
+      }
+      bool look_for(StringView name) {
+        desktop::MapsWindow& w = shell->maps();
+        (void)w.search_box().set_text(name);
+        if (!w.search() || !wait(60)) return say("no search: ", name), false;
+        kernel::sleep_ms(500);      // (the window goes there)
+        (void)wait(60);
+        String first(*allocator), names(*allocator);
+        const bool found = w.results().item_text(0, 0, &first);
+        (void)w.map().names(&names);
+        const bool shown = names.view().contains(name);
+        say(name, found ? " found: " : " not found", first);
+        say(shown ? "on the map: " : "not on the map: ", name);
+        return found && first.view().contains(name) && shown;
+      }
+      bool run() {
+        desktop::MapsWindow& w = shell->maps();
+        shell->open_maps();
+        if (!w.service()) return say("no service"), false;
+        if (!fetch("World overview", [](maps::MapService& s) { return s.download_world(); })) return false;
+        if (!fetch(TCOS_MAPS_SELFTEST, [](maps::MapService& s) { return s.download_offer(TCOS_MAPS_SELFTEST); })) return false;
+        // Vaduz and around, out of the map of the world.
+        static constexpr maps::GeoBounds kArea{9.49, 47.12, 9.55, 47.16};
+        String file(*allocator);
+        if (find("Vaduz", &file) && (!w.service()->remove(file) || !wait(30))) return false;
+        if (!w.service()->measure(kArea) || !wait(120)) return say("the area was not measured"), false;
+        const maps::AreaSizes sizes = w.service()->sizes();
+        String size(*allocator);
+        (void)desktop::format_size(sizes.bytes[sizes.max_zoom], &size);
+        say("the area: ", sizes.result == maps::MapResult::Ok ? StringView("measured, ") : maps::result_text(sizes.result), size);
+        if (!fetch("Vaduz", [](maps::MapService& s) { return s.download_area("Vaduz", kArea, 15); })) return false;
+        bool passed = look_for("Vaduz");
+        // It can be deleted although it is on the screen.
+        if (!find("Vaduz", &file) || !w.service()->remove(file)) return false;
+        kernel::sleep_ms(1000);
+        (void)wait(30);
+        String path(*allocator);
+        filesystem::DirectoryEntry info;
+        (void)(path.assign(filesystem::layout::kMapsFolder) && path.append("/") && path.append(file) && path.append(".pmtiles"));
+        const bool gone = files->stat(path, &info) != filesystem::Status::Ok;
+        say(gone ? "deleted" : "still on the disk");
+        passed = look_for("Honolulu") && passed && gone;
+        return passed;
+      }
+      filesystem::IFileSystem* files;
+      static void main(void* argument) {
+        MapsSelfTest& t = *static_cast<MapsSelfTest*>(argument);
+        const bool passed = t.run();
+        kernel::sleep_ms(1500);      // (the window shows the end, for a picture of it)
+        say(passed ? "PASSED" : "FAILED");
+        end_unattended_run(*t.shell, passed);
+      }
+    };
+    static MapsSelfTest maps_selftest{&shared_allocator, &desktop, &explorer_files.file_system()};
+    kernel::detach(kernel::spawn(&MapsSelfTest::main, &maps_selftest, "maps-selftest"));
 #endif
 #ifdef TCOS_VPN_SELFTEST
     // The build asked for the VPN's whole path to be tried (tests/vpn_qemu.sh): a WireGuard configuration for the test server on this machine's
@@ -4644,6 +4768,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         sync_wall_clock(st);
         clock_synced_us = hardware::uptime_us();
       }
+      if (hardware_test.end_requested()) desktop.request_shutdown();   // the runner of a hardware test asked, or the test ended
       if (hyperv.take_shutdown_request(&hyperv_restart)) desktop.request_shutdown();   // the Hyper-V manager asked
       if (vmware_tools.take_shutdown_request(&vmware_restart)) desktop.request_shutdown();   // so did VMware
       if (process::windowsabi::take_system_shutdown(&program_restart)) desktop.request_shutdown();   // so did a Windows program (InitiateSystemShutdown, ExitWindowsEx)
@@ -4978,6 +5103,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   hyperv.stop_service();
   vmware_tools.stop();
   printers.stop_service();   // (its thread ends before the threads do: joining it afterwards would wait for ever)
+  hardware_test.stop_network();   // (the last of the log that leaves the machine)
   process::set_system_sockets(nullptr);
   network::set_system_network_stacks(nullptr);
   stacks.clear();  // the stacks go before the NICs underneath them
@@ -5030,6 +5156,6 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   Entry(Level::Ok, "Shutdown").text("powering off");
   (void)hardware::QemuTestExit::exit_pending();      // (an unattended run: QEMU ends with the program's result instead)
 
-  st->runtime_services->reset_system((hyperv_restart || vmware_restart || program_restart || desktop_restart) ? efi::ResetType::Cold : efi::ResetType::Shutdown, efi::kSuccess, 0, nullptr);
+  st->runtime_services->reset_system((hyperv_restart || vmware_restart || program_restart || desktop_restart || (hardware_test.end_requested() && hardware_test.restart_at_end())) ? efi::ResetType::Cold : efi::ResetType::Shutdown, efi::kSuccess, 0, nullptr);
   for (;;) cpu.halt();
 }

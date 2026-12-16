@@ -508,8 +508,13 @@ browser::IRtcService* WebBrowser::rtc() {
   return rtc_service_.get();
 }
 
+void WebBrowser::stop_work() {
+  worker_.stop();
+  prefetcher_.shutdown();
+}
+
 WebBrowser::~WebBrowser() {
-  worker_.stop();   // (the page's thread ends first: it must not touch the controls below while they are taken down)
+  stop_work();   // (the page's thread ends first: it must not touch the controls below while they are taken down)
   pip_window_.dismiss();
   UiGuard lock(&page_);
   page_.set_object_painter(nullptr);

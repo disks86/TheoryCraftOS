@@ -43,7 +43,7 @@ struct Application {
 };
 constexpr Application kApplications[] = {{"", false}, {"File Explorer", false}, {"Text Editor", true}, {"Paint", true}, {"Terminal", false}, {"Media Player", true}, {"Spreadsheet", true}, {"Database", false},
                                          {"Web Browser", false}, {"Calculator", true}, {"Calendar", true}, {"To-Do", true}, {"App Manager", false}, {"Word Processor", true}, {"Presenter", true},
-                                         {"File Transfer", false}, {"Remote Desktop", false}, {"Assistant", false}, {"Bible", false}};
+                                         {"File Transfer", false}, {"Remote Desktop", false}, {"Assistant", false}, {"Maps", false}, {"Bible", false}};
 static_assert(sizeof(kApplications) / sizeof(kApplications[0]) == Desktop::kAppBible + 1, "one entry per kind of application");
 const Application& application_of(const Frame& frame) {
   const uint8_t kind = frame.app_kind();

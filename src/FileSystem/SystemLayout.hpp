@@ -129,6 +129,12 @@ inline constexpr const char* kAssistantChats = "/AppStore/Assistant/Chats";
 inline constexpr const char* kAssistantAttachments = "/AppStore/Assistant/Attachments";      // copies of the pictures and recordings in conversations
 inline constexpr const char* kAssistantModels = "/AppStore/Assistant/Models";
 
+// The Maps application (src/Maps; the "Maps" application's folder): the downloaded maps, each a PMTiles file with a .json beside it that says what it is, the
+// list of what can be downloaded, and where the map was when the window was last closed.
+inline constexpr const char* kMapsFolder = "/AppStore/Maps";
+inline constexpr const char* kMapsCatalog = "/AppStore/Maps/catalog.json";
+inline constexpr const char* kMapsSettings = "/AppStore/Maps/settings.json";
+
 // The Bible program (src/Bible, desktop::BibleReader; the "Bible" application's folder): the e-Sword modules that were added to it, its settings, and
 // the study notes, which are an e-Sword commentary of their own.
 inline constexpr const char* kBibleFolder = "/AppStore/Bible";
@@ -224,6 +230,9 @@ inline constexpr const char* kLinuxMachineId = "/Linux/etc/machine-id";
 // amdnpu/<id>_<revision>, and the rest by name. Files in kFirmware, on the primary partition, come before them. See FileSystem/FirmwareFiles.hpp.
 inline constexpr const char* kBootFirmware = "/EFI/firmware";
 inline constexpr const char* kFirmware = "/firmware";
+// A test on a real machine (scripts/hil-run.py, docs/HardwareTesting.md): the folder is on the boot volume only while one runs. The runner puts
+// request.txt there (read through the firmware: src/HardwareTest/HardwareTestService.cpp), the kernel its log.
+inline constexpr const char* kHardwareTestLog = "/EFI/hardware-test/log.txt";
 inline constexpr const char* kLinuxFirmware = "/Linux/lib/firmware";
 inline constexpr const char* kLinuxFirmwareIntelVpu = "/Linux/lib/firmware/intel/vpu";
 inline constexpr const char* kLinuxFirmwareAmdNpu = "/Linux/lib/firmware/amdnpu";

@@ -40,6 +40,7 @@ const KindName kKinds[] = {
     {Desktop::kAppTodo, "todo"},
     {Desktop::kAppAppManager, "appman"},
     {Desktop::kAppAssistant, "assistant"},
+    {Desktop::kAppMaps, "maps"},
     {Desktop::kAppBible, "bible"},
     {Desktop::kAppWriter, "writer"},
     {Desktop::kAppPresenter, "presenter"},
@@ -347,6 +348,7 @@ Frame* Desktop::open_app(uint8_t app, TabFrame* into, StringView path) {
     case kAppRemote: return open_remote_desktop(into);      // (not connected either)
     case kAppAppManager: return open_app_manager(into);
     case kAppAssistant: return open_assistant(into);
+    case kAppMaps: return open_maps(into);
     case kAppBible: return open_bible(into);
     case kAppMedia:   // (the file is not played again: the window just comes back)
       open_media_player(into);

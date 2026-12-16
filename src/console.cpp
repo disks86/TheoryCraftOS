@@ -20,6 +20,7 @@
 #include "GraphicsConsole.hpp"
 #include "Hardware/DebugConsole.hpp"
 #include "Hardware/TextConsole.hpp"
+#include "HardwareTest/HardwareTestLog.hpp"
 #include "Kernel/Thread.hpp"
 #include "Kernel/RawSpinLock.hpp"
 
@@ -39,7 +40,10 @@ uint32_t g_depth = 0;
 
 bool g_screen_enabled = true;
 void putc(char c) {
-  if (g_debug_enabled) g_debug.put(c);
+  if (g_debug_enabled) {
+    g_debug.put(c);
+    hardware_test::capture(c);   // (a test on a real machine, where nothing listens at the debug port)
+  }
   if (!g_screen_enabled) return;
   if (g_graphics.attached()) g_graphics.put(c);
   else g_text.put(c);
@@ -112,7 +116,10 @@ void set_color(uint32_t rgb) {
 void debug_puts(StringView text) {
   Guard guard;
   if (!g_debug_enabled) return;
-  for (char c : text) g_debug.put(c);
+  for (char c : text) {
+    g_debug.put(c);
+    hardware_test::capture(c);
+  }
 }
 
 void puts(StringView text) {

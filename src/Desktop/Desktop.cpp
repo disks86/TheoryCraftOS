@@ -82,6 +82,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
       remote_(allocator),
       app_manager_(allocator),
       assistant_(allocator),
+      maps_(allocator),
       bible_(allocator),
       file_properties_(allocator),
       media_player_(allocator),
@@ -150,6 +151,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   start_.menu().add_item("VPN Connections", {&Desktop::on_vpn_connections, this});
   start_.menu().add_item("App Manager", {&Desktop::on_app_manager, this});
   start_.menu().add_item("Assistant", {&Desktop::on_assistant, this});
+  start_.menu().add_item("Maps", {&Desktop::on_maps, this});
   start_.menu().add_item("Bible", {&Desktop::on_bible, this});
   start_.menu().add_item("Paint", {&Desktop::on_paint, this});
   start_.menu().add_item("Media Player", {&Desktop::on_media_player, this});
@@ -251,6 +253,10 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   // (its questions too: what the assistant's tools must keep away from)
   for (Frame* f : {static_cast<Frame*>(&assistant_), static_cast<Frame*>(&assistant_.question()), static_cast<Frame*>(&assistant_.tool_question())}) f->set_app_kind(kAppAssistant);
   assistant_.set_applications(&assistant_applications_);
+  maps_.set_app_kind(kAppMaps);
+  maps_.question().set_app_kind(kAppMaps);
+  maps_.area_dialog().set_app_kind(kAppMaps);
+  maps_.set_clock(&now_us_);
   bible_.set_app_kind(kAppBible);
   bible_.set_clock(&now_us_);
   bible_.set_time_source(&Desktop::calendar_time, this);
@@ -310,6 +316,8 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   app_manager_.set_notices(&notice_dialog_);        // (About App Manager, and a job that failed)
   assistant_.set_notices(&notice_dialog_);          // (About Assistant)
   assistant_.set_file_dialog(&file_dialog_);        // (a model file of the user's own)
+  maps_.set_notices(&notice_dialog_);
+  maps_.set_file_dialog(&file_dialog_);             // (a map file of the user's own)
   // Properties in the print dialog: the property sheet of the printer chosen there. The print dialog is modal, so the sheet is shown modal on top of
   // it (a dialog may open one further dialog); a sheet that was open already is brought there.
   print_dialog_.on_printer_properties({[](void* self, Control&) {
@@ -525,6 +533,9 @@ void Desktop::set_file_system(filesystem::IFileSystem* fs) {
     host.files = host.tools.files = fs;
     host.tools.applications = &assistant_applications_;
     assistant_.set_host(host);
+    maps::MapHost maps_host = maps_host_;
+    maps_host.files = fs;
+    maps_.set_host(maps_host);
   }
   request_app_scan();   // the installed applications of this filesystem, for the Start menu
 }
@@ -979,6 +990,7 @@ void Desktop::on_new_tab(void* self, Control& sender) {
     case kAppRemote: d->open_remote_desktop(host); break;
     case kAppAppManager: d->open_app_manager(host); break;
     case kAppAssistant: d->open_assistant(host); break;
+    case kAppMaps: d->open_maps(host); break;
     case kAppBible: d->open_bible(host); break;
     case kAppMedia: d->open_media_player(host); break;
     default: d->open_explorer(host); break;
@@ -1193,6 +1205,21 @@ AssistantWindow* Desktop::open_assistant(TabFrame* into) {
 }
 
 void Desktop::on_assistant(void* self, Control&) { static_cast<Desktop*>(self)->open_assistant(); }
+
+MapsWindow* Desktop::open_maps(TabFrame* into) {
+  MapsWindow* opened = nullptr;
+  window_.locked([&] {
+    if (maps_.manager()) {
+      if (!into) maps_.activate();
+      opened = &maps_;
+      return;
+    }
+    if (place(&maps_, into)) opened = &maps_;
+  });
+  return opened;
+}
+
+void Desktop::on_maps(void* self, Control&) { static_cast<Desktop*>(self)->open_maps(); }
 
 BibleReader* Desktop::open_bible(TabFrame* into) {
   BibleReader* opened = nullptr;
@@ -1993,6 +2020,7 @@ void Desktop::on_terminal_path(void* self, Control& sender) {
 Desktop::~Desktop() {
   bible_.shut_down();
   assistant_.shut_down();      // (its thread opens applications through this object)
+  maps_.shut_down();
   copy_progress_.cancel();
   copy_progress_.wait_until_idle(30000000);
   window_.wait_for_background(30000000);
@@ -2065,6 +2093,11 @@ bool Desktop::start() {
 void Desktop::stop() {
   render_loop_.stop();
   window_.stop_handler_thread();
+  // The threads of the windows that use the network and the files: those are the caller's, made after the desktop, so they go before it does. (The App
+  // Manager's fetched its lists on a first start while the root certificates under its connection were freed.)
+  app_manager_.stop_work();
+  web_browser_.stop_work();
+  for (const UniquePointer<WebBrowser>& browser : extra_browsers_) browser->stop_work();
 }
 
 bool Desktop::step(uint64_t uptime_us) {
