@@ -983,4 +983,10 @@ bool DocumentView::on_key(const KeyArgs& args) {
   return false;
 }
 
+void DocumentView::describe(ControlDescription* out) const {
+  out->is("document");
+  String text(allocator());
+  if (document_.text(&text)) out->holds(text);
+}
+
 }  // namespace gui

@@ -58,6 +58,7 @@ class PrintPreview : public gui::Control {
 
   void layout() override;
   void paint(gui::Painter& painter) override;
+  void describe(gui::ControlDescription* out) const override;
 
  protected:
   gui::Size default_size() const override { return {220, 300}; }

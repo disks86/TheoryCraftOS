@@ -272,4 +272,15 @@ bool HeatMap::on_key(const KeyArgs& args) {
   return true;
 }
 
+void HeatMap::describe(ControlDescription* out) const {
+  out->is("heat map");
+  String value(allocator());
+  for (int32_t row = 0; row < row_count(); ++row)
+    for (int32_t column = 0; column < column_count() && out->wants_more(); ++column) {
+      if (!value.assign(": ") || !value.append_uint(this->value(row, column))) continue;
+      if (ControlDescription::Part* p = out->add(column_label(column), cell_rect(row, column), static_cast<uint32_t>(row * column_count() + column), value, row_label(row)))
+        p->selected = row == selected_row_ && column == selected_column_;
+    }
+}
+
 }  // namespace gui

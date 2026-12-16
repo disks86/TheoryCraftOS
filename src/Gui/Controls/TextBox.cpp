@@ -259,4 +259,11 @@ bool TextBox::on_key(const KeyArgs& args) {
   return false;  // Tab, Enter, Escape and friends go to the parent
 }
 
+void TextBox::describe(ControlDescription* out) const {
+  out->is("text box");
+  out->read_only = read_only_;
+  out->secret = password_;
+  if (!password_) out->holds(text_);
+}
+
 }  // namespace gui

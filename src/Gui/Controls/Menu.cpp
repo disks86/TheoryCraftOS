@@ -522,4 +522,44 @@ void MenuBar::on_mouse_down(const MouseArgs& args) {
   if (i >= 0) open_menu(i);
 }
 
+void MenuPopup::describe(ControlDescription* out) const {
+  out->is("menu");
+  if (!menu_) return;
+  String after(allocator());
+  const int32_t bottom = list_bottom();
+  for (uint32_t i = 0; i < menu_->item_count() && out->wants_more(); ++i) {
+    const MenuItem* it = menu_->item(i);
+    if (it->separator || !visible(i)) continue;
+    after.clear();
+    if (show_shortcuts_ && !it->shortcut.empty()) (void)(after.append(" (") && after.append(it->shortcut) && after.append(")"));
+    const int32_t y = i >= first_ ? row_top(static_cast<int32_t>(i)) : -1;
+    const bool shown = y >= 0 && y + kRowHeight <= bottom;
+    ControlDescription::Part* p = out->add(it->text, shown ? Rect2D{1, y, bounds_.width > 2 ? bounds_.width - 2 : 0, static_cast<uint32_t>(kRowHeight)} : Rect2D{}, i, after);
+    if (!p) continue;
+    p->enabled = it->enabled();
+    if (it->checked()) p->mark = ControlDescription::Mark::On;
+  }
+}
+
+void MenuBar::describe(ControlDescription* out) const {
+  out->is("menu bar");
+  String after(allocator());
+  for (uint32_t m = 0; m < menus_.count() && out->wants_more(); ++m) {
+    const Menu& menu = *menus_[m];
+    const int32_t index = static_cast<int32_t>(m), opener = static_cast<int32_t>(out->parts.count());
+    if (ControlDescription::Part* p = out->add(menu.title(), {title_x(index), 0, static_cast<uint32_t>(title_width(index)), bounds_.height}, m)) p->opens = index == open_ ? ControlDescription::Opens::Open : ControlDescription::Opens::Closed;
+    for (uint32_t i = 0; i < menu.item_count(); ++i) {
+      const MenuItem* it = menu.item(i);
+      if (it->separator) continue;
+      after.clear();
+      if (!it->shortcut.empty()) (void)(after.append(" (") && after.append(it->shortcut) && after.append(")"));
+      ControlDescription::Part* p = out->add(it->text, {}, m, after, menu.title());
+      if (!p) continue;
+      p->from = opener;
+      p->enabled = it->enabled();
+      if (it->checked()) p->mark = ControlDescription::Mark::On;
+    }
+  }
+}
+
 }  // namespace gui

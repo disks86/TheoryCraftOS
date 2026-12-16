@@ -68,6 +68,7 @@ class LevelMeter : public Control {
   // How many segments fit and how many are lit for a level (for painting and tests).
   int32_t segment_count() const;
   int32_t lit_segments(int32_t level) const;
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override {

@@ -147,4 +147,11 @@ bool SpinBox::on_key(const KeyArgs& args) {
   }
 }
 
+void SpinBox::describe(ControlDescription* out) const {
+  out->is("number box");
+  out->whole = true;
+  out->holds_number(value_);
+  out->ranges(min_, max_);
+}
+
 }  // namespace gui

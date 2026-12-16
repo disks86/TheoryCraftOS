@@ -284,4 +284,13 @@ bool PieChart::on_key(const KeyArgs& args) {
   return false;
 }
 
+void PieChart::describe(ControlDescription* out) const {
+  out->is("pie chart");
+  String value(allocator());
+  for (int32_t i = 0; i < slice_count() && out->wants_more(); ++i) {
+    if (!value.assign(": ") || !value.append_uint(slice_value(i))) continue;
+    if (ControlDescription::Part* p = out->add(slice_label(i), {}, static_cast<uint32_t>(i), value)) p->selected = i == selected_;
+  }
+}
+
 }  // namespace gui

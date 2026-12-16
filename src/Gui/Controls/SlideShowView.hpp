@@ -71,6 +71,7 @@ class SlideShowView : public Control {
   bool on_key(const KeyArgs& args) override;
   // (the show has the right button for itself: it goes back)
   bool accepts_context_menu(int32_t, int32_t) const override { return false; }
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {640, 360}; }

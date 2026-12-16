@@ -82,4 +82,9 @@ bool Toggle::on_key(const KeyArgs& args) {
   return false;
 }
 
+void Toggle::describe(ControlDescription* out) const {
+  out->is("switch", text_);
+  out->mark = on_ ? ControlDescription::Mark::On : ControlDescription::Mark::Off;
+}
+
 }  // namespace gui

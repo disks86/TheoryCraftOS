@@ -37,14 +37,22 @@ class Paragraph : public Control {
   void paint(Painter& painter) override;
   bool wheel_to_parent() const override { return true; }
 
+  // How high a paragraph `width` wide must be to show the whole text, and how high one of so many lines is.
+  static int32_t height_for(StringView text, int32_t width) { return height_of(wrap(text, columns_in(width), 0, nullptr, nullptr)); }
+  static int32_t height_of(uint32_t lines) { return static_cast<int32_t>(lines) * kLineHeight + 2; }
+
   // Splits `text` into lines of at most `columns` characters (UTF-8 aware): calls `line(context, piece)` for each, at most `max_lines` times.
   // Returns the number of lines the whole text takes.
   static uint32_t wrap(StringView text, uint32_t columns, uint32_t max_lines, void (*line)(void* context, StringView piece), void* context);
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {0, static_cast<int32_t>(lines_) * kLineHeight + 2}; }
 
  private:
+  static constexpr int32_t kSide = 4;      // left and right of the text
+  static uint32_t columns_in(int32_t width) { return width - 2 * kSide > Painter::kGlyphWidth ? static_cast<uint32_t>((width - 2 * kSide) / Painter::kGlyphWidth) : 1; }
+
   String text_;
   uint32_t lines_ = 2;
 };

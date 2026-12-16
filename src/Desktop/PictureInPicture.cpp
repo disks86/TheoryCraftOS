@@ -107,4 +107,9 @@ void PictureInPictureWindow::refresh() {
   if (showing()) view_.invalidate();
 }
 
+void PictureInPictureView::describe(gui::ControlDescription* out) const {
+  out->is("video");
+  out->holds(paused() ? "paused" : "playing");
+}
+
 }  // namespace desktop

@@ -47,6 +47,7 @@ class DatePickerPopup final : public Control {
   const Date& cursor() const { return cursor_; }
   // Where a day of the month on show is drawn (its cell, in the popup's coordinates); for tests.
   Rect2D cell_of(const Date& date) const;
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {kWidth, kHeight}; }
@@ -85,6 +86,7 @@ class DatePicker : public Control {
   void on_mouse_down(const MouseArgs& args) override;
   bool on_key(const KeyArgs& args) override;
   void on_popup_closed(Control*) override { open_ = false; invalidate(); }
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {130, 24}; }

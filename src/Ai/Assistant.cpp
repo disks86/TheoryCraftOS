@@ -35,12 +35,12 @@ constexpr uint64_t kMaxPreparedFile = ChatStore::kMaxFile;
 
 constexpr StringView kInstructions = "You are a helpful assistant on a TheoryCraftOS computer. Answer from what you know, clearly and briefly.";
 constexpr StringView kToolInstructions =
-    " You also have tools: call one when the user asks for something only a tool can do or find out, such as the time, a calculation, or anything about their files. Most questions need no tool.";
+    " You also have tools: call one when the user asks for something only a tool can do or find out, such as the time, a calculation, or anything about their files, or wants something done in an application. Most questions need no tool.";
 }  // namespace
 
 Assistant::Assistant(allocators::IAllocator& allocator, const AssistantHost& host)
     : allocator_(allocator), host_(host), store_(allocator, *host.files, kModelPartBytes, host.clock), tools_(allocator, host.tools), status_(allocator), settings_(allocator), chats_(allocator, *host.files),
-      messages_(allocator), jobs_(allocator), fetches_(allocator), compute_(allocator), seen_(allocator), loaded_(allocator), loaded_folder_(allocator), loaded_system_(allocator), stops_(allocator), read_(allocator) {
+      messages_(allocator), jobs_(allocator), fetches_(allocator), compute_(allocator), seen_(allocator), loaded_(allocator), loaded_folder_(allocator), loaded_system_(allocator), stops_(allocator), read_(allocator), asked_(allocator), granted_(allocator) {
   progress_.context = this;
   progress_.changed = [](void* self, const ModelProgress& p) {
     Assistant& a = *static_cast<Assistant*>(self);
@@ -99,7 +99,7 @@ bool Assistant::status(AssistantStatus* out) const {
   out->activity = s.activity, out->permille = s.permille, out->tokens_per_second = s.tokens_per_second, out->used = s.used, out->context = s.context, out->forgotten = s.forgotten;
   out->model_has_tools = s.model_has_tools, out->model_can_think = s.model_can_think, out->model_takes_pictures = s.model_takes_pictures, out->model_takes_sounds = s.model_takes_sounds, out->weights = s.weights, out->chat = s.chat, out->messages = static_cast<uint32_t>(messages_.count());
   out->copying = s.copying, out->phase = s.phase, out->done = s.done, out->total = s.total, out->speed = s.speed, out->download_failed = s.download_failed;
-  out->message_serial = s.message_serial, out->chats_serial = s.chats_serial, out->models_serial = s.models_serial, out->settings_serial = s.settings_serial;
+  out->question_serial = s.question_serial, out->message_serial = s.message_serial, out->chats_serial = s.chats_serial, out->models_serial = s.models_serial, out->settings_serial = s.settings_serial;
   const bool starting = s.download.empty() && fetches_.count() > 0;      // (asked for, and its thread has not looked yet)
   out->downloads_waiting = static_cast<uint32_t>(fetches_.count()) - starting;
   out->busy = s.activity != Activity::Idle || working_;
@@ -287,6 +287,7 @@ bool Assistant::send(StringView text, ArrayView<const String> files) {
       (void)messages_.remove_at(messages_.count() - 1);
       return false;
     }
+    granted_.clear(), permission_ = Permission::Open;
     status_.activity = Activity::Reading, status_.permille = 0;
     status_.error.clear();
     ++status_.message_serial;
@@ -304,6 +305,7 @@ bool Assistant::retry() {
     while (last > 0 && messages_[last - 1]->role != ChatMessage::Role::User) --last;
     if (last == 0 || !post(Job::Kind::Answer)) return false;
     while (messages_.count() > last) (void)messages_.remove_at(messages_.count() - 1);
+    granted_.clear(), permission_ = Permission::Open;
     status_.activity = Activity::Reading, status_.permille = 0;
     status_.error.clear();
     ++status_.message_serial;
@@ -997,15 +999,25 @@ bool Assistant::run_tool(const ToolCall& call) {
   String text(allocator_);
   if (call.name.empty()) return add_tool_message("", "This was not a valid tool call: it must be a JSON object with \"name\" and \"arguments\".", true);
   if (!settings(&s)) [[unlikely]] return false;
-  const ToolBox::Ask ask = tools_.check(s.tools, call.name, call.arguments, &text);
+  // (asked again after the user agreed: what the call is about may have changed meanwhile, and then they are asked about what it is now)
+  List<uint32_t> granted(allocator_);
+  uint32_t grants = 0;
+  {
+    kernel::ScopedMutex guard(lock_);
+    if (!granted.append(granted_.view())) [[unlikely]] return false;
+  }
+  const ToolBox::Ask ask = tools_.check(s.tools, call.name, call.arguments, &text, granted.view(), &grants);
   Permission permission;
   {
     kernel::ScopedMutex guard(lock_);
     permission = permission_;
     permission_ = Permission::Open;
+    if (ask == ToolBox::Ask::Yes && permission == Permission::Allowed && asked_ != text.view()) permission = Permission::Open;
+    if (ask == ToolBox::Ask::Yes && permission == Permission::Allowed && grants && !granted_.push_back(grants)) [[unlikely]] return false;
     if (ask == ToolBox::Ask::Yes && permission == Permission::Open) {
-      (void)status_.question.assign(text);
+      if (!asked_.assign(text) || !status_.question.assign(text)) [[unlikely]] return false;
       status_.activity = Activity::Asking;
+      ++status_.question_serial;
     }
   }
   if (ask == ToolBox::Ask::Refused) return add_tool_message(call.name, text, true);

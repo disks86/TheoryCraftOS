@@ -60,6 +60,7 @@ class TextBox : public Control {
   void on_mouse_up(const MouseArgs& args) override { dragging_ = false; }
   void prepare_context_menu(int32_t x, int32_t y) override;
   bool on_key(const KeyArgs& args) override;
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {160, 24}; }

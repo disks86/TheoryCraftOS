@@ -72,6 +72,7 @@ class BreadcrumbBar : public Control {
   void on_mouse_move(const MouseArgs& args) override;
   void on_mouse_leave() override;
   void on_mouse_down(const MouseArgs& args) override;
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {320, 24}; }

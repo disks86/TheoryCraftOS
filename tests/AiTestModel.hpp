@@ -214,6 +214,8 @@ inline std::string encoder_model(const EncoderShape& s, uint32_t seed = 1, std::
 
 // What the scripted model does, by a word in the last message:
 //   "calc"   calls calculate with 6*7       "write"  calls write_file (/Desktop/Documents/made.txt)      "open"  calls open_application (Calculator)
+//   "click"  calls click_control (the 7 of the Calculator) and then write_file
+//   "look"   calls list_controls for the Assistant's own window
 //   "page"   calls read_web_page            "broken" calls a tool with damaged arguments                 "forever" says "la " until it is stopped
 //   "empty"  says nothing
 //   "think"  thinks first, then answers     (a tool's answer) "The tool has answered."                  anything else: "Hello there, how are you?"
@@ -226,6 +228,9 @@ inline std::string scripted_model() {
       {"<|calc|>", {"Let me see. ", call + "{\"name\": \"calculate\", \"arguments\": {\"expression\": \"6*7\"}}" + end}},
       {"<|write|>", {call + "{\"name\": \"write_file\", \"arguments\": {\"path\": \"/Desktop/Documents/made.txt\", \"content\": \"made by a model\"}}" + end}},
       {"<|open|>", {call + "{\"name\": \"open_application\", \"arguments\": {\"name\": \"Calculator\"}}" + end}},
+      {"<|click|>", {call + "{\"name\": \"click_control\", \"arguments\": {\"window\": \"Calculator\", \"control\": \"7\"}}" + end,
+                     call + "{\"name\": \"write_file\", \"arguments\": {\"path\": \"/Desktop/Documents/made.txt\", \"content\": \"made\"}}" + end}},
+      {"<|look|>", {call + "{\"name\": \"list_controls\", \"arguments\": {\"window\": \"Assistant\"}}" + end}},
       {"<|page|>", {call + "{\"name\": \"read_web_page\", \"arguments\": {\"url\": \"https://example.com/\"}}" + end}},
       {"<|broken|>", {call + "{\"name\": \"calculate\", \"arguments\": " + end}},
       {"<|think|>", {"<think>", "Hmm, hmm.", "</think>", "I have thought."}},
@@ -253,7 +258,7 @@ inline std::string scripted_model() {
   w.integer("llama.attention.key_length", 8), w.integer("llama.feed_forward_length", 4), w.real("llama.attention.layer_norm_rms_epsilon", 1e-6f);
   w.integer("tokenizer.ggml.eos_token_id", 256);
   std::string pick;
-  for (const char* word : {"calc", "write", "open", "page", "broken", "think", "forever", "empty"}) pick += std::string("{%- elif '") + word + "' in last.content %}{{ '<|" + word + "|>' }}";
+  for (const char* word : {"calc", "write", "open", "click", "look", "page", "broken", "think", "forever", "empty"}) pick += std::string("{%- elif '") + word + "' in last.content %}{{ '<|" + word + "|>' }}";
   w.text("tokenizer.chat_template",
          "{%- if tools %}{{ '<|tools|>' }}{{ tools | length }}{%- endif %}{%- for m in messages %}{{ '<|' + m.role + '|>' }}{{ m.content }}"
          "{%- if m.tool_calls %}{% for c in m.tool_calls %}{{ c.function.name }}{% endfor %}{%- endif %}{{ '<|im_end|>' }}{%- endfor %}"

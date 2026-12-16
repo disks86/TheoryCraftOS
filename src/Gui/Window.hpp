@@ -143,7 +143,8 @@ class Window final : public Control {
   // Queues the handler (or calls it, see Handler). Safe from any thread.
   void dispatch(const Handler& handler, Control& sender);
   // Waits until no handler is queued or running; false on timeout. For shutdown and tests.
-  bool wait_for_handlers(uint64_t timeout_us);
+  // `except`: handlers of this lane (an application window's) do not count.
+  bool wait_for_handlers(uint64_t timeout_us, const Control* except = nullptr);
   // Runs `work` on a new thread; when it returns `done` is fired with this window as sender. The UI stays
   // live meanwhile and `work` may use any setter. With no threads it simply runs both in the caller.
   bool run_async(void (*work)(void* context), void* context, Handler done = {});
@@ -165,6 +166,13 @@ class Window final : public Control {
   void mouse_move(int32_t x, int32_t y);
   void mouse_button(int32_t x, int32_t y, MouseButton button, bool pressed);
   void mouse_wheel(int32_t x, int32_t y, int32_t delta);
+  // Where the pointer is, whether a button is held down on a control (or a drag runs), and the control a press at (x, y) would go to (null: none). UI lock.
+  Point pointer() const { return cursor_; }
+  bool pointer_busy() const { return captured_ || drag_source_; }
+  Control* control_at(int32_t x, int32_t y) {
+    Point origin;
+    return target_at(x, y, &origin);
+  }
   void key(const KeyArgs& args);  // a key press (or repeat)
   // A key pressed or released, offered first to a focused control that takes raw keys (Control::wants_raw_keys()). True if it was used up -
   // delivered to that control, or a press taken by the key filter - and key() must not be called for it; false: go on as usual (key() for a
@@ -265,7 +273,7 @@ class Window final : public Control {
   const Control* lane_of(const Control& sender);
   // With queue_mutex_ held.
   bool lane_busy(const Control* lane) const;
-  bool any_busy() const;
+  bool any_busy(const Control* except = nullptr) const;
   bool spawn_worker();  // (false: no thread to be had)
 
   graphics::IRenderer2D* renderer_;

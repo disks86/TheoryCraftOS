@@ -143,6 +143,8 @@ class ListView : public Control {
   void on_mouse_wheel(const MouseArgs& args) override;
   void prepare_context_menu(int32_t x, int32_t y) override;
   bool on_key(const KeyArgs& args) override;
+  void describe(ControlDescription* out) const override;
+  void reveal_part(uint32_t key) override { ensure_visible(key); }
 
  protected:
   Size default_size() const override { return {320, 200}; }

@@ -118,6 +118,7 @@ class RemoteScreenView : public gui::Control {
   void on_mouse_wheel(const gui::MouseArgs& args) override;
   gui::CursorShape cursor_shape(int32_t x, int32_t y) const override;
   bool cursor_image(graphics::Surface* image, gui::Point* hot) const override;
+  void describe(gui::ControlDescription* out) const override;
 
  private:
   void send_pointer(int32_t x, int32_t y);

@@ -80,4 +80,17 @@ bool MenuButton::on_key(const KeyArgs& args) {
   return false;
 }
 
+void MenuButton::describe(ControlDescription* out) const {
+  out->is("menu button", text_);
+  for (uint32_t i = 0; i < menu_.item_count() && out->wants_more(); ++i) {
+    const MenuItem* it = menu_.item(i);
+    if (it->separator) continue;
+    ControlDescription::Part* p = out->add(it->text, {}, i);
+    if (!p) continue;
+    p->from = ControlDescription::Part::kControl;
+    p->enabled = it->enabled();
+    if (it->checked()) p->mark = ControlDescription::Mark::On;
+  }
+}
+
 }  // namespace gui

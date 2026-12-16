@@ -60,7 +60,7 @@ AssistantWindow::AssistantWindow(allocators::IAllocator& allocator)
       input_(allocator, *this), attach_(allocator), remove_(allocator), send_(allocator), stop_(allocator), search_label_(allocator), details_(allocator), download_status_(allocator), search_(allocator), model_list_(allocator), model_menu_(allocator),
       use_(allocator), download_(allocator), import_(allocator), delete_(allocator), cancel_(allocator), progress_(allocator), instructions_label_(allocator), context_label_(allocator), memory_label_(allocator),
       device_(allocator), tools_label_(allocator), instructions_(allocator), apply_(allocator), context_(allocator), memory_(allocator), think_(allocator), processor_(allocator), tool_files_(allocator),
-      tool_applications_(allocator), tool_web_(allocator), privacy_(allocator), ask_(allocator), asked_name_(allocator), shown_(allocator), chat_numbers_(allocator), rows_(allocator), attachments_(allocator), model_names_(allocator),
+      tool_applications_(allocator), tool_web_(allocator), privacy_(allocator), ask_(allocator), tool_question_(allocator), asked_name_(allocator), shown_(allocator), chat_numbers_(allocator), rows_(allocator), attachments_(allocator), model_names_(allocator),
       here_(allocator), stopped_(allocator), worker_(allocator) {
   set_title("Assistant");
   set_bounds({90, 40, 820, 580});
@@ -181,7 +181,7 @@ AssistantWindow::AssistantWindow(allocators::IAllocator& allocator)
   processor_.set_text("Use only the CPU, no graphics or neural processor (slow)");
   tools_label_.set_text("The assistant may, when it is useful for an answer:");
   tool_files_.set_text("Look at your files in /Desktop, and write files after asking you");
-  tool_applications_.set_text("Open applications");
+  tool_applications_.set_text("Open applications, and use their windows after asking you");
   tool_web_.set_text("Read web pages, after asking you each time");
   for (CheckBox* c : {&think_, &processor_, &tool_files_, &tool_applications_, &tool_web_}) c->on_changed({&AssistantWindow::on_setting, this});
   privacy_.set_text("Everything you say stays on this computer: the model runs here. The network is only used to download models, and to read web pages if you allow that.");
@@ -196,6 +196,7 @@ AssistantWindow::AssistantWindow(allocators::IAllocator& allocator)
   add(&tabs_);
   add(&status_);
   ask_.on_result({&AssistantWindow::on_answer, this});
+  tool_question_.on_answer({&AssistantWindow::on_tool_answer, this});
   question_text_.set_visible(false), allow_.set_visible(false), refuse_.set_visible(false);
   show_conversation();
   show_status();
@@ -250,7 +251,7 @@ void AssistantWindow::refresh() {
   shown_.model_has_tools = now.model_has_tools, shown_.model_can_think = now.model_can_think, shown_.model_takes_pictures = now.model_takes_pictures, shown_.model_takes_sounds = now.model_takes_sounds, shown_.weights = now.weights, shown_.chat = now.chat, shown_.messages = now.messages;
   shown_.downloads_waiting = now.downloads_waiting, shown_.copying = now.copying, shown_.phase = now.phase, shown_.done = now.done, shown_.total = now.total, shown_.speed = now.speed;
   shown_.download_failed = now.download_failed, shown_.busy = now.busy;
-  shown_.message_serial = now.message_serial, shown_.chats_serial = now.chats_serial, shown_.models_serial = now.models_serial, shown_.settings_serial = now.settings_serial;
+  shown_.question_serial = now.question_serial, shown_.message_serial = now.message_serial, shown_.chats_serial = now.chats_serial, shown_.models_serial = now.models_serial, shown_.settings_serial = now.settings_serial;
   shown_.model = util::move(now.model), shown_.device = util::move(now.device), shown_.error = util::move(now.error), shown_.question = util::move(now.question), shown_.download = util::move(now.download);
   shown_.download_result = util::move(now.download_result);
   if (models) read_models();
@@ -538,6 +539,10 @@ void AssistantWindow::update_controls() {
     chat_.invalidate();
   }
   if (asking && question_text_.text() != shown_.question.view()) question_text_.set_text(shown_.question);
+  // A dialog that is open keeps this window from being used, and another window the assistant works in may hide it: then it asks in a dialog of its own.
+  if (!asking) tool_question_.withdraw();
+  else if (question_shown_ != shown_.question_serial && manager() && (manager()->has_modal() || (applications_ && applications_->took_front())) && tool_question_.show(*manager(), shown_.question))
+    question_shown_ = shown_.question_serial;
 
   const ModelRow* row = selected_row();
   ai::ModelName typed(allocator_);
@@ -820,6 +825,10 @@ void AssistantWindow::on_retry(void* self, Control&) {
 void AssistantWindow::on_allow(void* self, Control&) {
   if (window_of(self).assistant_) window_of(self).assistant_->answer_question(true);
 }
+void AssistantWindow::on_tool_answer(void* self, Control&) {
+  AssistantWindow& w = window_of(self);
+  if (w.assistant_) w.assistant_->answer_question(w.tool_question_.allowed());
+}
 void AssistantWindow::on_refuse(void* self, Control&) {
   if (window_of(self).assistant_) window_of(self).assistant_->answer_question(false);
 }
@@ -1048,7 +1057,10 @@ void AssistantWindow::arrange_conversation(const Rect2D& all) {
   place(attach_, rect(x + wide - buttons - kGap - attach, y, attach, kRow));
   y -= kGap;
   if (question_text_.visible()) {
-    const int32_t answer = width_of(refuse_), tall = 2 * kRow + kGap;
+    const int32_t answer = width_of(refuse_), most = Paragraph::height_of(AssistantQuestion::kMaxLines);
+    // (as high as the question needs, so that what is agreed to can be read)
+    const int32_t all_of_it = Paragraph::height_for(question_text_.text(), wide - answer - kGap), text = all_of_it < most ? all_of_it : most;
+    const int32_t tall = text > 2 * kRow + kGap ? text : 2 * kRow + kGap;
     y -= tall;
     place(question_text_, rect(x, y, wide - answer - kGap, tall));
     place(refuse_, rect(x + wide - answer, y, answer, kRow));

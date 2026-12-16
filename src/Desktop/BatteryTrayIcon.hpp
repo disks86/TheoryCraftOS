@@ -62,6 +62,7 @@ class BatteryTrayIcon : public gui::Control {
   void on_mouse_enter() override;
   void on_mouse_leave() override;
   void on_focus_changed(bool) override;
+  void describe(gui::ControlDescription* out) const override;
 
  protected:
   gui::Size default_size() const override { return {kWidth, 0}; }

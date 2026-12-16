@@ -40,6 +40,7 @@ class ColorPickerPopup final : public Control {
   void on_mouse_move(const MouseArgs& args) override;
   void on_mouse_up(const MouseArgs&) override { drag_ = Drag::None; }
   bool on_key(const KeyArgs& args) override;
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {kWidth, kHeight}; }
@@ -77,6 +78,7 @@ class ColorPicker : public Control {
   void on_mouse_down(const MouseArgs& args) override;
   bool on_key(const KeyArgs& args) override;
   void on_popup_closed(Control*) override { open_ = false; invalidate(); }
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {112, 24}; }

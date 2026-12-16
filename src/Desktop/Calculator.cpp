@@ -300,4 +300,9 @@ bool Calculator::on_key(const KeyArgs& args) {
   return Frame::on_key(args);
 }
 
+void CalculatorDisplay::describe(gui::ControlDescription* out) const {
+  out->is("display");
+  out->holds(text_);
+}
+
 }  // namespace desktop

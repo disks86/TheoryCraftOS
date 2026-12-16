@@ -839,4 +839,19 @@ bool ListView::on_key(const KeyArgs& args) {
   }
 }
 
+void ListView::describe(ControlDescription* out) const {
+  out->is("list");
+  String cell(allocator()), rest(allocator());
+  const Rect2D body = body_rect();
+  for (uint32_t i = 0; i < model_.row_count() && out->wants_more(); ++i) {
+    // The first column is what the item is called; the others are told only where they show.
+    rest.clear();
+    for (uint32_t column = 1; mode_ == ViewMode::Details && column < columns_.count(); ++column)
+      if (model_.cell_text(i, column, &cell) && !cell.empty()) (void)(rest.append(" | ") && rest.append(cell));
+    if (!model_.cell_text(i, 0, &cell)) continue;
+    Rect2D row;
+    if (ControlDescription::Part* p = out->add(cell, item_rect(i, &row) ? intersect(row, body) : Rect2D{}, i, rest)) p->selected = is_selected(i);
+  }
+}
+
 }  // namespace gui

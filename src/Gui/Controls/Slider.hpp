@@ -60,6 +60,7 @@ class Slider : public Control {
 
   // The thumb's rectangle in this control's coordinates (for painting and tests).
   Rect2D thumb_rect() const;
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override {

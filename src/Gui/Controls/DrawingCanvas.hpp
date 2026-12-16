@@ -136,6 +136,7 @@ class DrawingCanvas : public Control {
   void on_mouse_leave() override;
   void on_mouse_wheel(const MouseArgs& args) override;
   bool on_key(const KeyArgs& args) override;
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {400, 300}; }

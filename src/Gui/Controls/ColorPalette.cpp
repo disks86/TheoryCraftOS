@@ -118,4 +118,19 @@ void ColorPalette::on_mouse_down(const MouseArgs& args) {
   }
 }
 
+void ColorPalette::describe(ControlDescription* out) const {
+  out->is("colors");
+  const auto code_of = [](uint32_t argb, char* text) {
+    text[0] = '#';
+    for (uint32_t i = 0; i < 6; ++i) text[i + 1] = "0123456789ABCDEF"[(argb >> (20 - 4 * i)) & 15];
+    return StringView(text, 7);
+  };
+  char code[7];
+  String value(allocator());
+  (void)(value.append(code_of(primary_, code)) && value.append(", second ") && value.append(code_of(secondary_, code)));
+  out->holds(value);
+  for (uint32_t i = 0; i < colors_.count() && out->wants_more(); ++i)
+    if (ControlDescription::Part* p = out->add(code_of(colors_[i], code), swatch_rect(i), i)) p->selected = colors_[i] == primary_;
+}
+
 }  // namespace gui

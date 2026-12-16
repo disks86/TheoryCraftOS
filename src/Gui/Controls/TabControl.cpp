@@ -251,4 +251,21 @@ bool TabControl::on_key(const KeyArgs& args) {
   return false;
 }
 
+void TabControl::describe(ControlDescription* out) const {
+  out->is("tabs");
+  const Rect2D row{kBorder, 0, static_cast<uint32_t>(row_width() > 0 ? row_width() : 0), static_cast<uint32_t>(kTabHeight)};
+  for (uint32_t i = 0; i < pages_.count() && out->wants_more(); ++i) {
+    if (ControlDescription::Part* p = out->add(titles_[i], intersect(tab_rect(i), overflows() ? row : Rect2D{0, 0, bounds_.width, static_cast<uint32_t>(kTabHeight)}), i)) p->selected = static_cast<int32_t>(i) == selected_;
+    if (closable_) (void)out->add(titles_[i], overflows() ? intersect(close_rect(i), row) : close_rect(i), i, StringView(), "close");
+  }
+}
+
+void TabControl::reveal_part(uint32_t key) {
+  int32_t from = 0;
+  for (uint32_t i = 0; i < key && i < titles_.count(); ++i) from += tab_width(i);
+  const int32_t to = from + tab_width(key);
+  if (to - scroll_ > row_width()) scroll_to(to - row_width());
+  if (from < scroll_) scroll_to(from);
+}
+
 }  // namespace gui

@@ -159,4 +159,20 @@ bool Pagination::on_key(const KeyArgs& args) {
   }
 }
 
+void Pagination::describe(ControlDescription* out) const {
+  out->is("pages");
+  out->holds_number(int64_t{current_} + 1);
+  out->ranges(1, page_count_);
+  if (ControlDescription::Part* p = out->add("Previous", previous_rect(), 0)) p->enabled = current_ > 0;
+  int32_t shown[kMaxEntries];
+  const int32_t n = entries(ArrayView<int32_t>(shown, kMaxEntries));
+  String number(allocator());
+  for (int32_t i = 0; i < n; ++i) {
+    number.clear();
+    if (shown[i] == kGap || !number.append_int(int64_t{shown[i]} + 1)) continue;
+    if (ControlDescription::Part* p = out->add(number, entry_rect(i), static_cast<uint32_t>(i) + 1)) p->selected = shown[i] == current_;
+  }
+  if (ControlDescription::Part* p = out->add("Next", next_rect(), static_cast<uint32_t>(n) + 1)) p->enabled = current_ + 1 < page_count_;
+}
+
 }  // namespace gui

@@ -35,6 +35,7 @@ class DropDownList final : public Control {
   void on_mouse_up(const MouseArgs& args) override;
   bool on_key(const KeyArgs& args) override;
   void start(int32_t highlighted) { highlighted_ = highlighted; }
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override;
@@ -74,6 +75,7 @@ class DropDown : public Control {
   void choose(int32_t index);
   const StringList& items() const { return items_; }
   void close_list();
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {140, 24}; }

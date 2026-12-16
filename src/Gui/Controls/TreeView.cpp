@@ -450,4 +450,25 @@ bool TreeView::on_key(const KeyArgs& args) {
   }
 }
 
+void TreeView::describe(ControlDescription* out) const {
+  out->is("tree");
+  String before(allocator()), up(allocator()), note(allocator());
+  for (const int32_t node : rows_) {
+    if (!out->wants_more()) break;
+    before.clear();
+    for (int32_t parent = parent_of(node); parent >= 0; parent = parent_of(parent)) {
+      up.clear();
+      (void)(up.append(node_text(parent)) && (before.empty() || (up.append(" > ") && up.append(before))) && before.assign(up));
+    }
+    note.clear();
+    if (!node_note(node).empty()) (void)(note.append(" | ") && note.append(node_note(node)));
+    Rect2D row;
+    const Rect2D inside{kBorder, kBorder, bounds_.width, bounds_.height > 2 * kBorder ? bounds_.height - 2 * kBorder : 0};
+    ControlDescription::Part* p = out->add(node_text(node), node_rect(node, &row) ? intersect(row, inside) : Rect2D{}, static_cast<uint32_t>(node), note, before);
+    if (!p) continue;
+    p->selected = node == selected_;
+    if (has_children(node)) p->opens = expanded(node) ? ControlDescription::Opens::Open : ControlDescription::Opens::Closed;
+  }
+}
+
 }  // namespace gui

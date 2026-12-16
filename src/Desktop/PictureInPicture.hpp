@@ -46,6 +46,7 @@ class PictureInPictureView : public gui::Control {
   void paint(gui::Painter& painter) override;
   void on_mouse_down(const gui::MouseArgs& args) override;
   bool on_key(const gui::KeyArgs& args) override;
+  void describe(gui::ControlDescription* out) const override;
 
  private:
   browser::PageObjects* objects_ = nullptr;

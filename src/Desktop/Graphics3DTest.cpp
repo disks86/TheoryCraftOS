@@ -373,4 +373,10 @@ void Graphics3DTest::on_gpu_changed(void* self, gui::Control&) {
   t->view_.set_use_gpu(t->gpu_box_.checked());
 }
 
+void CubeView::describe(gui::ControlDescription* out) const {
+  out->is("3D picture");
+  String rate(allocator());
+  if (rate.append_uint(fps_) && rate.append(" frames a second")) out->holds(rate);
+}
+
 }  // namespace desktop

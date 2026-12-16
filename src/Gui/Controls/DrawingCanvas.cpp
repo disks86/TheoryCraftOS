@@ -947,4 +947,10 @@ bool DrawingCanvas::on_key(const KeyArgs& args) {
   return false;
 }
 
+void DrawingCanvas::describe(ControlDescription* out) const {
+  out->is("drawing");
+  String size(allocator());
+  if (size.append_uint(width_) && size.append(" x ") && size.append_uint(height_) && size.append(" pixels, shown at ") && size.append_uint(uint64_t{100} * zoom_) && size.append("%")) out->holds(size);
+}
+
 }  // namespace gui

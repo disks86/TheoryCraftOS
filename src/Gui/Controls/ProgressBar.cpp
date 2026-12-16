@@ -43,4 +43,10 @@ void ProgressBar::paint(Painter& painter) {
   painter.pop_frame();
 }
 
+void ProgressBar::describe(ControlDescription* out) const {
+  out->is("progress bar");
+  out->holds_number(static_cast<int64_t>(value_));
+  out->ranges(0, static_cast<int64_t>(maximum_));
+}
+
 }  // namespace gui

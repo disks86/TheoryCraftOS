@@ -213,11 +213,68 @@ static void test_tools() {
   CHECK(run("read_file", "{\"path\": \"/Desktop/long.txt\"}").size() < 2400);
 }
 
+// An application whose window "12" is asked about: what is asked can be changed, as a window's title can while the user is still reading the question.
+struct TestApplications final : IApplications {
+  std::string title = "Calculator", did;
+  bool grant = true;
+  uint32_t checks = 0;
+  bool list_available(String* out) override { return out->append("Calculator\n"); }
+  bool list_open(String* out) override { return out->append("[12] Calculator\n"); }
+  bool open(StringView name, String* out) override { return did += "open " + std::string(name.data(), name.size()) + ";", out->append("In front now."); }
+  Consent check(const ApplicationAction& action, ArrayView<const uint32_t> granted, String* question, uint32_t* grants) override {
+    ++checks;
+    if (action.window == StringView("Assistant")) return (void)question->append("No."), Consent::Refused;
+    for (const uint32_t g : granted)
+      if (g == 12) return Consent::NotNeeded;
+    *grants = grant ? 12 : 0;
+    return question->append("Use ") && question->append(StringView(title.c_str())) ? Consent::Ask : Consent::Refused;
+  }
+  bool run(const ApplicationAction& a, uint64_t most, const bool*, String* out) override {
+    const auto text = [](StringView t) { return std::string(t.data(), t.size()); };
+    did += std::to_string(static_cast<int>(a.kind)) + " " + text(a.window) + "/" + text(a.control) + "/" + text(a.item) + "/" + text(a.text) + (a.twice ? " twice" : "") + (a.button == ApplicationAction::Button::Right ? " right" : "") +
+           (a.replace ? " replace" : "") + (a.has_point ? " at " + std::to_string(a.x) + "," + std::to_string(a.y) : "") + (a.start > 1 ? " from " + std::to_string(a.start) : "") + ";";
+    return most > 0 && out->append("Done.");
+  }
+};
+
+static void application_tools() {
+  TestApplications applications;
+  ToolHost host;
+  host.applications = &applications;
+  const ToolBox box(g_pool, host);
+  const Value offered = box.definitions(ToolChoice{});
+  uint32_t found = 0;
+  for (uint64_t i = 0; i < offered.size(); ++i) {
+    const StringView name = offered.at(i).get("function").get("name").as_text();
+    for (const char* n : {"list_applications", "list_open_applications", "open_application", "close_application", "list_controls", "click_control", "type_text", "press_keys"}) found += name == n;
+  }
+  CHECK(found == 8 && box.definitions(ToolChoice{true, false, true}).size() == offered.size() - 8);
+  const auto use = [&](const char* name, const char* arguments) {
+    String q(g_pool), r(g_pool);
+    uint32_t grants = 0;
+    const ToolBox::Ask ask = box.check(ToolChoice{}, name, parse_json(g_pool, arguments), &q, {}, &grants);
+    applications.did.clear();
+    if (ask == ToolBox::Ask::Refused) return "!" + std::string(q.c_str());
+    CHECK(box.run(name, parse_json(g_pool, arguments), nullptr, &r) && !r.empty());
+    return (ask == ToolBox::Ask::Yes ? "?" : "") + applications.did;
+  };
+  CHECK(use("open_application", "{\"name\": \"Paint\"}") == "open Paint;" && use("list_applications", "{}").empty() && use("list_open_applications", "{}").empty());
+  CHECK(use("list_controls", "{\"window\": 12}") == "?0 12///;" && use("list_controls", "{\"window\": \"12\", \"control\": 14, \"start\": 30}") == "?0 12/14// from 30;");
+  CHECK(use("click_control", "{\"window\": \"A\", \"control\": \"List\", \"item\": 3, \"button\": \"right\", \"double\": true, \"x\": 4, \"y\": -9}") == "?1 A/List/3/ twice right at 4,-1;");
+  CHECK(use("type_text", "{\"window\": \"A\", \"text\": \"\", \"replace\": true}") == "?2 A/// replace;" && use("press_keys", "{\"window\": \"A\", \"keys\": \"ctrl+s\"}") == "?3 A///ctrl+s;" && use("close_application", "{\"window\": \"A\"}") == "?4 A///;");
+  CHECK(use("type_text", "{\"window\": \"A\"}")[0] == '!' && use("press_keys", "{\"window\": \"A\", \"keys\": \"\"}")[0] == '!' && use("click_control", "{\"control\": \"7\"}")[0] == '!' && use("click_control", "{\"window\": \"Assistant\", \"control\": \"Allow\"}") == "!No.");
+  String said(g_pool);
+  const auto describe = [&](const char* name, const char* arguments) { return ToolBox::describe(name, parse_json(g_pool, arguments), &said) ? std::string(said.c_str()) : std::string(); };
+  CHECK(describe("click_control", "{\"window\": \"A\", \"control\": \"Save\"}") == "Click Save" && describe("click_control", "{\"window\": 1, \"control\": 2}") == "Click in a window" && describe("click_control", "{\"window\": 1, \"control\": 2, \"item\": \"File > Save\"}") == "Click File > Save");
+  CHECK(describe("list_controls", "{\"window\": \"12\"}") == "Look at a window" && describe("close_application", "{\"window\": \"Paint\"}") == "Close Paint" && describe("type_text", "{\"window\": 1, \"text\": \"hello\"}") == "Type hello");
+}
+
 // --- The service ----------------------------------------------------------------
 
 struct Machine {
   filesystem::RamFileSystem files{g_pool};
   PageNetwork pages;
+  TestApplications applications;
   uint32_t changes = 0, released = 0;
   static bool hardware(void*, ComputeHardware* out) {
     out->processors = 3, out->free_memory = uint64_t{1} << 30;
@@ -227,6 +284,7 @@ struct Machine {
     AssistantHost h;
     h.files = h.tools.files = &files;
     h.tools.network = &pages;
+    h.tools.applications = &applications;
     h.context = h.changed_context = this;
     h.hardware = &hardware;
     h.release_hardware = [](void* self) { __atomic_fetch_add(&static_cast<Machine*>(self)->released, 1u, __ATOMIC_RELAXED); };
@@ -285,6 +343,28 @@ static void test_service() {
     CHECK(a.send("write") && wait(a, asking));
     a.answer_question(true), a.answer_question(false);      // (only the first counts)
     CHECK(wait(a, idle) && get(machine.files, "/Desktop/Documents/made.txt") == "made by a model");
+    // What the user allows is what they read: when the window is called something else by then, they are asked about that.
+    const auto question = [&](const char* text) {
+      AssistantStatus q(g_pool);
+      return wait(a, asking) && a.status(&q) && q.question == StringView(text);
+    };
+    CHECK(a.send("click") && question("Use Calculator") && machine.applications.did.empty());
+    machine.applications.title = "Paint";
+    a.answer_question(true);
+    for (int i = 0; i < 2000 && !question("Use Paint"); ++i) usleep(1000);
+    CHECK(question("Use Paint") && machine.applications.did.empty());
+    a.answer_question(true);
+    const char* write_question = "Replace everything in this file?\n/Desktop/Documents/made.txt";
+    for (int i = 0; i < 2000 && !question(write_question); ++i) usleep(1000);
+    CHECK(question(write_question) && machine.applications.did == "1 Calculator/7//;");
+    a.answer_question(false);
+    CHECK(wait(a, idle) && get(machine.files, "/Desktop/Documents/made.txt") == "made by a model");
+    // Leave for a window ends with the answer.
+    CHECK(a.send("click") && question("Use Paint") && machine.applications.did == "1 Calculator/7//;");
+    a.answer_question(false);
+    for (int i = 0; i < 2000 && !question(write_question); ++i) usleep(1000);
+    a.stop();
+    CHECK(wait(a, idle) && machine.applications.did == "1 Calculator/7//;" && get(machine.files, "/Desktop/Documents/made.txt") == "made by a model");
     // The answer that does not end by itself ends where the model's memory does.
     AssistantSettings s(g_pool);
     CHECK(a.settings(&s));
@@ -547,6 +627,7 @@ static void test_damaged_files() {
 int main() {
   test_answers();
   test_tools();
+  application_tools();
   test_service();
   test_attachments();
   test_damaged_files();

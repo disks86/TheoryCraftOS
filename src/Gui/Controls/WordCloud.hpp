@@ -59,6 +59,7 @@ class WordCloud : public Control {
   bool on_key(const KeyArgs& args) override;
 
   static constexpr int32_t kMargin = 6, kMaxScale = 4, kWordGap = 10, kLineGap = 2;
+  void describe(ControlDescription* out) const override;
 
  private:
   void select(int32_t index);

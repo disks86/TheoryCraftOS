@@ -54,6 +54,7 @@ class ScrollBar : public Control {
 
   // The thumb in this control's coordinates (empty when everything fits); for painting and tests.
   Rect2D thumb_rect() const;
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override {

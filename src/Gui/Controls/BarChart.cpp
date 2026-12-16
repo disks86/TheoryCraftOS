@@ -205,4 +205,13 @@ bool BarChart::on_key(const KeyArgs& args) {
   return false;
 }
 
+void BarChart::describe(ControlDescription* out) const {
+  out->is("bar chart");
+  String value(allocator());
+  for (int32_t i = 0; i < bar_count() && out->wants_more(); ++i) {
+    if (!value.assign(": ") || !value.append_uint(bar_value(i))) continue;
+    if (ControlDescription::Part* p = out->add(bar_label(i), column_rect(i), static_cast<uint32_t>(i), value)) p->selected = i == selected_;
+  }
+}
+
 }  // namespace gui

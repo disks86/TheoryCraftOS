@@ -59,6 +59,7 @@ class Button : public Control {
   void on_mouse_leave() override {}
   bool on_key(const KeyArgs& args) override;
   void access_activate(uint32_t label) override;
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return standard_size_for(text_.view()); }

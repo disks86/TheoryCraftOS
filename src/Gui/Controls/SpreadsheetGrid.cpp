@@ -518,4 +518,30 @@ bool SpreadsheetGrid::on_key(const KeyArgs& args) {
   return false;
 }
 
+void SpreadsheetGrid::describe(ControlDescription* out) const {
+  out->is("spreadsheet");
+  String name(allocator()), cell(allocator()), after(allocator());
+  const Rect2D body = body_rect();
+  const auto name_of = [&](uint32_t column, uint32_t row) {
+    column_title(column, &name);
+    return name.append_uint(uint64_t{row} + 1);
+  };
+  if (name_of(active_column_, active_row_)) out->holds(name);      // (where the cursor is)
+  // The cells with something in them, and the empty ones on show when one is looked for by its name.
+  const uint64_t across = columns(), cells = across * rows();
+  constexpr uint64_t kMostCells = 200000;
+  for (uint64_t i = 0; i < cells && i < kMostCells && out->wants_more(); ++i) {
+    const uint32_t column = static_cast<uint32_t>(i % across), row = static_cast<uint32_t>(i / across);
+    if (out->looks_for_name() && (!name_of(column, row) || !out->wants(name))) continue;
+    bool right = false;
+    cell.clear();
+    if (!model_->cell_text(column, row, &cell, &right)) continue;
+    const bool shown = column >= first_column_ && row >= first_row_ && row - first_row_ <= visible_row_count() && column - first_column_ <= visible_column_count();
+    if (cell.empty() && !out->looks_for_name()) continue;
+    after.clear();
+    if (!name_of(column, row) || !(cell.empty() || (after.append(": ") && after.append(cell)))) continue;
+    if (ControlDescription::Part* p = out->add(name, shown ? intersect(cell_rect(column, row), body) : Rect2D{}, static_cast<uint32_t>(i), after)) p->selected = column == active_column_ && row == active_row_;
+  }
+}
+
 }  // namespace gui

@@ -53,6 +53,7 @@ class ColorSpectrum : public Control {
   void on_mouse_move(const MouseArgs& args) override;
   void on_mouse_up(const MouseArgs&) override { drag_ = Drag::None; }
   bool on_key(const KeyArgs& args) override;
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {kField + kGap + kStrip, kField}; }

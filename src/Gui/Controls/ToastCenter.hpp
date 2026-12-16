@@ -92,6 +92,7 @@ class ToastCenter : public Control {
   void on_mouse_down(const MouseArgs& args) override;
 
   static constexpr uint32_t kInfoColor = 0xFF2060C0, kWarningColor = 0xFFE0A000, kErrorColor = 0xFFC02020, kBackground = 0xFFF8F8F8, kActionBackground = 0xFFE4E4E4;
+  void describe(ControlDescription* out) const override;
 
  private:
   struct Toast {

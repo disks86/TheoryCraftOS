@@ -49,6 +49,7 @@ class Tooltip : public Control {
 
   static constexpr int32_t kPadX = 5, kPadY = 3, kPointerGap = 14;
   static constexpr uint32_t kBackground = 0xFFFFFFE1;
+  void describe(ControlDescription* out) const override;
 
  private:
   // Moves the box to (x, y), then back inside the parent. No parent: stays where it is put.

@@ -65,6 +65,7 @@ class BarChart : public Control {
   bool on_key(const KeyArgs& args) override;
 
   static constexpr int32_t kMargin = 4, kLabelHeight = 18, kBarGap = 4;
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {260, 160}; }

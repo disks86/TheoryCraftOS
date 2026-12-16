@@ -314,4 +314,10 @@ bool ImageView::on_key(const KeyArgs& args) {
   }
 }
 
+void ImageView::describe(ControlDescription* out) const {
+  out->is("picture");
+  String size(allocator());
+  if (image_ && size.append_uint(image_->width) && size.append(" x ") && size.append_uint(image_->height) && size.append(" pixels, shown at ") && size.append_int(zoom_) && size.append("%")) out->holds(size);
+}
+
 }  // namespace gui

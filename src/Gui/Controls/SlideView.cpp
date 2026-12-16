@@ -1509,4 +1509,23 @@ bool SlideView::text_key(const KeyArgs& args) {
   return false;
 }
 
+void SlideView::describe(ControlDescription* out) const {
+  out->is("slide");
+  out->holds_number(int64_t{slide_} + 1);
+  out->ranges(1, deck_.slide_count());
+  if (slide_ >= deck_.slide_count()) return;
+  static constexpr StringView kKinds[] = {"Text Box", "Rectangle", "Ellipse", "Line", "Picture"};
+  const presentation::Slide& slide = deck_.slide(slide_);
+  String text(allocator()), name(allocator());
+  const Rect2D body = body_rect();
+  for (uint32_t i = 0; i < slide.shape_count() && out->wants_more(); ++i) {
+    const presentation::Shape& shape = slide.shape(i);
+    const uint32_t kind = static_cast<uint32_t>(shape.kind);
+    text.clear();
+    if (shape.has_text_body() && !shape.text_empty()) (void)(shape.text.text(&name) && text.append(": ") && text.append(name));
+    if (!name.assign(kind < sizeof(kKinds) / sizeof(kKinds[0]) ? kKinds[kind] : StringView("Shape")) || !name.append(" ") || !name.append_uint(uint64_t{i} + 1)) continue;
+    if (ControlDescription::Part* p = out->add(name, intersect(shape_rect(shape.id), body), shape.id, text)) p->selected = shape.id == selected_;
+  }
+}
+
 }  // namespace gui

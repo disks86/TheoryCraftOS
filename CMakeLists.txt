@@ -1007,6 +1007,8 @@ add_executable(BOOTX64
   src/Desktop/VpnProfileDialog.cpp
   src/Desktop/VpnConnections.cpp
   src/Desktop/AppManager.cpp
+  src/Desktop/AssistantApplications.cpp
+  src/Desktop/AssistantQuestion.cpp
   src/Desktop/AssistantWindow.cpp
   src/Desktop/ChatView.cpp
   src/SystemAssistant.cpp

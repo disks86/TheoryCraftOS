@@ -58,6 +58,7 @@ class SplitView : public Control {
   void on_mouse_up(const MouseArgs& args) override;
   bool on_key(const KeyArgs& args) override;
   void on_focus_changed(bool) override { invalidate(); }
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {320, 200}; }
