@@ -1013,6 +1013,22 @@ add_executable(BOOTX64
   src/Desktop/AssistantQuestion.cpp
   src/Desktop/AssistantWindow.cpp
   src/Desktop/ChatView.cpp
+  src/Desktop/MapAreaDialog.cpp
+  src/Desktop/MapsWindow.cpp
+  src/Maps/Coverage.cpp
+  src/Maps/MapArchive.cpp
+  src/Maps/MapCatalog.cpp
+  src/Maps/MapDownload.cpp
+  src/Maps/MapExtract.cpp
+  src/Maps/MapPainter.cpp
+  src/Maps/MapService.cpp
+  src/Maps/MapSet.cpp
+  src/Maps/MapStore.cpp
+  src/Maps/MapStyle.cpp
+  src/Maps/MapText.cpp
+  src/Maps/PlaceSearch.cpp
+  src/Maps/TileMath.cpp
+  src/Maps/VectorTile.cpp
   src/SystemAssistant.cpp
   src/Ai/Assistant.cpp
   src/Ai/Chat.cpp
@@ -1159,6 +1175,7 @@ add_executable(BOOTX64
   src/Gui/Controls/BreadcrumbBar.cpp
   src/Gui/Controls/SpreadsheetGrid.cpp
   src/Gui/Controls/PageView.cpp
+  src/Gui/Controls/MapView.cpp
   src/Gui/Controls/PageRasterizer.cpp
   src/Gui/Controls/TextEditor.cpp
   src/Gui/Controls/ImageView.cpp
@@ -2167,6 +2184,10 @@ set(TCOS_ASSISTANT_SELFTEST_MEMORY 0 CACHE STRING "With TCOS_ASSISTANT_SELFTEST:
 if(TCOS_ASSISTANT_SELFTEST)
   target_compile_definitions(BOOTX64 PRIVATE "TCOS_ASSISTANT_SELFTEST=\"${TCOS_ASSISTANT_SELFTEST}\"" "TCOS_ASSISTANT_SELFTEST_MEMORY=${TCOS_ASSISTANT_SELFTEST_MEMORY}"
     "TCOS_ASSISTANT_SELFTEST_CPU=$<BOOL:${TCOS_ASSISTANT_SELFTEST_CPU}>")
+endif()
+set(TCOS_MAPS_SELFTEST "" CACHE STRING "A map of the catalog (hawaii) for Maps to fetch, show and search when the kernel is up (tests/maps_qemu.sh)")
+if(TCOS_MAPS_SELFTEST)
+  target_compile_definitions(BOOTX64 PRIVATE "TCOS_MAPS_SELFTEST=\"${TCOS_MAPS_SELFTEST}\"")
 endif()
 set(TCOS_FILETRANSFER_SELFTEST "" CACHE STRING "A server address with user and password (sftp://alice:secret@10.0.2.2:2222/) for File Transfer to upload to and download from when the kernel is up (tests/filetransfer_qemu.sh)")
 if(TCOS_FILETRANSFER_SELFTEST)
