@@ -144,6 +144,7 @@ def case_login():
         check("status", status == 0 and "ATX board, the machine is off" in text and "nothing attached" in text, text)
         for gl_board in (True, False):
             c.kvm.gl_board = gl_board
+            c.kvm.deaf_presses = int(gl_board)      # (the first press is ignored once, as on a real machine: the tool must notice and press again)
             c.command("power", "on")
             status, text = c.command("status")
             check(f"the machine is switched on and seen to be ({'GLKVM' if gl_board else 'PiKVM'})", c.machine.on() and "the machine is on" in text, text)
