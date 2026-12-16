@@ -6,7 +6,7 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
 'use strict';
 (function (root) {
   const esc = root.Tex.escape, near = (a, b, e) => Math.abs(a - b) < (e || 1e-4), R = (x) => Math.round(x * 100) / 100;
-  const COLORS = { BLUE: '#1865a8', ORANGE: '#b85c00', PINK: '#b8326f', GREEN: '#2b6e1f', RED: '#b3241c', PURPLE: '#6b3fa0', GRAY: '#5f6368', BLACK: '#1b1b1b' };
+  const COLORS = { BLUE: '#1865a8', ORANGE: '#b85c00', PINK: '#b8326f', GREEN: '#2b6e1f', RED: '#b3241c', PURPLE: '#6b3fa0', GRAY: '#5f6368', GRAYH: '#5f6368', GOLD: '#8a6100', BLACK: '#1b1b1b', WHITE: '#ffffff' };
   const color = (name) => COLORS[String(name || '').toUpperCase()] || (/^#[0-9a-fA-F]{3,8}$/.test(name || '') ? name : COLORS.BLUE);
   const number = (x, other) => { const v = typeof x === 'number' ? x : parseFloat(x); return Number.isFinite(v) ? v : other; };
   const pair = (p, other) => (Array.isArray(p) ? [number(p[0], other[0]), number(p[1], other[1])] : other);
@@ -36,24 +36,25 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
       this.box.setAttribute('aria-label', o.say || 'Graph');
       if (o.picture) { o.picture.classList.add('plane-back'); this.box.appendChild(o.picture); }
       this.back = element('div', 'plane-layer');
+      this.still = element('div', 'plane-layer');
       this.shapes = element('div', 'plane-layer');
       this.words = element('div', 'plane-layer');
-      this.box.append(this.back, this.shapes, this.words);
+      this.box.append(this.back, this.still, this.shapes, this.words);
       host.appendChild(this.box);
       this.parts = [];
-      if (o.axes !== 'none') this.drawGrid(o.axes || 'graph', o.labels);
+      if (o.axes !== 'none') this.drawGrid(o.axes || 'graph', o.labels, o.edge);
     }
     px(x) { return ((x - this.x[0]) / (this.x[1] - this.x[0])) * this.w; }
     py(y) { return this.h - ((y - this.y[0]) / (this.y[1] - this.y[0])) * this.h; }
     svg(inner) { return '<svg width="' + this.w + '" height="' + this.h + '" viewBox="0 0 ' + this.w + ' ' + this.h + '">' + inner + '</svg>'; }
-    drawGrid(kind, labels) {
+    drawGrid(kind, labels, edge) {
       let s = '';
       const line = (x1, y1, x2, y2, c, w) => { s += '<line x1="' + R(x1) + '" y1="' + R(y1) + '" x2="' + R(x2) + '" y2="' + R(y2) + '" stroke="' + c + '" stroke-width="' + w + '"/>'; };
       const along = (range, step, f) => { const n = Math.floor((range[1] + 1e-9) / step); for (let i = Math.ceil((range[0] - 1e-9) / step), k = 0; i <= n && k < 400; ++i, ++k) f(i * step); };
-      along(this.x, this.grid[0], (x) => line(this.px(x), 0, this.px(x), this.h, '#dcdfe3', 1));
-      along(this.y, this.grid[1], (y) => line(0, this.py(y), this.w, this.py(y), '#dcdfe3', 1));
+      if (kind !== 'axes') along(this.x, this.grid[0], (x) => line(this.px(x), 0, this.px(x), this.h, '#dcdfe3', 1));
+      if (kind !== 'axes') along(this.y, this.grid[1], (y) => line(0, this.py(y), this.w, this.py(y), '#dcdfe3', 1));
       let words = '';
-      if (kind === 'graph') {
+      if (kind === 'graph' || kind === 'axes') {
         const x0 = this.px(Math.min(Math.max(0, this.x[0]), this.x[1])), y0 = this.py(Math.min(Math.max(0, this.y[0]), this.y[1]));
         line(0, y0, this.w, y0, '#3c4043', 2);
         line(x0, 0, x0, this.h, '#3c4043', 2);
@@ -62,17 +63,19 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
         along(this.x, this.step[0], (x) => { const p = this.px(x); line(p, y0 - 4, p, y0 + 4, '#3c4043', 1); if (Math.abs(x) > 1e-9 && Math.round(x / this.step[0]) % ex === 0 && p > 8 && p < this.w - 8) words += '<span class="tick tick-x" style="left:' + R(p) + 'px;top:' + R(Math.min(y0 + 4, this.h - 16)) + 'px">' + show(x) + '</span>'; });
         along(this.y, this.step[1], (y) => { const p = this.py(y); line(x0 - 4, p, x0 + 4, p, '#3c4043', 1); if (Math.abs(y) > 1e-9 && Math.round(y / this.step[1]) % ey === 0 && p > 8 && p < this.h - 8) words += '<span class="tick tick-y" style="left:' + R(Math.max(x0 - 6, 24)) + 'px;top:' + R(p) + 'px">' + show(y) + '</span>'; });
         const name = (i, other) => root.Tex.html(String(labels && labels[i] !== undefined ? labels[i] : other).replace(/^\$|\$$/g, ''));
-        words += '<span class="axis" style="right:4px;top:' + R(Math.max(2, y0 - 22)) + 'px">' + name(0, 'x') + '</span><span class="axis" style="left:' + R(Math.min(x0 + 8, this.w - 40)) + 'px;top:2px">' + name(1, 'y') + '</span>';
+        words += '<span class="axis" style="right:4px;top:' + R(edge ? this.h - 22 : Math.max(2, y0 - 22)) + 'px">' + name(0, 'x') + '</span><span class="axis" style="left:' + R(edge ? 4 : Math.min(x0 + 8, this.w - 40)) + 'px;top:2px">' + name(1, 'y') + '</span>';
       }
       this.back.innerHTML = this.svg(s) + words;
     }
     // --- The shapes: drawn anew as a whole with every change (begin(), the shapes, end()).
     begin() { this.parts = []; this.names = ''; }
     end() { this.shapes.innerHTML = this.svg(this.parts.join('')); this.words.innerHTML = this.names; }
+    // What draw() makes stays under everything that is drawn later.
+    fixed(draw) { this.begin(); draw(); this.still.innerHTML = this.svg(this.parts.join('')) + this.names; }
     path(list, o) {
       if (list.length < 2) return;
       const d = list.map((p, i) => (i ? 'L' : 'M') + R(this.px(p[0])) + ' ' + R(this.py(p[1]))).join('') + (o.closed ? 'Z' : '');
-      this.parts.push('<path d="' + d + '" fill="' + (o.fill ? color(o.color) : 'none') + '"' + (o.fill ? ' fill-opacity="' + o.fill + '"' : '') + ' stroke="' + color(o.color) + '" stroke-width="' + (o.width || 2.5) + '"' + (o.dash ? ' stroke-dasharray="' + esc(o.dash) + '"' : '') + '/>');
+      this.parts.push('<path d="' + d + '" fill="' + (o.fill ? color(o.paint || o.color) : 'none') + '"' + (o.fill ? ' fill-opacity="' + o.fill + '"' : '') + ' stroke="' + (o.none ? 'none' : color(o.color)) + '" stroke-width="' + (o.width || 2.5) + '"' + (o.dash ? ' stroke-dasharray="' + esc(o.dash) + '"' : '') + '/>');
     }
     segment(a, b, o) {
       this.path([a, b], o);
@@ -112,10 +115,10 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
 
     // A point to move. o: {at: [x, y], name, color, allow(x, y) -> [x, y] or null, moved(), axis: 'x' | 'y', step: [x, y]}. Returns {at, set, remove}.
     point(o) {
-      const plane = this, handle = element('div', 'handle');
+      const plane = this, handle = element('button', 'handle');      // (a button: what else takes the keys differs from browser to browser)
       const self = { at: o.at.slice(), handle };
       const snap = (v, step, range) => Math.min(Math.max(Math.round(v / step) * step, Math.ceil((range[0] - 1e-9) / step) * step), Math.floor((range[1] + 1e-9) / step) * step);
-      handle.tabIndex = 0;
+      handle.type = 'button';
       handle.setAttribute('role', 'slider');
       handle.style.background = color(o.color);
       const place = () => {
@@ -127,13 +130,13 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
         handle.setAttribute('aria-valuenow', String(R(o.axis === 'y' ? self.at[1] : self.at[0])));
         handle.title = (o.name || 'Point') + ' ' + said;
       };
-      const step = o.step || plane.snap;
+      const step = o.step || plane.snap, places = (p) => Math.abs(p[0] - self.at[0]) < 1e-9 && Math.abs(p[1] - self.at[1]) < 1e-9;
       self.set = (x, y) => { self.at = [x, y]; place(); };
       self.go = (x, y) => {
         let p = [o.axis === 'y' ? self.at[0] : step[0] ? snap(x, step[0], plane.x) : Math.min(Math.max(x, plane.x[0]), plane.x[1]), o.axis === 'x' ? self.at[1] : step[1] ? snap(y, step[1], plane.y) : Math.min(Math.max(y, plane.y[0]), plane.y[1])];
         p = p.map((v) => Math.round(v * 1e9) / 1e9);
         if (o.allow) p = o.allow(p[0], p[1], self);
-        if (!p || (p[0] === self.at[0] && p[1] === self.at[1])) return false;
+        if (!p || places(p)) return false;
         self.at = p;
         place();
         if (o.moved) o.moved(self);
@@ -143,6 +146,7 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
       let held = null;
       handle.addEventListener('pointerdown', (e) => {
         if (plane.locked || e.button) return;
+        self.dragged = false;
         held = { x: e.clientX - plane.px(self.at[0]), y: e.clientY - plane.py(self.at[1]) };
         handle.setPointerCapture(e.pointerId);
         handle.focus();
@@ -150,6 +154,7 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
       });
       handle.addEventListener('pointermove', (e) => {
         if (!held) return;
+        self.dragged = true;
         self.go(plane.x[0] + ((e.clientX - held.x) / plane.w) * (plane.x[1] - plane.x[0]), plane.y[0] + ((plane.h - (e.clientY - held.y)) / plane.h) * (plane.y[1] - plane.y[0]));
       });
       const drop = () => { held = null; };
@@ -161,7 +166,8 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
         e.preventDefault();
         const k = e.shiftKey ? 5 : 1, s = step.map((v, i) => v || (i ? plane.y[1] - plane.y[0] : plane.x[1] - plane.x[0]) / 100);
         const dx = o.axis === 'y' ? 0 : d[0] || (o.axis === 'x' ? d[1] : 0), dy = o.axis === 'x' ? 0 : d[1] || (o.axis === 'y' ? d[0] : 0);
-        for (let n = k; n < k + 8; ++n) if (self.go(self.at[0] + dx * s[0] * n, self.at[1] + dy * s[1] * n)) break;      // (over a place where it may not be)
+        if (o.key) { o.key(dx * k, dy * k, self); return; }
+        for (let n = k; n < k + 24; ++n) if (self.go(self.at[0] + dx * s[0] * n, self.at[1] + dy * s[1] * n)) break;      // (over a place where it may not be)
       });
       place();
       this.box.appendChild(handle);
@@ -212,7 +218,7 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
       const im = picture.querySelector('img');
       if (im && b.width) { im.width = Math.round((number(b.width, 400) * box[0]) / 400); }
     }
-    return new Plane(host, { range: g.range, step: g.step, gridStep: g.gridStep, snapStep: g.snapStep, labels: g.labels, width: box[0], height: box[1], axes: marks === 'none' ? 'none' : marks === 'grid' ? 'grid' : 'graph', picture, say });
+    return new Plane(host, { range: g.range, step: g.step, gridStep: g.gridStep, snapStep: g.snapStep, labels: g.labels, width: box[0], height: box[1], axes: marks === 'none' ? 'none' : marks === 'grid' ? 'grid' : marks === 'axes' ? 'axes' : 'graph', edge: g.labelLocation === 'alongEdge', picture, say });
   }
   const UNMOVED = { kind: 'unfinished', message: 'Move the points of the graph to answer.' };
   const verdict = (yes) => ({ kind: yes ? 'right' : 'wrong' });
@@ -261,7 +267,13 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
       });
       host.insertBefore(bar, host.firstChild);
     }
-    choose(type);
+    if (o.static && o.correct && FUNCTIONS[o.correct.type] && (o.correct.coords || []).length === 2) {      // (it only shows something: the answer)
+      const c = o.correct;
+      choose(c.type);
+      if (line.length) { const q = asymptoteOf(c.type, c.asymptote); line[0].set(q[0][0], q[0][1]); line[1].at = q[1]; }
+      points.forEach((p, i) => p.set(c.coords[i][0], c.coords[i][1]));
+      draw();
+    } else choose(type);
     return {
       lock: (yes) => { plane.lock(yes); host.querySelectorAll('.kinds button').forEach((b) => { b.disabled = yes; }); },
       score() {
@@ -269,7 +281,7 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
         if (!moved) return UNMOVED;
         const c = o.correct;
         if (!c || c.type !== type || !c.coords) return verdict(false);
-        return verdict(sameCurve(FUNCTIONS[type].f(points.map((p) => p.at), line.map((p) => p.at)), FUNCTIONS[type].f(c.coords, c.asymptote || []), plane.x));
+        return verdict(sameCurve(FUNCTIONS[type].f(points.map((p) => p.at), line.map((p) => p.at)), FUNCTIONS[type].f(c.coords, asymptoteOf(type, c.asymptote)), plane.x));
       },
     };
   }
@@ -280,6 +292,11 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
     const A = (c * (e - d) + b * (d - f) + a * (f - e)) / n, B = (c * c * (d - e) + b * b * (f - d) + a * a * (e - f)) / n, C = (b * c * (b - c) * d + c * a * (c - a) * e + a * b * (a - b) * f) / n;
     return (x) => A * x * x + B * x + C;
   };
+  const asymptoteOf = (type, v) => {      // a number, or two points on it as older exercises have it: as two points
+    const at = Array.isArray(v) ? number((v[0] || [])[type === 'exponential' ? 1 : 0], 0) : number(v, 0);
+    return type === 'exponential' ? [[0, at], [1, at]] : [[at, 0], [at, 1]];
+  };
+  const around = (a, b) => { const t = Math.abs(a - b) % (2 * Math.PI); return Math.min(t, 2 * Math.PI - t); };      // between two directions
   const samePoint = (a, b) => near(a[0], b[0]) && near(a[1], b[1]);
   function sameSet(a, b, same) {      // in any order
     if (a.length !== b.length) return false;
@@ -294,25 +311,100 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
   function samePolygon(mine, right, how) {
     if (mine.length !== right.length) return false;
     if (how !== 'similar' && how !== 'congruent' && how !== 'approx') return sameSet(mine, right, samePoint);
-    const n = right.length, a1 = corners(mine), s1 = sides(mine), error = how === 'approx' ? 0.1 : 1e-3;
+    const n = right.length, a1 = corners(mine), s1 = sides(mine), error = how === 'approx' ? 0.1 : 1e-4;      // (of the sides; the angles are exact)
     for (const r of [right, right.slice().reverse()]) {
       const a2 = corners(r), s2 = sides(r);
       for (let k = 0; k < n; ++k) {
         const ratio = how === 'similar' ? s1[0] / s2[k % n] : 1;
-        if (a1.every((a, i) => near(a, a2[(i + k) % n], error)) && s1.every((s, i) => near(s, ratio * s2[(i + k) % n], error * Math.max(1, s)))) return true;
+        if (a1.every((a, i) => near(a, a2[(i + k) % n], 1e-3)) && s1.every((s, i) => near(s, ratio * s2[(i + k) % n], error * (how === 'approx' ? 1 : Math.max(1, s))))) return true;
       }
     }
     return false;
   }
+  // Where a corner may be so that the angles of the corners beside it are whole degrees, or the sides to it have whole lengths; null if nowhere near `to`.
+  const back = (p, i, n) => p[(i + n + p.length) % p.length];
+  function wholeAngles(p, i, to) {
+    const ray = (v, far) => { const base = Math.atan2(far[1] - v[1], far[0] - v[0]); let t = Math.atan2(to[1] - v[1], to[0] - v[0]) - base; t = Math.atan2(Math.sin(t), Math.cos(t)); const d = Math.round((t * 180) / Math.PI); return Math.abs(d) < 1 || Math.abs(d) > 179 ? null : base + (d * Math.PI) / 180; };
+    const a = back(p, i, -1), b = back(p, i, 1), s = ray(a, back(p, i, -2)), t = ray(b, back(p, i, 2));
+    if (s === null || t === null) return null;
+    const cross = Math.sin(t - s);
+    if (Math.abs(cross) < 1e-6) return null;
+    const k = ((b[0] - a[0]) * Math.sin(t) - (b[1] - a[1]) * Math.cos(t)) / cross, m = ((b[0] - a[0]) * Math.sin(s) - (b[1] - a[1]) * Math.cos(s)) / cross;
+    return k > 0 && m > 0 ? [a[0] + k * Math.cos(s), a[1] + k * Math.sin(s)] : null;
+  }
+  function wholeSides(p, i, to) {
+    const a = back(p, i, -1), b = back(p, i, 1), d = Math.hypot(b[0] - a[0], b[1] - a[1]), r = Math.round(Math.hypot(to[0] - a[0], to[1] - a[1])), q = Math.round(Math.hypot(to[0] - b[0], to[1] - b[1]));
+    if (d < 1e-9 || r < 1 || q < 1 || r + q <= d || Math.abs(r - q) >= d) return null;
+    const x = (r * r - q * q + d * d) / (2 * d), u = [(b[0] - a[0]) / d, (b[1] - a[1]) / d], y = Math.sqrt(Math.max(0, r * r - x * x)) * (u[0] * (to[1] - a[1]) - u[1] * (to[0] - a[0]) < 0 ? -1 : 1);
+    return [a[0] + x * u[0] - y * u[1], a[1] + x * u[1] + y * u[0]];
+  }
+  // What an author has drawn on the plane and nobody can move.
+  const WEIGHTS = { thin: 1, medium: 2, thick: 4 }, FILLS = { none: 0, white: 1, translucent: 0.4, solid: 1 };
+  function lockedFigures(plane, list, ctx) {
+    const xy = (p) => pair(p, [0, 0]), said = [];
+    const words = (l) => { const p = xy(l.coord); plane.names += '<span class="plane-label locked at-below-right ' + (/^(small|large)$/.test(l.size) ? l.size : 'medium') + '" style="left:' + R(plane.px(p[0])) + 'px;top:' + R(plane.py(p[1])) + 'px;color:' + color(l.color || 'GRAYH') + '">' + root.Markdown.inline(String(l.text || ''), ctx.marks) + '</span>'; };
+    const spot = (p, paint, filled) => plane.parts.push('<circle cx="' + R(plane.px(p[0])) + '" cy="' + R(plane.py(p[1])) + '" r="5" fill="' + (filled === false ? '#ffffff' : color(paint)) + '" stroke="' + color(paint) + '" stroke-width="2"/>');
+    plane.fixed(() => (list || []).forEach((f) => {
+      const w = WEIGHTS[f.weight] || 2, look = { color: f.color, width: w, dash: (f.lineStyle || f.strokeStyle) === 'dashed' ? 4 * w + ' ' + 3 * w : '' };
+      switch (f.type) {
+        case 'point': spot(xy(f.coord), f.color, f.filled); break;
+        case 'line': {
+          const ends = (f.points || []).map((p) => xy(p.coord));
+          if (ends.length < 2) break;
+          if (f.kind === 'segment') plane.segment(ends[0], ends[1], look);
+          else { plane.line(ends[0], ends[1], Object.assign({ ray: f.kind === 'ray', arrow: true }, look)); if (f.kind !== 'ray') plane.line(ends[1], ends[0], Object.assign({ ray: true, arrow: true }, look)); }
+          if (f.showPoint1) spot(ends[0], f.points[0].color || f.color, f.points[0].filled);
+          if (f.showPoint2) spot(ends[1], f.points[1].color || f.color, f.points[1].filled);
+          break;
+        }
+        case 'vector': { const ends = (f.points || []).map(xy); if (ends.length === 2) plane.segment(ends[0], ends[1], Object.assign({ arrow: true }, look)); break; }
+        case 'ellipse': case 'polygon': {
+          let run = (f.points || []).map(xy);
+          if (f.type === 'ellipse') {
+            const c = xy(f.center), r = pair(f.radius, [1, 1]), a = number(f.angle, 0);      // (turned against the clock, in radians)
+            run = [];
+            for (let i = 0; i < 72; ++i) { const t = (i * Math.PI) / 36, x = r[0] * Math.cos(t), y = r[1] * Math.sin(t); run.push([c[0] + x * Math.cos(a) - y * Math.sin(a), c[1] + x * Math.sin(a) + y * Math.cos(a)]); }
+          }
+          plane.path(run, Object.assign({}, look, { closed: true, fill: FILLS[f.fillStyle] || 0, paint: f.fillStyle === 'white' ? 'WHITE' : f.color, none: f.strokeStyle === 'none' }));
+          if (f.showVertices) run.forEach((p) => spot(p, f.color));
+          break;
+        }
+        case 'function': {
+          const g = root.Algebra.compile(f.equation, []), d = f.domain || [], limit = (v, other) => (v === null || v === undefined ? other : number(v, other)), of = f.directionalAxis === 'y' ? plane.y : plane.x;
+          let from = limit(d[0], -Infinity), to = limit(d[1], Infinity);
+          if (from > to) { from = -Infinity; to = Infinity; }
+          if (f.directionalAxis !== 'y') { plane.curve((x) => g({ x }), Object.assign({ from, to }, look)); break; }
+          from = Math.max(from, of[0]); to = Math.min(to, of[1]);
+          let run = [];
+          for (let i = 0; i <= 240 && from < to; ++i) { const y = from + ((to - from) * i) / 240, x = g({ y }); if (Number.isFinite(x) && Math.abs(x - (plane.x[0] + plane.x[1]) / 2) < 2 * (plane.x[1] - plane.x[0])) run.push([x, y]); else { plane.path(run, look); run = []; } }
+          plane.path(run, look);
+          break;
+        }
+        case 'label': words(f); break;
+        default: break;
+      }
+      (f.labels || []).forEach(words);
+      if (f.ariaLabel) said.push(String(f.ariaLabel));
+    }));
+    return said;
+  }
   function interactiveGraph(host, o, ctx) {
-    const c = o.correct || {}, g = o.graph || {}, type = c.type || g.type || 'linear', plane = planeOf(host, o, ctx, 'Graph to draw on');
-    let moved = false, points = [], radius = null, limit = 0, closed = false, tools = null;
+    const c = o.correct || {}, g = o.graph || {}, type = c.type || g.type || 'linear', plane = planeOf(host, o, ctx, o.fullGraphAriaLabel || 'Graph to draw on');
+    const figures = lockedFigures(plane, o.lockedFigures, ctx).concat(o.fullGraphAriaDescription ? [String(o.fullGraphAriaDescription)] : []);
+    if (figures.length) plane.box.title = figures.join('. ');
+    const given = g.type && g.type !== type ? {} : g, sure = o.static && c.type ? c : given.coords || given.coord || given.center ? given : given.startCoords || {};      // (where the points stand at first; a graph that only shows something shows the answer)
+    const begin = Array.isArray(sure) ? sure : sure.coords || (sure.coord ? [sure.coord] : []), flat = begin.length && Array.isArray(begin[0]) && Array.isArray(begin[0][0]) ? [].concat(...begin) : begin;
+    const count = (n, other) => (n === 'unlimited' ? 0 : Math.round(number(n, 0)) > 0 ? Math.round(number(n, 0)) : other);
+    let moved = false, points = [], radius = null, closed = false, tools = null, line = null;
     const pts = () => points.map((p) => p.at), touched = () => { moved = true; draw(); ctx.changed(); };
-    const free = (self, x, y) => !points.some((p) => p !== self && samePoint(p.at, [x, y]));
+    const onSide = (q, r, i) => around(Math.atan2(q[1] - r[1][1], q[0] - r[1][0]), Math.atan2(r[i][1] - r[1][1], r[i][0] - r[1][0])) < 1e-2;
+    const apart = type === 'linear-system' || type === 'segment';      // (two lines may cross in a point of both; the two points of one line may not be one)
+    const free = (self, x, y) => !points.some((p, i) => p !== self && (!apart || !self || i >> 1 === points.indexOf(self) >> 1) && samePoint(p.at, [x, y]));
     const add = (p, name, paint, allow) => { const made = plane.point({ at: p, name, color: paint || 'BLUE', moved: touched, allow: (x, y, self) => (allow ? allow(x, y, self) : free(self, x, y) ? [x, y] : null) }); points.push(made); return made; };
-    const starts = (list) => list.forEach((p, i) => add(at(plane, p[0], p[1]), 'Point ' + (i + 1)));
+    const first = (list, whole) => (flat.length >= list.length ? flat.slice(0, list.length).map((p) => pair(p, [0, 0])) : list.map((p) => (whole ? p : at(plane, p[0], p[1]))));
+    const named = (i, other) => (Array.isArray(g.pointLabels) && g.pointLabels[i] ? String(g.pointLabels[i]) : other);
+    const starts = (list) => first(list).forEach((p, i) => add(p, named(i, 'Point ' + (i + 1))));
     const pairs = () => { const p = pts(), out = []; for (let i = 0; i + 1 < p.length; i += 2) out.push([p[i], p[i + 1]]); return out; };
-    const angleMode = type === 'angle';
     function draw() {
       const p = pts();
       plane.begin();
@@ -323,7 +415,8 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
         case 'segment': pairs().forEach((l) => plane.segment(l[0], l[1], { color: 'BLUE' })); break;
         case 'quadratic': plane.curve(through3(p), { color: 'BLUE' }); break;
         case 'sinusoid': case 'tangent': case 'absolute-value': plane.curve(FUNCTIONS[type.replace('-', '_')].f(p), { color: 'BLUE' }); break;
-        case 'exponential': case 'logarithm': break;
+        case 'exponential': case 'logarithm': plane.line(line.at, type === 'exponential' ? [line.at[0] + 1, line.at[1]] : [line.at[0], line.at[1] + 1], { color: 'GRAY', dash: '6 4', width: 2 }); plane.curve(FUNCTIONS[type].f(p, asymptote()), { color: 'BLUE' }); break;
+        case 'vector': plane.segment(p[0], p[1], { color: 'BLUE', arrow: true, width: 3 }); break;
         case 'circle': plane.circle(p[0], Math.abs(radius.at[0] - p[0][0]), { color: 'BLUE', fill: 0.08 }); break;
         case 'polygon':
           plane.path(p, { color: 'BLUE', closed, fill: closed ? 0.1 : 0 });
@@ -342,17 +435,22 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
         }
         default: break;
       }
+      if (g.showPointLabels) p.forEach((q, i) => { if (named(i, '')) plane.label('\\text{' + named(i, '').replace(/[\\{}$]/g, '') + '}', [q[0], q[1] + (plane.y[1] - plane.y[0]) / 22]); });
       plane.end();
     }
-    const degrees = (p) => { const t = (turn(p[2], p[1], p[0]) * 180) / Math.PI; return c.allowReflexAngles || g.allowReflexAngles || t <= 180 ? t : 360 - t; };
+    const asymptote = () => asymptoteOf(type, type === 'exponential' ? line.at[1] : line.at[0]);
+    const degrees = (p) => { const t = (turn(p[2], p[1], p[0]) * 180) / Math.PI; return reflex || t <= 180 ? t : 360 - t; }, reflex = Boolean(c.allowReflexAngles || g.allowReflexAngles);
     // points as many as the learner likes: a click on the plane adds one
     const many = (what) => {
       tools = element('div', 'kinds');
       const button = (text, f) => { const b = element('button', 'small', text); b.type = 'button'; b.addEventListener('click', () => { f(); ctx.changed(); }); tools.appendChild(b); return b; };
-      const put = (x, y) => { if (points.length < 20 && free(null, x, y) && !closed) { add([x, y], 'Point ' + (points.length + 1)).handle.focus(); touched(); } };
+      const put = (x, y) => { if (points.length < 20 && free(null, x, y) && !closed) { const made = add([x, y], named(points.length, 'Point ' + (points.length + 1))); made.handle.focus(); if (what === 'polygon' && points.length === 1) made.handle.addEventListener('click', () => { if (!made.dragged && !plane.locked) close(); }); touched(); } };
+      const close = () => { if (points.length > 2 && !closed) { closed = true; touched(); } };      // (as a press on the first point does)
       button('Add a point', () => { for (let i = 0; i < 100; ++i) { const p = at(plane, 0.5 + 0.08 * (i % 5), 0.5 + 0.08 * Math.floor(i / 5)); if (free(null, p[0], p[1])) { put(p[0], p[1]); return; } } });
       button('Remove the last point', () => { if (closed) closed = false; else if (points.length) points[points.length - 1].remove(), points.pop(); touched(); });
-      if (what === 'polygon') button('Close the shape', () => { if (points.length > 2) { closed = true; touched(); } });
+      if (what === 'polygon') button('Close the shape', close);
+      flat.forEach((p) => { const q = pair(p, [0, 0]); if (points.length < 20 && free(null, q[0], q[1])) add(q, named(points.length, 'Point ' + (points.length + 1))); });
+      closed = what === 'polygon' && points.length > 2;
       plane.box.addEventListener('click', (e) => {
         if (plane.locked || (e.target.closest && e.target.closest('.handle'))) return;
         const b = plane.box.getBoundingClientRect(), s = plane.snap, x = plane.x[0] + ((e.clientX - b.left) / plane.w) * (plane.x[1] - plane.x[0]), y = plane.y[1] - ((e.clientY - b.top) / plane.h) * (plane.y[1] - plane.y[0]);
@@ -364,25 +462,71 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
     switch (type) {
       case 'linear': case 'ray': starts([[0.25, 0.75], [0.75, 0.75]]); break;
       case 'linear-system': starts([[0.25, 0.75], [0.75, 0.75], [0.25, 0.25], [0.75, 0.25]]); break;
-      case 'segment': { const n = Math.min(10, Math.max(1, number(c.numSegments || g.numSegments, (c.coords || [0]).length))); for (let i = 0; i < n; ++i) starts([[0.25, 1 - (i + 1) / (n + 1)], [0.75, 1 - (i + 1) / (n + 1)]]); break; }
-      case 'quadratic': { const f = (x, y, self) => (points.some((p) => p !== self && near(p.at[0], x)) ? null : [x, y]); [[0.25, 0.75], [0.5, 0.25], [0.75, 0.75]].forEach((p, i) => add(at(plane, p[0], p[1]), 'Point ' + (i + 1), 'BLUE', f)); break; }
-      case 'sinusoid': case 'tangent': case 'absolute-value': { const f = (x, y, self) => (points.some((p) => p !== self && near(p.at[0], x)) ? null : [x, y]); [[0.5, 0.5], [0.65, 0.6]].forEach((p, i) => add(at(plane, p[0], p[1]), 'Point ' + (i + 1), 'BLUE', f)); break; }
+      case 'segment': { const n = Math.min(10, count(g.numSegments || c.numSegments, (c.coords && Array.isArray((c.coords[0] || [])[0]) && c.coords.length) || 1)), list = []; for (let i = 0; i < n; ++i) list.push([0.25, 1 - (i + 1) / (n + 1)], [0.75, 1 - (i + 1) / (n + 1)]); starts(list); break; }
+      case 'quadratic': { const f = (x, y, self) => (points.some((p) => p !== self && near(p.at[0], x)) ? null : [x, y]); first([[0.25, 0.75], [0.5, 0.25], [0.75, 0.75]]).forEach((p, i) => add(p, named(i, 'Point ' + (i + 1)), 'BLUE', f)); break; }
+      case 'sinusoid': case 'tangent': case 'absolute-value': { const f = (x, y, self) => (points.some((p) => p !== self && near(p.at[0], x)) ? null : [x, y]); first([[0.5, 0.5], type === 'sinusoid' ? [0.65, 0.6] : [0.75, 0.75]]).forEach((p, i) => add(p, named(i, 'Point ' + (i + 1)), 'BLUE', f)); break; }
+      case 'exponential': case 'logarithm': {
+        const up = type === 'exponential', value = asymptoteOf(type, sure.asymptote)[0][up ? 1 : 0], known = flat.length > 1 && sure.asymptote !== undefined && sure.asymptote !== null;
+        const base = at(plane, 0.5, 0.5), k = plane.snap, list = known ? first([[0, 0], [0, 0]]) : up ? [[0.5, 0.6], [0.75, 0.75]].map((p) => at(plane, p[0], p[1])) : [[0.6, 0.55], [0.75, 0.75]].map((p) => at(plane, p[0], p[1]));
+        let place = known ? value : up ? Math.min(Math.max(0, plane.y[0]), list[0][1] - k[1]) : Math.min(Math.max(0, plane.x[0]), list[0][0] - k[0]);
+        if (!known && !allowed(type, list, asymptoteOf(type, place))) place = up ? list[0][1] - k[1] : list[0][0] - k[0];
+        line = plane.point({ at: up ? [plane.x[0] + (plane.x[1] - plane.x[0]) * 0.1, place] : [place, plane.y[0] + (plane.y[1] - plane.y[0]) * 0.1], name: 'Asymptote', color: 'GRAY', axis: up ? 'y' : 'x', moved: touched, allow: (x, y) => (points.length === 2 && !allowed(type, pts(), asymptoteOf(type, up ? y : x)) ? null : [x, y]) });
+        list.forEach((p, i) => add(p, named(i, 'Point ' + (i + 1)), 'BLUE', (x, y) => (points[1 - i] && !allowed(type, i ? [points[0].at, [x, y]] : [[x, y], points[1].at], asymptote()) ? null : [x, y])));
+        break;
+      }
+      case 'vector': first([[0.6, 0.6], [0.85, 0.85]]).forEach((p, i) => add(p, named(i, i ? 'Tip of the arrow' : 'Tail of the arrow'))); break;
       case 'circle': {
-        const r0 = Math.max(plane.snap[0], at(plane, 0.6, 0)[0] - at(plane, 0.5, 0)[0]);
-        add(at(plane, 0.5, 0.5), 'Center', 'BLUE', (x, y) => [x, y]);
+        const r0 = number(sure.radius, 0) > 0 ? number(sure.radius) : Math.max(plane.snap[0], at(plane, 0.6, 0)[0] - at(plane, 0.5, 0)[0]);
+        add(sure.center ? pair(sure.center, [0, 0]) : at(plane, 0.5, 0.5), named(0, 'Center'), 'BLUE', (x, y) => [x, y]);
         radius = plane.point({ at: [points[0].at[0] + r0, points[0].at[1]], name: 'Radius', color: 'ORANGE', axis: 'x', moved: touched, allow: (x) => (near(x, points[0].at[0]) ? null : [x, points[0].at[1]]) });
         let last = points[0].at;
         const before = touched, center = points[0];
         center.follow = () => { radius.set(radius.at[0] + center.at[0] - last[0], center.at[1]); last = center.at; before(); };
         break;
       }
-      case 'polygon': { const n = number(c.numSides || g.numSides, 0) || (c.numSides === 'unlimited' ? 0 : 3); if (n) { closed = true; for (let i = 0; i < Math.min(n, 12); ++i) add(at(plane, 0.5 + 0.25 * Math.cos((2 * Math.PI * i) / n - Math.PI / 2 - Math.PI / n), 0.5 + 0.25 * Math.sin((2 * Math.PI * i) / n - Math.PI / 2 - Math.PI / n)), 'Corner ' + (i + 1)); } else many('polygon'); break; }
-      case 'point': { const n = c.numPoints === 'unlimited' ? 0 : number(c.numPoints || g.numPoints, (c.coords || [0]).length || 1); if (n) for (let i = 0; i < Math.min(n, 20); ++i) add(at(plane, (i + 1) / (n + 1), 0.5), 'Point ' + (i + 1)); else many('point'); break; }
-      case 'angle': add(at(plane, 0.8, 0.7), 'Point on the first side'); add(at(plane, 0.5, 0.5), 'Corner'); add(at(plane, 0.8, 0.5), 'Point on the second side'); break;
+      case 'polygon': {
+        const n = Math.min(20, count(g.numSides || c.numSides, (g.numSides || c.numSides) === 'unlimited' ? 0 : 3)), how = g.snapTo || c.snapTo;
+        if (!n) { many('polygon'); break; }
+        closed = true;
+        const r = how === 'sides' ? (7 * Math.sqrt(3)) / 30 : 0.2, list = [];
+        for (let i = 0; i < n; ++i) { const t = (2 * Math.PI * i) / n + (1 / n - 1 / 2) * Math.PI, p = [0.5 + r * Math.cos(t), 0.5 + r * Math.sin(t)]; list.push(how === 'angles' || how === 'sides' ? [plane.x[0] + (plane.x[1] - plane.x[0]) * p[0], plane.y[0] + (plane.y[1] - plane.y[0]) * p[1]] : at(plane, p[0], p[1])); }
+        const allow = how === 'angles' || how === 'sides' ? (x, y, self) => { const q = (how === 'angles' ? wholeAngles : wholeSides)(pts(), points.indexOf(self), [x, y]); return q && free(self, q[0], q[1]) && q[0] >= plane.x[0] && q[0] <= plane.x[1] && q[1] >= plane.y[0] && q[1] <= plane.y[1] ? q : null; } : null;
+        first(list, true).forEach((p, i) => { points.push(plane.point({ at: p, name: named(i, 'Corner ' + (i + 1)), color: 'BLUE', step: allow ? [0, 0] : undefined, moved: touched, allow: (x, y, self) => (allow ? allow(x, y, self) : free(self, x, y) ? [x, y] : null) })); });
+        break;
+      }
+      case 'point': {
+        const n = Math.min(20, count(g.numPoints || c.numPoints, (g.numPoints || c.numPoints) === 'unlimited' ? 0 : (c.coords || [0]).length || 1)), list = [];
+        if (!n) { many('point'); break; }
+        for (let i = 0; i < n; ++i) list.push([(i + 1) / (n + 1), 0.5]);
+        starts(list);
+        break;
+      }
+      case 'angle': {      // the sides turn by whole steps; with the corner the whole angle is moved
+        const step = number(g.snapDegrees || c.snapDegrees, 0) > 0 ? number(g.snapDegrees || c.snapDegrees) : 1, offset = number(g.angleOffsetDeg || c.angleOffsetDeg, 0), small = (plane.x[1] - plane.x[0]) / 20;
+        const list = first([[0.8, 0.7], [0.5, 0.5], [0.8, 0.5]]), inside = (p) => p[0] >= plane.x[0] && p[0] <= plane.x[1] && p[1] >= plane.y[0] && p[1] <= plane.y[1];
+        const turned = (v, x, y) => { const r = Math.max(small, Math.hypot(x - v[0], y - v[1])), t = ((Math.round(((Math.atan2(y - v[1], x - v[0]) * 180) / Math.PI - offset) / step) * step + offset) * Math.PI) / 180; return [v[0] + r * Math.cos(t), v[1] + r * Math.sin(t)]; };
+        if (!flat.length) { const t = Math.max(step, Math.ceil(30 / step) * step), r = Math.hypot(list[2][0] - list[1][0], list[2][1] - list[1][1]); [[0, t], [2, 0]].forEach(([i, a]) => { const d = ((a + offset) * Math.PI) / 180; list[i] = [list[1][0] + r * Math.cos(d), list[1][1] + r * Math.sin(d)]; }); }
+        const side = (i, name) => points.push(plane.point({ at: list[i], name, color: 'BLUE', step: [0, 0], moved: touched,
+          allow: (x, y) => { const q = turned(points[1].at, x, y); return inside(q) && around(Math.atan2(q[1] - points[1].at[1], q[0] - points[1].at[0]), Math.atan2(points[2 - i].at[1] - points[1].at[1], points[2 - i].at[0] - points[1].at[0])) > 1e-6 ? q : null; },
+          key: (dx, dy, self) => {      // right and up turn it against the clock
+            const v = points[1].at, by = ((dx || dy) * step * Math.PI) / 180, r = Math.hypot(self.at[0] - v[0], self.at[1] - v[1]), t = Math.atan2(self.at[1] - v[1], self.at[0] - v[0]);
+            for (let n = 1; n < 360; ++n) { const a = t + by * n; let l = r; while (l > small && !inside([v[0] + l * Math.cos(a), v[1] + l * Math.sin(a)])) l *= 0.9; if (self.go(v[0] + l * Math.cos(a), v[1] + l * Math.sin(a))) return; }
+          } }));
+        side(0, named(0, 'Point on the first side'));
+        points.push(plane.point({ at: list[1], name: named(1, 'Corner'), color: 'BLUE', moved: touched, allow: (x, y, self) => {
+          const d = [x - self.at[0], y - self.at[1]], moving = [0, 2].map((i) => [points[i].at[0] + d[0], points[i].at[1] + d[1]]);
+          if (!moving.every(inside)) return null;
+          [0, 2].forEach((i, n) => points[i].set(moving[n][0], moving[n][1]));
+          return [x, y];
+        } }));
+        side(2, named(2, 'Point on the second side'));
+        break;
+      }
       case 'none': break;
       default: supported = false;
     }
     if (radius) { const f = points[0].follow, go = points[0].go; points[0].go = (x, y) => { const was = points[0].at.slice(); const did = go(x, y); if (did && !samePoint(was, points[0].at)) f(); return did; }; }
+    if (o.showProtractor && root.Widgets && root.Widgets.protractor) root.Widgets.protractor(plane.box, plane.w, plane.h);
     draw();
     return {
       unsupported: !supported,
@@ -394,21 +538,21 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
         switch (type) {
           case 'linear': return verdict(r.length === 2 && sameLine(p, r));
           case 'linear-system': return verdict(sameSet(pairs(), r, sameLine));
-          case 'ray': return verdict(r.length === 2 && samePoint(p[0], r[0]) && near(Math.atan2(p[1][1] - p[0][1], p[1][0] - p[0][0]), Math.atan2(r[1][1] - r[0][1], r[1][0] - r[0][0]), 1e-3));
+          case 'ray': return verdict(r.length === 2 && samePoint(p[0], r[0]) && around(Math.atan2(p[1][1] - p[0][1], p[1][0] - p[0][0]), Math.atan2(r[1][1] - r[0][1], r[1][0] - r[0][0])) < 1e-3);
+          case 'vector': return verdict(r.length === 2 && (c.match === 'congruent' ? near(p[1][0] - p[0][0], r[1][0] - r[0][0]) && near(p[1][1] - p[0][1], r[1][1] - r[0][1]) : samePoint(p[0], r[0]) && samePoint(p[1], r[1])));
+          case 'exponential': case 'logarithm': return verdict(r.length === 2 && c.asymptote !== undefined && c.asymptote !== null && sameCurve(FUNCTIONS[type].f(p, asymptote()), FUNCTIONS[type].f(r, asymptoteOf(type, c.asymptote)), plane.x));
           case 'segment': return verdict(sameSet(pairs(), r.length === 2 && typeof r[0][0] === 'number' ? [r] : r, sameSegment));
           case 'quadratic': return verdict(r.length === 3 && sameCurve(through3(p), through3(r), plane.x));
           case 'sinusoid': case 'tangent': case 'absolute-value': { const f = FUNCTIONS[type.replace('-', '_')].f; return verdict(r.length === 2 && sameCurve(f(p), f(r), plane.x)); }
           case 'circle': return verdict(c.center && samePoint(p[0], c.center) && near(Math.abs(radius.at[0] - p[0][0]), number(c.radius, NaN)));
           case 'polygon': return closed ? verdict(samePolygon(p, r, c.match)) : { kind: 'unfinished', message: 'Close the shape first.' };
           case 'point': return verdict(sameSet(p, r.length || c.coord === undefined ? r : [c.coord], samePoint));
-          case 'angle': return verdict(r.length === 3 && (c.match === 'congruent' ? near(degrees(p), degrees(r), 0.5) : samePoint(p[1], r[1]) && near(degrees(p), degrees(r), 0.5) && near(turn(r[2], r[1], p[2]) % (2 * Math.PI), 0, 1e-2)));
+          case 'angle': return verdict(r.length === 3 && (c.match === 'congruent' ? near(degrees(p), degrees(r), 0.5) : samePoint(p[1], r[1]) && near(degrees(p), degrees(r), 0.5) && (onSide(p[2], r, 2) && onSide(p[0], r, 0) || !reflex && onSide(p[0], r, 2) && onSide(p[2], r, 0))));
           default: return { kind: 'none' };
         }
       },
-      state: () => p0(points),
     };
   }
-  const p0 = (points) => points.map((p) => p.at);
 
   // --- plotter: bars, dots, a line or pictures over categories
   function plotter(host, o, ctx) {
@@ -431,7 +575,7 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
     categories.forEach((c, i) => { const s = element('span', '', i % every ? '' : text(String(c))); const x = type === 'histogram' ? i / n : (i + 0.5) / n; s.style.left = R(x * w) + 'px'; s.style.width = Math.floor(w / n) * every + 'px'; names.appendChild(s); });
     host.appendChild(names);
     if (o.labels && o.labels[0]) host.appendChild(element('div', 'plot-x', text(o.labels[0])));
-    const start = (o.starting || []).map((v) => number(v, 0)), value = (i) => points[i].at[1];
+    const start = ((o.static && o.correct) || o.starting || []).map((v) => number(v, 0)), value = (i) => points[i].at[1];
     const points = [];
     const draw = () => {
       plane.begin();
@@ -455,7 +599,7 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
     return {
       lock: (yes) => plane.lock(yes),
       score() {
-        if (!moved) return { kind: 'unfinished', message: 'Set the chart to answer.' };
+        if (!moved || points.every((p, i) => near(value(i), start[i] || 0, 1e-9))) return { kind: 'unfinished', message: 'Set the chart to answer.' };
         const c = o.correct || [];
         return verdict(points.every((p, i) => near(value(i), number(c[i], 0), 1e-6)));
       },
@@ -464,11 +608,16 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
 
   // --- number-line
   function numberLine(host, o, ctx) {
-    const range = pair(o.range, [0, 10]), ends = pair(o.labelRange, range), wide = range[1] - range[0];
+    const range = pair(o.range, [0, 10]), ends = (o.labelRange || []).map((v, i) => (v === null || v === undefined ? range[i] : number(v, range[i]))).concat(range).slice(0, 2), wide = range[1] - range[0];
     let divisions = Math.max(1, Math.round(number(o.tickStep, 0) > 0 ? wide / number(o.tickStep) : number(o.numDivisions, 5)));
     const snaps = Math.max(1, number(o.snapDivisions, 2)), most = pair(o.divisionRange, [1, 12]);
-    const start = number(o.initialX, range[0]), style = o.labelStyle || 'decimal';
+    const start = number(o.static ? o.correctX : o.initialX, range[0]), style = o.labelStyle || 'decimal';
+    const whole = () => {      // the least number that makes every tick a whole number of parts: what 'non-reduced' counts in
+      for (let d = 1; d <= 144; ++d) { let all = true; for (let i = 0; i <= divisions && all; ++i) { const x = (range[0] + (i * wide) / divisions) * d; all = near(x, Math.round(x), 1e-6); } if (all) return d; }
+      return 1;
+    };
     const words = (x) => {
+      if (style === 'non-reduced') { const d = whole(), n = Math.round(x * d); if (d > 1 && near(n / d, x, 1e-6)) return root.Tex.html((n < 0 ? '-' : '') + '\\frac{' + Math.abs(n) + '}{' + d + '}'); return show(x); }
       if (style === 'decimal' || style === 'decimal ticks' || Number.isInteger(R(x))) return show(Math.round(x * 1000) / 1000);
       const s = x < 0 ? '-' : '', a = Math.abs(x);
       for (let d = 2; d <= 144; ++d) { const n = Math.round(a * d); if (near(n / d, a, 1e-6)) { return root.Tex.html(style === 'mixed' && n > d ? s + Math.floor(n / d) + '\\frac{' + (n % d) + '}{' + d + '}' : s + '\\frac{' + n + '}{' + d + '}'); } }
@@ -477,10 +626,10 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
     const box = element('div', 'number-line');
     host.appendChild(box);
     const pad = wide * 0.04, plane = new Plane(box, { range: [[range[0] - pad, range[1] + pad], [-1, 1]], width: 440, height: 90, axes: 'none', snapStep: [wide / divisions / snaps, 1], say: 'Number line' });
-    let rel = o.isInequality ? 'ge' : 'eq', moved = false;
-    const dot = plane.point({ at: [start, 0], name: 'Number', axis: 'x', color: 'BLUE', step: [0, 0], allow: (x) => { const s = wide / divisions / snaps; return [Math.min(range[1], Math.max(range[0], Math.round((range[0] + Math.round((x - range[0]) / s) * s) * 1e9) / 1e9)), 0]; }, moved: () => { moved = true; draw(); ctx.changed(); } });
-    // (a key moves the dot by one snap: the plane's own idea of a step does not fit a line that begins anywhere)
-    dot.handle.addEventListener('keydown', (e) => { const d = { ArrowRight: 1, ArrowUp: 1, ArrowLeft: -1, ArrowDown: -1 }[e.key]; if (d && !plane.locked) { e.preventDefault(); e.stopImmediatePropagation(); dot.go(dot.at[0] + (d * wide) / divisions / snaps, 0); } }, true);
+    const rel0 = o.isInequality ? 'ge' : 'eq';
+    let rel = o.static && o.isInequality ? o.correctRel || 'ge' : rel0, counted = true;
+    const dot = plane.point({ at: [start, 0], name: 'Number', axis: 'x', color: 'BLUE', step: [0, 0], allow: (x) => { const s = wide / divisions / snaps; return [Math.min(range[1], Math.max(range[0], Math.round((range[0] + Math.round((x - range[0]) / s) * s) * 1e9) / 1e9)), 0]; }, moved: () => { draw(); ctx.changed(); },
+      key: (dx, dy, self) => self.go(self.at[0] + (Math.sign(dx || dy) * wide) / divisions / snaps, 0) });      // (one snap: the plane's own idea of a step does not fit a line that begins anywhere)
     function draw() {
       plane.begin();
       plane.segment([range[0] - pad * 0.2, 0], [range[0] - pad, 0], { color: 'BLACK', width: 2, arrow: true });
@@ -492,11 +641,11 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
     }
     const bar = element('div', 'kinds');
     const button = (text, f) => { const b = element('button', 'small', text); b.type = 'button'; b.addEventListener('click', () => { f(); draw(); ctx.changed(); }); bar.appendChild(b); return b; };
-    if (o.isInequality) { button('Switch direction', () => { moved = true; rel = (rel[0] === 'g' ? 'l' : 'g') + rel[1]; }); button('Open or closed point', () => { moved = true; rel = rel[0] + (rel[1] === 'e' ? 't' : 'e'); }); }
+    if (o.isInequality) { button('Switch direction', () => { rel = (rel[0] === 'g' ? 'l' : 'g') + rel[1]; }); button('Open or closed point', () => { rel = rel[0] + (rel[1] === 'e' ? 't' : 'e'); }); }
     if (o.isTickCtrl) {
       const label = element('label', '', 'Number of divisions: '), input = element('input');
       input.type = 'number'; input.min = most[0]; input.max = most[1]; input.value = divisions;
-      input.addEventListener('input', () => { const v = Math.round(number(input.value, 0)); if (v >= most[0] && v <= most[1]) { divisions = v; dot.set(Math.min(range[1], Math.max(range[0], range[0] + (Math.round(((dot.at[0] - range[0]) / wide) * v * snaps) * wide) / v / snaps)), 0); draw(); ctx.changed(); } });
+      input.addEventListener('input', () => { const v = Number(input.value); counted = Number.isInteger(v) && v >= most[0] && v <= most[1]; if (counted) { divisions = v; dot.set(Math.min(range[1], Math.max(range[0], range[0] + (Math.round(((dot.at[0] - range[0]) / wide) * v * snaps) * wide) / v / snaps)), 0); draw(); ctx.changed(); } });
       label.appendChild(input); bar.appendChild(label);
     }
     if (bar.firstChild) host.appendChild(bar);
@@ -506,8 +655,9 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
       lock: (yes) => { plane.lock(yes || Boolean(o.static)); bar.querySelectorAll('button,input').forEach((b) => { b.disabled = yes; }); },
       score() {
         if (o.static) return { kind: 'none' };
-        if (!moved) return { kind: 'unfinished', message: 'Move the point on the number line to answer.' };
-        return verdict(near(dot.at[0], number(o.correctX, NaN), 1e-6 * Math.max(1, wide)) && rel === (o.isInequality ? o.correctRel || 'eq' : 'eq'));
+        if (o.isTickCtrl && !counted) return { kind: 'unfinished', message: 'The number of divisions must be from ' + show(most[0]) + ' to ' + show(most[1]) + '.' };
+        if (near(dot.at[0], number(o.correctX, 0), 1e-6 * Math.max(1, wide)) && rel === (o.correctRel || 'eq')) return verdict(true);
+        return near(dot.at[0], start, 1e-9) && rel === rel0 ? { kind: 'unfinished', message: 'Move the point on the number line to answer.' } : verdict(false);
       },
     };
   }
@@ -524,10 +674,12 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
     };
     const keep = (e, i, p) => { const s = e.options.varSubscript !== undefined ? e.options.varSubscript : i; env['x_' + s] = p[0]; env['y_' + s] = p[1]; };
     let drawing = false;
+    const lines = [];
     const draw = () => {
       if (drawing) return;
       drawing = true;
       plane.begin();
+      lines.forEach((f) => f());
       list.forEach((e) => {
         const p = e.options || {}, look = { color: p.color, dash: p.strokeDasharray, width: p.strokeWidth, arrow: p.arrows === '->' };
         switch (e.type) {
@@ -543,7 +695,7 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
       plane.end();
       drawing = false;
     };
-    let count = 0, supported = true;
+    let count = 0;
     list.forEach((e, i) => {
       const p = e.options || {};
       if (e.type === 'movable-point') {
@@ -551,15 +703,30 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: gr
         const within = (v, a, b) => Math.min(Number.isFinite(b) ? b : Infinity, Math.max(Number.isFinite(a) ? a : -Infinity, v));
         const start = [number(value(p.startX), 0), number(value(p.startY), 0)], s = number(p.snap, 0.5);
         const self = plane.point({ at: start, name: 'Point ' + ++count, color: 'BLUE', step: p.constraint === 'snap' ? [s, s] : [0, 0], axis: p.constraint === 'x' ? 'y' : undefined,
-          allow: (x, y) => { const a = low(), b = high(), q = [p.constraint === 'x' ? value(p.constraintFn) : within(x, a[0], b[0]), p.constraint === 'y' ? value(p.constraintFn, { x: within(x, a[0], b[0]) }) : within(y, a[1], b[1])]; return q.every(Number.isFinite) ? q : null; },
+          allow: (x, y) => { const a = low(), b = high(), q = [p.constraint === 'x' ? value(p.constraintFn, { y: within(y, a[1], b[1]) }) : within(x, a[0], b[0]), p.constraint === 'y' ? value(p.constraintFn, { x: within(x, a[0], b[0]) }) : within(y, a[1], b[1])]; return q.every(Number.isFinite) ? q : null; },
           moved: (me) => { keep(e, i, me.at); draw(); } });
         made.set(i, self);
         keep(e, i, start);
-      } else if (e.type === 'movable-line') supported = false;
+      } else if (e.type === 'movable-line') {      // moved as a whole: what limits it holds for where it begins
+        const s = number(p.snap, 0.5), from = [number(value(p.startX), 0), number(value(p.startY), 0)], to = [number(value(p.endX), 0), number(value(p.endY), 0)], span = [to[0] - from[0], to[1] - from[1]];
+        const store = (q) => { env['x_' + p.startSubscript] = q[0]; env['y_' + p.startSubscript] = q[1]; env['x_' + p.endSubscript] = q[0] + span[0]; env['y_' + p.endSubscript] = q[1] + span[1]; };
+        const within = (v, a, b) => Math.min(Number.isFinite(b) ? b : Infinity, Math.max(Number.isFinite(a) ? a : -Infinity, v));
+        lines.push(() => { const a = [env['x_' + p.startSubscript], env['y_' + p.startSubscript]]; plane.segment(a, [a[0] + span[0], a[1] + span[1]], { color: 'BLUE', width: 4 }); });
+        // (the handle is in the middle of the line)
+        const self = plane.point({ at: [from[0] + span[0] / 2, from[1] + span[1] / 2], name: 'Line ' + ++count, color: 'BLUE', step: [0, 0], allow: (hx, hy) => {
+          let x = within(hx - span[0] / 2, value(p.constraintXMin), value(p.constraintXMax)), y = within(hy - span[1] / 2, value(p.constraintYMin), value(p.constraintYMax));
+          if (p.constraint === 'snap' && s > 0) { x = Math.round(x / s) * s; y = Math.round(y / s) * s; }
+          if (p.constraint === 'x') x = value(p.constraintFn, { y });
+          if (p.constraint === 'y') y = value(p.constraintFn, { x });
+          return Number.isFinite(x) && Number.isFinite(y) ? [x + span[0] / 2, y + span[1] / 2] : null;
+        }, moved: (me) => { store([me.at[0] - span[0] / 2, me.at[1] - span[1] / 2]); draw(); } });
+        made.set(i, self);
+        store(from);
+      }
     });
     draw();
-    return { lock() {}, unsupported: !supported, score: () => ({ kind: 'none' }) };
+    return { lock() {}, score: () => ({ kind: 'none' }) };
   }
-  root.Graphs = { Plane, grapher, interactiveGraph, plotter, numberLine, interaction, color, FUNCTIONS, sameCurve, samePolygon, through3 };
+  root.Graphs = { Plane, grapher, interactiveGraph, plotter, numberLine, interaction, planeOf, color, FUNCTIONS, sameCurve, samePolygon, through3 };
 })(typeof globalThis !== 'undefined' ? globalThis : window);
 )PLAYER"

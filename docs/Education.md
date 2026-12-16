@@ -58,7 +58,7 @@ progress never leaves the computer.
 | `CourseStore`, `CourseDownload` | the folder, which files are here; downloads that go on, with their checksums |
 | `Learners` | names, progress, and when a lesson is finished |
 | `CoursePages` | a lesson as something the page view can load, see below |
-| `Player/*.inc` | the pages made here: the player for videos, sounds and slides, and the one for exercises, which draws Khan Academy's questions ("Perseus"): text with formulas, and 26 kinds of parts with their checks |
+| `Player/*.inc` | the pages made here: the player for videos, sounds and slides, and the one for exercises, which draws Khan Academy's questions ("Perseus"): text with formulas, and 38 kinds of parts with their checks |
 | `CourseService` | all of it on threads that exist only while there is something to do |
 | `EducationWindow` | the window. Pages are shown by the web browser, embedded in its viewer mode, PDF documents by `gui::PdfView` |
 
@@ -74,7 +74,8 @@ round in circles, names, sizes after unpacking.
 
 - Activities in the H5P format cannot be shown: they need H5P's own program library, which is not part of this system. 14 of the 158 courses looked at have some; the lists say so, and they are not counted
   as lessons to finish.
-- Some rare kinds of Khan Academy questions are not supported (programs to write, molecules, and others); such a question says so and is not counted.
+- Khan Academy questions whose answer is checked by a program on the Internet (programs to write, embedded pages) are not supported; such a question says so and is not counted. Videos, simulations and Python
+  programs that are not in the course are named where they would stand, and the rest of the question counts. An answer in words cannot be checked: a question with nothing else lets the learner go on.
 - The system's fonts have no Arabic letters yet: courses in that script can be downloaded, but not read.
 - Kolibri's tools for a class (lessons and quizzes put together by a teacher, reports for coaches, sharing with other devices on the network) are not here.
 - Apps that write on a canvas do so with the system's bitmap font, so their text looks coarse. Some that need newer features of a browser may not run.
