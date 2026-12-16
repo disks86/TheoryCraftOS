@@ -2034,6 +2034,11 @@ bool Desktop::start() {
 void Desktop::stop() {
   render_loop_.stop();
   window_.stop_handler_thread();
+  // The threads of the windows that use the network and the files: those are the caller's, made after the desktop, so they go before it does. (The App
+  // Manager's fetched its lists on a first start while the root certificates under its connection were freed.)
+  app_manager_.stop_work();
+  web_browser_.stop_work();
+  for (const UniquePointer<WebBrowser>& browser : extra_browsers_) browser->stop_work();
 }
 
 bool Desktop::step(uint64_t uptime_us) {

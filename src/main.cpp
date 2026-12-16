@@ -172,6 +172,7 @@
 #include "Media/CabinetService.hpp"
 #include "Media/MediaCodecs.hpp"
 #include "Hardware/Guest/QemuTestExit.hpp"
+#include "HardwareTest/HardwareTestService.hpp"
 #include "Hardware/StorageDevice/BootPartition.hpp"
 #include "Install/EfiBootOption.hpp"
 #include "Hardware/Guest/SystemGuestServices.hpp"
@@ -861,11 +862,13 @@ uint64_t g_boot_stack = 0;   // its lowest address; 0 while the firmware's stack
 }  // namespace
 
 // An unattended test run (scripts/qemu-run.py asked for it through fw_cfg: hardware::QemuTestExit) ends when its program or selftest has: the
-// machine shuts down in order, so what was written reaches the disk, and QEMU's exit status then says whether it passed. Nothing happens otherwise.
+// machine shuts down in order, so what was written reaches the disk, and QEMU's exit status then says whether it passed. A test on a real machine
+// (scripts/hil-run.py: hardware_test::Service) ends the same way, and its runner reads the result from the line. Nothing happens otherwise.
 [[maybe_unused]] static void end_unattended_run(desktop::Desktop& shell, bool passed) {
-  if (!hardware::QemuTestExit::probe()) return;
+  if (!hardware::QemuTestExit::probe() && !hardware_test::service()) return;
   console::puts(passed ? "test-exit: passed, shutting down\n" : "test-exit: failed, shutting down\n");
   hardware::QemuTestExit::set_pending(passed ? hardware::QemuTestExit::kPassed : hardware::QemuTestExit::kFailed);
+  if (hardware_test::Service* test = hardware_test::service()) test->request_end();
   shell.request_shutdown();
 }
 
@@ -931,6 +934,10 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       }
     }
   }
+
+  // A test on a real machine: its request is read, and the log captured for it, before the first line is printed.
+  hardware_test::Service hardware_test;
+  if (li) hardware_test.read_request(st, li->device_handle);
 
   // Line parsed by scripts/tcos.gdb to relocate symbols.
   console::puts("TCOS_IMAGE_BASE=");
@@ -1829,6 +1836,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     if (stacks.count() > 0) {
       stacks.start_service();  // one thread keeps every stack polled
       network::set_system_network_stacks(&stacks);
+      if (!hardware_test.start_network(stacks)) Entry(Level::Warning, "Hardware test").text("the log's thread could not be started");
       process::set_system_sockets(&sockets);  // Windows sockets (ws2_32.dll): see src/Process/Sockets.hpp
 #ifndef TCOS_SELFTESTS
       stacks.start_dhcp();     // (the network self-check does this itself)
@@ -2099,6 +2107,10 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     console::puts("test-exit: wine test program ended\n");
     (void)hardware::QemuTestExit::exit(wine_test_ran ? hardware::QemuTestExit::kPassed : hardware::QemuTestExit::kFailed);
   }
+  if (hardware_test.active()) {   // (the machine shuts down as soon as the desktop is up)
+    console::puts(wine_test_ran ? "test-exit: passed, shutting down\n" : "test-exit: failed, shutting down\n");
+    hardware_test.request_end();
+  }
 #endif
 
   // MIDI (set up before the desktop, which is gone first: songs on the hardware are silenced when the player closes): an MPU-401 port if the machine has one, and the USB MIDI devices (keyboards, controllers, synthesizers). A song is played on the hardware
@@ -2315,7 +2327,12 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     desktop.set_transfer_random(&smb_random);
     sync_wall_clock(st);
     filesystem::set_unix_clock(wall_clock_seconds, nullptr);   // before the volumes are mounted: they stamp what they create
-    SystemFileSystem explorer_files(shared_allocator, storage);
+    SystemFileSystem explorer_files(shared_allocator, storage, hardware_test.boot_disk_only());
+    struct HardwareTestFile {   // (the log's copy on the boot volume ends before the volumes do)
+      hardware_test::Service& test;
+      ~HardwareTestFile() { test.stop_file(); }
+    } hardware_test_file{hardware_test};
+    if (!hardware_test.start_file(explorer_files.file_system())) Entry(Level::Warning, "Hardware test").text("the log's copy on the boot volume could not be started");
     if (proofing::ProofingService* proofing_service = proofing::service()) {
       // (no file yet means no words taught yet; a file that cannot be read leaves the dictionary empty)
       if (proofing_service->load_user_dictionary(explorer_files.file_system()) == proofing::Status::Ok) {
@@ -4644,6 +4661,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         sync_wall_clock(st);
         clock_synced_us = hardware::uptime_us();
       }
+      if (hardware_test.end_requested()) desktop.request_shutdown();   // the runner of a hardware test asked, or the test ended
       if (hyperv.take_shutdown_request(&hyperv_restart)) desktop.request_shutdown();   // the Hyper-V manager asked
       if (vmware_tools.take_shutdown_request(&vmware_restart)) desktop.request_shutdown();   // so did VMware
       if (process::windowsabi::take_system_shutdown(&program_restart)) desktop.request_shutdown();   // so did a Windows program (InitiateSystemShutdown, ExitWindowsEx)
@@ -4978,6 +4996,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   hyperv.stop_service();
   vmware_tools.stop();
   printers.stop_service();   // (its thread ends before the threads do: joining it afterwards would wait for ever)
+  hardware_test.stop_network();   // (the last of the log that leaves the machine)
   process::set_system_sockets(nullptr);
   network::set_system_network_stacks(nullptr);
   stacks.clear();  // the stacks go before the NICs underneath them
@@ -5030,6 +5049,6 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   Entry(Level::Ok, "Shutdown").text("powering off");
   (void)hardware::QemuTestExit::exit_pending();      // (an unattended run: QEMU ends with the program's result instead)
 
-  st->runtime_services->reset_system((hyperv_restart || vmware_restart || program_restart || desktop_restart) ? efi::ResetType::Cold : efi::ResetType::Shutdown, efi::kSuccess, 0, nullptr);
+  st->runtime_services->reset_system((hyperv_restart || vmware_restart || program_restart || desktop_restart || (hardware_test.end_requested() && hardware_test.restart_at_end())) ? efi::ResetType::Cold : efi::ResetType::Shutdown, efi::kSuccess, 0, nullptr);
   for (;;) cpu.halt();
 }

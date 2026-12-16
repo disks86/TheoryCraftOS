@@ -1,0 +1,118 @@
+# Testing on a real machine
+
+`scripts/hil-run.py` boots a build on a real computer, through a KVM over IP, and judges the run as `scripts/qemu-run.py` does for QEMU. It
+is for what an emulator does not have: the firmware, the GPU, the NPU, the network card and the timing of the machine itself.
+
+It is written for a GL.iNet GLKVM and the PiKVM software that is built on (`kvmd`). The KVM is the machine's USB drive, keyboard, screen
+and, with a power board, its reset button. The log does not go through the KVM: the kernel sends it over the machine's own network.
+
+```
+this computer  --- HTTPS: image, keys, reset, pictures --->  KVM  --- USB, HDMI, (ATX) --->  machine
+this computer  <--- TCP 47110: the log, from the first line on ----------------------------  machine
+```
+
+## Setting up
+
+1. **Cables.** The KVM's HDMI and USB go to the machine, and the machine's own network cable to a network from which it can reach this
+   computer. The kernel gets its address by DHCP, and needs a driver for that network card. Without a connection the log is still read, but
+   only at the end (see [Without a network](#without-a-network)).
+2. **Log in**, in a terminal. The password is asked for and not kept; `~/.config/theorycraftos/hil.json` gets the session and the KVM's
+   certificate, and is readable only by you. From then on no other certificate is accepted.
+
+   ```
+   scripts/hil-run.py login https://<address of the KVM>
+   scripts/hil-run.py status
+   ```
+
+3. **Restarting the machine.** With an ATX power board on the KVM there is nothing to do. Without one, choose one of:
+
+   | `config --power` | What happens |
+   |---|---|
+   | `command --power-command 'ssh machine sudo systemctl reboot'` | A command on this computer. Works while the machine runs its usual system. |
+   | `keys` | Ctrl+Alt+Delete, as the KVM's keyboard. |
+   | `manual` | The runner asks you to restart it. |
+
+   **Without a power board a hard hang needs a person at the machine.** A panic does not: the kernel restarts the machine itself.
+4. **Starting from USB.** Either the firmware's boot order has USB first, or the runner presses the boot menu's key:
+
+   ```
+   scripts/hil-run.py config --boot-key F11 --boot-menu 'wait:2 ArrowDown Enter'
+   ```
+
+   `--boot-key` is pressed over and over from the restart on, `--boot-menu` once after that. `scripts/hil-run.py snapshot screen.jpg` shows
+   which entry the menu has the drive at.
+5. **Secure Boot off.** The kernel is not signed, so the firmware would refuse it.
+6. **The firewall** of this computer must let in TCP port 47110 from the machine (`config --port` for another one).
+
+## A run
+
+```
+scripts/hil-run.py run --make --until 'Boot: .*starting the desktop'
+scripts/hil-run.py run --until 'starting the desktop' --fail 'PANIC' --grep 'NPU|GPU' --timeout 300
+```
+
+The runner makes a 2 GB image as the installer would, uploads all of it, attaches it, restarts the machine and follows the log. A
+`TCOS_AUTORUN` build, a selftest or a Wine test build ends by itself, as under QEMU.
+
+| Exit status | | When |
+|---|---|---|
+| 0 | passed | A line matches `--until`, or the test said it passed |
+| 1 | failed | A line matches `--fail`, or the test or the system ended without the expected line |
+| 2 | timed out | No decision in `--timeout` seconds |
+| 3 | hung | No sign of life for `--dead` seconds, or nothing logged for `--idle` seconds |
+| 4 | crashed | A panic, or the machine started again by itself |
+| 5 | not started | The kernel never connected and left no log, or the run could not begin |
+
+`<build>/hil/` has `log.txt`, `screen.jpg` (the screen when the run was decided), `screen-shutdown.jpg` (if the system then failed to shut
+down) and, with `--snapshot-every`, `screen-NNN.jpg`.
+
+Afterwards the system is told to shut down, the drive is taken away, the image is deleted from the KVM, whatever was attached before is
+attached again, and the machine restarts into its own system. A run that fails before it restarted the machine leaves the machine alone.
+Only one run at a time can use the machine; `--wait-lock` waits for the other.
+
+## What happens to the machine's own disks
+
+Nothing: the kernel mounts only the disk it was started from. If the firmware does not say which one that is, it mounts none.
+`--internal-disks` mounts them all, **for writing**. Use it only on a machine whose disks hold nothing of value.
+
+This is about mounting. The drivers of the disks still start, and a test that writes to a raw disk, such as the installer's selftest, is
+not held back.
+
+## In the kernel
+
+`src/HardwareTest/` is in every build and does nothing until the boot volume has `\hardware-test\request.txt`:
+
+```
+tcos-hardware-test 1
+host=192.168.1.10
+port=47110
+token=<32 hexadecimal digits>
+end=restart
+disks=boot
+panic-restart=60
+```
+
+`Service` reads it through the firmware, before the first line is logged. If it is damaged, the kernel says so and starts as
+usual, except that it still mounts only the boot disk.
+
+- **The log** is copied into a 1 MiB ring from the first line on. A connection that comes late, or again, gets what it has not had. If more
+  than the ring holds was logged in between, the runner notes in its log how much is missing.
+- **The connection** is made by the kernel and begins with `TCOS-HARDWARE-TEST 1 <token> <position>`. The log follows from that position.
+  A zero byte each second says that the machine is alive.
+- **The runner may send** `restart` or `poweroff`, each on a line of its own, and nothing else. Both are an orderly shutdown.
+- **A panic** cannot use the network. It stays on the screen for `panic-restart` seconds, where the runner photographs it (and reads it, if
+  the KVM has OCR), and then the machine restarts.
+
+The log is sent unencrypted. The token keeps another program from posing as the machine; it does not hide the log. Use a network you trust.
+
+### Without a network
+
+The log is also written to `/EFI/hardware-test/log.txt` on the USB drive. If the kernel has not connected within `--connect-timeout`
+seconds, the runner reads that file from the KVM and judges it with the same expressions. If that has no decision either, the run is "not
+started" and the log says how far the kernel got. A hang before the disk is mounted leaves only the picture of the screen.
+
+## Testing the tester
+
+`tests/hil_qemu.py` runs the real runner against `tests/fake_glkvm.py`, a pretend KVM whose machine is QEMU: the login, a good and a failing
+run, a KVM without room, a panic, a freeze and a machine without a network. `tests/run_host_tests.sh HardwareTestTest` has the request's
+parser, the commands and the ring.

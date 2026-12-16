@@ -156,6 +156,8 @@ add_executable(BOOTX64
   src/Hardware/VMware/VmwareTools.cpp
   src/Hardware/Guest/PvPanic.cpp
   src/Hardware/Guest/QemuTestExit.cpp
+  src/HardwareTest/HardwareTestRequest.cpp
+  src/HardwareTest/HardwareTestService.cpp
   src/Hardware/Guest/VirtioRng.cpp
   src/Hardware/Guest/VirtioBalloon.cpp
   src/Hardware/Guest/SystemGuestServices.cpp
@@ -2469,11 +2471,12 @@ if(TCOS_ARCH STREQUAL "x86_64" AND MKFS_FAT AND TCOS_HOST_CXX)
     COMMAND ${TCOS_HOST_CXX} -std=c++20 -O1 -pthread -I ${CMAKE_SOURCE_DIR}/src -o ${_install_tool} ${_install_tool_inputs}
     DEPENDS ${_install_tool_inputs}
     COMMENT "Building the USB image tool")
+  add_custom_target(install-image-tool DEPENDS ${_install_tool})      # (by itself: scripts/hil-run.py makes its own image with it)
   add_custom_target(usb-image
     COMMAND ${_install_tool} ${CMAKE_BINARY_DIR}/tcos-usb.img ${TCOS_USB_IMAGE_SIZE} ${ESP_DIR} ${TCOS_PRIMARY_IMAGE}
     DEPENDS ${_install_tool}
     COMMENT "Making the USB stick image tcos-usb.img")
-  add_dependencies(usb-image esp primary)
+  add_dependencies(usb-image esp primary install-image-tool)
 elseif(TCOS_ARCH STREQUAL "x86_64")
   # The run targets attach this image as the root volume: without it the OS has nowhere to keep the registry, the system database or anything
   # else it writes, so a build that cannot make it is refused rather than booted with an empty disk.
