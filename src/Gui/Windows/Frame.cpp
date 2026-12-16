@@ -31,15 +31,50 @@ constexpr int32_t kCorner = 18;  // how far along an edge a corner grip reaches
 }
 
 Frame* Frame::host() const { return host_; }
-Frame::State Frame::state() const { return host_ ? host_->state_ : state_; }
+Frame* Frame::outer() const { return host_ ? host_ : holder_; }
+Frame::State Frame::state() const { return outer() ? outer()->state() : state_; }
 Rect2D Frame::normal_bounds() const {
-  const Frame* f = host_ ? host_ : this;
+  if (outer()) return outer()->normal_bounds();
+  const Frame* f = this;
   const bool away = f->state_ == State::Maximized || (f->state_ == State::Minimized && f->before_minimize_ == State::Maximized) || f->docked_ != Dock::None;
   return away ? f->restore_bounds_ : f->bounds();
 }
-Frame::State Frame::state_before_minimize() const { return host_ ? host_->before_minimize_ : before_minimize_; }
-bool Frame::active() const { return host_ ? host_->active_ && host_->selected() == this : active_; }
+Frame::State Frame::state_before_minimize() const { return outer() ? outer()->state_before_minimize() : before_minimize_; }
+bool Frame::active() const { return holder_ ? holder_->active() : host_ ? host_->active_ && host_->selected() == this : active_; }
 void Frame::host_changed_title() { host_->tab_title_changed(this); }
+
+void Frame::set_manager(WindowManager* manager) {
+  __atomic_store_n(&manager_, manager, __ATOMIC_RELEASE);
+  for (Frame* part : parts_.view()) part->set_manager(manager);
+  manager_changed();
+}
+
+bool Frame::embed(Frame* part, Control* place) {
+  UiGuard lock(this);
+  for (const Frame* f = this; f; f = f->outer())
+    if (f == part) return false;
+  if (!part || part->outer() || part->manager_ || !parts_.push_back(part)) return false;
+  if (!(place ? place : this)->add(part)) {
+    parts_.remove_at(parts_.count() - 1);
+    return false;
+  }
+  part->holder_ = this;
+  part->set_manager(manager_);
+  return true;
+}
+
+bool Frame::release(Frame* part) {
+  UiGuard lock(this);
+  for (uint64_t i = 0; i < parts_.count(); ++i)
+    if (parts_[i] == part) {
+      parts_.remove_at(i);
+      if (part->parent()) part->parent()->remove(part);
+      part->holder_ = nullptr;
+      part->set_manager(nullptr);
+      return true;
+    }
+  return false;
+}
 
 void Frame::run_closed_handler(Window* window) {
   const Handler closed = closed_;
@@ -68,7 +103,7 @@ void Frame::set_reserve(Edge edge, uint32_t size) {
   if (WindowManager* m = manager_) m->reserves_changed();
 }
 
-bool Frame::fullscreen() const { return host_ ? host_->fullscreen_ : fullscreen_; }
+bool Frame::fullscreen() const { return outer() ? outer()->fullscreen() : fullscreen_; }
 
 void Frame::set_fullscreen(bool on) {
   UiGuard lock(this);
@@ -76,6 +111,7 @@ void Frame::set_fullscreen(bool on) {
     host_->set_fullscreen(on);
     return;
   }
+  if (holder_) return;
   if (on == fullscreen_) return;
   fullscreen_ = on;
   if (on) {
@@ -91,12 +127,12 @@ void Frame::set_fullscreen(bool on) {
 
 void Frame::minimize() {
   UiGuard lock(this);
-  if (host_) host_->minimize();
+  if (Frame* window = outer()) window->minimize();
   else if (manager_) manager_->minimize(this);
 }
 void Frame::maximize() {
   UiGuard lock(this);
-  if (host_) host_->maximize();
+  if (Frame* window = outer()) window->maximize();
   else if (manager_) manager_->maximize(this);
 }
 void Frame::set_icon(ArrayView<const uint32_t> argb, uint32_t width, uint32_t height) {
@@ -118,11 +154,12 @@ bool Frame::icon(graphics::Surface* out) const {
 
 void Frame::restore() {
   UiGuard lock(this);
-  if (host_) host_->restore();
+  if (Frame* window = outer()) window->restore();
   else if (manager_) manager_->restore(this);
 }
 void Frame::close() {
   UiGuard lock(this);
+  if (holder_) return;
   if (host_) {   // (a tab is asked like a window: a document with unsaved changes keeps its tab until the question is answered)
     if (close_requested()) host_->close_tab(this);
   } else if (manager_ && close_requested()) {
@@ -131,12 +168,12 @@ void Frame::close() {
 }
 void Frame::dock(Dock edge) {
   UiGuard lock(this);
-  if (host_) host_->dock(edge);
+  if (Frame* window = outer()) window->dock(edge);
   else if (manager_) manager_->dock(this, edge);
 }
 void Frame::tile() {
   UiGuard lock(this);
-  if (host_) host_->tile();
+  if (Frame* window = outer()) window->tile();
   else if (manager_) manager_->tile(this);
 }
 void Frame::activate() {
@@ -144,13 +181,15 @@ void Frame::activate() {
   if (host_) {
     host_->select_tab(this);
     host_->activate();
+  } else if (holder_) {
+    holder_->activate();
   } else if (manager_) {
     manager_->activate(this);
   }
 }
 
 Rect2D Frame::client_rect() const {
-  if (host_) {   // a tab: the whole area, inside the padding
+  if (outer()) {   // a tab or a part: the whole area, inside the padding
     const int32_t pw = static_cast<int32_t>(bounds_.width) - padding().left - padding().right, ph = static_cast<int32_t>(bounds_.height) - padding().top - padding().bottom;
     return {padding().left, padding().top, static_cast<uint32_t>(pw > 0 ? pw : 0), static_cast<uint32_t>(ph > 0 ? ph : 0)};
   }
@@ -201,7 +240,7 @@ bool Frame::button_enabled(Part button) const {
 Frame::Part Frame::part_at(int32_t x, int32_t y) const {
   const int32_t w = static_cast<int32_t>(bounds_.width), h = static_cast<int32_t>(bounds_.height);
   if (x < 0 || y < 0 || x >= w || y >= h) return Part::None;
-  if (host_ || fullscreen_ || !decorated_) return Part::Client;
+  if (outer() || fullscreen_ || !decorated_) return Part::Client;
   static const Part kButtons[8] = {Part::Close, Part::Maximize, Part::Minimize, Part::DockLeft, Part::DockRight, Part::DockTop, Part::DockBottom, Part::Tile};
   for (Part b : kButtons) {
     if ((is_dock_part(b) || b == Part::Tile) && !dock_buttons_shown()) continue;
@@ -333,7 +372,7 @@ void Frame::assign_access_keys() {
 }
 
 bool Frame::on_access_key(char letter) {
-  if (host_) return false;   // the window that holds the tab looks, with all of its labels
+  if (outer()) return false;   // the window that holds the tab or part looks, with all of its labels
   UiGuard lock(this);
   assign_access_keys();
   for (uint32_t i = 0; i < child_count(); ++i)
@@ -343,8 +382,8 @@ bool Frame::on_access_key(char letter) {
 
 void Frame::paint(Painter& painter) {
   const Theme& t = painter.theme();
-  if (!host_) assign_access_keys();   // (the children are painted after this, with the letters they have now)
-  if (host_ || fullscreen_ || !decorated_) {   // a tab (or a window in fullscreen, or an undecorated one) has only its surface
+  if (!outer()) assign_access_keys();   // (the children are painted after this, with the letters they have now)
+  if (outer() || fullscreen_ || !decorated_) {   // a tab (or a window in fullscreen, or an undecorated one) has only its surface
     if (!opaque_client_) painter.fill({0, 0, bounds_.width, bounds_.height}, t.face);
     return;
   }
@@ -391,7 +430,7 @@ Frame::~Frame() = default;
 bool Frame::show_window_menu(int32_t x, int32_t y, bool from_keyboard) {
   UiGuard lock(this);
   Window* w = window();
-  if (!w || host_) return false;
+  if (!w || outer()) return false;
   if (!window_menu_) {
     window_menu_ = UniquePointer<ContextMenu>::make(allocator(), allocator());
     if (!window_menu_) return false;
@@ -524,10 +563,10 @@ bool Frame::on_key(const KeyArgs& args) {
   }
   // Alt+Space: the window menu below the title bar's left end
   if (args.usage == hardware::key::kSpace && (args.modifiers & (hardware::modifier::kLeftAlt | hardware::modifier::kRightAlt)) &&
-      !(args.modifiers & (hardware::modifier::kLeftControl | hardware::modifier::kRightControl)) && !host_)
+      !(args.modifiers & (hardware::modifier::kLeftControl | hardware::modifier::kRightControl)) && !outer())
     return show_window_menu(kBorder, kBorder + kTitleHeight, true);
   // F10: into the menu bar (the first menu opens)
-  if (args.usage == hardware::key::kF1 + 9 && !(args.modifiers & (hardware::modifier::kShift | hardware::modifier::kControl | hardware::modifier::kLeftAlt | hardware::modifier::kRightAlt)) && !host_) {
+  if (args.usage == hardware::key::kF1 + 9 && !(args.modifiers & (hardware::modifier::kShift | hardware::modifier::kControl | hardware::modifier::kLeftAlt | hardware::modifier::kRightAlt)) && !outer()) {
     for (uint32_t i = 0; i < child_count(); ++i)
       if (enter_first_menu(*child(i))) return true;
   }

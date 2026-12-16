@@ -102,7 +102,7 @@ bool TabFrame::add_tab(Frame* tab, int32_t index) {
   tab->host_ = this;
   tab->set_dock(DockStyle::None);
   tab->set_visible(false);
-  __atomic_store_n(&tab->manager_, manager_, __ATOMIC_RELEASE);
+  tab->set_manager(manager_);
   select_tab(tab);
   return true;
 }
@@ -114,7 +114,7 @@ bool TabFrame::remove_tab(Frame* tab) {
   tabs_.remove_at(static_cast<uint64_t>(index));
   remove(tab);
   tab->host_ = nullptr;
-  __atomic_store_n(&tab->manager_, static_cast<WindowManager*>(nullptr), __ATOMIC_RELEASE);
+  tab->set_manager(nullptr);
   tab->set_visible(true);
   if (dragging_tab_ == tab) dragging_tab_ = nullptr;
   if (press_tab_ == tab) press_ = Press::None;
@@ -177,7 +177,7 @@ void TabFrame::tab_title_changed(Frame* tab) {
 }
 
 void TabFrame::manager_changed() {
-  for (uint32_t i = 0; i < tabs_.count(); ++i) __atomic_store_n(&tabs_[i]->manager_, manager_, __ATOMIC_RELEASE);
+  for (uint32_t i = 0; i < tabs_.count(); ++i) tabs_[i]->set_manager(manager_);
 }
 
 // Closing the window closes every tab, so every tab is asked first. The first one that wants to stay (it shows its question about unsaved changes) is

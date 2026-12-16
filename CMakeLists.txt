@@ -1022,6 +1022,18 @@ add_executable(BOOTX64
   src/Desktop/BibleReader.cpp
   src/Desktop/ChatView.cpp
   src/Desktop/MapAreaDialog.cpp
+  src/Desktop/KnowledgeWindow.cpp
+  src/Knowledge/ArchivePages.cpp
+  src/Knowledge/Book.cpp
+  src/Knowledge/CompressedLength.cpp
+  src/Knowledge/KnowledgeCatalog.cpp
+  src/Knowledge/KnowledgeDownload.cpp
+  src/Knowledge/KnowledgeSearch.cpp
+  src/Knowledge/KnowledgeService.cpp
+  src/Knowledge/KnowledgeStore.cpp
+  src/Knowledge/SearchText.cpp
+  src/Knowledge/XapianIndex.cpp
+  src/Knowledge/ZimArchive.cpp
   src/Desktop/MapsWindow.cpp
   src/Maps/Coverage.cpp
   src/Maps/MapArchive.cpp
@@ -2197,6 +2209,10 @@ endif()
 set(TCOS_MAPS_SELFTEST "" CACHE STRING "A map of the catalog (hawaii) for Maps to fetch, show and search when the kernel is up (tests/maps_qemu.sh)")
 if(TCOS_MAPS_SELFTEST)
   target_compile_definitions(BOOTX64 PRIVATE "TCOS_MAPS_SELFTEST=\"${TCOS_MAPS_SELFTEST}\"")
+endif()
+set(TCOS_KNOWLEDGE_SELFTEST "" CACHE STRING "A library of the catalog (nhs.uk_en_medicines) for the Knowledge Base to fetch, search and show when the kernel is up (tests/knowledge_qemu.sh)")
+if(TCOS_KNOWLEDGE_SELFTEST)
+  target_compile_definitions(BOOTX64 PRIVATE "TCOS_KNOWLEDGE_SELFTEST=\"${TCOS_KNOWLEDGE_SELFTEST}\"")
 endif()
 set(TCOS_FILETRANSFER_SELFTEST "" CACHE STRING "A server address with user and password (sftp://alice:secret@10.0.2.2:2222/) for File Transfer to upload to and download from when the kernel is up (tests/filetransfer_qemu.sh)")
 if(TCOS_FILETRANSFER_SELFTEST)

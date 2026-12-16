@@ -92,7 +92,7 @@ bool prepare_password(StringView password, String* out) {
     if (!characters.push_back(in_ranges(kBlanks, c) ? ' ' : c)) [[unlikely]] return false;
   }
   if (!normal.reserve(characters.count())) [[unlikely]] return false;
-  script::unicode_text::normalize(characters, 2, &normal, out->allocator());   // NFKC
+  if (!script::unicode_text::normalize(characters, 2, &normal, out->allocator())) [[unlikely]] return false;   // NFKC
   for (const uint32_t c : normal)
     if (in_ranges(kForbidden, c) || !append_character(out, c)) return false;
   return true;

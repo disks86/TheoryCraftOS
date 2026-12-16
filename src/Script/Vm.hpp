@@ -38,6 +38,8 @@ class IHost {
   virtual void console(int level, StringView text) = 0;   // 0 log, 1 info, 2 warn, 3 error
   virtual void alert(StringView text) = 0;
   virtual void document_write(StringView text, bool newline) = 0;
+  // True while scripts run whose document.write does nothing (those with "defer": there is no place in the page for it any more).
+  virtual bool ignores_writes() const { return false; }
   virtual uint64_t now_ms() = 0;                          // milliseconds since 1970 (0 if there is no clock)
   virtual StringView location() = 0;                      // the address of the page
   virtual StringView title() = 0;

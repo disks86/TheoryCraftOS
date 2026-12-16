@@ -118,7 +118,7 @@ Page::Page(allocators::IAllocator& allocator, IPageEnvironment& environment, Str
       written_(allocator),
       doc_(allocator),
       extra_documents_(allocator),
-      scripts_(allocator),
+      scripts_(allocator), deferred_(allocator),
       sheets_(allocator),
       objects_(allocator),
       frames_(allocator),
@@ -495,6 +495,7 @@ bool Page::load_document(StringView html) {
   loading_ = false;
   if (!ok) return false;
   const uint64_t events_started = env_.monotonic_us();
+  if (deferred_.count() > 0) start_engine();
   if (scripts_enabled_ && !engine_) {   // (a page whose only scripts are modules or import maps: the parser left them to the module loader)
     for (dom::Node* n = doc_.root(); n; n = dom::next_in_tree(n, doc_.root())) {
       StringView type;
@@ -511,6 +512,7 @@ bool Page::load_document(StringView html) {
     state_change.cancelable = false;
     state_change.bubbles = false;
     bindings_->dispatch(doc_.root(), "readystatechange", state_change);
+    run_deferred_scripts();
     bindings_->call_hook("__run_parsed_scripts", nullptr, 0);   // (module scripts run after parsing and before DOMContentLoaded)
     flush_errors();
     EventInit bubbling;
@@ -549,6 +551,24 @@ StringView Page::external(uint32_t index, StringView src) {
   if (resolve(src, &f.address)) fetch_text_via_sw(f.address.view(), "script", kMaxScriptBytes, &f.text);
   if (!scripts_.push_back(util::move(f))) return StringView();
   return scripts_[scripts_.count() - 1].text.view();
+}
+
+bool Page::defer(dom::Node* script, uint32_t index) { return index < kMaxExternalScripts && deferred_.push_back(Deferred{script->serial, index}); }
+
+// In the order of the page, before DOMContentLoaded.
+void Page::run_deferred_scripts() {
+  String written(allocator_);
+  for (uint64_t i = 0; i < deferred_.count(); ++i) {
+    dom::Node* script = doc_.by_serial(deferred_[i].script);
+    StringView src;
+    if (!script || !dom::get_attribute(script, "src", &src)) continue;
+    const StringView source = external(deferred_[i].index, src);
+    if (source.empty()) continue;
+    running_deferred_ = true;
+    run(script, source, &written);
+    running_deferred_ = false;
+  }
+  deferred_.clear();
 }
 
 void Page::run(dom::Node* script, StringView source, String* written) {

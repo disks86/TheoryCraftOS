@@ -290,6 +290,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   void console(int level, StringView text) override;
   void alert(StringView text) override { env_.alert(text); }
   void document_write(StringView text, bool newline) override;
+  bool ignores_writes() const override { return running_deferred_; }
   uint64_t now_ms() override { return env_.now_ms(); }
   StringView location() override { return address_.view(); }
   StringView title() override { return page_title(); }
@@ -421,6 +422,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
 
   // --- dom::IScriptRunner
   StringView external(uint32_t index, StringView src) override;
+  bool defer(dom::Node* script, uint32_t index) override;
   void run(dom::Node* script, StringView source, String* written) override;
 
   // --- IStyleSource
@@ -492,6 +494,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   void choose_option(dom::Node* option);
   bool press_key(dom::Node* n, FormKey key, char character, uint8_t modifiers);
   void flush_errors();
+  void run_deferred_scripts();
   static bool custom_error(void* context, const dom::Node* control);
   void note_error(StringView text);
   void fetch_pending_styles();
@@ -509,6 +512,10 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   dom::Document doc_;
   List<UniquePointer<dom::Document>> extra_documents_;
   List<Fetched> scripts_, sheets_;
+  struct Deferred {
+    uint32_t script = 0, index = 0;      // the element's serial, its number for external()
+  };
+  List<Deferred> deferred_;              // scripts that wait for the end of the page
   PageObjects objects_;
   uint32_t errors_ = 0;
   // Time spent per phase of the load, in microseconds (see timing_summary).
@@ -519,7 +526,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   String slowest_fetch_url_{allocator_}, slowest_script_name_{allocator_};
   uint64_t rendered_version_ = 0;
   bool caret_visible_ = true, caret_dirty_ = false;   // the blink phase, and whether it changed since the last render
-  bool loading_ = true, engine_failed_ = false;
+  bool loading_ = true, engine_failed_ = false, running_deferred_ = false;
   int32_t scroll_request_ = -1;
   String referrer_;
   bool fragment_pending_ = false;

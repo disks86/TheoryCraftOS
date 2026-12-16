@@ -1411,6 +1411,22 @@ static void test_external_and_errors() {
     CHECK(std::string(page.log().data(), page.log().size()) == "a.js\nb.js 5\nx\n");
     CHECK(env.fetched.size() == 3 && page.errors() == 0);
   }
+  {   // defer: after the whole page is read, in the order of the page, before DOMContentLoaded; async and inline scripts do not wait for it
+    FakeEnvironment env(a);
+    env.files["http://example.com/one.js"] = "console.log('one', typeof later, document.readyState, document.currentScript.id, !!document.getElementById('end')); document.write('<b id=no>x</b>');";
+    env.files["http://example.com/two.js"] = "console.log('two', typeof later, document.getElementById('no'));";
+    env.files["http://example.com/now.js"] = "console.log('now');";
+    MediaEnvironment media;
+    Page page(a, env, "http://example.com/", media, true);
+    page.load("<html><head><script id=s1 src=one.js defer></script><script src=two.js defer></script><script src=now.js async defer></script><script defer>console.log('inline'); var later = 1; document.addEventListener('DOMContentLoaded', function () { console.log('ready'); });</script></head>"
+              "<body><p id=end>x</p></body></html>");
+    CHECK(std::string(page.log().data(), page.log().size()) == "now\ninline\none number interactive s1 true\ntwo number null\nready\n" && page.errors() == 0);
+    FakeEnvironment only(a);      // (nothing else starts the script engine here)
+    only.files["http://example.com/only.js"] = "console.log('only');";
+    Page alone(a, only, "http://example.com/", media, true);
+    alone.load("<html><head><script src=only.js defer></script></head><body></body></html>");
+    CHECK(std::string(alone.log().data(), alone.log().size()) == "only\n");
+  }
   {   // a script that fails to compile, one that loops forever, and an on* attribute that throws
     FakeEnvironment env(a);
     MediaEnvironment media;
@@ -4255,6 +4271,10 @@ static void test_xhr() {
   CHECK(async_is("var x = new XMLHttpRequest(); x.addEventListener('load', function (e) { console.log('listener', e.type, e.lengthComputable, e.loaded, e.target === x) }); x.addEventListener('loadstart', function () { console.log('start') }); x.addEventListener('progress', function (e) { console.log('progress', e.loaded) }); x.open('GET', '/text'); x.send();",
                  "start | progress 13 | listener load true 13 true", stock));
   CHECK(async_is("var x = new XMLHttpRequest(); x.open('GET', '/bad'); x.onload = function () { console.log(x.status, x.responseText) }; x.send(); var y = new XMLHttpRequest(); y.open('GET', 'http://down.example/x'); y.onerror = function (e) { console.log('error', y.status, y.readyState, e.type) }; y.onload = function () { console.log('NO') }; y.send();", "500 oops | error 0 4 error", stock));
+  // A blob: address, both ways (what rewrites workers reads their source like that).
+  CHECK(async_is("var u = URL.createObjectURL(new Blob(['a\\u00e9b'], { type: 'text/plain' })); var x = new XMLHttpRequest(); x.open('GET', u, false); x.send(); console.log(x.status, x.responseText, x.getResponseHeader('content-type'), x.responseURL === u);"
+                 "var y = new XMLHttpRequest(); y.open('GET', u); y.responseType = 'arraybuffer'; y.onload = function () { console.log(y.response.byteLength); }; y.onerror = function () { console.log('error'); }; y.send(); URL.revokeObjectURL(u);"
+                 "var z = new XMLHttpRequest(); z.open('GET', u, false); try { z.send(); } catch (e) { console.log(e.name); }", "200 a\xC3\xA9" "b text/plain true | NetworkError | 4"));
   CHECK(async_is("var x = new XMLHttpRequest(); x.open('GET', '/text', false); x.send(); console.log(x.status, x.responseText, x.readyState); try { var y = new XMLHttpRequest(); y.open('GET', 'http://down.example/', false); y.send(); } catch (e) { console.log(e.name) }", "200 plain text \xC3\xA9 4 | NetworkError", stock));
   CHECK(async_is("var x = new XMLHttpRequest(); var log = []; x.onabort = function () { log.push('abort') }; x.onload = function () { log.push('NO') }; x.onloadend = function () { log.push('end') }; x.open('GET', '/text'); x.send(); x.abort(); log.push(x.readyState + ':' + x.status); setTimeout(function () { console.log(log.join()) }, 100);", "abort,end,0:0", stock));
   CHECK(async_is("var x = new XMLHttpRequest(); try { x.send() } catch (e) { console.log(e.name) } try { x.setRequestHeader('a', 'b') } catch (e) { console.log(e.name) } try { x.open('TRACE', '/x') } catch (e) { console.log(e.name) } try { x.open('GET', 'http://') } catch (e) { console.log(e.name) } x.open('GET', '/text'); x.send(); try { x.send() } catch (e) { console.log(e.name) } console.log(XMLHttpRequest.DONE, x.OPENED);",
