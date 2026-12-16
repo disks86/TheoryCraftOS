@@ -245,6 +245,25 @@ struct InlineCollector {
         word_initial = true;
         continue;
       }
+      if (static_cast<uint8_t>(c) == 0xE2 && src.size() - i > 2 && static_cast<uint8_t>(src[i + 1]) == 0x80 && static_cast<uint8_t>(src[i + 2]) == 0x8B) {
+        // U+200B, a place where the line may end (<wbr> is one, too, and is so in text that does not wrap). It stays in the box's text, which may be read again.
+        flush_word(true);
+        Token t;
+        t.type = Token::Type::Word;
+        t.box = id;
+        t.offset = static_cast<uint32_t>(out.size());
+        t.length = 3;
+        t.unseen = true;
+        t.break_after = ws.wrap;
+        t.no_break = !ws.wrap;
+        t.vertical_align = valign;
+        t.raise = raise;
+        out.append(src.substr(i, 3));
+        push(t);
+        i += 2;
+        last_space = false;
+        continue;
+      }
       if (!in_word) {
         in_word = true;
         word_start = out.size();
@@ -517,6 +536,7 @@ LayoutUnit LayoutContext::layout_inline_content(BoxId id, LayoutUnit content_wid
         }
         case Token::Type::Word:
         case Token::Type::Space: {
+          if (t.unseen) break;
           if (placed.count() > 0) {
             Placed& last = placed[placed.count() - 1];
             if (last.kind == 0 && last.box == t.box && last.offset + last.length == t.offset) {

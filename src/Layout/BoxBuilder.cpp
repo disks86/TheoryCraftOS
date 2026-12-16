@@ -260,6 +260,15 @@ class Builder final : public browser::IContainerSizes {
       failed_ |= !tree_.append(parent, id);
       return;
     }
+    if (n->is_tag("wbr")) {   // (a zero width space that breaks lines even in text that does not wrap)
+      const BoxId id = tree_.create(BoxKind::Text, n->serial, s.inherit());
+      if (id == kNoBox) { failed_ = true; return; }
+      tree_.box(id).style.white_space = 0;
+      tree_.box(id).style.pre = false;
+      tree_.box(id).text.assign("\xE2\x80\x8B");
+      failed_ |= !tree_.append(parent, id);
+      return;
+    }
     if (n->is_tag("input")) {
       StringView type;
       if (dom::get_attribute(n, "type", &type) && type.equals_ignore_case("hidden")) return;

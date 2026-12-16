@@ -48,6 +48,7 @@ struct Token {
   uint32_t offset = 0, length = 0;   // Word and Space: the part of the box's (collapsed) text
   LayoutUnit width;                  // Word and Space: its advance; Open and Close: the left or right edge of the inline box; Atomic: the margin box (Float: 0)
   bool break_after = false;          // Word: a line may end after it (after a hyphen, in text that may be broken anywhere)
+  bool unseen = false;               // Word: a zero width space: only a place to end the line at, nothing is drawn for it
   bool hidden = false;               // a space that collapsed away at the start or end of a line
   bool no_break = false;             // white-space nowrap or pre: a line may not end after it
   uint8_t vertical_align = 0;        // the vertical-align of the nearest inline box that sets one (0 baseline, 1 top, 2 middle, 3 bottom)

@@ -1282,6 +1282,17 @@ static void test_page_rendering() {
     page.render(&doc);
     CHECK(env.fetched.size() == 4);   // (nothing is fetched twice)
   }
+  {   // a script that asks for a style while the page loads gets the one with the linked sheets, and they are still there when the page is drawn
+    FakeEnvironment env(a);
+    env.files["http://example.com/s.css"] = "p { color: lime }";
+    MediaEnvironment media;
+    Page page(a, env, "http://example.com/", media, true);
+    page.load("<html><head><link rel=stylesheet href=s.css></head><body><p>x</p><script>console.log(getComputedStyle(document.querySelector('p')).color)</script></body></html>");
+    CHECK(std::string(page.log().data(), page.log().size()).find("rgb(0, 255, 0)") != std::string::npos);
+    HtmlDocument doc(a);
+    page.render(&doc);
+    CHECK(doc.run(0).color == 0xFF00FF00);
+  }
   CHECK(a.live == 0);
 }
 

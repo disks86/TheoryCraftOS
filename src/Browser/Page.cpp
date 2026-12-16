@@ -691,6 +691,7 @@ void Page::fetch_pending_styles() {
 
 const StyleSheet& Page::style_sheet() {
   if (!style_cache_valid_ || style_cache_version_ != doc_.version() || style_cache_media_ != media_) {
+    fetch_pending_styles();   // (a script that asks for a style or a size waits for the sheets, as in a browser; and rules kept without them would stay)
     RenderOptions options;
     options.media = media_;
     options.styles = this;
