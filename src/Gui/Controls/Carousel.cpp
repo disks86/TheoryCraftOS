@@ -173,4 +173,12 @@ bool Carousel::on_key(const KeyArgs& args) {
   }
 }
 
+void Carousel::describe(ControlDescription* out) const {
+  out->is("carousel");
+  out->holds_number(int64_t{current_} + 1);
+  out->ranges(slide_count() ? 1 : 0, slide_count());
+  if (ControlDescription::Part* p = out->add("Previous", previous_rect(), 0)) p->enabled = can_step(-1);
+  if (ControlDescription::Part* p = out->add("Next", next_rect(), 1)) p->enabled = can_step(1);
+}
+
 }  // namespace gui

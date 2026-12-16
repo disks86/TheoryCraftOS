@@ -92,6 +92,7 @@ class CubeView : public gui::Control {
   const char* software_reason() const { return graphics_ ? graphics_->software_reason() : ""; }
 
   void paint(gui::Painter& painter) override;
+  void describe(gui::ControlDescription* out) const override;
 
  protected:
   gui::Size default_size() const override { return {kMaxWidth, kMaxHeight}; }

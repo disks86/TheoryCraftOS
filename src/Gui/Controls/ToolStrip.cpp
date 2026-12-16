@@ -110,4 +110,10 @@ bool ToolStrip::on_key(const KeyArgs& args) {
   return true;
 }
 
+void ToolStrip::describe(ControlDescription* out) const {
+  out->is("tool strip");
+  for (uint32_t i = 0; i < tools_.count() && out->wants_more(); ++i)
+    if (ControlDescription::Part* p = out->add(tools_[i].name, tool_rect(i), i)) p->selected = static_cast<int32_t>(i) == selected_;
+}
+
 }  // namespace gui

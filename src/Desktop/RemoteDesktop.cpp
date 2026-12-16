@@ -1403,4 +1403,8 @@ void RemoteDesktop::tick() {
   if (clipboard->has_text() && clipboard->get_text(&text)) session_->set_clipboard(text.view());
 }
 
+void RemoteScreenView::describe(gui::ControlDescription* out) const {
+  out->is("screen of another computer");
+}
+
 }  // namespace desktop

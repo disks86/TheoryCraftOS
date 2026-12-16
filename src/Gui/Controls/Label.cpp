@@ -61,4 +61,8 @@ void Label::access_activate(uint32_t) {
   }
 }
 
+void Label::describe(ControlDescription* out) const {
+  out->is("label", text_);
+}
+
 }  // namespace gui

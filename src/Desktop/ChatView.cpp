@@ -324,4 +324,9 @@ void ChatView::on_menu(void* self, Control&) {
   if (v.all_item_) v.all_item_->set_enabled(!v.text_.empty());
 }
 
+void ChatView::describe(gui::ControlDescription* out) const {
+  out->is("conversation");
+  out->holds(text_, true);
+}
+
 }  // namespace desktop

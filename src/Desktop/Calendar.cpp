@@ -632,4 +632,16 @@ void Calendar::layout() {
   place(reset_, rect(x + 228, y, 70, 26));
 }
 
+void MonthGrid::describe(gui::ControlDescription* out) const {
+  out->is("calendar");
+  (void)out->add("Previous Month", {0, 0, static_cast<uint32_t>(kHeader), static_cast<uint32_t>(kHeader)}, 100);
+  (void)out->add("Next Month", {kWidth - kHeader, 0, static_cast<uint32_t>(kHeader), static_cast<uint32_t>(kHeader)}, 101);
+  for (int32_t i = 0; i < 7 * kRows && out->wants_more(); ++i) {
+    const gui::Date day = gui::add_days(first_cell(), i);
+    char text[11];
+    gui::format_date(day, text);
+    if (gui::ControlDescription::Part* p = out->add(StringView(text), cell_of(day), static_cast<uint32_t>(i))) p->selected = day == selected_;
+  }
+}
+
 }  // namespace desktop

@@ -530,4 +530,25 @@ bool DataGrid::on_key(const KeyArgs& args) {
   }
 }
 
+void DataGrid::describe(ControlDescription* out) const {
+  out->is("table");
+  String cell(allocator()), rest(allocator());
+  const Rect2D header = header_rect(), body = body_rect();
+  for (uint32_t column = 0; column < columns_.count(); ++column) {
+    const Rect2D title{column_left(column), header.y, static_cast<uint32_t>(columns_[column].width), header.height};
+    if (ControlDescription::Part* p = out->add(columns_[column].title, intersect(title, header), kHeaderKey | column, StringView(), "column")) p->selected = static_cast<int32_t>(column) == sort_column_;
+  }
+  for (uint32_t position = 0; position < order_.count() && out->wants_more(); ++position) {
+    const uint32_t row = order_[position];
+    rest.clear();
+    for (uint32_t column = 1; column < columns_.count(); ++column)
+      (void)(rest.append(" | ") && (!model_->cell_text(row, column, &cell) || rest.append(cell)));
+    if (!model_->cell_text(row, 0, &cell)) continue;
+    const int64_t y = body.y + (int64_t{position} - top_) * kRowHeight;
+    const bool near = y > -kRowHeight && y < int64_t{body.y} + body.height;
+    if (ControlDescription::Part* p = out->add(cell, near ? intersect({body.x, static_cast<int32_t>(y), body.width, static_cast<uint32_t>(kRowHeight)}, body) : Rect2D{}, position, rest))
+      p->selected = static_cast<int32_t>(row) == selected_;
+  }
+}
+
 }  // namespace gui

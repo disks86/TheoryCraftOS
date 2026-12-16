@@ -177,6 +177,7 @@ class Frame : public Control {
   void assign_access_keys();
   // Alt+letter: activates the control whose label has that access key. False if no enabled, visible control has it.
   bool on_access_key(char letter) override;
+  void describe(ControlDescription* out) const override;
 
  protected:
   // Told when the manager the frame is in changes (a window manager added or removed it): a tabbed window passes that on to its tabs.

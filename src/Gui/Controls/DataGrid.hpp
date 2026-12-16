@@ -97,6 +97,9 @@ class DataGrid : public Control {
   void on_mouse_wheel(const MouseArgs& args) override;
   void prepare_context_menu(int32_t x, int32_t y) override;
   bool on_key(const KeyArgs& args) override;
+  void describe(ControlDescription* out) const override;
+  static constexpr uint32_t kHeaderKey = 1u << 31;      // (a part that is the title of a column, not a row)
+  void reveal_part(uint32_t key) override { if (!(key & kHeaderKey)) ensure_visible(key); }
 
  protected:
   Size default_size() const override { return {320, 160}; }

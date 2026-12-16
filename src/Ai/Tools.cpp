@@ -62,8 +62,22 @@ constexpr Tool kTools[] = {
      R"({"name":"write_file","description":"Writes a text file: makes a new one, replaces one, or adds to its end.","parameters":{"type":"object","properties":{"path":{"type":"string","description":"The whole path, for example: /Desktop/Documents/letter.txt"},"content":{"type":"string","description":"The text"},"append":{"type":"boolean","description":"true: add to the end of the file instead of replacing it"}},"required":["path","content"]}})"},
     {"create_folder", Group::Files,
      R"({"name":"create_folder","description":"Makes a new folder.","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}})"},
+    {"list_applications", Group::Applications,
+     R"({"name":"list_applications","description":"Lists the applications of this computer that can be opened.","parameters":{"type":"object","properties":{}}})"},
+    {"list_open_applications", Group::Applications,
+     R"({"name":"list_open_applications","description":"Lists the windows that are open, with their numbers.","parameters":{"type":"object","properties":{}}})"},
     {"open_application", Group::Applications,
-     R"({"name":"open_application","description":"Opens an application of the desktop, for example Notepad, Calculator, Calendar, Web Browser or File Explorer.","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}})"},
+     R"({"name":"open_application","description":"Opens an application, for example Calculator, Text Editor, Calendar, Web Browser or File Explorer.","parameters":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}})"},
+    {"close_application", Group::Applications,
+     R"({"name":"close_application","description":"Closes an open window.","parameters":{"type":"object","properties":{"window":{"type":"string","description":"Its number or title from list_open_applications"}},"required":["window"]}})"},
+    {"list_controls", Group::Applications,
+     R"({"name":"list_controls","description":"Lists the controls in an open window (buttons, text boxes, menus, lists) with their numbers and what they hold. With a control: all its properties and items.","parameters":{"type":"object","properties":{"window":{"type":"string","description":"Its number or title from list_open_applications"},"control":{"type":"string","description":"Its number or name from list_controls"},"start":{"type":"integer","description":"The line to start at, for long lists. Default: 1"}},"required":["window"]}})"},
+    {"click_control", Group::Applications,
+     R"({"name":"click_control","description":"Clicks a control in an open window, or an item in it (a menu item, a row, a tab).","parameters":{"type":"object","properties":{"window":{"type":"string","description":"Its number or title from list_open_applications"},"control":{"type":"string","description":"Its number or name from list_controls"},"item":{"type":"string","description":"The item in the control, for example: File > Save"},"button":{"type":"string","enum":["left","right","middle"]},"double":{"type":"boolean","description":"true: a double click"},"x":{"type":"integer","description":"Where on the control. Default: its middle"},"y":{"type":"integer"}},"required":["window"]}})"},
+    {"type_text", Group::Applications,
+     R"({"name":"type_text","description":"Types text into a control of an open window, as the keyboard does. A new line presses Enter.","parameters":{"type":"object","properties":{"window":{"type":"string","description":"Its number or title from list_open_applications"},"control":{"type":"string","description":"Its number or name from list_controls"},"text":{"type":"string"},"replace":{"type":"boolean","description":"true: in place of the text that is there"}},"required":["window","text"]}})"},
+    {"press_keys", Group::Applications,
+     R"({"name":"press_keys","description":"Presses keys in an open window, one after the other.","parameters":{"type":"object","properties":{"window":{"type":"string","description":"Its number or title from list_open_applications"},"control":{"type":"string","description":"Its number or name from list_controls"},"keys":{"type":"string","description":"For example: ctrl+s or down down enter"}},"required":["window","keys"]}})"},
     {"read_web_page", Group::Web,
      R"({"name":"read_web_page","description":"Fetches a page from the web and gives its text.","parameters":{"type":"object","properties":{"url":{"type":"string","description":"For example: https://en.wikipedia.org/wiki/Paris"}},"required":["url"]}})"},
 };
@@ -74,10 +88,41 @@ const Tool* tool_named(StringView name) {
   return nullptr;
 }
 
+// What a tool call says to do with an application. `numbers`: for a window or control given as a number instead of as text.
+bool action_of(StringView name, const Value& arguments, String (&numbers)[3], ApplicationAction* out) {
+  using Kind = ApplicationAction::Kind;
+  uint32_t used = 0;
+  const auto text = [&](const char* key) -> StringView {
+    const Value& v = arguments.get(key);
+    if (!v.is_int()) return v.as_text();
+    String& number = numbers[used++];
+    number.clear();
+    return number.append_int(v.as_int()) ? number.view() : StringView();
+  };
+  out->window = text("window"), out->control = text("control"), out->item = text("item");
+  out->kind = name == "close_application" ? Kind::Close : name == "click_control" ? Kind::Click : name == "type_text" ? Kind::Type : name == "press_keys" ? Kind::Press : Kind::Look;
+  out->text = arguments.get(out->kind == Kind::Type ? "text" : "keys").as_text();
+  const StringView button = arguments.get("button").as_text();
+  out->button = button == "right" ? ApplicationAction::Button::Right : button == "middle" ? ApplicationAction::Button::Middle : ApplicationAction::Button::Left;
+  out->twice = arguments.get("double").as_bool(), out->replace = arguments.get("replace").as_bool();
+  out->has_point = arguments.get("x").is_number() && arguments.get("y").is_number();
+  const auto within = [](int64_t v) { return static_cast<int32_t>(v < -1 ? -1 : v > INT32_MAX ? INT32_MAX : v); };
+  out->x = within(arguments.get("x").as_int()), out->y = within(arguments.get("y").as_int());
+  const int64_t start = arguments.get("start").as_int(1);
+  out->start = start < 1 ? 1 : static_cast<uint64_t>(start);
+  return name == "close_application" || name == "list_controls" || name == "click_control" || name == "type_text" || name == "press_keys";
+}
+
 constexpr uint32_t kMaxEntries = 200, kMaxFound = 50, kMaxLookedAt = 20000, kMaxDepth = 12;
 constexpr uint64_t kMaxPage = 4 << 20, kMaxWritten = 4 << 20;
 
 char lower(char c) { return static_cast<uint32_t>(c - 'A') < 26 ? static_cast<char>(c + 32) : c; }
+// The most bytes up to `most` that end with a whole character.
+uint64_t whole_characters(StringView text, uint64_t most) {
+  if (text.size() <= most) return text.size();
+  while (most > 0 && (static_cast<uint8_t>(text[most]) & 0xC0) == 0x80) --most;
+  return most;
+}
 bool contains_any_case(StringView text, StringView part) {
   for (uint64_t i = 0; i + part.size() <= text.size(); ++i) {
     uint64_t n = 0;
@@ -338,7 +383,7 @@ Value ToolBox::definitions(const ToolChoice& choice) const {
   Value list = Value::array(allocator_);
   for (const Tool& t : kTools) {
     const bool there = t.name == "get_time" ? host_.now != nullptr : t.name == "get_system_information" ? host_.describe_system != nullptr : t.group == Group::Always ? true
-                       : t.group == Group::Files ? choice.files && host_.files : t.group == Group::Applications ? choice.applications && host_.open_application : choice.web && host_.network;
+                       : t.group == Group::Files ? choice.files && host_.files : t.group == Group::Applications ? choice.applications && host_.applications : choice.web && host_.network;
     if (!there) continue;
     Value tool = Value::object(allocator_), function = parse_json(allocator_, t.definition);
     if (!function.is_object() || !tool.set_text("type", "function") || !tool.set("function", function) || !list.push(tool)) [[unlikely]] return Value();
@@ -346,8 +391,9 @@ Value ToolBox::definitions(const ToolChoice& choice) const {
   return list;
 }
 
-ToolBox::Ask ToolBox::check(const ToolChoice& choice, StringView name, const Value& arguments, String* question) const {
+ToolBox::Ask ToolBox::check(const ToolChoice& choice, StringView name, const Value& arguments, String* question, ArrayView<const uint32_t> granted, uint32_t* grants) const {
   question->clear();
+  if (grants) *grants = 0;
   const auto refuse = [&](StringView a, StringView b = StringView(), StringView c = StringView()) {
     question->clear();
     (void)(question->append(a) && question->append(b) && question->append(c));
@@ -360,15 +406,28 @@ ToolBox::Ask ToolBox::check(const ToolChoice& choice, StringView name, const Val
   if (!tool || !on_offer) return refuse("There is no tool called \"", name, "\".");
   const Value schema = parse_json(allocator_, tool->definition);
   const Value& required = schema.get("parameters").get("required");
-  for (uint64_t i = 0; i < required.size(); ++i)
-    if (arguments.get(required.at(i).as_text()).as_text().empty() && !(name == "write_file" && required.at(i).as_text() == "content" && arguments.get("content").is_text()))
+  for (uint64_t i = 0; i < required.size(); ++i) {
+    const StringView key = required.at(i).as_text();
+    const Value& given = arguments.get(key);
+    const bool may_be_empty = (name == "write_file" && key == "content") || (name == "type_text" && key == "text"), may_be_number = key == "window";
+    if (given.as_text().empty() && !(may_be_empty && given.is_text()) && !(may_be_number && given.is_int()))
       return refuse("The argument \"", required.at(i).as_text(), "\" is missing.");
+  }
   if (tool->group == Group::Web) {
     const StringView url = arguments.get("url").as_text();
     if (!url.starts_with("https://") && !url.starts_with("http://")) return refuse("Only addresses that start with https:// or http:// can be fetched.");
     for (const char c : url)
       if (static_cast<uint8_t>(c) <= ' ' || static_cast<uint8_t>(c) > 126) return refuse("That is not a valid address.");
     return question->append("Fetch this page from the web?\n") && question->append(url) ? Ask::Yes : Ask::Refused;
+  }
+  if (tool->group == Group::Applications) {
+    String numbers[3] = {String(allocator_), String(allocator_), String(allocator_)};
+    ApplicationAction action;
+    if (!action_of(name, arguments, numbers, &action)) return Ask::No;
+    uint32_t window = 0;
+    const IApplications::Consent consent = host_.applications->check(action, granted, question, &window);
+    if (grants) *grants = window;
+    return consent == IApplications::Consent::NotNeeded ? (question->clear(), Ask::No) : consent == IApplications::Consent::Ask ? Ask::Yes : Ask::Refused;
   }
   if (tool->group != Group::Files) return Ask::No;
   const StringView given = name == "find_files" ? (arguments.get("folder").as_text().empty() ? StringView(layout::kDesktop) : arguments.get("folder").as_text()) : arguments.get("path").as_text();
@@ -388,10 +447,19 @@ bool ToolBox::describe(StringView name, const Value& arguments, String* out) {
   constexpr struct { const char *name, *text, *argument; } kTexts[] = {
       {"get_time", "Look at the clock", ""}, {"calculate", "Calculate ", "expression"}, {"get_system_information", "Look at this computer", ""}, {"list_folder", "Look in ", "path"},
       {"find_files", "Look for files named ", "name"}, {"read_file", "Read ", "path"}, {"write_file", "Write ", "path"}, {"create_folder", "Make the folder ", "path"},
-      {"open_application", "Open ", "name"}, {"read_web_page", "Read ", "url"}};
+      {"open_application", "Open ", "name"}, {"list_applications", "Look which applications there are", ""}, {"list_open_applications", "Look which applications are open", ""},
+      {"close_application", "Close ", "window"}, {"list_controls", "Look at ", "window"}, {"click_control", "Click ", "item"}, {"click_control", "Click ", "control"}, {"type_text", "Type ", "text"},
+      {"press_keys", "Press ", "keys"}, {"read_web_page", "Read ", "url"}};
   out->clear();
-  for (const auto& t : kTexts)
-    if (name == t.name) return out->append(t.text) && out->append(arguments.get(t.argument).as_text());
+  for (const auto& t : kTexts) {
+    const StringView argument = arguments.get(t.argument).as_text();
+    uint64_t number = 0;
+    // (a window or control by its number, which tells the user nothing)
+    if (name == t.name && name == "click_control" && argument.empty() && StringView(t.argument) == "item") continue;
+    if (name == t.name && (StringView(t.argument) == "window" || StringView(t.argument) == "control") && (argument.empty() || argument.parse_uint(&number)))
+      return out->append(t.text) && out->append(StringView(t.argument) == "window" ? "a window" : "in a window");
+    if (name == t.name) return out->append(t.text) && out->append(name == "type_text" ? argument.first(whole_characters(argument, 200)) : argument);
+  }
   return out->append("Use a tool");
 }
 
@@ -414,7 +482,15 @@ bool ToolBox::run(StringView name, const Value& arguments, const bool* cancel, S
     return write_json(number, JsonStyle{}, result);
   }
   if (name == "get_system_information") return host_.describe_system && host_.describe_system(host_.context, result);
-  if (name == "open_application") return host_.open_application && host_.open_application(host_.open_context, arguments.get("name").as_text(), result);
+  if (const Tool* tool = tool_named(name); tool && tool->group == Group::Applications) {
+    if (!host_.applications) [[unlikely]] return false;
+    if (name == "list_applications") return host_.applications->list_available(result);
+    if (name == "list_open_applications") return host_.applications->list_open(result);
+    if (name == "open_application") return host_.applications->open(arguments.get("name").as_text(), result);
+    String numbers[3] = {String(allocator_), String(allocator_), String(allocator_)};
+    ApplicationAction action;
+    return action_of(name, arguments, numbers, &action) && host_.applications->run(action, max_result_, cancel, result);
+  }
   if (name == "read_web_page") return fetch_page(arguments.get("url").as_text(), result);
   if (!host_.files) [[unlikely]] return false;
   String whole(allocator_);

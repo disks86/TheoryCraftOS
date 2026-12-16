@@ -578,4 +578,154 @@ void PageView::paint(Painter& painter) {
   }
 }
 
+// --- What is on the page, for a program that works it ------------------------------------------------------
+
+// The element around a node (or itself) that does something when it is clicked or typed in (its serial; 0: none).
+static uint32_t acting_element(const dom::Document* document, uint32_t serial, StringView* kind = nullptr, const dom::Node** element = nullptr) {
+  const dom::Node* n = document ? document->by_serial(serial) : nullptr;
+  for (; n; n = n->parent) {
+    StringView what, type;
+    if (n->is_tag("a") && dom::has_attribute(n, "href")) what = "link";
+    else if (n->is_tag("button") || n->is_tag("summary")) what = "button";
+    else if (n->is_tag("select")) what = "drop-down list";
+    else if (n->is_tag("textarea")) what = "text box";
+    else if (n->is_tag("input")) {
+      (void)dom::get_attribute(n, "type", &type);
+      what = type.equals_ignore_case("checkbox") ? "check box" : type.equals_ignore_case("radio") ? "radio button"
+             : type.equals_ignore_case("submit") || type.equals_ignore_case("button") || type.equals_ignore_case("reset") || type.equals_ignore_case("image") ? "button" : "text box";
+    }
+    if (what.empty()) continue;
+    if (kind) *kind = what;
+    if (element) *element = n;
+    return n->serial;
+  }
+  return 0;
+}
+
+// Everything on the page that can be clicked or typed in, in the order it is drawn, and (text) the words on show.
+bool PageView::page_elements(List<PageElement>* elements, String* text) const {
+  if (!picture_) return true;
+  const paint::DisplayList& list = picture_->list;
+  paint::Affine open[32];      // the transforms around what is being read
+  uint32_t depth = 0;
+  uint64_t last = ~uint64_t{0};
+  uint32_t last_node = 0;
+  int32_t baseline = INT32_MIN;
+  for (uint64_t i = 0; i < list.count(); ++i) {
+    const paint::Op& op = list.op(i);
+    if (op.kind == paint::OpKind::PushTransform) {
+      const paint::Affine around = depth && depth <= 32 ? open[depth - 1] : paint::Affine();
+      if (depth < 32) open[depth] = around * list.transform(op.data);
+      ++depth;
+      continue;
+    }
+    if (op.kind == paint::OpKind::PopTransform) {
+      depth -= depth > 0;
+      continue;
+    }
+    const bool words = op.kind == paint::OpKind::Text && !(op.blur > 0);
+    if ((!words && op.kind != paint::OpKind::Hit && op.kind != paint::OpKind::Object) || depth > 32) continue;
+    paint::IRect area = op.rect;
+    if (depth) {      // the box around the corners
+      const paint::Affine& m = open[depth - 1];
+      const double xs[4] = {m.x_of(area.x, area.y), m.x_of(area.right(), area.y), m.x_of(area.x, area.bottom()), m.x_of(area.right(), area.bottom())};
+      const double ys[4] = {m.y_of(area.x, area.y), m.y_of(area.right(), area.y), m.y_of(area.x, area.bottom()), m.y_of(area.right(), area.bottom())};
+      double l = xs[0], r = xs[0], t = ys[0], b = ys[0];
+      for (uint32_t k = 1; k < 4; ++k) l = xs[k] < l ? xs[k] : l, r = xs[k] > r ? xs[k] : r, t = ys[k] < t ? ys[k] : t, b = ys[k] > b ? ys[k] : b;
+      if (!(l > -1e8 && t > -1e8 && r < 1e8 && b < 1e8)) continue;
+      area.x = static_cast<int32_t>(l), area.y = static_cast<int32_t>(t), area.width = static_cast<int32_t>(r - l), area.height = static_cast<int32_t>(b - t);
+    }
+    if (words && area.y < scroll_y_ + viewport_h_ && area.bottom() > scroll_y_) {
+      if (baseline != INT32_MIN && op.baseline != baseline && !text->append("\n")) [[unlikely]] return false;
+      baseline = op.baseline;
+      if (!text->append(list.text(op))) [[unlikely]] return false;
+    }
+    if (!op.node) continue;
+    StringView kind;
+    const dom::Node* element = nullptr;
+    const uint32_t node = last_node == op.node && last < elements->count() ? (*elements)[last].node : acting_element(picture_->document, op.node, &kind, &element);
+    if (!node) continue;
+    if (last >= elements->count() || (*elements)[last].node != node) {
+      last = elements->count();
+      for (uint64_t k = elements->count(); k-- > 0;)
+        if ((*elements)[k].node == node) {
+          last = k;
+          break;
+        }
+      if (last == elements->count()) {
+        PageElement made(allocator());
+        made.node = node;
+        made.kind = kind;
+        made.area = area;
+        // What it is called when its text does not say it (or is what was typed into it).
+        StringView name;
+        const bool typed = kind == "text box" || kind == "drop-down list" || kind == "check box" || kind == "radio button";
+        static constexpr StringView kNames[] = {"aria-label", "placeholder", "title", "name", "id"};
+        for (const StringView attribute : kNames)
+          if (name.empty() && (typed || attribute == kNames[0])) (void)dom::get_attribute(element, attribute, &name);
+        if (!made.name.assign(name.trimmed()) || !elements->push_back(util::move(made))) [[unlikely]] return false;
+      }
+    }
+    last_node = op.node;
+    PageElement& e = (*elements)[last];
+    const int32_t right = e.area.right() > area.right() ? e.area.right() : area.right(), bottom = e.area.bottom() > area.bottom() ? e.area.bottom() : area.bottom();
+    // (a link broken over two lines is clicked on its first piece: the middle of a box around both may be beside it)
+    if (e.area.empty()) e.area = area;
+    else if (!area.empty() && area.y < e.area.bottom() && area.bottom() > e.area.y) {
+      e.area.x = e.area.x < area.x ? e.area.x : area.x, e.area.y = e.area.y < area.y ? e.area.y : area.y;
+      e.area.width = right - e.area.x, e.area.height = bottom - e.area.y;
+    }
+    if (words && !e.text.append(list.text(op))) [[unlikely]] return false;
+  }
+  return true;
+}
+
+void PageView::reveal_part(uint32_t key) {
+  List<PageElement> elements(allocator());
+  String text(allocator());
+  if (!picture_mode_ || !page_elements(&elements, &text)) return;
+  for (const PageElement& e : elements)
+    if (e.node == key) scroll_to_y(e.area.y + e.area.height / 2 - viewport_h_ / 2);
+}
+
+void PageView::describe(ControlDescription* out) const {
+  out->is("web page");
+  out->read_only = true;
+  String text(allocator());
+  if (!picture_mode_) {
+    // A page of text: the lines on show, and the links in them.
+    for (uint32_t line = top_; document_ && line < layout_.line_count() && line - top_ <= rows_; ++line) {
+      for (uint32_t i = layout_.first_piece(line); i < layout_.end_piece(line); ++i) {
+        const browser::Piece& piece = layout_.piece(i);
+        if (document_->run(piece.run).object) continue;
+        const StringView words = document_->run_text(piece.run).substr(piece.from, piece.length);
+        if (!text.append(words)) break;
+        const int32_t link = document_->run(piece.run).link;
+        if (link < 0 || words.trimmed().empty()) continue;
+        const Rect2D area{kMargin + static_cast<int32_t>(piece.column) * Painter::kGlyphWidth, static_cast<int32_t>(line - top_) * kLineHeight, static_cast<uint32_t>(words.size()) * Painter::kGlyphWidth, static_cast<uint32_t>(kLineHeight)};
+        (void)out->add(words, intersect(area, {0, 0, bounds_.width, bounds_.height}), static_cast<uint32_t>(link), StringView(), "link");
+      }
+      (void)text.append("\n");
+    }
+    out->holds(text);
+    return;
+  }
+  if (!picture_) return;
+  List<PageElement> elements(allocator());
+  if (!page_elements(&elements, &text)) return;
+  out->holds(text);
+  for (const PageElement& e : elements) {
+    if (!out->wants_more()) break;
+    // On show: where a click would find it (not what something covers, or a box around it hides).
+    Rect2D area{};
+    const int64_t y = int64_t{e.area.y} - scroll_y_;
+    if (y < viewport_h_ && y + e.area.height > 0) area = intersect({e.area.x, static_cast<int32_t>(y), static_cast<uint32_t>(e.area.width), static_cast<uint32_t>(e.area.height)}, {0, 0, static_cast<uint32_t>(viewport_w_), static_cast<uint32_t>(viewport_h_)});
+    paint::HitResult found;
+    const bool there = area.width && area.height && hit(area.x + static_cast<int32_t>(area.width / 2), area.y + static_cast<int32_t>(area.height / 2), &found) && acting_element(picture_->document, found.node) == e.node;
+    ControlDescription::Part* p = out->add(e.name.empty() ? e.text : e.name, there ? area : Rect2D{}, e.node, StringView(), e.kind);
+    if (!p) continue;
+    if (!e.name.empty() && !e.text.empty()) (void)(p->text.append(": ") && p->text.append(e.text));
+  }
+}
+
 }  // namespace gui

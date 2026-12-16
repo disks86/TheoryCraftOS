@@ -302,4 +302,12 @@ void ToastCenter::on_mouse_down(const MouseArgs& args) {
   if (activate && handler) fire(handler);
 }
 
+void ToastCenter::describe(ControlDescription* out) const {
+  out->is("notifications");
+  for (uint32_t i = 0; i < toasts_.count() && out->wants_more(); ++i) {
+    String message(allocator());
+    if (message.assign(": ") && message.append(toasts_[i].body)) (void)out->add(toasts_[i].title, toast_bounds(i), i, message);
+  }
+}
+
 }  // namespace gui

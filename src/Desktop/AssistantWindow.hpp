@@ -29,6 +29,8 @@
 // the window frees the model's memory once it is done answering.
 #pragma once
 #include "Ai/Assistant.hpp"
+#include "Desktop/AssistantApplications.hpp"
+#include "Desktop/AssistantQuestion.hpp"
 #include "Desktop/ChatView.hpp"
 #include "Desktop/FileDialog.hpp"
 #include "Desktop/HandlerThread.hpp"
@@ -62,6 +64,8 @@ class AssistantWindow : public gui::Frame {
   void set_host(const ai::AssistantHost& host);
   void set_file_dialog(FileDialog* dialog) { file_dialog_ = dialog; }
   void set_notices(gui::NoticeDialog* notices) { notices_ = notices; }
+  // Who works the applications for the assistant's tools: whether its questions must be shown in front of another window.
+  void set_applications(AssistantApplications* applications) { applications_ = applications; }
   // Ends everything that is going on, for good; before what the host points to goes away.
   void shut_down();
 
@@ -113,6 +117,7 @@ class AssistantWindow : public gui::Frame {
   gui::Button& apply_button() { return apply_; }
   gui::MenuBar& menu_bar() { return menu_; }
   gui::MessageDialog& question() { return ask_; }
+  AssistantQuestion& tool_question() { return tool_question_; }
   StringView status() const { return status_.text(); }
   StringView download_status() const { return download_status_.text(); }
 
@@ -187,6 +192,7 @@ class AssistantWindow : public gui::Frame {
   static void on_send(void* self, gui::Control&);
   static void on_stop(void* self, gui::Control&);
   static void on_retry(void* self, gui::Control&);
+  static void on_tool_answer(void* self, gui::Control&);
   static void on_allow(void* self, gui::Control&);
   static void on_refuse(void* self, gui::Control&);
   static void on_attach(void* self, gui::Control&);
@@ -255,6 +261,9 @@ class AssistantWindow : public gui::Frame {
   gui::Paragraph privacy_;
 
   gui::MessageDialog ask_;
+  AssistantQuestion tool_question_;      // what is in question_text_, where that cannot be seen or answered
+  uint64_t question_shown_ = 0;          // AssistantStatus::question_serial of the last one shown there
+  AssistantApplications* applications_ = nullptr;
   gui::Control* asked_from_ = nullptr;      // what had the keyboard when the question came (a part of this window), on the page
   int32_t asked_page_ = -1;
   Question asked_ = Question::DeleteChat;

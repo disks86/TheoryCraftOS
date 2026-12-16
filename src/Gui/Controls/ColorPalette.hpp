@@ -61,6 +61,7 @@ class ColorPalette : public Control {
 
   void paint(Painter& painter) override;
   void on_mouse_down(const MouseArgs& args) override;
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override {

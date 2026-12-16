@@ -69,6 +69,7 @@ struct AssistantStatus {
   String device;                         // what it runs on: "GPU (AMD Radeon RX 9070)"
   String error;                          // what went wrong last, in plain words; "" after the next success
   String question;
+  uint64_t question_serial = 0;      // counts the questions asked
   double tokens_per_second = 0;          // of the last answer
   uint32_t used = 0, context = 0;        // tokens of the conversation, and how many the model can remember
   uint32_t forgotten = 0;                // messages at the start of the conversation that no longer fit
@@ -92,7 +93,7 @@ struct AssistantStatus {
 
 class Assistant {
  public:
-  static constexpr uint32_t kMaxRounds = 12;          // answers with tool calls in a row, after which the model is stopped
+  static constexpr uint32_t kMaxRounds = 40;          // answers with tool calls in a row, after which the model is stopped
   static constexpr uint64_t kMaxMessage = 1 << 20;    // bytes of what the user says
   static constexpr uint64_t kMaxAttachments = 8;      // to one message
 
@@ -249,6 +250,10 @@ class Assistant {
   List<TokenId> read_;              // what the engine has read
   uint32_t first_ = 0;              // the first message that still fits
   bool uses_hardware_ = false;
+
+  // With lock_ held too.
+  String asked_;                    // the question the user was asked last: what they allowed is that and nothing else
+  List<uint32_t> granted_;          // the windows they let the assistant use until it has finished this answer
 };
 
 }  // namespace ai

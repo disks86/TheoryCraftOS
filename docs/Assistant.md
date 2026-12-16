@@ -34,12 +34,35 @@ projects were read as references, and nothing was copied from them.
 | `get_time`, `calculate`, `get_system_information` | no |
 | `list_folder`, `find_files`, `read_file` | not inside `/Desktop` |
 | `write_file`, `create_folder` | always |
-| `open_application` (an entry of the Start menu, except those that end in "...") | no |
+| `list_applications` (the entries of the Start menu, except those that end in "..."), `list_open_applications`, `open_application` | no |
+| `list_controls` (what a window shows; with a control: all its properties and items) | once per window and answer |
+| `click_control`, `type_text`, `press_keys`, `close_application` | Text Editor, Word Processor, Spreadsheet, Presenter, Paint, Calculator, Calendar, To-Do, Media Player: once per window and answer, together with looking. All other windows, and every dialog: always, with the exact click, text or keys |
 | `read_web_page` (off until turned on in Settings) | always, with the whole address |
 
 `ToolBox::check` decides, before anything is done and from the cleaned path. *Don't Allow* is what the keyboard meets first. What a file or a
 page says is given to the model as a tool's answer, with the names of control tokens in it disarmed (`PromptWriter`), so text cannot pretend
 to be the user or the system; it can still mislead a model, which is why everything that changes something asks.
+
+### Using applications
+
+`ToolHost::applications` is an `IApplications` (`src/Ai/Applications.hpp`); the desktop's is `AssistantApplications`
+(`src/Desktop/AssistantApplications.cpp`). It sees windows and controls the way a screen reader would: every control tells what it is, what it
+says and holds, its state and the things inside it (rows, menu items, tabs, cells, links) through `gui::Control::describe()`
+(`src/Gui/ControlDescription.hpp`). **A new control must override `describe()`**; `UiGuideTest` opens every application and fails for one that does not.
+Windows and controls have numbers (`Control::serial()`) that are never used again for another one; names work too where only one thing has that name.
+
+- Clicks and keys go through `Window::mouse_button()` and `Window::key()` like the user's, so what is disabled, covered or behind a dialog cannot
+  be used. What is scrolled away is scrolled to first, and a menu or list is opened for an item in it. A key is only sent while the window it is
+  meant for is in front and has the keyboard, and no click while the user holds a mouse button.
+- The assistant's own window and its questions are out of bounds whatever the user said, or it could give itself leave. So are the keys of the
+  desktop (Alt+Tab, Alt+F4, Ctrl+Esc, ...). What a password box holds is never told.
+- The answer of a click or key tells what it changed: the control itself, a menu or dialog that opened, and in the applications where the leave
+  covers looking, up to four other controls that show something else now (a calculator's display, a status line).
+- What the user allowed is the question they read: if the call would mean something else by then, they are asked again. Leave for a window
+  ends with the answer.
+- When another window was brought to the front, or a dialog is open, the question appears as a dialog of its own (`AssistantQuestion`).
+- The windows of Windows and Linux programs are listed and can be closed, but not used: only the program knows what is in them.
+- Typing is limited to what the keyboard has keys for (US layout); other characters are refused, and typographic quotes and dashes are typed as the plain ones.
 
 Models write their calls in different ways; `AnswerReader` knows those of Qwen, Hermes, Granite, Phi, Mistral and Llama 3. A model whose
 template has no place for tools is told of none, and neither is Llama 3.2 1B (and what is made from it, such as Ultravox): once it knows of tools it calls
@@ -118,5 +141,5 @@ model in parts (`model.000`, ..., and `media.000`, ... for what sees or hears) o
 - `tests/ai_run.sh [--chat] <model.gguf> "..."`: a real model on the development machine's GPU or CPU; `--chat <model.gguf> --media <mmproj.gguf> --file <picture or
   recording> "..."` gives it something to see or hear. `--measure-iq` works out the tables of the IQ weight types (`src/Ai/IqTables.inc`) from a model
   in two forms.
-- `tests/assistant_qemu.sh [model]`: the kernel fetches a model from the network, loads it and asks it questions, and shows a picture to one that sees. `MEMORY=<MB>`
+- `tests/assistant_qemu.sh [model]`: the assistant's tools open the calculator and the text editor, work them and close them; then the kernel fetches a model from the network, loads it and asks it questions, and shows a picture to one that sees. `MEMORY=<MB>`
   lets it take less of the device than it needs, so that it is streamed; `TARGET=run-std` has no GPU, so that it runs on the CPU.

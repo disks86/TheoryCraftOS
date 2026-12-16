@@ -159,4 +159,8 @@ void BatteryTrayIcon::on_focus_changed(bool) {
   fire(hint_changed_);
 }
 
+void BatteryTrayIcon::describe(gui::ControlDescription* out) const {
+  out->is("icon", hint_);
+}
+
 }  // namespace desktop

@@ -40,6 +40,7 @@ class CalculatorDisplay final : public gui::Control {
   StringView text() const { return text_.view(); }
   bool focusable() const override { return true; }
   void paint(gui::Painter& painter) override;
+  void describe(gui::ControlDescription* out) const override;
 
  private:
   String text_;

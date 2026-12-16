@@ -40,6 +40,7 @@ class ProgressBar : public Control {
   void paint(Painter& painter) override;
   // Room inside the sunken edge for the widest label, "100%".
   Size minimum_size() const override { return {Painter::text_width("100%") + 4, Painter::kGlyphHeight + 4}; }
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {120, Painter::kGlyphHeight + 8}; }

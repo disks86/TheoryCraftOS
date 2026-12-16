@@ -61,4 +61,16 @@ void ScrollPanel::layout() {
   }
 }
 
+void ScrollPanel::describe(ControlDescription* out) const {
+  out->is("scrolling panel");
+  out->plumbing = true;
+}
+
+void ScrollPanel::reveal_area(const Rect2D& at) {
+  const Rect2D area = client_rect();
+  const int32_t top = at.y - area.y, bottom = top + static_cast<int32_t>(at.height), page = static_cast<int32_t>(area.height);
+  if (top < 0 || static_cast<int32_t>(at.height) > page) scroll_to(bar_.value() + top);
+  else if (bottom > page) scroll_to(bar_.value() + bottom - page);
+}
+
 }  // namespace gui

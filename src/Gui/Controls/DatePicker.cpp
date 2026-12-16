@@ -217,4 +217,23 @@ bool DatePicker::on_key(const KeyArgs& args) {
   }
 }
 
+void DatePickerPopup::describe(ControlDescription* out) const {
+  out->is("calendar");
+  (void)out->add("Previous Month", {kPad, kPad, static_cast<uint32_t>(kHeader), static_cast<uint32_t>(kHeader)}, 100);
+  (void)out->add("Next Month", {kWidth - kPad - kHeader, kPad, static_cast<uint32_t>(kHeader), static_cast<uint32_t>(kHeader)}, 101);
+  for (int32_t i = 0; i < 7 * kRows && out->wants_more(); ++i) {
+    const Date day = add_days(first_cell(), i);
+    char text[11];
+    format_date(day, text);
+    if (gui::ControlDescription::Part* p = out->add(StringView(text), cell_of(day), static_cast<uint32_t>(i))) p->selected = day == cursor_;
+  }
+}
+
+void DatePicker::describe(ControlDescription* out) const {
+  out->is("date box");
+  char text[11];
+  format_date(date_, text);
+  out->holds(StringView(text));
+}
+
 }  // namespace gui

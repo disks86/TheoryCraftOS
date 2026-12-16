@@ -61,6 +61,7 @@ class ChatView : public gui::Control {
   void on_focus_changed(bool) override { invalidate(); }
   bool on_key(const gui::KeyArgs& args) override;
   gui::CursorShape cursor_shape(int32_t x, int32_t y) const override;
+  void describe(gui::ControlDescription* out) const override;
 
  protected:
   gui::Size default_size() const override { return {320, 200}; }

@@ -263,4 +263,8 @@ bool NoticeDialog::on_key(const KeyArgs& args) {
   return Frame::on_key(args);
 }
 
+void NoticeIcon::describe(ControlDescription* out) const {
+  out->is("icon", kind_ == NoticeKind::Information ? "Information" : kind_ == NoticeKind::Warning ? "Warning" : "Error");
+}
+
 }  // namespace gui

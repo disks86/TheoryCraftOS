@@ -238,4 +238,13 @@ bool MonitorMap::on_key(const KeyArgs& args) {
   return true;
 }
 
+void MonitorMap::describe(gui::ControlDescription* out) const {
+  out->is("monitors");
+  for (const Box& box : boxes_) {
+    gui::Rect2D area;
+    if (!box_rect(box.id, &area)) continue;
+    if (gui::ControlDescription::Part* p = out->add(box.name, area, box.id, box.primary ? " | primary" : "")) p->selected = box.id == selected_;
+  }
+}
+
 }  // namespace desktop

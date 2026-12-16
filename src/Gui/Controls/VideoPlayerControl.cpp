@@ -235,4 +235,9 @@ void VideoPlayerControl::service_main(void* self) {
   }
 }
 
+void VideoPlayerControl::describe(ControlDescription* out) const {
+  out->is("player");
+  out->holds(combined_);
+}
+
 }  // namespace gui

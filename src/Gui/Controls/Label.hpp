@@ -32,6 +32,7 @@ class Label : public Control {
   void paint(Painter& painter) override;
   bool wheel_to_parent() const override { return true; }
   void access_activate(uint32_t label) override;
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {Painter::text_width(text_.view()) + 8, 22}; }

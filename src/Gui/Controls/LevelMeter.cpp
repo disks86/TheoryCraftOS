@@ -110,4 +110,10 @@ void LevelMeter::paint(Painter& painter) {
   }
 }
 
+void LevelMeter::describe(ControlDescription* out) const {
+  out->is("level meter");
+  out->holds_number(level_);
+  out->ranges(min_, max_);
+}
+
 }  // namespace gui

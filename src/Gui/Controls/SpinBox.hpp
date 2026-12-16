@@ -55,6 +55,7 @@ class SpinBox : public Control {
   void on_mouse_down(const MouseArgs& args) override;
   void on_mouse_wheel(const MouseArgs& args) override { step_by(args.wheel > 0 ? 1 : args.wheel < 0 ? -1 : 0); }
   bool on_key(const KeyArgs& args) override;
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {80, 24}; }

@@ -63,6 +63,7 @@ class Win32WindowView : public gui::Control {
   bool cursor_image(graphics::Surface* image, gui::Point* hot) const override;
   bool focusable() const override { return true; }
   bool on_key(const gui::KeyArgs&) override { return true; }      // (the keys went to the program through the tap)
+  void describe(gui::ControlDescription* out) const override;
 
  private:
   IWindowsSession& session_;

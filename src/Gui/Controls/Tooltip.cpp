@@ -115,4 +115,8 @@ void Tooltip::paint(Painter& painter) {
   });
 }
 
+void Tooltip::describe(ControlDescription* out) const {
+  out->is("hint", text_);
+}
+
 }  // namespace gui

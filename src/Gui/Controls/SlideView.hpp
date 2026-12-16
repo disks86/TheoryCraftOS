@@ -184,6 +184,7 @@ class SlideView : public Control {
   void prepare_context_menu(int32_t x, int32_t y) override;
   CursorShape cursor_shape(int32_t x, int32_t y) const override;
   ContextMenu& context_menu_for_test() { return context_; }
+  void describe(ControlDescription* out) const override;
 
  protected:
   Size default_size() const override { return {480, 320}; }

@@ -246,7 +246,9 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   setup_transfer_client(transfer_);
   setup_remote_desktop(remote_);
   app_manager_.set_app_kind(kAppAppManager);
-  assistant_.set_app_kind(kAppAssistant);
+  // (its questions too: what the assistant's tools must keep away from)
+  for (Frame* f : {static_cast<Frame*>(&assistant_), static_cast<Frame*>(&assistant_.question()), static_cast<Frame*>(&assistant_.tool_question())}) f->set_app_kind(kAppAssistant);
+  assistant_.set_applications(&assistant_applications_);
   setup_explorer(explorer_);
   copy_progress_.on_finished({&Desktop::on_copy_finished, this});
   file_properties_.set_notices(&notice_dialog_);
@@ -513,8 +515,7 @@ void Desktop::set_file_system(filesystem::IFileSystem* fs) {
   if (fs) {
     ai::AssistantHost host = assistant_host_;
     host.files = host.tools.files = fs;
-    host.tools.open_application = &Desktop::open_by_name;
-    host.tools.open_context = this;
+    host.tools.applications = &assistant_applications_;
     assistant_.set_host(host);
   }
   request_app_scan();   // the installed applications of this filesystem, for the Start menu
@@ -1183,29 +1184,6 @@ AssistantWindow* Desktop::open_assistant(TabFrame* into) {
 }
 
 void Desktop::on_assistant(void* self, Control&) { static_cast<Desktop*>(self)->open_assistant(); }
-
-bool Desktop::open_by_name(void* self, StringView name, String* result) {
-  Desktop& d = *static_cast<Desktop*>(self);
-  Handler open;
-  bool fine = false;
-  d.window_.locked([&] {
-    Menu& menu = d.start_.menu();
-    const StringView wanted = name.trimmed();
-    if (!result->assign("There is no application of that name. There are: ")) return;
-    bool first = true;
-    for (uint32_t i = 0; i < menu.item_count(); ++i) {
-      const MenuItem* item = menu.item(i);
-      if (!item || item->separator || !item->enabled() || item->text.view().ends_with("...")) continue;      // (what asks something first is for the user)
-      if (item->text.view().equals_ignore_case(wanted)) open = item->on_click;
-      if (!(first || result->append(", ")) || !result->append(item->text)) [[unlikely]] return;
-      first = false;
-    }
-    fine = true;
-  });
-  if (!fine || !open) return false;
-  open(d.start_);      // (not under the lock: as a click on it runs)
-  return true;
-}
 
 void Desktop::set_appman_network(appman::INetwork* network) {
   appman_network_ = network;
@@ -1995,6 +1973,9 @@ Desktop::~Desktop() {
   static_cast<void>(tray_.remove(&battery_icon_));
   remote_apps_.remove_from_tray(tray_);
   static_cast<void>(surface_.remove(&tray_tip_));
+  // The tabbed windows go before the applications in them, some of which still change their title then (a media player closes its file).
+  for (const UniquePointer<TabFrame>& host : hosts_)
+    while (Frame* tab = host->tab_at(0)) static_cast<void>(host->remove_tab(tab));
 }
 
 void Desktop::on_copy_finished(void* self, Control&) {

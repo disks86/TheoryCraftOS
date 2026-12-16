@@ -534,4 +534,8 @@ bool Frame::on_key(const KeyArgs& args) {
   return false;
 }
 
+void Frame::describe(ControlDescription* out) const {
+  out->is("window", title_);
+}
+
 }  // namespace gui

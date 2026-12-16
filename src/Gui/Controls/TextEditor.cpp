@@ -574,4 +574,10 @@ bool TextEditor::on_key(const KeyArgs& args) {
   return false;
 }
 
+void TextEditor::describe(ControlDescription* out) const {
+  out->is("text editor");
+  out->read_only = read_only_;
+  out->holds(text_);
+}
+
 }  // namespace gui

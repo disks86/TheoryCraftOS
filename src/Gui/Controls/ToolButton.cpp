@@ -206,4 +206,9 @@ bool ToolButton::on_key(const KeyArgs& args) {
   return true;
 }
 
+void ToolButton::describe(ControlDescription* out) const {
+  out->is("button", name());
+  if (checked_) out->mark = ControlDescription::Mark::On;
+}
+
 }  // namespace gui

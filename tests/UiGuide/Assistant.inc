@@ -60,6 +60,7 @@ std::string last_message(ai::Assistant& a) {
 }
 
 void say(Window& w, desktop::AssistantWindow& m, const char* text) {
+  m.activate();      // (as a click in it does)
   w.set_focus(&m.input());
   type_text(w, text);
   CHECK(m.send_button().enabled());
