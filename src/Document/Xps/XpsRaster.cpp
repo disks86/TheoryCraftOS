@@ -18,6 +18,7 @@
 
 #include "Document/Xps/XpsRaster.hpp"
 #include "Math/FloatMath.hpp"
+#include "Proofing/Sort.hpp"
 
 namespace document::xps {
 
@@ -467,6 +468,8 @@ bool flatten(const PathData& path, const Matrix& m, double tolerance, bool fill,
       if (pi >= pts.size()) [[unlikely]] return false;
       p[i] = m.apply(pts[pi++]);
     }
+    // The end of a segment is a join, unless the next one carries it on (pieces of one arc).
+    if (!e.corner && e.verb != PathData::Verb::Move && out->corners.count() != 0) out->corners[out->corners.count() - 1] = 0;
     switch (e.verb) {
       case PathData::Verb::Move:
         if (!end_contour(false)) [[unlikely]] return false;
@@ -479,7 +482,7 @@ bool flatten(const PathData& path, const Matrix& m, double tolerance, bool fill,
         }
         break;
       case PathData::Verb::Line:
-        if (!skip && !f.push(p[0], e.stroked, e.corner)) [[unlikely]] return false;
+        if (!skip && !f.push(p[0], e.stroked, true)) [[unlikely]] return false;
         cur = p[0];
         break;
       case PathData::Verb::Quad: {
@@ -488,7 +491,7 @@ bool flatten(const PathData& path, const Matrix& m, double tolerance, bool fill,
         for (uint32_t i = 1; i <= k && !skip; ++i) {
           const double t = static_cast<double>(i) / k, u = 1 - t;
           const Point q{u * u * cur.x + 2 * u * t * p[0].x + t * t * p[1].x, u * u * cur.y + 2 * u * t * p[0].y + t * t * p[1].y};
-          if (!f.push(i == k ? p[1] : q, e.stroked, i == 1 && e.corner)) [[unlikely]] return false;
+          if (!f.push(i == k ? p[1] : q, e.stroked, i == k)) [[unlikely]] return false;
         }
         cur = p[1];
         break;
@@ -501,7 +504,7 @@ bool flatten(const PathData& path, const Matrix& m, double tolerance, bool fill,
           const double t = static_cast<double>(i) / k, u = 1 - t;
           const double a = u * u * u, b = 3 * u * u * t, c = 3 * u * t * t, d = t * t * t;
           const Point q{a * cur.x + b * p[0].x + c * p[1].x + d * p[2].x, a * cur.y + b * p[0].y + c * p[1].y + d * p[2].y};
-          if (!f.push(i == k ? p[2] : q, e.stroked, i == 1 && e.corner)) [[unlikely]] return false;
+          if (!f.push(i == k ? p[2] : q, e.stroked, i == k)) [[unlikely]] return false;
         }
         cur = p[2];
         break;
@@ -597,6 +600,10 @@ struct Stroker {
           const Point q[4] = {v, o0, tip, o1};
           return poly(q, 4);
         }
+        if (pen.drop_long_miters) {
+          const Point q[3] = {v, o0, o1};
+          return poly(q, 3);
+        }
         // Beyond the limit the miter is cut off square to the bisector at limit * half the thickness from the corner.
         const double reach = limit * hw;
         const double t0 = dot(d0, b), t1 = dot(mul(d1, -1), b);
@@ -676,6 +683,7 @@ bool stroke_path(const PathData& path, const Pen& pen, double tolerance, allocat
     }
     start = end;
     if (pts.count() == 1) {   // a figure of one point: a dot if its caps show
+      if (pen.only_round_dots && pen.start_cap != LineCap::Round) continue;
       if (!s.piece(pts.view(), corners.view(), pen.start_cap, pen.end_cap, false)) [[unlikely]] return false;
       continue;
     }
@@ -843,17 +851,9 @@ bool Rasterizer::fill(const Polygons& polygons, bool nonzero, const IRect& clip,
         const int32_t xf = static_cast<int32_t>(clampd(x, -1.0e9, 1.0e9));
         if (!crossings_.push_back(Crossing{xf, edge.dir})) [[unlikely]] return false;
       }
-      // Insertion sort: the crossings of one sub-row are few and come nearly in order.
-      ArrayView<Crossing> cr = crossings_.view();
-      for (uint64_t i = 1; i < cr.size(); ++i) {
-        const Crossing v = cr[i];
-        uint64_t j = i;
-        while (j > 0 && cr[j - 1].x > v.x) {
-          cr[j] = cr[j - 1];
-          --j;
-        }
-        cr[j] = v;
-      }
+      // (few crossings that come nearly in order as a rule, but a damaged or hostile path can have many thousands)
+      const ArrayView<Crossing> cr = crossings_.view();
+      proofing::sort_in_place(cr, [](const Crossing& p, const Crossing& q) { return p.x < q.x; });
       int32_t winding = 0;
       for (uint64_t i = 0; i + 1 < cr.size(); ++i) {
         winding += cr[i].dir;

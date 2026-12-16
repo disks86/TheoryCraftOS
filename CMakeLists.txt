@@ -837,6 +837,7 @@ add_executable(BOOTX64
   src/Font/FontDataMono.cpp
   src/Font/FontDataFallback.cpp
   src/Font/FontDataScripture.cpp
+  src/Font/FontDataSymbols.cpp
   src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp
   src/Hardware/GraphicsProcessingUnit/SystemGpu.cpp
   src/Hardware/GraphicsProcessingUnit/Multi/GpuTopology.cpp

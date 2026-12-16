@@ -680,6 +680,8 @@ bool ContentRunner::stroke_outline(const xps::PathData& path, const Matrix& path
   pen.start_cap = pen.end_cap = pen.dash_cap = state_.cap;
   pen.join = state_.join;
   pen.miter_limit = state_.miter_limit < 1 ? 1 : state_.miter_limit;
+  pen.drop_long_miters = true;
+  pen.only_round_dots = true;
   pen.dash_count = state_.dash_count;
   const double dash_unit = scale / wide;   // the dashes are in user space; the pen wants them in multiples of its thickness
   for (uint32_t i = 0; i < pen.dash_count; ++i) pen.dashes[i] = state_.dashes[i] * dash_unit;

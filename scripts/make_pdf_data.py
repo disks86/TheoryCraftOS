@@ -83,6 +83,13 @@ def read_glyph_list(init):
     text = text[text.index("/AdobeGlyphList"):]
     out = {}
     for name, code in re.findall(r"/(\w+)\s+16#([0-9A-Fa-f]+)\s*\n", text): out.setdefault(name, int(code, 16))
+    # The Symbol font's own variants and bracket pieces, which the list puts in Adobe's private area: what Unicode has for them.
+    out.update(radicalex=0x203E, arrowvertex=0x2502, arrowhorizex=0x2500, registersans=0xAE, copyrightsans=0xA9, trademarksans=0x2122, registerserif=0xAE,
+               copyrightserif=0xA9, trademarkserif=0x2122)
+    for i, name in enumerate("parenlefttp parenleftex parenleftbt bracketlefttp bracketleftex bracketleftbt bracelefttp braceleftmid braceleftbt braceex "
+                             "integralex".split()): out[name] = [0x239B, 0x239C, 0x239D, 0x23A1, 0x23A2, 0x23A3, 0x23A7, 0x23A8, 0x23A9, 0x23AA, 0x23AE][i]
+    for i, name in enumerate("parenrighttp parenrightex parenrightbt bracketrighttp bracketrightex bracketrightbt bracerighttp bracerightmid bracerightbt".split()):
+        out[name] = [0x239E, 0x239F, 0x23A0, 0x23A4, 0x23A5, 0x23A6, 0x23AB, 0x23AC, 0x23AD][i]
     return out
 
 
