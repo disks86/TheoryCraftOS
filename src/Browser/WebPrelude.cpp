@@ -3450,9 +3450,19 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
       method: x.method, url: x.url, headers: x.headers.__block(), body: bytes, mode: 'cors', credentials: x.withCredentials ? 'include' : 'same-origin', redirect: 'follow',
       timeout: x.timeout, cache: 'default', referrer: referrerFor({ __q: { referrer: 'about:client', referrerPolicy: '', url: x.url } }), referrerPolicy: ''
     };
+    // (what a blob: address names is here already; only GET finds it)
+    var request = function (sync, done) {
+      if (x.url.slice(0, 5) !== 'blob:') { sendRequest(options, sync, done); return; }
+      var blob = x.method === 'GET' ? blobAt(x.url.replace(/#.*$/, '')) : undefined;
+      var res = !blob ? { ok: false, error: 'blob URL not found' } : {
+        ok: true, status: 200, statusText: 'OK', url: x.url, redirected: false, opaque: false, body: __string_to_bytes(blob.__bytes),
+        headers: (blob.type ? 'Content-Type: ' + blob.type + '\r\n' : '') + 'Content-Length: ' + blob.size + '\r\n'
+      };
+      if (sync) done(res); else setTimeout(function () { done(res); }, 0);
+    };
     if (!x.async) {
       var answer;
-      sendRequest(options, true, function (res) { answer = res; });
+      request(true, function (res) { answer = res; });
       fire(this, 'loadstart', 0, 0);
       var ok = deliver(this, answer, generation);
       if (!answer.ok) throw new DOMException("Failed to execute 'send' on 'XMLHttpRequest': Failed to load '" + x.url + "'.", 'NetworkError');
@@ -3465,7 +3475,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
       fire(x.upload, 'loadstart', 0, bytes.length);
       if (x.generation !== generation) return;
     } else x.uploadActive = false;
-    sendRequest(options, false, function (res) { deliver(self, res, generation); });
+    request(false, function (res) { deliver(self, res, generation); });
   });
   method(X, 'abort', function () {
     var x = this.__x;
@@ -3974,7 +3984,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
         }
         case 'call': out = crossOut(Function.prototype.apply.call(target, args[0], args.slice(1))); break;
         case 'new': out = crossOut(Reflect.construct(target, args)); break;
-        case 'text': out = ['s', functionText.call(target)]; break;
+        case 'text': out = ['s', applyTo(functionText, target, [])]; break;
         default: out = ['u'];
       }
     } catch (e) {
@@ -3985,7 +3995,8 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
   });
   // The text of a function of another window is the text it has there, whichever window's Function.prototype.toString is asked: a script takes the
   // function from a frame it made to be sure of an untouched one, and evaluates what it gives for its own functions.
-  var functionText = Function.prototype.toString;
+  // (Not through Function.prototype.call: scripts that replay archived pages put one of their own there, which asks for the text of the function it calls.)
+  var functionText = Function.prototype.toString, applyTo = Reflect.apply;
   hide(Function.prototype, 'toString', function toString() {
     if (typeof this === 'function') {
       var info = this[infoKey];
@@ -3994,7 +4005,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
         if (r && r[0] === 's') return r[1];
       }
     }
-    return functionText.call(this);
+    return applyTo(functionText, this, []);
   });
   hide(g, '__window_name', function () { return String(g.name); });
   hide(g, '__set_window_name', function (name) { g.name = String(name); });

@@ -113,6 +113,8 @@ class WebBrowser : public gui::Frame {
   explicit WebBrowser(allocators::IAllocator& allocator);
   // Ends the page's thread and the downloads, and waits for them. Before the page loader and what it uses go (Desktop::stop).
   void stop_work();
+  // stop_work(), and the page with its scripts goes, with the threads that fetch for it: nothing asks the page loader for anything after this.
+  void drop_page();
   ~WebBrowser();
 
   // Does the file name say it is a web page (.html, .htm)?
@@ -217,6 +219,27 @@ class WebBrowser : public gui::Frame {
   gui::MenuBar& menu_bar() { return menu_; }
   void ask_open();
 
+  // The page view of another program (the Knowledge Base), which embeds this frame in a window of its own (gui::Frame::embed): only the page is seen, no menu, bars
+  // or address box, and the keys that belong to those go to the program. Pages come from the page loader alone, never from the system's files, and cannot have
+  // more windows, notifications, a microphone or the whole screen.
+  struct Viewer {
+    // Asked before a page is opened, whoever asks for it - a link, a form, a script (not for Back and Forward): false if the program takes care of the address
+    // itself, or nobody does. Called on the page's thread, without the UI lock.
+    bool (*open)(void* context, StringView address) = nullptr;
+    // Something the program shows has changed: the page, its title, whether it can go back, whether it is loading. On any thread, with the UI lock held.
+    void (*changed)(void* context) = nullptr;
+    void* context = nullptr;
+    StringView blank;      // the page that is shown before the first one (HTML; a constant)
+  };
+  // Before the window is shown and the first page is opened.
+  void set_viewer(const Viewer& viewer);
+  // Leaves the page and everything before it: the window starts afresh.
+  void close_page() { queue(gone_handler_, *this, true); }
+  // The title of the page shown ("" without one).
+  StringView page_title() const { return shown_title_.view(); }
+  // What the status bar says: how the last page went.
+  StringView status_text() const { return status_text_.view(); }
+
   // window.open() from a page: the handler opens `address` in another tab / window (and may call set_opened_by_script() on it). Called on the page's thread.
   // `content_type` and `body` are those of the request when a form was posted into the window (content_type empty: a GET of `address`).
   using OpenWindowFn = bool (*)(void* context, WebBrowser& from, StringView address, StringView target, StringView content_type, StringView body);
@@ -292,7 +315,7 @@ class WebBrowser : public gui::Frame {
     void alert(StringView text) override;
     bool confirm(StringView) override { return false; }
     void scroll_to(int32_t line) override;
-    bool fullscreen_supported() override { return true; }
+    bool fullscreen_supported() override { return !owner_.viewer(); }
     bool pip_supported() override { return true; }
     bool open_pip(uint32_t video_serial, uint32_t width, uint32_t height, browser::PageObjects& objects) override;
     void close_pip() override;
@@ -318,6 +341,10 @@ class WebBrowser : public gui::Frame {
     uint64_t tab_;
   };
   friend class Env;
+  bool viewer() const { return viewer_.open != nullptr; }
+  void viewer_changed() {
+    if (viewer_.changed) viewer_.changed(viewer_.context);
+  }
 
   static void on_back(void* self, gui::Control&);
   static void on_forward(void* self, gui::Control&);
@@ -414,6 +441,8 @@ class WebBrowser : public gui::Frame {
   void notify(gui::NoticeKind kind, StringView text) {
     if (!gui::NoticeDialog::post(notices_, manager(), kind, text)) say(text);
   }
+
+  Viewer viewer_;
 
   struct Hop {
     WebBrowser* owner = nullptr;

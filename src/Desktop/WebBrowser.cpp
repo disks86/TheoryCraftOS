@@ -464,9 +464,21 @@ WebBrowser::WebBrowser(allocators::IAllocator& allocator)
   show_welcome();
 }
 
+void WebBrowser::set_viewer(const Viewer& viewer) {
+  {
+    UiGuard lock(this);
+    viewer_ = viewer;
+    menu_.set_visible(false);
+    toolbar_.set_visible(false);
+    status_bar_.set_visible(false);
+    set_padding(Insets::all(0));
+  }
+  queue(gone_handler_, *this, true);      // (the program's own page instead of the browser's)
+}
+
 void WebBrowser::show_welcome() {
   Fetched welcome(allocator());
-  welcome.body.append(bytes_of(kWelcome));
+  welcome.body.append(bytes_of(viewer() ? viewer_.blank : StringView(kWelcome)));
   welcome.type.assign("text/html");
   show(welcome);
   say("Type an address in the Address box and press Enter.");
@@ -511,6 +523,15 @@ browser::IRtcService* WebBrowser::rtc() {
 void WebBrowser::stop_work() {
   worker_.stop();
   prefetcher_.shutdown();
+}
+
+void WebBrowser::drop_page() {
+  stop_work();
+  {
+    UiGuard lock(&page_);
+    page_.set_object_painter(nullptr);
+  }
+  live_.reset();      // (not under the lock: this waits for the threads)
 }
 
 WebBrowser::~WebBrowser() {
@@ -578,6 +599,7 @@ void WebBrowser::update_commands() {
   item(delete_item_, selection || in_page);
   item(select_all_item_, (in_address && !address_.text().empty()) || in_page);
   if (go_dirty_ && menu_.open_menu_index() < 0) rebuild_go_history();
+  viewer_changed();
 }
 
 // The Go menu ends with the pages around the one shown, the newest first; choosing one goes there. (Called with the window's lock held, while the
@@ -621,6 +643,7 @@ void WebBrowser::update_title(StringView page_title) {
   if (name.empty()) title.assign("Web Browser");
   else format_message(&title, "%1 - Web Browser", name);
   set_title(title.view());
+  viewer_changed();
 }
 
 void WebBrowser::show_address(StringView address) { address_.set_text(address); }
@@ -858,7 +881,12 @@ void WebBrowser::on_link(void* self, Control&) {
 // Opens what a link of the page shown leads to; a link this browser cannot follow (mail, another program's) gets a message that says so.
 void WebBrowser::follow_link(StringView link) {
   String target(allocator());
-  if (browser::resolve_reference(allocator(), current_.view(), link, &target)) {
+  const bool known = browser::resolve_reference(allocator(), current_.view(), link, &target);
+  if (viewer() && !known) {      // (mail, another program's)
+    (void)viewer_.open(viewer_.context, link);
+    return;
+  }
+  if (known) {
     pending_referrer_.assign(current_.view());
     if (!navigate(target.view())) pending_referrer_.clear();
     return;
@@ -971,6 +999,7 @@ void WebBrowser::run_request() {
 // --- Loading ----------------------------------------------------------------------------------------
 
 void WebBrowser::load(Request kind, StringView target) {
+  if (viewer() && (kind == Request::Go || kind == Request::Submit) && !viewer_.open(viewer_.context, target)) return;
   String address(allocator());
   bool in_place = false;
   {
@@ -1052,6 +1081,10 @@ void WebBrowser::load(Request kind, StringView target) {
 }
 
 bool WebBrowser::fetch(StringView address, Fetched* page, uint64_t limit, bool subresource) {
+  if (viewer() && (browser::is_file_address(address) || !loader_)) {
+    page->error.assign("This page is not in the library.");
+    return false;
+  }
   if (browser::is_file_address(address)) return fetch_file(address, page, limit);
   if (address.equals(kHelpAddress)) {   // the built-in help page
     page->type.assign("text/html");
@@ -1609,6 +1642,13 @@ uint64_t WebBrowser::page_clock_ms() {
 
 // Is the page on show: its tab is the selected one of its window (or it has a window of its own) and that window is not minimized?
 bool WebBrowser::window_shown() {
+  if (holder()) {      // a part of another window: whatever it is in must be visible all the way up
+    UiGuard lock(this);
+    if (state() == gui::Frame::State::Minimized) return false;
+    for (const gui::Control* c = this; c; c = c->parent())
+      if (!c->visible()) return false;
+    return true;
+  }
   gui::Frame* window = host() ? host() : this;
   if (window->state() == gui::Frame::State::Minimized) return false;
   const gui::TabFrame* tabs = window->as_tabs();
@@ -2074,7 +2114,7 @@ bool WebBrowser::Env::set_fullscreen(bool on) {
 }
 
 void WebBrowser::apply_fullscreen(bool on) {
-  if (on == fullscreen_) return;
+  if (on == fullscreen_ || viewer()) return;
   fullscreen_ = on;
   menu_.set_visible(!on);
   toolbar_.set_visible(!on);
@@ -2120,6 +2160,11 @@ bool WebBrowser::on_key(const KeyArgs& args) {
       address_.select_all();
       return true;
     }
+  }
+  if (viewer()) {      // (the other keys are the program's)
+    if (alt && !control && args.usage == key::kLeft) return go_back();
+    if (alt && !control && args.usage == key::kRight) return go_forward();
+    return Frame::on_key(args);
   }
   if (args.usage == key::kEnter && address_.focused()) {
     navigate(address_.text());

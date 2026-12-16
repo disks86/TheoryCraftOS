@@ -25,6 +25,8 @@
 // A frame can also be a tab of a TabFrame (a window that holds several frames, one shown at a time): it then has no title bar, border or
 // buttons of its own, only its client area, which fills the tab area of the host. Everything that works on the window - minimize, maximize,
 // dock, activate, state(), active(), manager() - then means the host window (close() closes just the tab); host() tells which one.
+// The same goes for a frame that is a part of another one (embed(): the page view of a reader, which is a window of its own elsewhere): it is a control of the
+// frame that holds it, placed by its dock style like any other, and holder() says which one that is. A part cannot be closed or made fullscreen.
 // The title bar drags the window; the borders resize it (unless set_resizable(false)). Four more buttons left of those dock the window to a
 // half of the desktop area - the left or right half, or the upper or lower one - and pressing the one of the edge the window is docked at
 // puts it back. A sixth button tiles all the windows (up to four, the topmost ones) into a grid, a quarter of the area each. Every application window has them,
@@ -57,7 +59,7 @@ class Frame : public Control {
   enum class Part : uint8_t { None, Minimize, Maximize, Close, TitleBar, Client, Left, Right, Top, Bottom, TopLeft, TopRight, BottomLeft, BottomRight,
                               DockLeft, DockRight, DockTop, DockBottom, Tile };
 
-  explicit Frame(allocators::IAllocator& allocator) : Control(allocator), title_(allocator), icon_(allocator) {}
+  explicit Frame(allocators::IAllocator& allocator) : Control(allocator), title_(allocator), icon_(allocator), parts_(allocator) {}
   ~Frame();
 
   void set_title(StringView title) {
@@ -127,7 +129,12 @@ class Frame : public Control {
   bool active() const;
   // The tabbed window this frame is a tab of (nullptr: it is a window of its own).
   Frame* host() const;
-  bool embedded() const { return host_ != nullptr; }
+  bool embedded() const { return outer() != nullptr; }
+  // Takes a frame that is in no window in as a control of this one (see above), or of `place`, a control inside of it. The caller keeps it alive until this frame
+  // is gone or release() was called.
+  bool embed(Frame* part, Control* place = nullptr);
+  bool release(Frame* part);
+  Frame* holder() const { return holder_; }
   // This frame as a tabbed window (nullptr: it is not one).
   virtual TabFrame* as_tabs() { return nullptr; }
   // A number the program that made the frame can give it to tell the kinds of windows apart (a new tab opens a window of the same kind).
@@ -193,10 +200,15 @@ class Frame : public Control {
   // The tab-side hooks of TabFrame; the closed handler of a frame is run the way the window manager runs it.
   void run_closed_handler(Window* window);
 
+  // The frame this one is inside of, as a tab or as a part; null: it is a window of its own.
+  Frame* outer() const;
+
  private:
   friend class WindowManager;
   friend class TabFrame;
   void host_changed_title();
+  // The frame, with its parts, is in another manager (or in none) from now on.
+  void set_manager(WindowManager* manager);
   static void menu_opening(void* self, Control&);
   static void menu_restore(void* self, Control&);
   static void menu_minimize(void* self, Control&);
@@ -226,6 +238,8 @@ class Frame : public Control {
   Dock docked_ = Dock::None;
   uint8_t tile_slot_ = 0, tile_count_ = 0;   // the place in the grid while docked_ is Tile
   TabFrame* host_ = nullptr;
+  Frame* holder_ = nullptr;
+  List<Frame*> parts_;      // the frames that are parts of this one
   bool fullscreen_ = false, fullscreen_maximized_ = false;
   uint8_t app_kind_ = 0;
   Rect2D home_;

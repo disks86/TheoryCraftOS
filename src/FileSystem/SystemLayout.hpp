@@ -135,6 +135,16 @@ inline constexpr const char* kMapsFolder = "/AppStore/Maps";
 inline constexpr const char* kMapsCatalog = "/AppStore/Maps/catalog.json";
 inline constexpr const char* kMapsSettings = "/AppStore/Maps/settings.json";
 
+// The Knowledge Base (src/Knowledge, desktop::KnowledgeWindow; the "KnowledgeBase" application's folder): the downloaded libraries, each a ZIM archive (in
+// parts where the disk cannot hold it in one file) with a .json beside it that says what it is, the lists of what can be downloaded, the settings with the
+// bookmarks, and the documents from archives that were handed to another application.
+inline constexpr const char* kKnowledgeFolder = "/AppStore/KnowledgeBase";
+inline constexpr const char* kKnowledgeCollections = "/AppStore/KnowledgeBase/collections.json";
+inline constexpr const char* kKnowledgeWikipedias = "/AppStore/KnowledgeBase/wikipedia.json";
+inline constexpr const char* kKnowledgeSettings = "/AppStore/KnowledgeBase/settings.json";
+inline constexpr const char* kKnowledgeSettingsNew = "/AppStore/KnowledgeBase/settings.json.new";      // (written first, then put in its place)
+inline constexpr const char* kKnowledgeOpened = "/AppStore/KnowledgeBase/Opened";
+
 // The Bible program (src/Bible, desktop::BibleReader; the "Bible" application's folder): the e-Sword modules that were added to it, its settings, and
 // the study notes, which are an e-Sword commentary of their own.
 inline constexpr const char* kBibleFolder = "/AppStore/Bible";

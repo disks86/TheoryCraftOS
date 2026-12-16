@@ -3273,6 +3273,12 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     maps::MapHost maps_host;
     maps_host.network = &maps_network;
     desktop.set_maps_host(maps_host);
+    maps::HttpMapNetwork knowledge_network(shared_allocator, &web_tls, "TheoryCraftOS-KnowledgeBase/1.0");      // the Knowledge Base's downloads (docs/KnowledgeBase.md)
+    maps::HttpMapNetwork knowledge_lists(shared_allocator, &web_tls, "TheoryCraftOS-KnowledgeBase/1.0");        // and its lists, during one
+    knowledge::KnowledgeHost knowledge_host;
+    knowledge_host.network = &knowledge_network;
+    knowledge_host.lists = &knowledge_lists;
+    desktop.set_knowledge_host(knowledge_host);
     desktop.set_file_system(&explorer_files.file_system());
     // "Install TheoryCraftOS" (docs/Installer.md): the wizard's disks, the copy and the firmware's boot entry; Restart Now restarts the machine
     // the way the Start menu's Shut Down ends it (windows with unsaved changes are asked first).
@@ -3857,6 +3863,86 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     };
     static MapsSelfTest maps_selftest{&shared_allocator, &desktop, &explorer_files.file_system()};
     kernel::detach(kernel::spawn(&MapsSelfTest::main, &maps_selftest, "maps-selftest"));
+#endif
+#ifdef TCOS_KNOWLEDGE_SELFTEST
+    // The build asked for the whole path of the Knowledge Base to be tried (tests/knowledge_qemu.sh): once the network is up, the library
+    // TCOS_KNOWLEDGE_SELFTEST is fetched from the Kiwix project (or found on the disk, from a run before), searched and read.
+    struct KnowledgeSelfTest {
+      allocators::IAllocator* allocator;
+      desktop::Desktop* shell;
+      static void say(StringView a, StringView b = StringView(), StringView c = StringView()) {
+        console::puts("knowledge-selftest: ");
+        for (StringView part : {a, b, c}) console::puts(part);
+        console::puts("\n");
+      }
+      desktop::KnowledgeWindow& window() const { return shell->knowledge_base(); }
+      bool find(StringView offer, String* file) const {
+        bool there = false;
+        window().service()->with_books([&](ArrayView<const UniquePointer<knowledge::KnowledgeRecord>> all) {
+          for (const UniquePointer<knowledge::KnowledgeRecord>& r : all)
+            if (r->finished && !r->broken && r->offer == offer) there = file->assign(r->file);
+        });
+        return there;
+      }
+      // Until nothing is being done any more. False after `seconds`.
+      bool wait(uint32_t seconds) const {
+        for (uint32_t i = 0; i < seconds * 4; ++i) {
+          knowledge::KnowledgeStatus s(*allocator);
+          if (!window().service()->status(&s)) return false;
+          if (i >= 4 && s.job.empty() && s.waiting == 0 && !s.searching && !window().reader().loading()) return true;
+          if (i % 40 == 39) {
+            String done(*allocator);
+            (void)desktop::format_size(s.done, &done);
+            say("... ", s.job, done);
+          }
+          kernel::sleep_ms(250);
+        }
+        return false;
+      }
+      bool shows(StringView title) const {
+        String shown(*allocator);
+        (void)shown.assign(window().reader().page_title());
+        say("shown: ", shown, window().reader().address());
+        return shown.view().contains(title);
+      }
+      bool run() const {
+        desktop::KnowledgeWindow& w = window();
+        shell->open_knowledge();
+        if (!w.service()) return say("no service"), false;
+        constexpr StringView kOffer = TCOS_KNOWLEDGE_SELFTEST;
+        String file(*allocator), first(*allocator);
+        for (uint32_t attempt = 0; attempt < 10 && !find(kOffer, &file); ++attempt) {      // (DHCP may take a while)
+          kernel::sleep_ms(3000);
+          if (!w.service()->download(kOffer)) return say("not taken: ", kOffer), false;
+          if (!wait(1800)) return say("the download did not end"), false;
+          knowledge::KnowledgeStatus s(*allocator);
+          if (w.service()->status(&s)) say(s.result, " ", s.detail);
+        }
+        if (!find(kOffer, &file)) return false;
+        say("here: ", file);
+        if (!w.open_library(file) || !wait(60)) return say("the first page did not open"), false;
+        bool passed = !w.reader().address().empty();
+        (void)shows({});
+        (void)w.search_box().set_text("paracetamol for children");
+        if (!w.search() || !wait(60)) return say("no search"), false;
+        kernel::sleep_ms(2000);      // (the best page is opened, and the excerpts arrive)
+        if (!wait(60)) return say("the page did not open"), false;
+        (void)w.results().item_text(0, 0, &first);
+        say("found: ", first), say("excerpt: ", w.excerpt()), say("status: ", w.status());
+        passed = first.view().contains("aracetamol") && w.excerpt().contains("aracetamol") && shows("aracetamol") && w.reader().script_errors() == 0 && passed;
+        if (w.reader().script_errors()) say("scripts: ", w.reader().script_log());
+        return passed;
+      }
+      static void main(void* argument) {
+        KnowledgeSelfTest& t = *static_cast<KnowledgeSelfTest*>(argument);
+        const bool passed = t.run();
+        kernel::sleep_ms(1500);      // (the window shows the end, for a picture of it)
+        say(passed ? "PASSED" : "FAILED");
+        end_unattended_run(*t.shell, passed);
+      }
+    };
+    static KnowledgeSelfTest knowledge_selftest{&shared_allocator, &desktop};
+    kernel::detach(kernel::spawn(&KnowledgeSelfTest::main, &knowledge_selftest, "knowledge-selftest"));
 #endif
 #ifdef TCOS_VPN_SELFTEST
     // The build asked for the VPN's whole path to be tried (tests/vpn_qemu.sh): a WireGuard configuration for the test server on this machine's

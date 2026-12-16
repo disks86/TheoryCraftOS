@@ -2017,6 +2017,7 @@ bool write_impl(Vm& vm, const Value* args, uint32_t argc, bool newline) {
     text.append(s->view());
   }
   if (newline) text.push_back('\n');
+  if (vm.host() && vm.host()->ignores_writes()) return true;
   Value state;
   JsString* ready = vm.intern("readyState");
   Value doc_value = node_value(c, c.doc.root());

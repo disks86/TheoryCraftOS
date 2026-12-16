@@ -35,7 +35,7 @@ namespace gui {
 
 class MessageDialog : public Frame {
  public:
-  static constexpr int32_t kWidth = 380, kHeight = 150;
+  static constexpr int32_t kWidth = 380, kHeight = 150;      // at least; as wide as its longer line needs, within the manager's area
 
   enum class Choice : uint8_t { Decline, Accept, Alternate };
 

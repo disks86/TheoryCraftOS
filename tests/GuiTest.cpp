@@ -1010,7 +1010,7 @@ static void test_modal_and_dialog() {
     CHECK(dialog.show(mgr) && dialog.showing() && dialog.modal() && mgr.has_modal());
     w.layout();
     // Centered horizontally; minimize and maximize are disabled, close is not.
-    CHECK(dialog.bounds().x == (800 - MessageDialog::kWidth) / 2 && !dialog.minimize_enabled() && !dialog.maximize_enabled() && dialog.close_enabled());
+    CHECK(dialog.bounds().width == static_cast<uint32_t>(MessageDialog::kWidth) && dialog.bounds().x == (800 - MessageDialog::kWidth) / 2 && !dialog.minimize_enabled() && !dialog.maximize_enabled() && dialog.close_enabled());
     // The modal blocks the window under it: no input, no activation, no focus.
     CHECK(!doc.enabled() && mgr.active() == &dialog && mgr.stacking_index(&dialog) == 1);
     click_center(w, save);
@@ -3311,7 +3311,78 @@ static void test_remote_scaler() {
   CHECK(a.live == 0);
 }
 
+// A frame as a part of another one: no borders, no window of its own, and the same state, activity and manager as the one that holds it.
+static void test_embedded_frame() {
+  TestAllocator a;
+  Screen screen(a, 800, 600);
+  Theme theme;
+  Window w(a, screen.renderer, theme, {800, 600});
+  WindowManager mgr(a);
+  mgr.set_dock(DockStyle::Fill);
+  w.add(&mgr);
+  Frame outside(a), part(a), other(a);
+  Panel place(a);
+  place.set_dock(DockStyle::Fill);
+  outside.add(&place);
+  outside.set_bounds({50, 50, 300, 200});
+  Button button(a);
+  button.set_dock(DockStyle::Fill);
+  Counter clicks;
+  button.on_click(clicks.handler());
+  part.add(&button);
+  CHECK(!part.embedded() && !outside.embed(nullptr) && !outside.embed(&outside));
+  CHECK(outside.embed(&part, &place) && part.embedded() && part.holder() == &outside && part.parent() == &place && !part.manager());
+  CHECK(!outside.embed(&part) && !part.embed(&outside));      // (once only, and not in a circle)
+  part.set_dock(DockStyle::Fill);
+  mgr.add_window(&outside);
+  w.layout();
+  CHECK(part.manager() == &mgr && part.active() && part.state() == Frame::State::Normal && part.bounds().width == place.bounds().width && button.bounds().width == part.bounds().width);
+  CHECK(!other.embed(&part) && !part.embed(&outside));
+  click_center(w, button);
+  CHECK(clicks.count == 1 && mgr.active() == &outside);
+  // What a window does is done to the one that holds it; it cannot be closed on its own.
+  part.maximize();
+  CHECK(outside.state() == Frame::State::Maximized && part.state() == Frame::State::Maximized);
+  part.restore();
+  CHECK(outside.state() == Frame::State::Normal);
+  part.close();
+  CHECK(outside.manager() == &mgr && part.manager() == &mgr);
+  // A window that is open does not become a part.
+  mgr.add_window(&other);
+  CHECK(!outside.embed(&other) && !part.active());
+  // Let go, and taken in again by a window that is open.
+  CHECK(outside.release(&part) && !outside.release(&part) && !part.embedded() && !part.manager() && !part.parent());
+  CHECK(other.embed(&part) && part.manager() == &mgr && part.active() && part.parent() == &other);
+  other.close();
+  CHECK(!part.manager());
+}
+
+// A question is as wide as its text, within the screen.
+static void test_wide_question() {
+  TestAllocator a;
+  Screen screen(a, 800, 600);
+  Theme theme;
+  Window w(a, screen.renderer, theme, {800, 600});
+  WindowManager mgr(a);
+  mgr.set_dock(DockStyle::Fill);
+  w.add(&mgr);
+  w.layout();
+  MessageDialog dialog(a);
+  const StringView line("A copy can be saved in the Documents folder, to be read on another device.");
+  dialog.set_texts("Wide", "Short.", line, "Save", "Cancel");
+  CHECK(dialog.show(mgr));
+  CHECK(static_cast<int32_t>(dialog.bounds().width) >= Painter::text_width(line) + 20 && dialog.bounds().width < 800 && dialog.bounds().x > 0);
+  dialog.close();
+  String endless(a);
+  for (int i = 0; i < 40; ++i) CHECK(endless.append("endless "));
+  dialog.set_texts("Wide", endless.view(), "", "Save", "Cancel");
+  CHECK(dialog.show(mgr) && dialog.bounds().width == 800 && dialog.bounds().x == 0);
+  dialog.close();
+}
+
 int main() {
+  test_embedded_frame();
+  test_wide_question();
   test_lock_keys();
   test_menu_digit_access_keys();
   test_remote_scaler();

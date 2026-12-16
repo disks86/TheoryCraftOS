@@ -195,8 +195,7 @@ bool WindowManager::add_window(Frame* frame, bool modal) {
     order_.remove_at(order_.count() - 1);
     return false;
   }
-  __atomic_store_n(&frame->manager_, this, __ATOMIC_RELEASE);
-  frame->manager_changed();
+  frame->set_manager(this);
   frame->modal_ = modal;
   frame->state_ = Frame::State::Normal;
   frame->set_visible(true);
@@ -219,8 +218,7 @@ bool WindowManager::remove_window(Frame* frame) {
       break;
     }
   remove(frame);
-  __atomic_store_n(&frame->manager_, static_cast<WindowManager*>(nullptr), __ATOMIC_RELEASE);
-  frame->manager_changed();
+  frame->set_manager(nullptr);
   frame->modal_ = false;
   frame->active_ = false;
   frame->set_enabled(true);

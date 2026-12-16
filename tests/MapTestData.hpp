@@ -196,6 +196,7 @@ struct Server final : maps::IMapNetwork {
   std::map<std::string, std::string> files;
   bool gone = false;                     // no connection at all
   bool ignores_ranges = false;
+  std::string troubled;                  // an address that ends like this is answered with 503
   uint64_t breaks_after = 0;             // the connection is cut after so many bytes of an answer, `breaks` times
   uint32_t breaks = 0;
   uint32_t asked = 0;
@@ -206,6 +207,7 @@ struct Server final : maps::IMapNetwork {
   bool fetch(StringView url, uint64_t max_bytes, String* body, uint32_t* status) override {
     ++asked, *status = 0, body->clear();
     if (gone) return error = "no route to the server", false;
+    if (!troubled.empty() && url.ends_with(StringView(troubled.data(), troubled.size()))) return *status = 503, error.clear(), false;
     const auto f = files.find(std::string(url.data(), url.size()));
     *status = f == files.end() ? 404 : 200;
     return f == files.end() || (f->second.size() <= max_bytes && body->assign(StringView(f->second.data(), f->second.size())));
