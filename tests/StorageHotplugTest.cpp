@@ -12,9 +12,11 @@
 #include "FileSystem/Mount/MountTable.hpp"
 #include "FileSystem/Ram/RamFileSystem.hpp"
 #include "Hardware/Bus/Pci/IPciBus.hpp"
+#include "Hardware/StorageDevice/BootPartition.hpp"
 #include "Hardware/StorageDevice/Sd/SdStorageDevice.hpp"
 #include "Hardware/StorageDevice/SystemStorageDevices.hpp"
 #include "Hardware/StorageDevice/Usb/UsbMassStorageDevice.hpp"
+#include "Install/DiskLayout.hpp"
 #include "SystemFileSystem.hpp"
 
 using namespace hardware;
@@ -497,6 +499,71 @@ static void test_boot_time_devices() {
   CHECK(alloc.live == 0);
 }
 
+// A GPT disk whose only partition, `guid`, holds the usual small volume. The table is written by the installer's own code, through a stick.
+static Bytes gpt_stick(const Guid& guid, const char* label) {
+  constexpr uint64_t kFirst = 2048;
+  const Bytes volume = stick_with_files(label);
+  Bytes disk(kFirst * 512 + volume.size() + 64 * 512);
+  memcpy(disk.data() + kFirst * 512, volume.data(), volume.size());
+  TestAllocator alloc;
+  FakePci pci;
+  FakeStickHost host;
+  FakeUsb usb;
+  usb.hosts.push_back(&host);
+  SystemStorageDevices storage(pci, &usb, alloc, nullptr);
+  FakeStickHost::Stick stick = make_stick(disk);
+  host.plug(0, &stick);
+  StorageEvent e;
+  CHECK(storage.poll(&e) && e.device);
+  const install::GptPartition partitions[] = {{install::kBasicDataPartitionType, guid, kFirst, kFirst + volume.size() / 512 - 1, 0, "test"}};
+  CHECK(e.device && install::write_gpt(alloc, *e.device, guid, ArrayView<const install::GptPartition>(partitions)) && e.device->flush());
+  e = StorageEvent();
+  storage.shutdown();
+  return stick.image;
+}
+
+// A hardware test on somebody's machine (docs/HardwareTesting.md): only the disk the system was started from is mounted. The other disks are
+// left alone, whether they were there at the start or came later, with and without a partition table.
+static void test_boot_disk_only() {
+  Guid boot, other;
+  boot.bytes[0] = 1;
+  other.bytes[0] = 2;
+  const Bytes boot_image = gpt_stick(boot, "BOOTDISK   "), other_image = gpt_stick(other, "OTHERDISK  ");
+  for (const bool known : {true, false}) {
+    for (const bool only : {true, false}) {
+      TestAllocator alloc;
+      {
+        set_boot_partition(known ? boot : Guid());
+        FakePci pci;
+        FakeStickHost host;
+        FakeUsb usb;
+        usb.hosts.push_back(&host);
+        SystemStorageDevices storage(pci, &usb, alloc, nullptr);
+        FakeStickHost::Stick a = make_stick(other_image), b = make_stick(boot_image), c = make_stick(stick_with_files("LATER      "));
+        host.plug(0, &a);
+        host.plug(1, &b);
+        StorageEvent e;
+        while (storage.poll(&e)) {}
+        e = StorageEvent();
+        CHECK(storage.count() == 2);
+        SystemFileSystem files(alloc, storage, only);
+        IFileSystem& fs = files.file_system();
+        CHECK((read_text(fs, "/HELLO.TXT") == "hello fat") == known);   // the boot disk's volume is "/"
+        CHECK(has(list(fs, "/"), "OTHERDISK") == !only);
+        CHECK(has(list(fs, "/"), "BOOTDISK") == (!known && !only));
+        const Bytes before = a.image;
+        host.plug(2, &c);
+        files.poll();
+        CHECK(has(list(fs, "/"), "LATER") == !only);
+        CHECK(!only || a.image == before);
+        storage.shutdown();
+      }
+      CHECK(alloc.live == 0);
+    }
+  }
+  set_boot_partition(Guid());
+}
+
 // An SD slot is a removable source next to the USB ports: a card put in is an Added event, a card taken out a Removed one, and the system works without any USB bus.
 static void test_sd_slot() {
   TestAllocator alloc;
@@ -532,6 +599,7 @@ int main() {
   test_mount_root_volume();
   test_system_file_system();
   test_boot_time_devices();
+  test_boot_disk_only();
   if (g_failed) { printf("%d check(s) failed\n", g_failed); return 1; }
   printf("StorageHotplugTest: all passed\n");
   return 0;

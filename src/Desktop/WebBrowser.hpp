@@ -111,6 +111,8 @@ class WebBrowser : public gui::Frame {
   using UnixClock = uint64_t (*)(void* context);
 
   explicit WebBrowser(allocators::IAllocator& allocator);
+  // Ends the page's thread and the downloads, and waits for them. Before the page loader and what it uses go (Desktop::stop).
+  void stop_work();
   ~WebBrowser();
 
   // Does the file name say it is a web page (.html, .htm)?

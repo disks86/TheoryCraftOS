@@ -6,7 +6,7 @@ named in [`src/FileSystem/SystemLayout.hpp`](../src/FileSystem/SystemLayout.hpp)
 | Path | What it is |
 | --- | --- |
 | `/` | The root of the filesystem: the primary partition (the first writable, non-boot volume on the disk the system started from, else the first built-in one). |
-| `/EFI` | A mount of the EFI system partition. It is always called `EFI`, whatever its label says. |
+| `/EFI` | A mount of the EFI system partition. It is always called `EFI`, whatever its label says. `/EFI/hardware-test` is there only on the drive of a [hardware test](HardwareTesting.md): its request and its log. |
 | `/Desktop` | Everything that is on the user's desktop. |
 | `/Desktop/Downloads` | Default location for what the browser downloads from the internet. |
 | `/Desktop/Documents` | Default location for spreadsheets, text files and similar documents. |

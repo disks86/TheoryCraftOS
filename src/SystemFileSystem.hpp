@@ -45,8 +45,9 @@ class SystemFileSystem {
   // Told about each change ("USB mass storage added: ..."), from the thread that polls. May be null.
   using Notifier = void (*)(void* context, StringView text);
 
-  // The storage devices must outlive this object.
-  SystemFileSystem(allocators::IAllocator& allocator, hardware::SystemStorageDevices& storage);
+  // The storage devices must outlive this object. With `boot_disk_only` nothing but the disk the system was started from is ever mounted, at
+  // start-up or later (a test on a machine whose own disks hold somebody's system: docs/HardwareTesting.md).
+  SystemFileSystem(allocators::IAllocator& allocator, hardware::SystemStorageDevices& storage, bool boot_disk_only = false);
   ~SystemFileSystem();
   SystemFileSystem(const SystemFileSystem&) = delete;
   SystemFileSystem& operator=(const SystemFileSystem&) = delete;
@@ -99,6 +100,7 @@ class SystemFileSystem {
   mutable kernel::Mutex changes_;   // mounting, unmounting and ejecting happen one at a time
   filesystem::MountTable table_;
   bool from_storage_ = false;
+  const bool boot_disk_only_;
   Notifier notifier_ = nullptr;
   void* notifier_context_ = nullptr;
   kernel::Thread* service_ = nullptr;
