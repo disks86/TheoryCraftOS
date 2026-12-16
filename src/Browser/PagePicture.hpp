@@ -34,7 +34,14 @@ class PagePicture {
   layout::BoxTree tree;
   paint::DisplayList list;
   const dom::Document* document = nullptr;   // the page's tree (finds the element a text belongs to, and links); valid while the page is
-  int32_t viewport_width = 0;                // the width the page was laid out for, in pixels
+  int32_t viewport_width = 0;                // the width the page was laid out for, in CSS pixels
+  uint32_t zoom = 100;                       // how large the list is, in percent of CSS pixels (the tree stays in CSS pixels)
+
+  // Makes the list `percent` large (once, when the page has been laid out).
+  void set_zoom(uint32_t percent) {
+    list.zoom(percent);
+    zoom = percent;
+  }
 
   int32_t width() const { return list.width(); }
   int32_t height() const { return list.height(); }

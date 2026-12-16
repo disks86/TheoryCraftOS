@@ -23,9 +23,13 @@ else.
 
 **Read**: choose a library or *All libraries*, type words in the search box (Ctrl+F, Enter). Pages whose title matches come first, then the texts, the best ones
 first; the best page is opened, and the list at the left has the others with a few lines of each. Accents and the forms of English words do not matter
-("medicines" finds "medicine"). If no page has all the words, those with some of them are shown, and the status line says so. *Start Page* (Alt+Home),
+("medicines" finds "medicine"; ten other languages have their forms too). Words in quotation marks must be on the page as they stand: `"running water"`. If no page has all the words, those with some of them are shown, and the status line says so. *Start Page* (Alt+Home),
 *Random Page*, *Back* and *Forward* (Alt+Left, Alt+Right), bookmarks (Ctrl+D, the list with Ctrl+B) and *Copy Text of Page* are in the menus too. *Dark Colors*
 works on pages that have a dark style.
+
+On a page: *Find on Page* (F3) marks every place of the words and goes from one to the next (Enter or F3, with Shift back; Escape closes the bar). *Zoom In*, *Zoom
+Out* and *Actual Size* (Ctrl+Plus, Ctrl+Minus, Ctrl+0) lay the page out anew in that size, which is kept. Text is selected with the mouse (a double click takes the
+word) or with Shift and the arrow keys, Home and End; Ctrl+A takes the page and Ctrl+C copies. The web browser has the same, with Find on Ctrl+F.
 
 Links lead to pages of the same library. Tables, texts, sounds and other documents open in the program for them (as copies); what no program here can show, such
 as a PDF, can be saved to the Documents folder. A link to the Internet asks first and then opens in the web browser.
@@ -50,12 +54,13 @@ and `download.kiwix.org` with its mirrors (the archives). Requests say `TheoryCr
 | `ZimArchive` | ZIM versions 5 and 6: header, entries, redirections, titles, and clusters (plain, zstd, xz). Finds an entry by its path with a binary search and keeps the last few clusters |
 | `CompressedLength` | how long a compressed cluster is, so that no more than that is read from the disk |
 | `XapianIndex` | the full-text index inside an archive: a [Xapian](https://xapian.org/) database in the "glass" format, read only |
-| `SearchText` | small letters without accents, words, and the Porter2 stems of English words, as the writers of the archives make them |
-| `KnowledgeSearch` | titles, then texts ranked with BM25 over all chosen libraries, and excerpts |
+| `SearchText`, `Stemmers` | small letters without accents, words, and the Snowball stems of eleven languages, as the writers of the archives make them |
+| `KnowledgeSearch` | titles, then texts ranked with BM25 over all chosen libraries, phrases (the indexes have no word positions, so the pages are read), and excerpts |
 | `Book` | an open archive with its two indexes and its description |
 | `KnowledgeCatalog` | the built-in collections, N.O.M.A.D.'s published ones, the Kiwix library (an OPDS feed) and the checksums (Metalink) |
 | `KnowledgeStore`, `KnowledgeDownload` | the folder, split archives, imports; downloads that go on, and the newest version when the one in the list is gone from the server |
-| `ArchivePages` | an archive as something the page view can load: `https://<archive's id>.zim.internal/<path>`. It answers no other address, so reading a page never reaches the network, whatever its scripts ask for |
+| `ArchivePages` | an archive as something the page view can load: `https://<archive's id>.zim.internal/<path>`. It answers no other address, so reading a page never reaches the network, whatever its scripts ask for. A page gets pictures, scripts and data only from its own library (`NetRequest::initiator`). Videos and sounds are read from the archive while they play (`open_source`) |
+| `gui::PageText`, `desktop::PageFindBar` | the text of a page that is shown as a picture, for selecting and finding; `paint::DisplayList::zoom` makes a page larger |
 | `KnowledgeService` | all of it on threads that exist only while there is something to do (`knowledge-fetch`, `knowledge-lists`, `knowledge-find`) |
 | `KnowledgeWindow` | the window. The pages are shown by the web browser, embedded (`gui::Frame::embed`) in its viewer mode: no address bar, its own cookies, and every link is asked about first |
 
@@ -67,10 +72,10 @@ file names.
 - There is no PDF viewer in the system yet. Some collections (the small "zimgit" libraries on water, food, knots and medicine) are lists of PDF files: their lists
   can be read and searched, the files themselves only saved.
 - N.O.M.A.D.'s openFDA drug data is not an archive but a database of its own, and is not offered.
-- Languages other than English are searched without word forms (the exact words, without regard to case and accents). There is no search for phrases.
-- A video or other file of more than 96 MB is not played inside a page.
-- A page can show pictures of, and run scripts from, another library that is on this computer if it knows that library's number; it cannot read what is in them.
-- In a page there is no selection with the mouse, no search within the page and no zoom.
+- Word forms are known in English, French, German, Spanish, Portuguese, Italian, Dutch, Swedish, Norwegian, Danish and Russian; in other languages only the exact words
+  are found (without regard to case and accents).
+- For words in quotation marks, the pages that have all the words are read, the best 400 of each library; the status line says when there may be more.
+- *Find on Page* looks for the letters as they are typed (without regard to case and accents), not for word forms.
 - Very old archives (ZIM version 4 and older, or packed with bzip2 or zlib) are refused with a message.
 
 ## Tests

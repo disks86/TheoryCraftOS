@@ -179,6 +179,100 @@ static void ui_guide_knowledge() {
     CHECK(choose(w, bar, "Edit", "Clear Search") && k.search_box().text().empty() && !bar.find_item("Edit", "Clear Search")->enabled());
     layout_checked(w);
 
+    // Finding words on the page: F3, the words, Enter for the next place; the place is selected, and Escape leaves it so.
+    CHECK(page.navigate(StringView((base + "burns").c_str())));
+    String picked(a);
+    press(w, key::kF1 + 2);
+    layout_checked(w);
+    CHECK(page.find_bar().visible() && w.focus() == &page.find_bar().box());
+    type_text(w, "BURN");
+    const uint64_t places = page.page().find_count();
+    CHECK(places >= 3 && page.page().has_selection() && page.page().selected_text(&picked) && picked.view().equals_ignore_case("burn") && page.find_bar().status().contains("1 of"));
+    battery_test::shot(screen, w, "knowledge-find");
+    press(w, key::kEnter);
+    CHECK(page.page().find_index() == 1 && page.find_bar().status().contains("2 of"));
+    press(w, key::kEnter, modifier::kLeftShift);
+    press(w, key::kF1 + 2, modifier::kLeftShift);
+    CHECK(page.page().find_index() == places - 1);      // (round the beginning)
+    ctrl(w, 'a');
+    type_text(w, "xylophone");
+    CHECK(page.find_bar().status().contains("Not found") && !page.page().has_selection());
+    ctrl(w, 'a');
+    type_text(w, "running water");
+    press(w, key::kEscape);
+    layout_checked(w);
+    CHECK(!page.find_bar().visible() && w.focus() == &page.page() && page.page().find_count() == 0 && page.page().has_selection());
+    const auto copied_text = [&] {
+      String text(a);
+      return clipboard.get_text(&text) ? std::string(text.c_str()) : std::string();
+    };
+    ctrl(w, 'c');
+    CHECK(copied_text() == "running water" && bar.find_item("Edit", "Copy")->enabled());
+    press(w, key::kRight, modifier::kLeftShift);      // (one character more)
+    press(w, key::kRight, modifier::kLeftShift | modifier::kLeftControl);
+    CHECK(choose(w, bar, "Edit", "Copy") && copied_text() == "running water for ");
+    press(w, 0x4D, modifier::kLeftShift);
+    ctrl(w, 'c');
+    CHECK(copied_text().find("running water for twenty minutes") == 0 && copied_text().find("Cover") == std::string::npos);
+    press(w, key::kDown, modifier::kLeftShift);
+    ctrl(w, 'c');
+    CHECK(copied_text().find("\nCover it") != std::string::npos);
+    ctrl(w, 'a');
+    ctrl(w, 'c');
+    CHECK(copied_text().find("Burns\nCool the burn") != std::string::npos && copied_text().find("large burn.") != std::string::npos && copied_text().find("zebrawood") == std::string::npos);
+    // With the mouse: a drag, and a click that lets go of it.
+    const auto place_of = [&](const char* words) {
+      CHECK(page.page().find(words));
+      const Point in = page.page().window_origin();
+      gui::PageText text(a);
+      paint::IRect area;
+      font::FontSet fonts(a);
+      fonts.add_bundled_fonts();
+      List<gui::TextRange> found(a);
+      const browser::PagePicture* picture = page.page().picture();
+      CHECK(picture && text.build(picture->list) && text.find(words, &found) && !found.empty() && text.area_of(picture->list, fonts, found[0], &area));
+      page.page().stop_finding();
+      page.page().clear_selection();
+      return Rect2D{in.x + area.x, in.y + area.y, static_cast<uint32_t>(area.width), static_cast<uint32_t>(area.height)};
+    };
+    Rect2D at = place_of("running water");
+    const int32_t middle = at.y + static_cast<int32_t>(at.height) / 2;
+    w.mouse_move(at.x, middle);
+    w.mouse_button(at.x, middle, MouseButton::Left, true);
+    w.mouse_move(at.x + static_cast<int32_t>(at.width) / 2, middle);
+    w.mouse_move(at.x + static_cast<int32_t>(at.width), middle);
+    w.mouse_button(at.x + static_cast<int32_t>(at.width), middle, MouseButton::Left, false);
+    ctrl(w, 'c');
+    CHECK(copied_text() == "running water");
+    battery_test::shot(screen, w, "knowledge-selected");
+    click(w, at.x, middle);
+    CHECK(!page.page().has_selection() && !bar.find_item("Edit", "Copy")->enabled());
+
+    // Larger and smaller, from the keys and the menu; links are still where they are seen, and the size is kept.
+    const int32_t css = page.page().viewport_width();
+    press(w, 0x2E, modifier::kLeftControl);
+    CHECK(page.zoom() == 110 && page.page().picture()->zoom == 110 && page.page().viewport_width() < css && choose(w, bar, "View", "Zoom In") && page.zoom() == 125);
+    for (int i = 0; i < 20; ++i) press(w, 0x2E, modifier::kLeftControl);
+    layout_checked(w);
+    CHECK(page.zoom() == 300 && !bar.find_item("View", "Zoom In")->enabled() && bar.find_item("View", "Actual Size")->enabled());
+    battery_test::shot(screen, w, "knowledge-large");
+    CHECK(page.navigate(StringView((base + "index").c_str())) && page.page().picture()->zoom == 300);
+    press(w, 0x2D, modifier::kLeftControl);
+    press(w, 0x2D, modifier::kLeftControl);
+    CHECK(page.zoom() == 200);
+    at = place_of("Burns");
+    click(w, at.x + 4, at.y + static_cast<int32_t>(at.height) / 2);
+    CHECK(page.address().ends_with("/burns"));
+    {
+      UniquePointer<filesystem::IFile> settings;
+      std::string text(4096, '\0');
+      uint64_t got = 0;
+      CHECK(fs.open_file(filesystem::layout::kKnowledgeSettings, filesystem::OpenMode::Read, &settings) == filesystem::Status::Ok && settings->read(0, ByteView(reinterpret_cast<uint8_t*>(text.data()), text.size()), &got) == filesystem::Status::Ok);
+      CHECK(text.find("\"zoom\": 200") != std::string::npos);
+    }
+    press(w, 0x27, modifier::kLeftControl);
+    CHECK(page.zoom() == 100 && page.page().viewport_width() == css);
+
     // Bookmarks.
     CHECK(page.navigate(StringView((base + "burns").c_str())));
     ctrl(w, 'd');

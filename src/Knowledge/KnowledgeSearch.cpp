@@ -107,6 +107,10 @@ class BestFound {
     }
   }
   ArrayView<const Found> items() const { return items_.view(); }
+  // The best first. Nothing can be added any more.
+  void sort() {
+    proofing::sort_in_place(items_.view(), [](const Found& a, const Found& b) { return worse(b, a); });
+  }
 
  private:
   static bool worse(const Found& a, const Found& b) { return a.score != b.score ? a.score < b.score : a.document > b.document; }
@@ -182,13 +186,15 @@ bool rank(XapianIndex& index, allocators::IAllocator& allocator, ArrayView<const
 class Search {
  public:
   Search(ArrayView<const SharedPointer<Book>> books, allocators::IAllocator& allocator, uint32_t limit, Stop stop, List<Hit>* hits)
-      : books_(books), allocator_(allocator), folded_(allocator), words_(allocator), limit_(limit), stop_(stop), hits_(hits) {}
+      : books_(books), allocator_(allocator), folded_(allocator), words_(allocator), phrases_(allocator), limit_(limit), stop_(stop), hits_(hits) {}
 
   [[nodiscard]] bool prepare(StringView query) {
-    if (!fold_text(query.trimmed(), &folded_) || !split_words(folded_, allocator_, &words_)) [[unlikely]] return false;
+    String plain(allocator_);
+    if (!take_phrases(query, allocator_, &phrases_, &plain)) [[unlikely]] return false;
+    if (!fold_text(plain.view().trimmed(), &folded_) || !split_words(folded_, allocator_, &words_)) [[unlikely]] return false;
     while (words_.count() > kMaxQueryWords) (void)words_.remove_at(words_.count() - 1);
     // (a blank behind the last word says that it is complete)
-    open_end_ = !query.empty() && query.back() != ' ';
+    open_end_ = !plain.empty() && plain.view().back() != ' ';
     return true;
   }
   [[nodiscard]] bool titles();
@@ -211,6 +217,8 @@ class Search {
   [[nodiscard]] bool listed_titles(uint32_t book, StringView start);
   [[nodiscard]] bool scanned_titles(uint32_t book);
   [[nodiscard]] bool text_word(Book& book, StringView word, WordDocuments* out);
+  // Whether the words in quotation marks are in the title or the text of a page.
+  [[nodiscard]] bool has_phrases(Book& book, const ZimEntry& entry, StringView folded_title, bool* has);
   // The entry of a document of an index. False for one the archive does not have.
   bool entry_of(uint32_t book, XapianIndex& index, uint32_t document, ZimEntry* out);
 
@@ -218,6 +226,8 @@ class Search {
   allocators::IAllocator& allocator_;
   String folded_;
   List<String> words_;
+  List<String> phrases_;
+  uint64_t checked_ = 0;         // pages that add() listed, or found listed
   bool open_end_ = false;
   const uint32_t limit_;
   Stop stop_;
@@ -243,10 +253,50 @@ bool Search::add(uint32_t book, ZimEntry* entry, double score, bool from_text) {
   if (hit.kind != HitKind::Text) hit.score = 0;      // (the shortest titles first: they are the closest)
   for (Hit& known : *hits_)
     if (known.book == book && known.page == hit.page) {
+      ++checked_;
       if (hit.kind < known.kind || (hit.kind == known.kind && hit.kind != HitKind::Text && hit.title.size() < known.title.size())) known = util::move(hit);
       return true;
     }
+  if (phrases_.count() > 0) {
+    bool has = false;
+    if (!has_phrases(*books_[book], *entry, folded, &has)) [[unlikely]] return false;
+    if (!has) return true;
+  }
+  ++checked_;
   return hits_->push_back(util::move(hit));
+}
+
+bool Search::has_phrases(Book& book, const ZimEntry& entry, StringView folded_title, bool* has) {
+  constexpr uint64_t kMaxPageBytes = 8u << 20;
+  ZimArchive& archive = book.archive();
+  // The words with a blank between them, whatever is between them in the text.
+  const auto spell_out = [this](StringView folded, String* line) {
+    List<String> words(allocator_);
+    if (!split_words(folded, allocator_, &words) || !line->assign(" ")) [[unlikely]] return false;
+    for (const String& word : words)
+      if (!line->append(word) || !line->push_back(' ')) [[unlikely]] return false;
+    return true;
+  };
+  String title(allocator_), line(allocator_);
+  bool read = false;
+  if (!spell_out(folded_title, &title)) [[unlikely]] return false;
+  *has = false;
+  for (const String& phrase : phrases_) {
+    if (title.view().contains(phrase.view())) continue;
+    if (!read) {
+      read = true;
+      const StringView type = archive.mime_type(entry);
+      const bool html = type.starts_with("text/html") || type.starts_with("application/xhtml");
+      ByteBuffer bytes(allocator_);
+      String text(allocator_), folded(allocator_);
+      if ((!html && !type.starts_with("text/plain")) || archive.read(entry, kMaxPageBytes, &bytes) != ZimResult::Ok) return true;      // (not a page that can be looked into)
+      const StringView all(bytes.view());
+      if ((html && !page_text(all, kMaxPageBytes, &text)) || !fold_text(html ? text.view() : all, &folded) || !spell_out(folded, &line)) [[unlikely]] return false;
+    }
+    if (!line.view().contains(phrase.view())) return true;
+  }
+  *has = true;
+  return true;
 }
 
 bool Search::entry_of(uint32_t book, XapianIndex& index, uint32_t document, ZimEntry* out) {
@@ -374,11 +424,13 @@ bool Search::titles() {
 
 bool Search::text_word(Book& book, StringView word, WordDocuments* out) {
   XapianIndex& index = *book.text_index();
-  if (book.english()) {
+  if (book.stemming() != Stemming::None) {
     String stem(allocator_);
-    return stem_english(word, &stem) && out->add(index, stem);
+    if (!stem_word(book.stemming(), word, &stem) || !out->add(index, stem)) [[unlikely]] return false;
+    // (English has been the same since indexes were first made. Where another one's writer had other rules, the word is looked for as below.)
+    if (book.stemming() == Stemming::English || !out->empty()) return true;
   }
-  // The index has the stems of another language, whose rules are not known here. Most stems are what is left when an ending is cut off: every beginning of the
+  // The index has the stems of a language whose rules are not known here. Most stems are what is left when an ending is cut off: every beginning of the
   // word that is in the index and has more than half of it counts.
   if (!out->add(index, word)) [[unlikely]] return false;
   const uint64_t shortest = word.size() / 2 + 1 > 3 ? word.size() / 2 + 1 : 3;
@@ -425,7 +477,7 @@ bool Search::texts(SearchOutcome* outcome) {
 
   for (const Match match : kMatches) {
     if (match == Match::Any) {
-      if (words_.count() < 2 || outcome->text_matches > 0 || hits_->count() > 0) break;
+      if (words_.count() < 2 || phrases_.count() > 0 || outcome->text_matches > 0 || hits_->count() > 0) break;
       outcome->some_words = true;
     }
     for (const Part& part : parts) {
@@ -439,12 +491,29 @@ bool Search::texts(SearchOutcome* outcome) {
         if (!found || !text_word(*books_[part.book], words_[w], found.get()) || !words.push_back(util::move(found)) || !part_weights.push_back(weights[w])) [[unlikely]] return false;
       }
       if (words.count() == 0) continue;
-      BestFound best(allocator_, limit_);
+      const bool reading = phrases_.count() > 0;
+      BestFound best(allocator_, reading ? kMaxPhrasePages : limit_);
+      uint64_t matches = 0, listed = 0;
       XapianIndex& index = *books_[part.book]->text_index();
-      if (!rank(index, allocator_, words.view(), part_weights.view(), ranking, match, stop_, &best, &outcome->text_matches)) return false;
+      if (!rank(index, allocator_, words.view(), part_weights.view(), ranking, match, stop_, &best, &matches)) return false;
+      if (reading) {
+        best.sort();
+        outcome->more_unread |= matches > best.items().size();
+      }
       ZimEntry entry(allocator_);
-      for (const Found& found : best.items())
+      for (const Found& found : best.items()) {
+        if (reading) {
+          if (stop_()) return false;
+          if (listed == limit_) {
+            outcome->more_unread = true;
+            break;
+          }
+        }
+        const uint64_t before = checked_;
         if (entry_of(part.book, index, found.document, &entry) && !add(part.book, &entry, found.score, true)) [[unlikely]] return false;
+        listed += checked_ - before;
+      }
+      outcome->text_matches += reading ? listed : matches;
     }
   }
   if (outcome->text_matches == 0) outcome->some_words = false;
@@ -461,6 +530,36 @@ SearchOutcome search(ArrayView<const SharedPointer<Book>> books, allocators::IAl
   search.sort();
   while (hits->count() > limit) (void)hits->remove_at(hits->count() - 1);
   return outcome;
+}
+
+bool take_phrases(StringView query, allocators::IAllocator& allocator, List<String>* phrases, String* plain) {
+  static constexpr StringView kMarks[] = {"\"", "\xE2\x80\x9C", "\xE2\x80\x9D", "\xE2\x80\x9E", "\xC2\xAB", "\xC2\xBB"};      // " “ ” „ « »
+  plain->clear();
+  String folded(allocator);
+  List<String> words(allocator);
+  uint64_t start = StringView::npos;      // in *plain, of the quotation
+  const auto take = [&](bool open) {
+    words.clear();
+    if (!fold_text(plain->view().substr(start), &folded) || !split_words(folded, allocator, &words)) [[unlikely]] return false;
+    if (words.count() == 0) return true;
+    String phrase(allocator);
+    for (const String& word : words)
+      if (!phrase.push_back(' ') || !phrase.append(word)) [[unlikely]] return false;
+    return (open || phrase.push_back(' ')) && phrases->push_back(util::move(phrase));
+  };
+  for (uint64_t at = 0; at < query.size();) {
+    uint64_t mark = 0;
+    for (const StringView m : kMarks) mark = query.substr(at).starts_with(m) ? m.size() : mark;
+    if (mark == 0) {
+      if (!plain->push_back(query[at++])) [[unlikely]] return false;
+      continue;
+    }
+    at += mark;
+    if (start != StringView::npos && !take(/*open=*/false)) [[unlikely]] return false;
+    if (!plain->empty() && !plain->view().ends_with(' ') && !plain->push_back(' ')) [[unlikely]] return false;
+    start = start == StringView::npos ? plain->size() : StringView::npos;
+  }
+  return start == StringView::npos || take(/*open=*/plain->view().empty() || plain->view().back() != ' ');
 }
 
 // ---- excerpts ---------------------------------------------------------------------------------------------------------------------------------------
@@ -564,30 +663,33 @@ bool make_excerpt(Book& book, uint32_t page, StringView query, uint32_t max_char
   const StringView type = archive.mime_type(entry);
   if (!type.starts_with("text/html") && !type.starts_with("application/xhtml")) return true;
   if (archive.read(entry, kMaxPageBytes, &html) != ZimResult::Ok) return true;
-  String text(allocator), folded(allocator), stem(allocator);
-  List<String> wanted(allocator);
+  String text(allocator), folded(allocator), stem(allocator), plain(allocator);
+  List<String> wanted(allocator), phrases(allocator);
+  if (!take_phrases(query, allocator, &phrases, &plain)) [[unlikely]] return false;
+  const Stemming stemming = book.stemming();
   if (!page_text(StringView(html.view()), kMaxTextBytes, &text) || !fold_text(query, &folded) || !split_words(folded, allocator, &wanted)) [[unlikely]] return false;
   for (String& word : wanted)
-    if (book.english()) {
-      if (!stem_english(word, &stem) || !word.assign(stem)) [[unlikely]] return false;
-    }
+    if (!stem_word(stemming, word, &stem) || !word.assign(stem)) [[unlikely]] return false;
   // Where words of the query are, and then the stretch that has the most different ones.
   struct Place {
     uint64_t at = 0;
     uint64_t word = 0;
+    uint64_t number = 0;      // which word of the page it is
   };
   List<Place> places(allocator);
   List<String> parts(allocator);
   const StringView t = text;
+  uint64_t number = 0;
   for (uint64_t start = 0; start < t.size() && places.count() < kMaxPlaces;) {
     const uint64_t blank_at = t.find(' ', start), end = blank_at == StringView::npos ? t.size() : blank_at;
     parts.clear();
     if (!fold_text(t.substr(start, end - start), &folded) || !split_words(folded, allocator, &parts)) [[unlikely]] return false;
     for (const String& part : parts) {
-      if (book.english() ? !stem_english(part, &stem) : !stem.assign(part)) [[unlikely]] return false;
+      if (!stem_word(stemming, part, &stem)) [[unlikely]] return false;
+      ++number;
       for (uint64_t w = 0; w < wanted.count(); ++w) {
-        const bool same = book.english() ? stem == wanted[w] : stem.view().starts_with(wanted[w].view());
-        if (same && !places.push_back({start, w})) [[unlikely]] return false;
+        const bool same = stemming != Stemming::None ? stem == wanted[w] : stem.view().starts_with(wanted[w].view());
+        if (same && !places.push_back({start, w, number})) [[unlikely]] return false;
       }
     }
     start = end + 1;
@@ -596,7 +698,12 @@ bool make_excerpt(Book& book, uint32_t page, StringView query, uint32_t max_char
   for (uint64_t i = 0; i < places.count(); ++i) {
     uint64_t seen = 0;
     for (uint64_t k = i; k < places.count() && places[k].at < places[i].at + max_characters * 3 / 4; ++k) seen |= uint64_t{1} << (places[k].word & 63);
-    const uint64_t different = static_cast<uint64_t>(__builtin_popcountll(seen));
+    uint64_t different = static_cast<uint64_t>(__builtin_popcountll(seen));
+    if (phrases.count() > 0) {      // where the words are one behind the other counts most
+      uint64_t run = 1;
+      while (i + run < places.count() && places[i + run].number == places[i].number + run && places[i + run].word == places[i].word + run) ++run;
+      different += run * kMaxQueryWords;
+    }
     if (different > most) most = different, best = places[i].at;
   }
   // Some words before it, then as much as fits; cut between words.

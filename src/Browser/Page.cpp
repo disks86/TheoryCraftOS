@@ -46,6 +46,9 @@ class Page::FrameEnv final : public IPageEnvironment {
   bool fetch_bytes(StringView address, uint64_t limit, ByteBuffer* out) override { return owner_.env_.fetch_bytes(address, limit, out); }
   UniquePointer<IVideoClip> open_video(UniquePointer<ByteBuffer> data) override { return owner_.env_.open_video(util::move(data)); }
   UniquePointer<IVideoClip> open_audio(UniquePointer<ByteBuffer> data) override { return owner_.env_.open_audio(util::move(data)); }
+  UniquePointer<media::IByteSource> open_source(StringView address) override { return owner_.env_.open_source(address); }
+  UniquePointer<IVideoClip> open_video_source(UniquePointer<media::IByteSource> source) override { return owner_.env_.open_video_source(util::move(source)); }
+  UniquePointer<IVideoClip> open_audio_source(UniquePointer<media::IByteSource> source) override { return owner_.env_.open_audio_source(util::move(source)); }
   void navigate(StringView address, bool) override { owner_.frame_navigate(serial_, address); }
   void navigate_post(StringView address, StringView type, StringView body) override { owner_.frame_post(serial_, address, type, body); }
   bool clipboard_get(String* text) override { return owner_.env_.clipboard_get(text); }
@@ -272,6 +275,9 @@ class PageObjectEnv final : public IObjectEnvironment {
   bool fetch_bytes(StringView address, uint64_t limit, ByteBuffer* out) override { return page_.sw_fetch_bytes(address, "image", limit, out); }
   UniquePointer<IVideoClip> open_video(UniquePointer<ByteBuffer> data) override { return page_.environment().open_video(util::move(data)); }
   UniquePointer<IVideoClip> open_audio(UniquePointer<ByteBuffer> data) override { return page_.environment().open_audio(util::move(data)); }
+  UniquePointer<media::IByteSource> open_source(StringView address) override { return page_.environment().open_source(address); }
+  UniquePointer<IVideoClip> open_video_source(UniquePointer<media::IByteSource> source) override { return page_.environment().open_video_source(util::move(source)); }
+  UniquePointer<IVideoClip> open_audio_source(UniquePointer<media::IByteSource> source) override { return page_.environment().open_audio_source(util::move(source)); }
   bool video_decode_accelerated(StringView codec, uint32_t width, uint32_t height) override { return page_.environment().video_decode_accelerated(codec, width, height); }
 
  private:
@@ -2880,6 +2886,9 @@ class Page::WorkerEnv final : public IPageEnvironment {
   bool fetch_bytes(StringView address, uint64_t limit, ByteBuffer* out) override { return owner_.env_.fetch_bytes(address, limit, out); }
   UniquePointer<IVideoClip> open_video(UniquePointer<ByteBuffer> data) override { return owner_.env_.open_video(util::move(data)); }
   UniquePointer<IVideoClip> open_audio(UniquePointer<ByteBuffer> data) override { return owner_.env_.open_audio(util::move(data)); }
+  UniquePointer<media::IByteSource> open_source(StringView address) override { return owner_.env_.open_source(address); }
+  UniquePointer<IVideoClip> open_video_source(UniquePointer<media::IByteSource> source) override { return owner_.env_.open_video_source(util::move(source)); }
+  UniquePointer<IVideoClip> open_audio_source(UniquePointer<media::IByteSource> source) override { return owner_.env_.open_audio_source(util::move(source)); }
   void navigate(StringView, bool) override {}
   void set_hash(StringView) override {}
   void reload() override {}

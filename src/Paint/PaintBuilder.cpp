@@ -927,7 +927,7 @@ class Builder {
     return in_link(text) ? kLinkInk : kDefaultInk;
   }
 
-  void emit_text(const Box& text_box, StringView text, LayoutUnit x, LayoutUnit y, LayoutUnit width, LayoutUnit height, uint32_t node, uint32_t color) {
+  void emit_text(const Box& text_box, StringView text, LayoutUnit x, LayoutUnit y, LayoutUnit width, LayoutUnit height, uint32_t node, uint32_t color, TextJoint joint = TextJoint::Break) {
     const Style& s = text_box.style;
     if (s.visibility != browser::Visibility::Visible || text.empty()) return;
     const layout::TextMetrics m = measurer_.metrics(s);
@@ -940,6 +940,7 @@ class Builder {
     op.rect = snap(x, y, width, height);
     op.color = color;
     op.node = node;
+    op.joint = joint;
     failed_ |= !out_.add_font(measurer_.query_for(s), &op.font);
     op.text_x64 = x.raw();
     op.baseline = (y + m.ascent).round();
@@ -991,12 +992,25 @@ class Builder {
       if (fb.kind != BoxKind::Inline || fb.style.visibility != browser::Visibility::Visible) continue;
       paint_inline_fragment(fb, f, ax, ay);
     }
-    for (uint64_t k = 0; k < c.fragments.count(); ++k) {
+    TextJoint joint = TextJoint::Break;
+    const Fragment* before = nullptr;      // the text in front of it
+    for (uint64_t k = 0, line = 0; k < c.fragments.count(); ++k) {
       const Fragment& f = c.fragments[k];
       const Box& fb = tree_.box(f.box);
+      for (; line + 1 < c.lines.count() && k >= c.lines[line + 1].first_fragment; ++line) {
+        // (a word that was too long for the line goes on in the next one without a space)
+        const bool cut = before && before->box == f.box && before->text_offset + before->text_length == f.text_offset;
+        if (c.lines[line].broken) joint = TextJoint::Break;
+        else if (joint == TextJoint::Same && !cut) joint = TextJoint::Space;
+      }
       if (fb.kind == BoxKind::Text) {
-        emit_text(fb, fb.text.view().substr(f.text_offset, f.text_length), ax + f.x, ay + f.y, f.width, f.height, fb.node, text_color(fb));
+        const StringView words = fb.text.view().substr(f.text_offset, f.text_length);
+        emit_text(fb, words, ax + f.x, ay + f.y, f.width, f.height, fb.node, text_color(fb), joint);
+        if (!words.trimmed().empty()) joint = TextJoint::Same;
+        else if (joint == TextJoint::Same) joint = TextJoint::Space;
+        before = &f;
       } else if (fb.kind != BoxKind::Inline) {
+        joint = joint == TextJoint::Same ? TextJoint::Space : joint;
         paint_context(f.box, ax + f.x, ay + f.y);   // an atomic inline (its box already has its place in x, y: the fragment says the same)
       }
     }
