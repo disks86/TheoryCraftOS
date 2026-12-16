@@ -221,6 +221,7 @@ bool PageRasterizer::draw(const Request& r) {
     renderer.set_clip(area);
     renderer.set_blend(graphics::BlendMode::Alpha);
     renderer.fill_rect(area, r.paper);
+    fonts_->use_web_fonts(r.picture->fonts);   // (without the memory for them the text is drawn in the system's fonts)
     paint::DisplayPainter painter(allocator_, *fonts_, objects_);
     painter.paint(renderer, r.picture->list, 0, -r.scroll_y, area);
   }

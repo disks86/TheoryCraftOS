@@ -86,6 +86,7 @@ void PageView::set_picture(UniquePointer<browser::PagePicture> picture, bool kee
     fonts_ = UniquePointer<font::FontSet>::make(allocator(), allocator());
     if (fonts_) fonts_->add_bundled_fonts();
   }
+  if (fonts_ && picture_) fonts_->use_web_fonts(picture_->fonts);   // (without the memory for them the text is drawn in the system's fonts)
   if (!keep_scroll) scroll_y_ = 0;
   hover_ = -1;
   hovered_link_node_ = 0;

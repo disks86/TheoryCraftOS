@@ -744,6 +744,67 @@ static void test_fontset_web_fonts() {
   CHECK(a.live == 0);
 }
 
+// The fonts of a page, shared by several font sets: which faces the text asks for, what happens as they are loaded, weights in a range, and their end.
+static void test_page_fonts() {
+  TestAllocator a;
+  {
+    ByteBuffer sfnt(a);
+    build_test_font(sfnt);
+    const SharedPointer<const WebFontFile> file = load_web_font(a, sfnt.view(), 1 << 20);
+    CHECK(file && !load_web_font(a, sfnt.view(), sfnt.size() - 1));
+    for (uint64_t cut = 0; cut < sfnt.size(); cut += 7) load_web_font(a, sfnt.view().first(cut), 1 << 20);   // (cut off: refused or not, no harm)
+    auto face = [&](const char* family, uint16_t low, uint16_t high, uint32_t first, uint32_t last, bool loaded, bool failed = false) {
+      SharedPointer<WebFontFace> f = SharedPointer<WebFontFace>::make(a, a);
+      f->family.assign(family);
+      f->weight_min = low;
+      f->weight_max = high;
+      f->ranges.push_back({first, last});
+      f->failed = failed;
+      if (loaded) f->file = file;
+      return SharedPointer<const WebFontFace>(f);
+    };
+    auto list = [&](std::initializer_list<SharedPointer<const WebFontFace>> faces) {
+      SharedPointer<WebFontList> l = SharedPointer<WebFontList>::make(a, a);
+      for (const auto& f : faces) l->faces.push_back(f);
+      return SharedPointer<const WebFontList>(l);
+    };
+    FontSet fs(a), other(a);
+    fs.add_bundled_fonts();
+    other.add_bundled_fonts();
+    const uint32_t bundled = fs.face_count();
+    FontQuery q; q.families = "Page, sans-serif"; q.size = 20 * kFixedOne;
+    const FontHandle h = fs.match(q);
+    q.weight = 700;
+    const FontHandle bold = fs.match(q);
+    const Fixed plain = fs.measure(h, "A");
+    CHECK(plain != 14 * 64);
+    List<uint32_t> wanted(a);
+    CHECK(fs.find_wanted(h, "A", &wanted) && wanted.count() == 0);   // (no page fonts)
+    // declared, not loaded: the next family draws, and what is missing is named once
+    const auto declared = list({face("Page", 100, 500, 'A', 'B', false), face("Page", 600, 900, 'A', 'B', false), face("Page", 400, 400, 'C', 'C', false), face("Other", 400, 400, 0, 0x10FFFF, false)});
+    const uint64_t serial = fs.serial();
+    CHECK(fs.use_web_fonts(declared) && fs.serial() != serial && fs.face_count() == bundled + 4);
+    CHECK(fs.measure(h, "A") == plain);
+    CHECK(fs.find_wanted(h, "ABBA", &wanted) && wanted.count() == 1 && wanted[0] == 0);
+    CHECK(fs.find_wanted(h, "A", &wanted) && wanted.count() == 1);
+    CHECK(fs.find_wanted(bold, "A", &wanted) && wanted.count() == 2 && wanted[1] == 1);
+    CHECK(fs.find_wanted(h, "xyzC", &wanted) && wanted.count() == 3 && wanted[2] == 2);   // (only the characters of its range ask for a face)
+    // loaded: measured with, in every set that uses the list; the one that could not be had is passed over
+    const auto loaded = list({face("Page", 100, 500, 'A', 'B', true), face("Page", 600, 900, 'A', 'B', false, true), face("Page", 400, 400, 'C', 'C', true)});
+    CHECK(fs.use_web_fonts(loaded) && other.use_web_fonts(loaded) && fs.face_count() == bundled + 2);
+    CHECK(fs.measure(h, "A") == 14 * 64 && other.measure(other.match(q), "A") == 14 * 64 && fs.measure(bold, "A") == 14 * 64);
+    const uint64_t kept = fs.serial();
+    CHECK(fs.use_web_fonts(loaded) && fs.serial() == kept);   // (the same list costs nothing)
+    wanted.clear();
+    CHECK(fs.find_wanted(bold, "ABC", &wanted) && wanted.count() == 0);
+    GlyphRun run(a);
+    CHECK(fs.shape(h, "A", ShapeOptions(), &run) && fs.glyph_bitmap(h, run.glyphs[0].face, run.glyphs[0].glyph) && fs.sfnt_of(run.glyphs[0].face).size() == sfnt.size());
+    // another page: they are gone, and handles made before still work
+    CHECK(fs.use_web_fonts(SharedPointer<const WebFontList>()) && fs.face_count() == bundled && fs.measure(h, "A") == plain);
+  }
+  CHECK(a.live == 0);
+}
+
 // Random damage to the real bundled fonts (which exercise composite glyphs, kerning and the format 4 cmap for real).
 static void test_bundled_corruption() {
   TestAllocator a;
@@ -856,6 +917,7 @@ int main() {
   test_fontset_bundled();
   test_fontset_console_fallback();
   test_fontset_web_fonts();
+  test_page_fonts();
   test_bundled_corruption();
   if (g_failed) {
     printf("%d check(s) failed\n", g_failed);

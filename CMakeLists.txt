@@ -522,6 +522,7 @@ add_executable(BOOTX64
   src/Browser/Renderer.cpp
   src/Browser/RendererBoxes.cpp
   src/Browser/Page.cpp
+  src/Browser/PageFonts.cpp
   src/Browser/DomBindings.cpp
   src/Browser/DomBindingsSurface.cpp
   src/Browser/DomBindingsNode.cpp
@@ -854,6 +855,7 @@ add_executable(BOOTX64
   src/Font/GlyphRaster.cpp
   src/Font/GlyphCache.cpp
   src/Font/FontSet.cpp
+  src/Font/WebFonts.cpp
   src/Font/FontFiles.cpp
   src/Font/Shaper.cpp
   src/Font/SystemFontService.cpp

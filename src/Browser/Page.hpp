@@ -31,6 +31,7 @@
 #include "Browser/DomBindings.hpp"
 #include "Browser/IRtcService.hpp"
 #include "Browser/HtmlDocument.hpp"
+#include "Browser/PageFonts.hpp"
 #include "Browser/PageHub.hpp"
 #include "Browser/PagePicture.hpp"
 #include "Browser/Media.hpp"
@@ -455,6 +456,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   void resolve_scroll_target(const layout::BoxTree& tree);
   // The url() pictures the display list draws (background and mask layers) are fetched before it is painted.
   void fetch_css_images(const paint::DisplayList& list);
+  // Loads the @font-face fonts that the text of the list would be drawn with and that are not loaded yet. True if some were looked for: the page is laid out again.
+  bool load_wanted_fonts(const paint::DisplayList& list, font::FontSet& fonts);
   // Fires `copy`, `cut` or `paste` (a ClipboardEvent with clipboardData) at `target`; true if a listener called preventDefault() (it did the work itself).
   bool fire_clipboard(dom::Node* target, StringView type);
   // Ctrl+A / C / X / V with no text field to work on: the page's own selection and the events.
@@ -624,6 +627,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   String focus_value_, invalid_text_;                         // (what the focused control held when it got the focus; what to tell about the invalid one)
   // the style sheets as of now, for getComputedStyle
   StyleSheet style_cache_;
+  PageFonts web_fonts_;          // what its @font-face rules say (read with the rules)
   uint32_t pointer_node_ = 0;
   bool pointer_pressed_ = false;
   // Pointer events: the element the pointer is over and the one that has captured it (serials), where it was last, the frame it is in (its index + 1) ...

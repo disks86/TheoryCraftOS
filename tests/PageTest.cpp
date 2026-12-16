@@ -5631,6 +5631,79 @@ static void test_history_api() {
   }
 }
 
+// The fonts a page brings with it: only what the text on show needs is fetched, from the first source that works, relative to the style sheet that names it;
+// scripts then measure with it, and a page without such rules has no list.
+static void test_page_fonts() {
+  TestAllocator a;
+  {
+    FakeEnvironment env(a);
+    const ConstByteView mono = font::bundled_mono_faces()[0].woff;
+    const std::string file(reinterpret_cast<const char*>(mono.data()), mono.size());
+    env.blobs["https://app.example/lib/fonts/mine.woff"] = file;
+    env.blobs["https://app.example/lib/fonts/bold.woff"] = file;
+    env.blobs["https://app.example/lib/fonts/broken.ttf"] = "not a font";
+    env.blobs["https://app.example/lib/pics/dot.png"] = make_picture(a, 4, 4, 0xFFFF0000u);
+    env.files["https://app.example/lib/css/sheet.css"] =
+        "/* url(not/this) */ @font-face { font-family: Mine; src: url(../fonts/mine.eot); src: url('../fonts/mine.eot?#iefix') format('embedded-opentype'), url(../fonts/mine.woff2) format('woff2'),"
+        " url(\"../fonts/broken.ttf\") format('truetype'), url( ../fonts/mine.woff ) format('woff') }"
+        "@font-face { font-family: Mine; font-weight: bold; src: url(../fonts/bold.woff) }"
+        "@font-face { font-family: Lost; src: url(../fonts/lost.woff) }"
+        "#pic { background: url(../pics/dot.png); width: 9px; height: 9px }";
+    MediaEnvironment media;
+    media.width = 400;
+    media.height = 300;
+    font::FontSet fonts(a);
+    fonts.add_bundled_fonts();
+    Page page(a, env, "https://app.example/course/page.html", media, true);
+    page.set_layout_fonts(&fonts);
+    page.load("<link rel=stylesheet href='/lib/css/sheet.css'><span id=m style='font-family:Mine'>iiii</span><br><span id=r style='font-family:monospace'>iiii</span><br>"
+              "<span id=s>iiii</span><br><span id=l style='font-family:Lost'>iiii</span><div id=pic></div><b id=b style='font-family:Mine;display:none'>iiii</b>"
+              "<script>var w = function (id) { return document.getElementById(id).getBoundingClientRect().width; };"
+              "addEventListener('scroll', function () { console.log(w('m') === w('r'), w('m') > w('s'), w('l') === w('s')); document.getElementById('b').style.display = ''; });</script>");
+    PagePicture picture(a);
+    auto count = [&](const char* part) {
+      int n = 0;
+      for (const std::string& f : env.fetched) n += f.find(part) != std::string::npos;
+      return n;
+    };
+    CHECK(page.render_picture(&picture, fonts));
+    CHECK(picture.fonts && picture.fonts->faces.count() == 3 && picture.fonts->faces[0]->file && !picture.fonts->faces[1]->file && picture.fonts->faces[2]->failed);
+    CHECK(count("lib/fonts/mine.woff") == 1 && count("broken.ttf") == 1 && count("lost.woff") == 1 && count("bold.woff") == 0 && count("eot") == 0 && count("woff2") == 0);
+    CHECK(count("lib/pics/dot.png") == 1 && count("not/this") == 0);
+    page.set_scroll(1);
+    page.run_due_timers(1e12);
+    CHECK(std::string(page.log().data(), page.log().size()) == "true true true\n");
+    PagePicture again(a);
+    CHECK(page.render_picture(&again, fonts));   // (the bold text shows now)
+    CHECK(count("bold.woff") == 1 && count("lib/fonts/mine.woff") == 1 && count("lost.woff") == 1 && again.fonts->faces[1]->file);
+    Page plain(a, env, "https://app.example/", media, false);
+    plain.load("<p>iiii");
+    PagePicture none(a);
+    CHECK(plain.render_picture(&none, fonts) && !none.fonts);
+  }
+  {
+    auto rebased = [&](const std::string& css) {
+      String out(a);
+      CHECK(rebase_css_urls(a, StringView(css.data(), css.size()), "https://h.example/a/b/s.css", &out));
+      return std::string(out.data(), out.size());
+    };
+    CHECK(rebased("a{b:url(x.png)}") == "a{b:url(\"https://h.example/a/b/x.png\")}");
+    CHECK(rebased("a{b:URL( '../x.png?q=1' ) c}") == "a{b:URL( \"https://h.example/a/x.png?q=1\" ) c}");
+    CHECK(rebased("url(/s.svg#i)") == "url(\"https://h.example/s.svg#i\")");
+    for (const char* same : {"", "a{b:url(data:image/png;base64,AA==)}", "url(https://o.example/x)", "url(#id)", "'url(x)'", "/* url(x) */", "curl(x)", "url(x\\)y)", "url()", "url(x", "url('x", "url('x'", "url(", "'\\", "/*", "\\"})
+      CHECK(rebased(same) == same);
+    const std::string whole = "@font-face{src:url('a.woff') format('woff'),url(b.ttf)} /* c */ d{e:'f\\'g' url(h i) url(j)}";
+    for (size_t cut = 0; cut <= whole.size(); ++cut) rebased(whole.substr(0, cut));
+    for (size_t i = 0; i < whole.size(); ++i)
+      for (int bit = 0; bit < 8; ++bit) {
+        std::string flipped = whole;
+        flipped[i] = static_cast<char>(flipped[i] ^ (1 << bit));
+        rebased(flipped);
+      }
+  }
+  CHECK(a.live == 0);
+}
+
 // A page drawn as pixels: a picture does not change the clip of what is drawn after it, and an svg that only has a shape is as wide as its container.
 static void test_picture_paint() {
   TestAllocator a;
@@ -7903,6 +7976,7 @@ int main(int argc, char** argv) {
   test_modules();
   test_inserted_classic_scripts();
   test_images();
+  test_page_fonts();
   test_picture_paint();
   test_canvas_scripts();
   test_webgl();

@@ -136,6 +136,7 @@ Page::Page(allocators::IAllocator& allocator, IPageEnvironment& environment, Str
       focus_value_(allocator),
       invalid_text_(allocator),
       style_cache_(allocator),
+      web_fonts_(allocator),
       sockets_(allocator),
       rtc_ids_(allocator),
       rtc_sources_(allocator),
@@ -685,7 +686,9 @@ void Page::fetch_pending_styles() {
     if (sheets_.count() >= kMaxStyleSheets || !pending_style_link(n, &href)) continue;
     Fetched f(allocator_);
     f.serial = n->serial;
-    if (resolve(href, &f.address)) fetch_text_via_sw(f.address.view(), "style", kMaxStyleSheetBytes, &f.text);
+    String text(allocator_);
+    if (resolve(href, &f.address) && fetch_text_via_sw(f.address.view(), "style", kMaxStyleSheetBytes, &text) &&
+        !rebase_css_urls(allocator_, text.view(), f.address.view(), &f.text)) [[unlikely]] note_error("Out of memory reading a style sheet");
     sheets_.push_back(util::move(f));   // (even an empty answer: it is not asked for again)
   }
 }
@@ -709,6 +712,7 @@ const StyleSheet& Page::style_sheet() {
       computed_cache_.clear();
       style_cache_.clear();
       collect_style_sheets(doc_, options, &style_cache_);
+      if (!web_fonts_.declare(style_cache_, address_.view())) [[unlikely]] note_error("Out of memory reading the page's @font-face rules");
       style_sources_ = sources;
     }
     style_cache_.set_container_sizes(this);
@@ -883,27 +887,37 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
   lap(&phase_.styles);
   layout::BuildOptions build;
   build.objects = &objects_;
-  layout::FontMeasurer measurer(fonts, &style_cache_);
-  bool ok = layout::build_box_tree(doc_, style_cache_, build, &out->tree);
-  lap(&phase_.boxes);
-  if (ok) {
-    layout::LayoutOptions layout_options;
-    layout_options.viewport_width = layout::LayoutUnit::from_px(media_.width);
-    layout_options.viewport_height = layout::LayoutUnit::from_px(media_.height);
-    layout_options.measurer = &measurer;
-    layout_options.sheet = &style_cache_;
-    ok = layout::layout_tree(out->tree, layout_options);
+  bool ok = false;
+  // Once for a page without fonts of its own. With them, the first pass says which of them its text is drawn with, and the next one measures with them (a font can
+  // turn out not to have a character another one of the family is for).
+  for (uint32_t pass = 0; pass < 4; ++pass) {
+    out->tree.clear();
+    out->list.clear();
+    if (!fonts.use_web_fonts(web_fonts_.list())) [[unlikely]] note_error("Out of memory taking up the page's fonts");
+    layout::FontMeasurer measurer(fonts, &style_cache_);
+    ok = layout::build_box_tree(doc_, style_cache_, build, &out->tree);
+    lap(&phase_.boxes);
+    if (ok) {
+      layout::LayoutOptions layout_options;
+      layout_options.viewport_width = layout::LayoutUnit::from_px(media_.width);
+      layout_options.viewport_height = layout::LayoutUnit::from_px(media_.height);
+      layout_options.measurer = &measurer;
+      layout_options.sheet = &style_cache_;
+      ok = layout::layout_tree(out->tree, layout_options);
+    }
+    lap(&phase_.layout);
+    if (ok) {
+      paint::PaintOptions paint_options;
+      paint_options.measurer = &measurer;
+      paint_options.sheet = &style_cache_;
+      paint_options.doc = &doc_;
+      paint_options.focus = focus_;
+      paint_options.caret_hidden = !caret_visible_;
+      ok = paint::build_display_list(out->tree, paint_options, &out->list);
+    }
+    if (!ok || !load_wanted_fonts(out->list, fonts)) break;
   }
-  lap(&phase_.layout);
-  if (ok) {
-    paint::PaintOptions paint_options;
-    paint_options.measurer = &measurer;
-    paint_options.sheet = &style_cache_;
-    paint_options.doc = &doc_;
-    paint_options.focus = focus_;
-    paint_options.caret_hidden = !caret_visible_;
-    ok = paint::build_display_list(out->tree, paint_options, &out->list);
-  }
+  out->fonts = web_fonts_.list();
   if (ok) resolve_scroll_target(out->tree);
   if (ok) fetch_css_images(out->list);
   if (ok) record_geometry(out->tree);
@@ -1493,6 +1507,7 @@ void Page::refresh_geometry(bool force) {
   style_cache_.set_viewport(media_.width, media_.height);
   layout::BuildOptions build;
   build.objects = &objects_;
+  if (!layout_fonts_->use_web_fonts(web_fonts_.list())) [[unlikely]] note_error("Out of memory taking up the page's fonts");
   layout::FontMeasurer measurer(*layout_fonts_, &style_cache_);
   layout::BoxTree tree(allocator_);
   bool ok = layout::build_box_tree(doc_, style_cache_, build, &tree);
@@ -1579,6 +1594,42 @@ void Page::fetch_css_images(const paint::DisplayList& list) {
     if (op.kind == paint::OpKind::Image || op.kind == paint::OpKind::PushMask) objects_.want_css_image(list.text(op));
   }
   objects_.fetch_css_images(object_environment(), address_.view());
+}
+
+bool Page::load_wanted_fonts(const paint::DisplayList& list, font::FontSet& fonts) {
+  if (!web_fonts_.list()) return false;
+  List<font::FontHandle> handles(allocator_);
+  bool ok = true;
+  for (uint32_t i = 0; i < list.font_count(); ++i) {
+    const paint::FontSpec& spec = list.font_spec(i);
+    font::FontQuery query;
+    query.families = spec.families.view();
+    query.weight = spec.weight;
+    query.style = spec.style;
+    query.stretch = spec.stretch;
+    query.size = spec.size;
+    query.default_generic = spec.default_generic;
+    ok = handles.push_back(fonts.match(query)) && ok;
+  }
+  List<uint32_t> wanted(allocator_);
+  for (uint64_t i = 0; i < list.count() && ok; ++i) {
+    const paint::Op& op = list.op(i);
+    if (op.kind == paint::OpKind::Text && op.font < handles.count()) ok = fonts.find_wanted(handles[op.font], list.text(op), &wanted);
+  }
+  class Source final : public IFontSource {
+   public:
+    explicit Source(Page& page) : page_(page) {}
+    void prefetch_font(StringView address) override { page_.env_.prefetch(address); }
+    bool fetch_font(StringView address, uint64_t limit, ByteBuffer* out) override { return page_.sw_fetch_bytes(address, "font", limit, out); }
+
+   private:
+    Page& page_;
+  } source(*this);
+  if (!ok || !web_fonts_.load(wanted.view(), source)) [[unlikely]] {
+    note_error("Out of memory loading the page's fonts");
+    return false;
+  }
+  return wanted.count() != 0;
 }
 
 // :target is the element the fragment of the address names.

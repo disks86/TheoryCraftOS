@@ -20,6 +20,7 @@
 // draws it, scrolls it and finds what is under the pointer in it.
 #pragma once
 #include "Dom/Dom.hpp"
+#include "Font/WebFonts.hpp"
 #include "Layout/Box.hpp"
 #include "Paint/DisplayList.hpp"
 
@@ -33,6 +34,7 @@ class PagePicture {
 
   layout::BoxTree tree;
   paint::DisplayList list;
+  SharedPointer<const font::WebFontList> fonts;   // the fonts the page brings: who measures or paints the list has its font set use them (FontSet::use_web_fonts)
   const dom::Document* document = nullptr;   // the page's tree (finds the element a text belongs to, and links); valid while the page is
   int32_t viewport_width = 0;                // the width the page was laid out for, in CSS pixels
   uint32_t zoom = 100;                       // how large the list is, in percent of CSS pixels (the tree stays in CSS pixels)
