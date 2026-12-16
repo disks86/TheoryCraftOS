@@ -24,7 +24,8 @@ this computer  <--- TCP 47110: the log, from the first line on -----------------
    scripts/hil-run.py status
    ```
 
-3. **Restarting the machine.** With an ATX power board on the KVM there is nothing to do. Without one, choose one of:
+3. **Restarting the machine.** With an ATX power board on the KVM there is nothing to do. `status` says whether the
+   machine is on; **a run presses reset on a running machine**, so save what is open on it first. Without one, choose one of:
 
    | `config --power` | What happens |
    |---|---|

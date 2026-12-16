@@ -124,6 +124,7 @@ class FakeKvm(http.server.ThreadingHTTPServer):
     def __init__(self, folder, machine, user, password, free=6_000_000_000):
         super().__init__(("127.0.0.1", 0), Handler)
         self.folder, self.machine, self.user, self.password, self.free = folder, machine, user, password, free
+        self.gl_board = True                 # (False: a PiKVM's power board)
         self.tokens = set()
         self.images = {}                  # (name: complete)
         self.drive = {"image": None, "connected": False, "cdrom": False, "rw": False}
@@ -196,7 +197,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return self.rfile.read(int(self.headers.get("Content-Length", 0)))
 
     def flag(self, name):
-        return self.query[name].lower() in ("1", "true", "yes")
+        return self.query.get(name, "0").lower() in ("1", "true", "yes")
 
     # auth
 
@@ -307,10 +308,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
     # atx, hid
 
     def get_atx(self):
-        self.answer({"enabled": True, "busy": False, "leds": {"power": self.server.machine.on(), "hdd": False}})
+        on = self.server.machine.on()
+        if self.server.gl_board:             # (GL.iNet's own board: the LEDs are never told, as a real GLKVM answers)
+            self.answer({"enabled": True, "busy": False, "power": "on" if on else "off", "leds": {"power": False, "hdd": False}})
+        else:
+            self.answer({"enabled": True, "busy": False, "leds": {"power": on, "hdd": False}})
 
     def post_atx_power(self):
         machine, action = self.server.machine, self.query["action"]
+        if self.server.gl_board and self.flag("wait"):
+            raise Refused(500, "InternalError", "500 Internal Server Error")     # (so does a real GLKVM)
         if (action == "on" and not machine.on()) or (action == "reset_hard" and machine.on()):
             machine.start()
         elif action == "off_hard":
