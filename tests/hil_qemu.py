@@ -142,6 +142,13 @@ def case_login():
         check("the settings are the owner's only", os.stat(c.settings).st_mode & 0o777 == 0o600)
         status, text = c.command("status")
         check("status", status == 0 and "ATX board, the machine is off" in text and "nothing attached" in text, text)
+        for gl_board in (True, False):
+            c.kvm.gl_board = gl_board
+            c.command("power", "on")
+            status, text = c.command("status")
+            check(f"the machine is switched on and seen to be ({'GLKVM' if gl_board else 'PiKVM'})", c.machine.on() and "the machine is on" in text, text)
+            c.command("power", "off-hard")
+            check("and off again", not c.machine.on())
         status, text = c.command("config", "--power", "keys", "--boot-key", "F12", "--boot-menu", "wait:0.1 ArrowDown Enter")
         check("config keeps the choices and hides the session", status == 0 and "F12" in text and json.loads(kept)["token"] not in text, text)
         c.command("keys", "KeyA", "ControlLeft+AltLeft+Delete")

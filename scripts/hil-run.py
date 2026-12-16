@@ -281,8 +281,23 @@ class Kvm:
             raise
         return state if state.get("enabled") else None
 
+    @staticmethod
+    def is_on(atx):
+        """GLKVM's own power board has the state in "power" and leaves the LEDs, where PiKVM has it, always dark."""
+        return atx["power"] == "on" if "power" in atx else bool((atx.get("leds") or {}).get("power"))
+
     def powered(self):
-        return bool(((self.atx() or {}).get("leds") or {}).get("power"))
+        return self.is_on(self.atx() or {})
+
+    def atx_power(self, action):
+        """on, off, off_hard or reset_hard; returns when the button was released. (Not with wait=1: GLKVM answers that with an internal error.)"""
+        self.call("POST", "/atx/power", {"action": action})
+        give_up = time.monotonic() + 15
+        while time.monotonic() < give_up:
+            time.sleep(0.5)
+            if not (self.atx() or {}).get("busy"):
+                return
+        raise HilError("the KVM's power board is still busy after 15 s")
 
 
 class Screen:
@@ -409,10 +424,10 @@ def restart_machine(kvm, method, settings):
     if method == "atx":
         if kvm.powered():
             say("pressing the machine's reset button")
-            kvm.call("POST", "/atx/power", {"action": "reset_hard", "wait": 1})
+            kvm.atx_power("reset_hard")
         else:
             say("switching the machine on")
-            kvm.call("POST", "/atx/power", {"action": "on", "wait": 1})
+            kvm.atx_power("on")
     elif method == "command":
         say(f"restarting the machine: {settings['power_command']}")
         try:
@@ -844,9 +859,9 @@ def put_back(args, settings, kvm, method, receiver, before, name, outcome, folde
     if method and not in_order:
         if method == "atx":
             if args.end == "poweroff":
-                kvm.call("POST", "/atx/power", {"action": "off_hard", "wait": 1})
+                kvm.atx_power("off_hard")
             elif kvm.powered():
-                kvm.call("POST", "/atx/power", {"action": "reset_hard", "wait": 1})
+                kvm.atx_power("reset_hard")
         else:
             say("the machine may still be stuck: without an ATX power board only its own button restarts it (after a panic it restarts by itself)")
     return decided
@@ -926,7 +941,7 @@ def command_status(args):
     hid = kvm.call("GET", "/hid")
     print(f"Keyboard    {'ready' if (hid.get('keyboard') or {}).get('online') else 'OFFLINE (the machine is off, or the USB cable is not in)'}")
     atx = kvm.atx()
-    print(f"Power       {'ATX board, the machine is ' + ('on' if (atx.get('leds') or {}).get('power') else 'off') if atx else 'no ATX board'}")
+    print(f"Power       {'ATX board, the machine is ' + ('on' if kvm.is_on(atx) else 'off') if atx else 'no ATX board'}")
     try:
         print(f"Restart by  {power_method(args, settings, kvm)}")
     except HilError as e:
@@ -954,7 +969,7 @@ def command_power(args):
         return PASSED
     if not kvm.atx():
         raise HilError("the KVM reports no ATX power board")
-    kvm.call("POST", "/atx/power", {"action": {"on": "on", "off": "off", "off-hard": "off_hard"}[args.action], "wait": 1})
+    kvm.atx_power({"on": "on", "off": "off", "off-hard": "off_hard"}[args.action])
     return PASSED
 
 
