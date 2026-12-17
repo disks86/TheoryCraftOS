@@ -430,6 +430,13 @@ static void test_limits_and_collector() {
       CHECK(e.vm().heap_bytes() < (24u << 20));   // (the garbage went away)
       CHECK(!e.run("var s = 'x'; while (true) { s = s + s; }", &error, &result) && !error.empty());
       CHECK(e.run("2 + 2", &error, &result) && std::string(result.c_str()) == "4");
+      // settle(): what is alive stays as it was, and objects still take new properties afterwards; the lines of errors are right
+      CHECK(e.run("var kept = { a: 1, b: 2, c: 3, d: 4, e: 5 }, many = {}, gone = { x: 1 }; delete gone.x; for (let i = 0; i < 40; ++i) many['k' + i] = i;\nfunction thrower() {\n  var x = 1;\n\n  throw new Error('here'); }", &error, &result));
+      const uint64_t before_settling = e.vm().heap_bytes();
+      e.vm().settle();
+      CHECK(e.vm().heap_bytes() < before_settling);
+      CHECK(e.run("kept.f = 6; many.more = 7; gone.y = 8; [Object.keys(kept).length, kept.e + kept.f, many.k39, many.more, gone.y, Object.keys(many).length].join()", &error, &result) && std::string(result.c_str()) == "6,11,39,7,8,41");
+      CHECK(e.run("try { thrower(); } catch (err) { err.stack.split('\\n')[1] }", &error, &result) && std::string(result.c_str()).find("thrower (line 5)") != std::string::npos);
       // Globals live on between scripts.
       CHECK(e.run("var shared = [1, 2, 3];", &error, &result) && e.run("shared.length", &error, &result) && std::string(result.c_str()) == "3");
       // Interned names, the kept index keys and one-character strings stay right across many collections: the collector keeps the intern table to what is

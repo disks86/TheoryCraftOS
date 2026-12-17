@@ -245,6 +245,7 @@ class Compiler {
     fs.code->slot_count = next_slot_of(fs);
     cur_ = nullptr;
     if (failed_) return false;
+    fs.code->shrink_to_fit();
     *out = fs.code;
     return true;
   }
@@ -310,7 +311,7 @@ class Compiler {
   uint32_t pos() const { return static_cast<uint32_t>(cur_->code->code.count()); }
   uint32_t emit(Opc op, int32_t a, uint8_t b, uint32_t line) {
     Instr in{op, b, 0, a};
-    if (!cur_->code->code.push_back(in) || !cur_->code->lines.push_back(line ? line : line_)) fail("Out of memory", 0);
+    if (!cur_->code->code.push_back(in) || !cur_->code->lines.add(pos() - 1, line ? line : line_)) fail("Out of memory", 0);
     return pos() - 1;
   }
   uint32_t emit(Opc op, int32_t a = 0) { return emit(op, a, 0, line_); }
@@ -862,7 +863,9 @@ class Compiler {
     if (has_dynamic) withs_.remove_at(withs_.count() - 1);
     cur_ = saved;
     function_level_count_ = saved_level;
-    return failed_ ? nullptr : fs.code;
+    if (failed_) return nullptr;
+    fs.code->shrink_to_fit();
+    return fs.code;
   }
 
   // --- Control flow contexts

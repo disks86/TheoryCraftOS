@@ -367,6 +367,8 @@ class Vm {
 
   // --- Called by the built-ins
   void collect();   // (only safe at the top level of the interpreter: the VM does this itself)
+  // The host's own scripts have run, and what they made is here to stay: frees what they left behind, and the memory kept for new cells with it. Between scripts only.
+  void settle();
   uint32_t random_next();
   // Stops the script: the next instruction ends it with this message.
   void halt(StringView reason);
@@ -451,6 +453,7 @@ class Vm {
   void pool_free(void* block, uint64_t size);
   void pool_trim(uint64_t keep);
   void grow_props(JsObject* o);
+  void trim_props(JsObject* o);
   void index_rebuild(JsObject* o);
   int64_t find_prop(JsObject* o, JsString* key) const;
   void push_property_keys(JsObject* names, JsObject* o, bool enumerable);

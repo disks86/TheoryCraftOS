@@ -97,6 +97,35 @@ struct EvalScope {
   String text;
 };
 
+// The source line of each instruction, kept as the places where it changes: most instructions are on the line of the one before.
+class LineTable {
+ public:
+  explicit LineTable(allocators::IAllocator& a) : runs_(a) {}
+  // The instructions from number `at` on (after all that were added) are on this line. False if memory ran out.
+  [[nodiscard]] bool add(uint32_t at, uint32_t line) {
+    if (runs_.count() > 0 && runs_[runs_.count() - 1].line == line) return true;
+    return runs_.push_back(Run{at, line});
+  }
+  // The line of an instruction; 0 when there is none.
+  uint32_t line_of(uint64_t at) const {
+    uint64_t low = 0, high = runs_.count();   // (the runs below `low` begin at or before `at`, those from `high` on after it)
+    while (low < high) {
+      const uint64_t middle = low + (high - low) / 2;
+      const bool before = runs_[middle].first <= at;
+      low = before ? middle + 1 : low;
+      high = before ? high : middle;
+    }
+    return low > 0 ? runs_[low - 1].line : 0;
+  }
+  void shrink_to_fit() { runs_.shrink_to_fit(); }
+
+ private:
+  struct Run {
+    uint32_t first, line;
+  };
+  List<Run> runs_;
+};
+
 struct FunctionCode {
   explicit FunctionCode(allocators::IAllocator& a) : allocator(a), code(a), lines(a), constants(a), children(a), eval_scopes(a) {}
   ~FunctionCode() {
@@ -107,9 +136,17 @@ struct FunctionCode {
   }
   FunctionCode(const FunctionCode&) = delete;
   FunctionCode& operator=(const FunctionCode&) = delete;
+  // The function is compiled: its lists do not grow any more.
+  void shrink_to_fit() {
+    code.shrink_to_fit();
+    lines.shrink_to_fit();
+    constants.shrink_to_fit();
+    children.shrink_to_fit();
+    eval_scopes.shrink_to_fit();
+  }
   allocators::IAllocator& allocator;
   List<Instr> code;
-  List<uint32_t> lines;                 // the source line of each instruction
+  LineTable lines;
   List<Value> constants;                // numbers and (interned) strings
   uint32_t constants_seen = 0;          // (the collector: constants before this were marked by an earlier collection and are old)
   List<FunctionCode*> children;         // the functions made inside this one

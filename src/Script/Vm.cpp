@@ -1409,9 +1409,9 @@ JsObject* Vm::new_error(ErrorKind kind, StringView message) {
       const Frame& f = frames_[i - 1];
       stack.append("\n    at ");
       stack.append(f.code && f.code->name && f.code->name->length ? f.code->name->view() : StringView("<anonymous>"));
-      if (f.code && f.pc > 0 && f.pc <= f.code->lines.count()) {
+      if (f.code && f.pc > 0 && f.pc <= f.code->code.count()) {
         stack.append(" (line ");
-        stack.append_uint(f.code->lines[f.pc - 1]);
+        stack.append_uint(f.code->lines.line_of(f.pc - 1));
         stack.append(")");
       }
     }
@@ -1691,6 +1691,16 @@ void Vm::collect_major() {
   if (gc_threshold_ < heap_bytes_ + (memory_limit_ >> 4)) gc_threshold_ = heap_bytes_ + (memory_limit_ >> 4);
 }
 
+void Vm::settle() {
+  if (native_depth_ != 0 || gc_hold_ != 0 || frames_.count() != 0) return;
+  ++collections_;
+  collect_major();
+  for (Cell* c = cells_; c; c = c->next)
+    if (c->kind == CellKind::Object) trim_props(static_cast<JsObject*>(c));
+  gc_wanted_ = false;
+  pool_trim(0);
+}
+
 void Vm::collect() {
   gc_wanted_ = false;
   ++collections_;
@@ -1752,6 +1762,23 @@ void Vm::grow_props(JsObject* o) {
   account_growth(o, sizeof(Prop) * (cap - o->prop_cap));
   o->props = fresh;
   o->prop_cap = cap;
+}
+
+// Gives back the room for more properties. (The object grows again when one is added.)
+void Vm::trim_props(JsObject* o) {
+  if (o->prop_count == o->prop_cap) return;
+  Prop* fitting = nullptr;
+  if (o->prop_count > 0) {
+    fitting = static_cast<Prop*>(pool_allocate(sizeof(Prop) * o->prop_count));
+    if (!fitting) [[unlikely]] return;
+    for (uint32_t i = 0; i < o->prop_count; ++i) fitting[i] = o->props[i];
+  }
+  const uint64_t less = sizeof(Prop) * (o->prop_cap - o->prop_count);
+  pool_free(o->props, sizeof(Prop) * o->prop_cap);
+  o->props = fitting;
+  o->prop_cap = o->prop_count;
+  old_bytes_ -= less;   // (right after a major collection: every cell is old)
+  heap_bytes_ -= less;
 }
 
 bool Vm::ensure_items(JsObject* o, uint32_t capacity) {
@@ -3346,13 +3373,13 @@ bool Vm::unwind(uint32_t entry_depth) {
 #ifdef TCOS_ERROR_LINES
   if (throw_line_ == 0 && frames_.count() > 0) {
     const Frame& top = frames_[frames_.count() - 1];
-    const uint32_t* line = top.pc > 0 ? top.code->lines.get(top.pc - 1) : nullptr;
+    const uint32_t line = top.pc > 0 ? top.code->lines.line_of(top.pc - 1) : 0;
     if (line) {
-      throw_line_ = *line;
+      throw_line_ = line;
       for (uint64_t i = frames_.count(); i > 0; --i) {   // (a call stack, innermost first)
         const Frame& f = frames_[i - 1];
-        const uint32_t* l = f.pc > 0 ? f.code->lines.get(f.pc - 1) : nullptr;
-        fprintf(stderr, "    at %.*s (line %u)\n", f.code->name ? (int)f.code->name->length : 1, f.code->name ? f.code->name->data() : "?", l ? *l : 0);
+        const uint32_t l = f.pc > 0 ? f.code->lines.line_of(f.pc - 1) : 0;
+        fprintf(stderr, "    at %.*s (line %u)\n", f.code->name ? (int)f.code->name->length : 1, f.code->name ? f.code->name->data() : "?", l);
       }
     }
   }

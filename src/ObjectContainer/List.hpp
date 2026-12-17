@@ -150,6 +150,30 @@ class List final : public IObjectContainer<T> {
     return true;
   }
 
+  // Gives back the room there is for more elements (for a list that will not grow again). If memory for the smaller copy runs out, the list stays as it is.
+  void shrink_to_fit() {
+    if (size_ == storage_.size()) return;
+    List fitting(allocator_);
+    if (size_ > 0 && !fitting.reserve(size_)) [[unlikely]] return;
+    if constexpr (__is_trivially_copyable(T)) {
+      if (size_) (void)fitting.storage_.first(size_).copy_from(ArrayView<const T>(storage_).first(size_));
+    } else {
+      for (uint64_t i = 0; i < size_; ++i) new (&fitting.storage_[i]) T(container_support::move(storage_[i]));
+    }
+    fitting.size_ = size_;
+    (void)swap(fitting);   // (the same allocator; what is destroyed with `fitting` are the elements moved from)
+  }
+
+  // Exchanges the elements of two lists without touching any of them. Only between lists of the same allocator: else false, and nothing changes.
+  [[nodiscard]] bool swap(List& other) {
+    if (&allocator_ != &other.allocator_) [[unlikely]] return false;
+    const ArrayView<T> storage = storage_;
+    const uint64_t size = size_;
+    storage_ = other.storage_, size_ = other.size_;
+    other.storage_ = storage, other.size_ = size;
+    return true;
+  }
+
   // Bounds-checked access; nullptr when out of range.
   T* get(uint64_t index) { return index < size_ ? &storage_[index] : nullptr; }
   const T* get(uint64_t index) const { return index < size_ ? &storage_[index] : nullptr; }

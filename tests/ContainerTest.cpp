@@ -347,7 +347,27 @@ static void over_aligned_tests() {
   CHECK(alloc.live == 0);
 }
 
+static void list_swap_tests() {
+  TestAllocator a, other;
+  List<uint64_t> x(a), y(a), z(other);
+  for (uint64_t i = 0; i < 5; ++i) CHECK(x.push_back(i));
+  CHECK(x.swap(y) && x.empty() && y.count() == 5 && y[4] == 4 && x.push_back(9) && x[0] == 9 && y.count() == 5);
+  y.shrink_to_fit();
+  CHECK(y.capacity() == 5 && y[0] == 0 && y[4] == 4 && y.push_back(5) && y.count() == 6);
+  y.remove_at(5);
+  z.shrink_to_fit();
+  CHECK(z.empty() && z.capacity() == 0);
+  List<List<uint64_t>*> none(a);
+  none.shrink_to_fit();
+  List<UniquePointer<uint64_t>> owned(a);   // (elements that can only be moved)
+  for (uint64_t i = 0; i < 5; ++i) CHECK(owned.push_back(UniquePointer<uint64_t>::make(a, i)));
+  owned.shrink_to_fit();
+  CHECK(owned.count() == 5 && owned.capacity() == 5 && *owned[4] == 4);
+  CHECK(!y.swap(z) && y.count() == 5 && z.empty());   // (their memory is not the same allocator's)
+}
+
 int main() {
+  list_swap_tests();
   dictionary_tests();
   queue_tests();
   over_aligned_tests();
