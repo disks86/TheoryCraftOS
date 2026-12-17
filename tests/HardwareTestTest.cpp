@@ -113,6 +113,24 @@ static void test_ring() {
   for (uint64_t i = 0; i < count; ++i) CHECK(out[i] == uint8_t('A' + (at + i - 5) % 26));
 }
 
+// Each line gets the time of its first character in front, and nothing in the text can pass for such a mark.
+static void test_time_marks() {
+  static LogRing<128> ring;
+  TimedWriter<LogRing<128>> writer(ring);
+  uint64_t now = 1999;
+  uint32_t asked = 0;
+  const auto clock = [&] { ++asked; return now; };
+  for (char c : std::string("ab")) writer.put(c, clock);
+  now = 0x12345678ull * 1000;
+  for (char c : std::string("c\n\nd\x01")) writer.put(c, clock);
+  writer.put('\0', clock);
+  uint8_t out[128];
+  uint64_t at = 0;
+  const uint64_t count = ring.read(&at, ByteView(out));
+  CHECK(StringView(ConstByteView(out).first(count)) == "\x01" "00000001 abc\n" "\x01" "12345678 \n" "\x01" "12345678 d");
+  CHECK(asked == 3);
+}
+
 // One writer going round a small ring as fast as it can, readers that fall behind: every byte a reader gets is the one of that position.
 static void test_ring_threads() {
   static LogRing<256> ring;
@@ -144,6 +162,7 @@ int main() {
   test_request();
   test_commands();
   test_ring();
+  test_time_marks();
   test_ring_threads();
   printf(failures ? "HardwareTestTest: %d failures\n" : "HardwareTestTest: passed\n", failures);
   return failures != 0;
