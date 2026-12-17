@@ -990,7 +990,7 @@ struct DeviceVector {
   InterruptHandler handler = nullptr;   // read by the interrupt with an atomic load: cleared first when the slot is given up
   void* context = nullptr;
 };
-constexpr uint32_t kDeviceVectors = 32;
+constexpr uint32_t kDeviceVectors = 64;   // (room for all of them at once: storage 32, network 16, Thunderbolt 8, and the single ones)
 DeviceVector g_device_vectors[kDeviceVectors];
 uint32_t g_device_vectors_lock = 0;
 

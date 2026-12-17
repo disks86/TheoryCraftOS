@@ -39,7 +39,6 @@ bool ThunderboltDriver::attach(IPciBus& pci, const PciDeviceInfo& device, IRegis
   intel_ = device.vendor_id == 0x8086;               // (the force power and LTR registers, and the PCIe-to-CIO capability, are Intel's)
   // memory space and bus mastering; the status bits above the command register clear when written, so only the low half is kept
   const uint32_t command = pci.read32(device.address, kPciCommand) & 0xFFFF;
-  claim_device_dma(device.address);
   pci.write32(device.address, kPciCommand, command | (1u << 1) | (1u << 2));
   const uint64_t base = pci.memory_bar(device.address, 0);
   MmioRegion region;
@@ -52,6 +51,9 @@ bool ThunderboltDriver::attach(IPciBus& pci, const PciDeviceInfo& device, IRegis
     outcome_ = Outcome::OutOfMemory;
     return false;
   }
+  // (the firmware's rings go before its memory does: a transfer that the IOMMU stops may stall the chip)
+  leftover_rings_ = TbNhi(*mmio_, intel_).stop_leftover_rings();
+  claim_device_dma(device.address);
   attach_power(pci, device.address);
   // the controller's own registers through the switch's upstream port, if it has them
   PciAddress upstream;
@@ -85,8 +87,9 @@ ThunderboltDriver::Outcome ThunderboltDriver::start_device(ITbRegisters& registe
       if (!icl_ || !icl_->force_power(true)) return outcome_ = Outcome::ControllerFailed;
       icl_->set_ltr();
     }
-    usb4_nhi_ = UniquePointer<TbNhi>::make(allocator_, registers);
+    usb4_nhi_ = UniquePointer<TbNhi>::make(allocator_, registers, intel_);
     if (!usb4_nhi_) return outcome_ = Outcome::OutOfMemory;
+    usb4_nhi_->stop_leftover_rings();
     usb4_nhi_->disable_interrupts();
     usb4_control_ = UniquePointer<TbControl>::make(allocator_, *usb4_nhi_, allocator_);
     if (!usb4_control_ || !usb4_control_->start()) {
@@ -152,6 +155,7 @@ ThunderboltDriver::Outcome ThunderboltDriver::resume() {
     icl_powered_ = true;
   }
   if (usb4_) {
+    usb4_nhi_->stop_leftover_rings();                  // (the firmware may have used the controller on the way out of sleep)
     usb4_nhi_->disable_interrupts();
     if (!usb4_control_->start()) return outcome_ = Outcome::ControllerFailed;
     return outcome_ = usb4_->resume(&usb4_error_) ? Outcome::Started : Outcome::ControllerFailed;
@@ -172,6 +176,7 @@ void ThunderboltDriver::stop() {
   power_ = UniquePointer<TbPciPower>();
   upstream_config_ = UniquePointer<PciFunctionConfig>();
   mmio_ = UniquePointer<MmioTbRegisters>();
+  leftover_rings_ = 0;
   outcome_ = Outcome::NotStarted;
 }
 

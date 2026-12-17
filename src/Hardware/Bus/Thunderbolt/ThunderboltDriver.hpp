@@ -65,6 +65,8 @@ class ThunderboltDriver {
   void stop();
 
   Outcome outcome() const { return outcome_; }
+  // How many rings of the firmware were still running when the driver took the controller over.
+  uint32_t leftover_rings() const { return leftover_rings_; }
   const TbNhiDevice* model() const { return model_; }
   // The firmware connection manager (Alpine Ridge to Ice Lake), or the connection manager in software (Tiger Lake and later): one of them exists once the driver has started.
   ThunderboltIcm* icm() { return icm_.get(); }
@@ -111,7 +113,7 @@ class ThunderboltDriver {
   bool sleep(bool wake, bool runtime);
   allocators::IAllocator& allocator_;
   Config config_;
-  uint32_t interrupts_ = 0;
+  uint32_t interrupts_ = 0, leftover_rings_ = 0;
   bool wake_armed_ = false, icl_powered_ = true;
   UniquePointer<TbPciPower> power_;
   UniquePointer<PciFunctionConfig> nhi_config_;
@@ -125,7 +127,7 @@ class ThunderboltDriver {
   UniquePointer<Usb4Domain> usb4_;
   const char* usb4_error_ = "";
   const TbNhiDevice* model_ = nullptr;
-  bool intel_ = false;                                          // (attach() found an Intel controller: it has the force power and LTR registers)
+  bool intel_ = true;                                           // (attach() says: an Intel controller has the force power and LTR registers, and its own way with interrupts)
   Outcome outcome_ = Outcome::NotStarted;
 };
 

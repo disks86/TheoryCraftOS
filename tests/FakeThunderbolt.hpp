@@ -82,6 +82,8 @@ class FakeNhi final : public hardware::ITbRegisters {
   struct Ring {
     uint64_t base = 0;
     uint32_t size = 0, head = 0, tail = 0, frame_size = 0, options = 0;
+    // Receive: the buffers of the descriptors the chip has fetched, which it does as soon as they are posted. They stay until the ring is switched off, whatever becomes of its registers.
+    std::vector<uint64_t> fetched;
   };
   struct SentFrame {
     uint32_t hop;
@@ -91,6 +93,7 @@ class FakeNhi final : public hardware::ITbRegisters {
 
   // configuration of the model
   uint32_t hops = 12, version = 1;
+  bool intel = true;                         // false: interrupts as the USB4 specification has them (see TbNhi)
   bool present = true, icm_enabled = true, auth_done = true;
   uint32_t mode = 3;                         // REG_OUTMAIL_CMD operation mode: 3 = connection manager
   uint32_t security = 1;                     // user approval
@@ -179,7 +182,7 @@ class FakeNhi final : public hardware::ITbRegisters {
     if (offset >= kRingNotifyBase && offset < kRingNotifyBase + 96 * 4 && (offset - kRingNotifyBase) % 4 == 0 && offset != kRingIntClear && offset != kRingIntClear + 4) {
       uint32_t& n = notify[(offset - kRingNotifyBase) / 4];
       const uint32_t v = n;
-      n = 0;
+      if (intel || !(regs_[kDmaMisc] & kDmaMiscDisableAutoClear)) n = 0;
       ++notify_reads;
       return v;
     }
@@ -191,6 +194,8 @@ class FakeNhi final : public hardware::ITbRegisters {
       const uint32_t field = field_of(offset);
       if (field == 8) return is_tx(offset) ? (r.head << 16) | r.tail : (r.tail << 16) | r.head;
     }
+    if (offset >= kTxOptionsBase && offset < kTxOptionsBase + 32 * 64 && (offset - kTxOptionsBase) % 32 == 0) return tx_[(offset - kTxOptionsBase) / 32].options;
+    if (offset >= kRxOptionsBase && offset < kRxOptionsBase + 32 * 64 && (offset - kRxOptionsBase) % 32 == 0) return rx_[(offset - kRxOptionsBase) / 32].options;
     auto it = regs_.find(offset);
     return it == regs_.end() ? 0 : it->second;
   }
@@ -209,6 +214,12 @@ class FakeNhi final : public hardware::ITbRegisters {
         if (mailbox_error) value |= kInmailError;
       }
       regs_[offset] = value;
+      return;
+    }
+    if (!intel && (offset == kRingInterruptBase || offset == kRingInterruptMaskClearBase || offset == kRingIntClear)) {   // (up to 10 hops: one register of each kind)
+      if (offset == kRingInterruptBase) unmasked[0] |= value;
+      else if (offset == kRingInterruptMaskClearBase) unmasked[0] &= ~value;
+      else notify[0] &= ~value;
       return;
     }
     if (offset >= kRingInterruptBase && offset < kRingInterruptBase + 64 * 4 && (offset - kRingInterruptBase) % 4 == 0) {
@@ -231,12 +242,12 @@ class FakeNhi final : public hardware::ITbRegisters {
         // (the host disables a ring before it clears its indices; a doorbell of zero on a running ring is the index zero)
         if (!(r.options & hardware::tb_reg::kRingFlagEnable)) { r.head = r.tail = 0; }
         else if (tx) { r.head = value >> 16; run_tx(hop_of(offset)); }
-        else { r.head = value & 0xFFFF; deliver(hop_of(offset)); }
+        else { fetch(r, value & 0xFFFF); deliver(hop_of(offset)); }
       }
       return;
     }
     if (offset >= kTxOptionsBase && offset < kTxOptionsBase + 32 * 64) { if ((offset - kTxOptionsBase) % 32 == 0) tx_[(offset - kTxOptionsBase) / 32].options = value; return; }
-    if (offset >= kRxOptionsBase && offset < kRxOptionsBase + 32 * 64) { if ((offset - kRxOptionsBase) % 32 == 0) rx_[(offset - kRxOptionsBase) / 32].options = value; return; }
+    if (offset >= kRxOptionsBase && offset < kRxOptionsBase + 32 * 64) { if ((offset - kRxOptionsBase) % 32 == 0) { Ring& r = rx_[(offset - kRxOptionsBase) / 32]; r.options = value; if (!(value & kRingFlagEnable)) r.fetched.clear(); } return; }
     regs_[offset] = value;
   }
 
@@ -319,21 +330,32 @@ class FakeNhi final : public hardware::ITbRegisters {
     }
   }
 
+  // The host posted receive descriptors up to `head`.
+  void fetch(Ring& r, uint32_t head) {
+    while (r.size != 0 && r.base != 0 && r.head != head % r.size) {
+      const uint32_t* d = descriptor(r, r.head);
+      r.fetched.push_back(uint64_t(d[0]) | (uint64_t(d[1]) << 32));
+      r.head = (r.head + 1) % r.size;
+    }
+  }
+
   // Frames queued for the host go into the posted receive buffers.
   void deliver(uint32_t hop) {
     Ring& r = rx_[hop];
     if (!(r.options & hardware::tb_reg::kRingFlagEnable) || r.size == 0 || r.base == 0) return;
     auto& q = queue_[hop];
-    while (!q.empty() && r.tail != r.head) {
+    while (!q.empty() && !r.fetched.empty()) {
       uint32_t* d = descriptor(r, r.tail);
       const SentFrame& f = q.front();
-      uint8_t* buffer = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(uint64_t(d[0]) | (uint64_t(d[1]) << 32)));
+      uint8_t* buffer = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(r.fetched.front()));
+      const bool ours = r.fetched.front() == (uint64_t(d[0]) | (uint64_t(d[1]) << 32));
+      r.fetched.erase(r.fetched.begin());
       const uint32_t cap = r.frame_size ? r.frame_size : 4096;
       uint32_t flags = 0x2;                          // COMPLETED
       uint32_t length = static_cast<uint32_t>(f.bytes.size());
       if (length > cap) { length = cap; flags |= 0x4; }   // overrun
       memcpy(buffer, f.bytes.data(), length);
-      d[2] = (length & 0xFFF) | (uint32_t(f.eof & 0xF) << 12) | (uint32_t(f.sof & 0xF) << 16) | (flags << 20);
+      if (ours) d[2] = (length & 0xFFF) | (uint32_t(f.eof & 0xF) << 12) | (uint32_t(f.sof & 0xF) << 16) | (flags << 20);
       r.tail = (r.tail + 1) % r.size;
       q.erase(q.begin());
       completed(false, hop);

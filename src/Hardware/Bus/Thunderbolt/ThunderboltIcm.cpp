@@ -454,6 +454,7 @@ ThunderboltIcm::Outcome ThunderboltIcm::bring_up(uint32_t timeout_us, bool resum
   ready_ = TbDriverReady();
   rtd3_veto_ = false;
   if (!nhi_.present()) return outcome_ = Outcome::NotPresent;
+  nhi_.stop_leftover_rings();
   nhi_.disable_interrupts();
   port_reset_failures_ = 0;
   if (!nhi_.icm_running()) {
