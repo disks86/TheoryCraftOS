@@ -1124,8 +1124,149 @@ static void test_arabic() {
   }
 }
 
+static void load_test_font(const char* name, ByteBuffer* out) {
+  const std::string path = std::string("tests/data/webfonts/") + name;
+  FILE* f = fopen(path.c_str(), "rb");
+  CHECK(f != nullptr);
+  if (!f) return;
+  uint8_t chunk[1024];
+  for (size_t n; (n = fread(chunk, 1, sizeof chunk, f)) > 0;) out->append(ConstByteView(chunk, n));
+  fclose(f);
+}
+
+// Damaged and cut off font files: each is unpacked, read and drawn, and whatever that gives stays within memory.
+static void damage_font_file(ConstByteView whole, TestAllocator& a, uint32_t rounds) {
+  const auto use = [&](ConstByteView data) {
+    ByteBuffer sfnt(a);
+    if (!font_to_sfnt(data, &sfnt, 1 << 20)) return;
+    CHECK(sfnt.size() <= 1 << 20);
+    exercise(sfnt.view(), a);
+  };
+  for (uint64_t len = 0; len < whole.size(); ++len) {
+    const std::vector<uint8_t> part(whole.data(), whole.data() + len);   // (its own memory: reading past it is caught)
+    use(ConstByteView(part.data(), part.size()));
+  }
+  std::vector<uint8_t> copy(whole.data(), whole.data() + whole.size());
+  for (uint64_t bit = 0; bit < copy.size() * 8; ++bit) {
+    copy[bit / 8] ^= static_cast<uint8_t>(1 << (bit % 8));
+    use(ConstByteView(copy.data(), copy.size()));
+    copy[bit / 8] ^= static_cast<uint8_t>(1 << (bit % 8));
+  }
+  uint32_t seed = 99;
+  for (uint32_t round = 0; round < rounds; ++round) {
+    std::vector<uint8_t> bad(whole.data(), whole.data() + whole.size());
+    for (uint32_t i = 0; i < 3; ++i) {
+      seed = seed * 1664525 + 1013904223;
+      bad[(seed >> 8) % bad.size()] = static_cast<uint8_t>(seed >> 24);
+    }
+    use(ConstByteView(bad.data(), bad.size()));
+  }
+}
+
+// The fonts of scripts/gen_web_font_test_data.py. (That Chrome takes them, and draws the same, was checked when they were made.)
+static void test_open_type() {
+  TestAllocator a;
+  {
+    ByteBuffer reference(a);
+    load_test_font("shapes.ttf", &reference);
+    TrueTypeFont plain(a);
+    CHECK(plain.parse(reference.view()) && !plain.has_cff_outlines() && plain.glyph_count() == 8);
+
+    // WOFF2: the same glyphs, advances and bearings come back, however the tables were packed.
+    for (const char* name : {"shapes.woff2", "shapes-boxes.woff2", "shapes-plain.woff2", "shapes-collection.woff2"}) {
+      ByteBuffer packed(a), sfnt(a);
+      load_test_font(name, &packed);
+      CHECK(is_woff2(packed.view()) && !is_woff(packed.view()));
+      CHECK(font_to_sfnt(packed.view(), &sfnt, 1 << 20));
+      TrueTypeFont f(a);
+      CHECK(f.parse(sfnt.view()) && f.glyph_count() == plain.glyph_count());
+      CHECK(f.table(0x686D7478).equals(plain.table(0x686D7478)) && f.table(0x636D6170).equals(plain.table(0x636D6170)));   // hmtx, cmap
+      for (uint32_t g = 0; g < f.glyph_count(); ++g) {
+        Outline one(a), two(a);
+        CHECK(f.load_outline(g, &one) && plain.load_outline(g, &two));
+        bool same = one.points.count() == two.points.count() && one.contour_ends.count() == two.contour_ends.count();
+        for (uint64_t i = 0; same && i < one.points.count(); ++i)
+          same = one.points[i].x == two.points[i].x && one.points[i].y == two.points[i].y && one.points[i].on_curve == two.points[i].on_curve;
+        GlyphBox x, y;
+        const bool boxed = f.glyph_box(g, &x);
+        same = same && boxed == plain.glyph_box(g, &y) && (!boxed || (x.left == y.left && x.right == y.right && x.top == y.top && x.bottom == y.bottom));
+        if (!same) printf("FAILED: glyph %u of %s\n", g, name), ++g_failed;
+      }
+      ByteBuffer small(a);
+      CHECK(!decode_woff2(packed.view(), &small, sfnt.size() - 1));
+      ByteBuffer behind(a);   // (into a buffer that holds something already)
+      CHECK(behind.put8(7) && decode_woff2(packed.view(), &behind, 1 << 20) && behind.view().dropped(1).equals(sfnt.view()));
+    }
+    {  // the second font of the collection: another character map over the same glyphs
+      ByteBuffer packed(a), sfnt(a);
+      load_test_font("shapes-collection.woff2", &packed);
+      CHECK(decode_woff2(packed.view(), &sfnt, 1 << 20));
+      TrueTypeFont f(a);
+      CHECK(f.parse(sfnt.view(), 1) && f.glyph_for_codepoint('@') == 2 && f.glyph_for_codepoint('A') == 3 && !f.parse(sfnt.view(), 2));
+    }
+
+    // CFF, CID-keyed CFF, CFF2 and CFF in a WOFF2 file: the same shapes out of other programs.
+    for (const char* name : {"shapes.otf", "shapes-cid.otf", "shapes-cff2.otf", "shapes-cff.woff2"}) {
+      ByteBuffer packed(a), sfnt(a);
+      load_test_font(name, &packed);
+      CHECK(font_to_sfnt(packed.view(), &sfnt, 1 << 20));
+      TrueTypeFont f(a);
+      CHECK(f.parse(sfnt.view()) && f.has_cff_outlines() && f.advance_units(f.glyph_for_codepoint('A')) == 700);
+      Outline o(a);
+      const uint32_t letter = f.glyph_for_codepoint('A');
+      CHECK(f.load_outline(letter, &o) && o.points.count() == 4 && o.contour_ends.count() == 1);
+      const int32_t corners[4][2] = {{100, 0}, {100, 700}, {600, 700}, {600, 0}};
+      for (uint64_t i = 0; i < 4 && i < o.points.count(); ++i) CHECK(o.points[i].x == corners[i][0] && o.points[i].y == corners[i][1] && o.points[i].on_curve);
+      CHECK(f.load_outline(f.glyph_for_codepoint(' '), &o) && o.points.count() == 0);
+      GlyphBox box;
+      CHECK(!f.glyph_box(f.glyph_for_codepoint(' '), &box));
+      CHECK(f.glyph_box(letter, &box) && box.left == 100 && box.right == 600 && box.bottom == 0 && box.top == 700);
+      CHECK(f.glyph_box(f.glyph_for_codepoint('B'), &box) && box.left == 30 && box.right == 800 && box.bottom == 0 && box.top == 700);
+      const uint32_t ring = f.glyph_for_codepoint('C');
+      CHECK(f.glyph_box(ring, &box) && box.left == 0 && box.right == 1000 && box.bottom == 0 && box.top == 700);
+      CHECK(f.load_outline(ring, &o) && o.contour_ends.count() == 1);
+      // Every point on the curve lies on the ellipse, to a unit or two (which is as near as four cubic curves come).
+      for (const OutlinePoint& p : o.points.view()) {
+        const double x = (p.x - 500) / 500.0, y = (p.y - 350) / 350.0, r = x * x + y * y;
+        CHECK(!p.on_curve || (r > 0.99 && r < 1.01));
+      }
+      GlyphBitmap bitmap(a);
+      CHECK(rasterize_glyph(f, ring, 100 * 64, 0, a, &bitmap) && bitmap.width == 100 && bitmap.height == 70 && bitmap.pixels()[35 * 100 + 50] == 255 && bitmap.pixels()[0] == 0);
+      if (f.glyph_count() != 8) continue;   // (the CID font ends with the C)
+      const uint32_t last = f.glyph_for_codepoint('F');
+      CHECK(f.glyph_box(last, &box) && box.left == 100 && box.top == 700);
+      const bool accented = std::string(name) != "shapes-cff2.otf";   // two letters in one, the old way; CFF2 has none, and its F is the A that grows
+      CHECK(box.right == (accented ? 1100 : 600) && f.load_outline(last, &o) && o.contour_ends.count() == (accented ? 4 : 1));
+    }
+    {  // a font set takes them, and what a page brought in them measures as it should
+      FontSet fonts(a);
+      for (const char* name : {"shapes.woff2", "shapes.otf"}) {
+        ByteBuffer packed(a);
+        load_test_font(name, &packed);
+        CHECK(load_web_font(a, packed.view(), 1 << 20));
+        WebFontDescriptor d;
+        d.family = name;
+        CHECK(fonts.add_web_font(d, packed.view()));
+        FontQuery q;
+        q.families = name;
+        q.size = fixed_from_px(10);
+        const FontHandle h = fonts.match(q);
+        CHECK(fonts.measure(h, "ABC D") == fixed_from_px(7 + 9 + 10 + 3 + 12));
+        CHECK(fonts.metrics(h).ascent == fixed_from_px(8) && fonts.metrics(h).descent == fixed_from_px(2));
+      }
+    }
+    for (const char* name : {"shapes.woff2", "shapes-boxes.woff2", "shapes-collection.woff2", "shapes.otf", "shapes-cid.otf", "shapes-cff2.otf"}) {
+      ByteBuffer packed(a);
+      load_test_font(name, &packed);
+      damage_font_file(packed.view(), a, 4000);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
+  test_open_type();
   test_arabic();
   test_font_files();
   test_parse_and_metrics();

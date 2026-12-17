@@ -1159,6 +1159,7 @@ HostClass::Set node_set(Vm& vm, JsObject* o, JsString* key, const Value& value) 
   DomBindings::Impl& c = impl(vm);
   const StringView k = key->view();
   if (k.size() < 2 || (k[0] == '_' && k[1] == '_')) return HostClass::Set::NotHandled;
+  if (k.equals("onwheel")) c.doc.has_wheel_handler = c.doc.has_wheel_handler || Vm::is_callable(value);
   const bool element = n->is_element(), document = n->type == dom::NodeType::Document;
   String text(vm.allocator());
   auto done = [&](dom::DomError e) {
@@ -1847,6 +1848,25 @@ NATIVE(el_rect) {
   return true;
 }
 
+// element.getClientRects(), as an array of {x, y, width, height} (the prelude makes a list of DOMRects of it)
+NATIVE(el_client_rects) {
+  (void)args; (void)argc;
+  List<IDomHost::NodeBox> boxes(vm.allocator());
+  dom::Node* n = node_of(self);
+  if (n) (void)impl(vm).host.node_boxes(n, &boxes);
+  JsObject* list = vm.new_array();
+  *result = Value::make_object(list);
+  for (const IDomHost::NodeBox& b : boxes.view()) {
+    JsObject* r = vm.new_plain();
+    vm.array_push(list, Value::make_object(r));
+    vm.define_named(r, "x", num_value(b.x));
+    vm.define_named(r, "y", num_value(b.y - impl(vm).scroll_line));
+    vm.define_named(r, "width", num_value(b.width));
+    vm.define_named(r, "height", num_value(b.height));
+  }
+  return true;
+}
+
 // element.scrollTo(x, y) / scrollTo({left, top}), and scrollBy: what is not given stays.
 bool scroll_element_by_args(Vm& vm, const Value& self, const Value* args, uint32_t argc, bool by) {
   DomBindings::Impl& c = impl(vm);
@@ -1889,11 +1909,6 @@ NATIVE(el_scroll_into_view) {
   dom::Node* n = node_of(self);
   if (n && n->is_element()) impl(vm).host.scroll_node_into_view(n);
   *result = Value();
-  return true;
-}
-
-NATIVE(el_empty_list) {
-  *result = Value::make_object(vm.new_array());
   return true;
 }
 
@@ -2674,7 +2689,7 @@ bool install_nodes(DomBindings::Impl& c) {
   vm.define_native(ep, "insertAdjacentElement", el_insert_adjacent_element, 2);
   vm.define_native(ep, "insertAdjacentText", el_insert_adjacent_text, 2);
   vm.define_native(ep, "getBoundingClientRect", el_rect, 0);
-  vm.define_native(ep, "getClientRects", el_empty_list, 0);
+  vm.define_native(ep, "getClientRects", el_client_rects, 0);
   vm.define_native(ep, "checkVisibility", el_true, 0);
   vm.define_native(ep, "focus", do_nothing, 0);
   vm.define_native(ep, "blur", do_nothing, 0);

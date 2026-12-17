@@ -45,6 +45,10 @@
 #include "Script/Engine.hpp"
 #include "Utility/UniquePointer.hpp"
 
+namespace layout {
+class FontMeasurer;
+}
+
 namespace browser {
 
 // What a page asks of the browser it is shown in.
@@ -205,13 +209,15 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   // 2 right), `buttons` the DOM's bits of those still held. False: the page did not want what a press does (preventDefault() of mousedown): no text is
   // selected and the focus stays where it is. The click itself is click(), told after the Up.
   struct PointerInput {
-    enum class Kind : uint8_t { Move, Down, Up, Leave };      // (Leave: the pointer went off the page)
+    enum class Kind : uint8_t { Move, Down, Up, Leave, Wheel };      // (Leave: the pointer went off the page)
     Kind kind = Kind::Move;
     uint8_t button = 0, buttons = 0;
     bool ctrl = false, shift = false, alt = false;
     uint8_t clicks = 1;      // a Down or Up: the how manieth press in a row it is
     uint32_t node = 0;       // the serial of the node under the pointer (0: the page itself)
     int32_t x = 0, y = 0;
+    int32_t wheel_x = 0, wheel_y = 0;   // a Wheel: how far it wants to scroll, in CSS pixels (down and right are positive)
+    bool waits = false;      // ... and whether the scrolling waits for what pointer() answers (else a listener cannot prevent it)
   };
   bool pointer(const PointerInput& input);
   // Moves pictures and videos along (animated pictures, playing videos) and fires the events that follow (load, error, timeupdate, ended ...); true if
@@ -263,6 +269,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool has_controls();
   // Does the page, or one in a frame of it, listen for keys although nothing has the focus (a game, a player)?
   bool hears_keys();
+  // Must the wheel wait for what a listener of the page says before it scrolls, is the page only to be told, or does it not listen at all? (Frames count too.)
+  WheelInterest wheel_interest();
   // Is a modal <dialog> open (the rest of the page does not take clicks or keys)?
   bool has_modal() { return modal_dialog() != nullptr; }
   // Runs the timers that are due at `now_ms` (the host clock); true if any ran.
@@ -338,10 +346,11 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool scroll_box(dom::Node* node, ScrollBox* out) override;
   void scroll_box_to(dom::Node* node, int32_t x, int32_t y) override;
   bool node_rect(dom::Node* node, double* rect8) override;
+  bool node_boxes(dom::Node* node, List<NodeBox>* out) override;
   int node_clips(dom::Node* node) override;
   bool elements_at_point(double x, double y, List<dom::Node*>* out) override;
   bool fetch_classic_script(StringView address, String* text) override { return fetch_text_via_sw(address, "script", kMaxScriptBytes, text); }
-  bool layout_ready() override { return geometry_ready_; }
+  bool layout_ready() override { return pictured_; }
   bool confirm(StringView text) override { return env_.confirm(text); }
   void scroll_to(int32_t y) override;
   bool pip_supported() override { return env_.pip_supported(); }
@@ -459,18 +468,26 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool start_engine();
   // (ISvgStyles)
   const StyleSheet& svg_sheet() override { return style_sheet(); }
+  bool font_face_set(uint32_t index, StringView family, StringView descriptors, StringView sources) override;
+  bool font_face_remove(uint32_t index) override;
+  int font_source_state(StringView source) override;
+  bool font_source_store(StringView source, ConstByteView bytes) override;
+  // Tells document.fonts which fonts the last picture loaded and which of its own faces it needs.
+  void tell_font_news();
   font::FontSet* canvas_fonts() override;
   void want_glyphs(font::FontHandle font, StringView text) override;
+  uint64_t fonts_version() override { return web_fonts_.version(); }
   bool svg_style(const dom::Node* element, Style* out) override { return computed_style(element, out); }
   void find_scroll_target();
   void resolve_scroll_target();
   // Moves what is inside the boxes of `tree` (just laid out) that are scrolled (and scrolls the ones a target is in to it). Keeps where they are. False if memory
   // ran out.
-  bool settle_scrolling(layout::BoxTree& tree);
+  bool settle_scrolling(layout::BoxTree& tree, layout::FontMeasurer& measurer);
+  uint32_t caret_shown_in_ = 0, caret_shown_at_ = 0;   // the text control whose caret was last made to show, and where it was
   void fire_scroll_events();
   // The url() pictures the display list draws (background and mask layers) are fetched before it is painted.
   void fetch_css_images(const paint::DisplayList& list);
-  // Loads the @font-face fonts that the text of the list would be drawn with and that are not loaded yet. True if some were looked for: the page is laid out again.
+  // Loads the @font-face fonts that the text of the list would be drawn with and that are not loaded yet. True if that changed them: the page is laid out again.
   bool load_wanted_fonts(const paint::DisplayList& list, font::FontSet& fonts);
   // Fires `copy`, `cut` or `paste` (a ClipboardEvent with clipboardData) at `target`; true if a listener called preventDefault() (it did the work itself).
   bool fire_clipboard(dom::Node* target, StringView type);
@@ -584,6 +601,11 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   uint32_t computed_cache_focus_ = 0;
   static constexpr uint64_t kMaxComputedStyles = 32768;   // (YouTube reads the style of more than 4096 elements over and over: a smaller cache is cleared all the time)
   Dictionary<uint32_t, BoxRect> geometry_;   // node serial -> its box on the page as the last picture laid it out
+  struct InlinePiece {
+    uint32_t node = 0;
+    NodeBox box;
+  };
+  List<InlinePiece> inline_pieces_;          // where the inline elements are on each line
   paint::HitMap hit_map_;                    // what the last picture says is under each point (elementFromPoint)
   bool geometry_ready_ = false;
   font::FontSet* layout_fonts_ = nullptr;   // (set_layout_fonts)
@@ -593,7 +615,13 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   uint64_t geometry_done_us_ = 0;
   bool geometry_busy_ = false;
   void refresh_geometry(bool force = false);
+  bool ensure_geometry();
+  bool pictured_ = false;            // there was a picture
+  bool load_told_ = false;           // `load` was fired, or is about to be
+  bool objects_early_ = false;       // ... and the pictures fetched, before that, because a script measured
+  uint64_t early_layout_us_ = 0;     // the time layouts took before the first picture
   int32_t scroll_y_ = 0;
+  bool page_sticks_ = false;   // a box of the page sticks to the window: where it is depends on scroll_y_
   void record_geometry(const layout::BoxTree& tree);
   void record_inline_boxes(const layout::BoxTree& tree, const layout::Box& container, int64_t x100, int64_t y100);
   void mark_target(dom::Node* target);
@@ -604,6 +632,9 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   List<uint32_t> scrolled_;
   bool scroll_dirty_ = false;         // one was moved since the last picture ...
   bool geometry_scrolled_ = false;    // ... and since geometry_ was recorded
+  bool fonts_dirty_ = false, geometry_fonts_ = false;   // the same for scripts having changed the fonts of the page
+  bool fonts_told_ = false;                             // document.fonts knows of a picture ...
+  SharedPointer<const font::WebFontList> fonts_news_;   // ... that was drawn with these
   uint32_t scroll_target_ = 0;        // what the picture being made is to show: the element scrollIntoView() or the fragment names
   bool scroll_target_top_ = false;    // (the fragment means the top of the page)
   bool keys_used_ = false;            // the last thing the user did was press a key, not the pointer: the focus is drawn (:focus-visible)

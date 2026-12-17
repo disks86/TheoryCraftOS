@@ -1549,6 +1549,8 @@ const PropertyName kProperties[] = {
     {"filter", pFilter}, {"-webkit-filter", pFilter}, {"backdrop-filter", pBackdropFilter}, {"-webkit-backdrop-filter", pBackdropFilter}, {"clip-path", pClipPath},
     {"fill", pSvg}, {"stroke", pSvg}, {"stroke-width", pSvg}, {"fill-opacity", pSvg}, {"stroke-opacity", pSvg}, {"stroke-miterlimit", pSvg}, {"stroke-dashoffset", pSvg},
     {"stroke-linecap", pSvg}, {"stroke-linejoin", pSvg}, {"fill-rule", pSvg}, {"stroke-dasharray", pSvg}, {"text-anchor", pSvg}, {"stop-color", pSvg}, {"stop-opacity", pSvg},
+    {"flood-color", pSvg}, {"flood-opacity", pSvg}, {"lighting-color", pSvg}, {"color-interpolation-filters", pSvg}, {"dominant-baseline", pSvg}, {"alignment-baseline", pSvg},
+    {"baseline-shift", pSvg},
     {"-webkit-clip-path", pClipPath}, {"writing-mode", pWritingMode}, {"direction", pDirection}, {"unicode-bidi", pUnicodeBidi}, {"color-scheme", pColorScheme}, {"scroll-snap-type", pScrollSnapType},
     {"scroll-snap-align", pScrollSnapAlign}, {"scroll-snap-stop", pScrollSnapStop}, {"overscroll-behavior", pOverscrollBehavior}, {"overscroll-behavior-x", pOverscrollBehaviorX},
     {"overscroll-behavior-y", pOverscrollBehaviorY}, {"scroll-behavior", pScrollBehavior}, {"container", pContainer}, {"container-type", pContainerType}, {"container-name", pContainerName}, {"all", pAll}, {"quotes", pQuotes}, {"tab-size", pTabSize}, {"-moz-tab-size", pTabSize}, {"mix-blend-mode", pMixBlendMode},
@@ -1696,7 +1698,7 @@ void copy_property(Prop p, const Style& from, Style* to) {
     case pBorderSpacing: to->border_spacing = from.border_spacing; break;
     case pTableLayout: to->table_fixed = from.table_fixed; break;
     case pCaptionSide: to->caption_bottom = from.caption_bottom; break;
-    case pFontFamily: to->font_family = from.font_family; break;
+    case pFontFamily: to->font_family = from.font_family; to->control_font = from.control_font; to->code = from.code; break;
     case pFontStretch: to->font_stretch_x10 = from.font_stretch_x10; break;
     case pFontVariantCaps: to->font_variant = static_cast<uint16_t>((to->font_variant & ~kVariantCapsMask) | (from.font_variant & kVariantCapsMask)); break;
     case pFontVariantNumeric: to->font_variant = static_cast<uint16_t>((to->font_variant & ~kVariantNumericMask) | (from.font_variant & kVariantNumericMask)); break;
@@ -6861,6 +6863,10 @@ void StyleSheet::each_svg_declaration(const dom::Node* element, StringView inlin
       case pFontStyle: name = "font-style"; break;
       case pFontFamily: name = "font-family"; break;
       case pFont: name = "font"; break;
+      case pFilter: name = "filter"; break;
+      case pLetterSpacing: name = "letter-spacing"; break;
+      case pWordSpacing: name = "word-spacing"; break;
+      case pWhiteSpace: name = "white-space"; break;
       default: return;
     }
     value = value.trimmed();

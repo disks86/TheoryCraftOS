@@ -136,6 +136,17 @@ uint32_t find_dma_remapping_units(ConstByteView ivrs, ConstByteView dmar, ArrayV
   return count;
 }
 
+bool dma_remapping_on(DmaRemappingUnit::Kind kind, const MmioRegion& registers) {
+  switch (kind) {
+    case DmaRemappingUnit::Kind::AmdVi: return registers.read32(kAmdControl) & kAmdEnable;
+    case DmaRemappingUnit::Kind::SmmuV3: return (registers.read32(kSmmuControl) & kSmmuEnable) || (registers.read32(kSmmuBypass) & kSmmuBypassAbort);
+    case DmaRemappingUnit::Kind::SmmuV2: return !(registers.read32(kOldSmmuControl) & kOldSmmuClientsBypass);
+    case DmaRemappingUnit::Kind::RiscV: return (registers.read32(kRiscvDirectory) & kRiscvMode) != kRiscvBare;
+    case DmaRemappingUnit::Kind::VtD: break;
+  }
+  return (registers.read32(kVtdGlobalStatus) & kVtdTranslation) || (registers.read32(kVtdProtectedMemory) & kVtdProtectedEnable);
+}
+
 void visit_dma_remapping_tables(ConstByteView ivrs, ConstByteView dmar, IDmaRemappingVisitor& visitor) {
   for_each_block(ivrs, 1, [&](uint32_t type, ConstByteView block) {
     if (is_ivhd(type) && block.size() >= 24) {

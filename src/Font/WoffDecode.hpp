@@ -24,17 +24,20 @@ namespace font {
 
 // True if the data starts like a WOFF 1.0 file ('wOFF').
 bool is_woff(ConstByteView data);
-// True if it starts like a WOFF2 file ('wOF2'); WOFF2 needs Brotli, which the OS does not have, so it is refused.
+// True if it starts like a WOFF2 file ('wOF2').
 bool is_woff2(ConstByteView data);
 
-// Unpacks a WOFF 1.0 file into the plain sfnt (TrueType) file it wraps, appended to `sfnt` (zlib inflate through
+// Unpacks a WOFF 1.0 file into the plain sfnt (TrueType or OpenType) file it wraps, appended to `sfnt` (zlib inflate through
 // media::inflate). False if the header or table directory is inconsistent, a table runs outside the file, a
 // table fails to inflate or inflates to a different size than the directory says, or the result would be larger
 // than `max_output` bytes (a decompression-bomb guard).
 bool decode_woff(ConstByteView woff, ByteBuffer* sfnt, uint64_t max_output);
 
-// Whatever a web font download or a file may be -> an sfnt: a WOFF is decoded, a TrueType file or collection is
-// copied as is, WOFF2 and anything unrecognised is refused. `sfnt` should be empty on entry.
+// The same for a WOFF2 file: a font or a collection of them, its glyf, loca and hmtx tables put together again where the file has them transformed.
+bool decode_woff2(ConstByteView woff, ByteBuffer* sfnt, uint64_t max_output);
+
+// Whatever a web font download or a file may be -> an sfnt: a WOFF or WOFF2 is decoded, a TrueType or OpenType file
+// or collection is copied as is, and anything unrecognised is refused. `sfnt` should be empty on entry.
 bool font_to_sfnt(ConstByteView data, ByteBuffer* sfnt, uint64_t max_output);
 
 }  // namespace font

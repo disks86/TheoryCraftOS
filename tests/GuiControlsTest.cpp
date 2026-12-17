@@ -1682,9 +1682,47 @@ static void test_page_view_layer() {
   CHECK(a.live == 0);
 }
 
+// The wheel over a page: it scrolls at once, unless the page's scripts may prevent it; then whoever reads the mouse says when.
+static void test_page_view_wheel() {
+  TestAllocator a;
+  Theme theme;
+  {
+    Screen screen(a, 220, 160);
+    Window w(a, screen.renderer, theme, {220, 160});
+    PageView view(a);
+    view.set_bounds({0, 0, 220, 160});
+    w.add(&view);
+    UniquePointer<browser::PagePicture> picture = two_videos(a);
+    picture->list.set_extent(200, 4000);
+    view.set_picture(util::move(picture));
+    w.render();
+    PageView::MouseInput m;
+    w.mouse_wheel(50, 60, -1);
+    CHECK(view.scroll_y() == 48 && !view.take_mouse(&m));   // (nobody reads the mouse)
+    int heard = 0;
+    view.on_mouse_input(Handler::immediate([](void* n, Control&) { ++*static_cast<int*>(n); }, &heard));
+    w.mouse_wheel(50, 60, -1);
+    while (view.take_mouse(&m)) CHECK(m.kind != PageView::MouseInput::Kind::Wheel);
+    CHECK(view.scroll_y() == 96);
+    view.set_wheel_interest(1);   // told, after it scrolled
+    w.mouse_wheel(50, 60, 1);
+    CHECK(view.scroll_y() == 48 && view.take_mouse(&m) && m.kind == PageView::MouseInput::Kind::Wheel && m.wheel > 0 && !m.waits && !view.take_mouse(&m));
+    view.set_wheel_interest(2);   // asked first
+    heard = 0;
+    w.mouse_wheel(50, 60, -1);
+    CHECK(view.scroll_y() == 48 && heard == 1 && view.take_mouse(&m) && m.waits && m.wheel < 0 && m.x == 50 && m.y == 108 && m.view_x == 50 && m.view_y == 60);
+    view.wheel_scroll(m.view_x, m.view_y, m.wheel);
+    CHECK(view.scroll_y() == 96);
+    for (int i = 0; i < 40; ++i) w.mouse_wheel(50, 60, -1);   // (a page that does not answer does not keep the wheel: it scrolls when no more are kept)
+    CHECK(view.scroll_y() > 96);
+  }
+  CHECK(a.live == 0);
+}
+
 int main() {
   test_helpers();
   test_page_view_layer();
+  test_page_view_wheel();
   test_slider();
   test_knob();
   test_accordion();

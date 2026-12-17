@@ -25,6 +25,15 @@ namespace hardware {
 namespace {
 enum class Action { Disconnect, Connect };
 
+bool g_released = false;   // atomic: release_devices_from_firmware() ran
+
+bool moves_data(const PciDeviceInfo& d) {
+  constexpr uint8_t kStorage = 0x01, kNetwork = 0x02, kMultimedia = 0x04, kSystemPeripheral = 0x08, kSerialBus = 0x0C, kWireless = 0x0D;
+  constexpr uint8_t kSdHost = 0x05, kFireWire = 0x00, kUsb = 0x03;
+  return d.class_code == kStorage || d.class_code == kNetwork || d.class_code == kMultimedia || d.class_code == kWireless ||
+         (d.class_code == kSystemPeripheral && d.subclass == kSdHost) || (d.class_code == kSerialBus && (d.subclass == kFireWire || d.subclass == kUsb));
+}
+
 // Runs `action` on every firmware handle that represents this PCI function.
 bool for_each_matching_handle(efi::SystemTable* st, PciAddress address, Action action) {
   efi::BootServices* bs = st ? st->boot_services : nullptr;
@@ -59,6 +68,14 @@ bool for_each_matching_handle(efi::SystemTable* st, PciAddress address, Action a
 }
 }  // namespace
 
+void release_devices_from_firmware(efi::SystemTable* st, IPciBus& pci) {
+  if (__atomic_load_n(&g_released, __ATOMIC_ACQUIRE)) return;
+  PciDeviceInfo d;
+  for (uint32_t i = 0; pci.pci_device(i, &d); ++i)
+    if (moves_data(d)) (void)detach_firmware_drivers(st, d.address);   // (one that stays bound: its own driver here resets the device anyway)
+  __atomic_store_n(&g_released, true, __ATOMIC_RELEASE);
+}
+
 bool firmware_drives(efi::SystemTable* st, PciAddress address) {
   efi::BootServices* bs = st ? st->boot_services : nullptr;
   if (!bs) return false;
@@ -85,6 +102,10 @@ bool firmware_drives(efi::SystemTable* st, PciAddress address) {
 }
 
 bool detach_firmware_drivers(efi::SystemTable* st, PciAddress address) {
+  if (__atomic_load_n(&g_released, __ATOMIC_ACQUIRE)) {
+    claim_device_dma(address);
+    return true;
+  }
   bool ok = false;
   kernel::firmware([&] { ok = for_each_matching_handle(st, address, Action::Disconnect); });
   claim_device_dma(address);   // (after its driver let go: until then its buffers must stay reachable)
@@ -92,6 +113,7 @@ bool detach_firmware_drivers(efi::SystemTable* st, PciAddress address) {
 }
 
 bool reattach_firmware_drivers(efi::SystemTable* st, PciAddress address) {
+  if (__atomic_load_n(&g_released, __ATOMIC_ACQUIRE)) return false;
   bool ok = false;
   release_device_dma(address);
   kernel::firmware([&] { ok = for_each_matching_handle(st, address, Action::Connect); });

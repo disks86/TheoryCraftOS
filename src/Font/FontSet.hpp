@@ -119,8 +119,8 @@ class FontSet {
   // Calling it twice does nothing the second time.
   bool add_bundled_fonts();
 
-  // Registers a downloaded @font-face font (TrueType in a TrueType file, collection or WOFF 1.0; WOFF2 and
-  // CFF are refused). The bytes are decoded and validated now and copied; false if they are not a usable font
+  // Registers a downloaded @font-face font (TrueType or CFF outlines; in a TrueType or OpenType file, a
+  // collection, WOFF or WOFF2). The bytes are decoded and validated now and copied; false if they are not a usable font
   // or limits are hit, in which case the @font-face should be treated as failed. Names and styles match
   // case-insensitively. Handles from match() stay valid and pick up the new face on their next use.
   bool add_web_font(const WebFontDescriptor& descriptor, ConstByteView data, uint32_t* face_id = nullptr);

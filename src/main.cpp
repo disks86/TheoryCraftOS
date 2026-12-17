@@ -1065,6 +1065,17 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       machine.ivrs = remapping_tables.find("IVRS");
       machine.dmar = remapping_tables.find("DMAR");
     }
+    hardware::DmaRemappingUnit units[hardware::kMaxDmaRemappingUnits];
+    const uint32_t unit_count = hardware::find_dma_remapping_units(machine.ivrs, machine.dmar, units);
+    bool left_on = false;
+    for (uint32_t i = 0; i < unit_count; ++i) {
+      hardware::MmioRegion window;
+      left_on |= register_mapper.map_registers(units[i].base, hardware::kDmaRemappingRegisterBytes, &window) && hardware::dma_remapping_on(units[i].kind, window);
+    }
+    if (left_on) {   // (the firmware's drivers work through its own tables: they have to let go before those are replaced or turned off)
+      hardware::release_devices_from_firmware(st, pci);
+      Entry(Level::Info, "IOMMU").text("the firmware left it on: its drivers let go of their devices");
+    }
 #ifdef TCOS_IOMMU
     List<uint8_t> firmware_driven(shared_allocator);
     bool noted = true;
@@ -1095,8 +1106,6 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
                 : result == Result::NoMemory ? "no memory for its tables" : "a unit does not answer, and may stop devices");
     }
 #else
-    hardware::DmaRemappingUnit units[hardware::kMaxDmaRemappingUnits];
-    const uint32_t unit_count = hardware::find_dma_remapping_units(machine.ivrs, machine.dmar, units);
     for (uint32_t i = 0; i < unit_count; ++i) {
       hardware::MmioRegion window;
       const bool ok = register_mapper.map_registers(units[i].base, hardware::kDmaRemappingRegisterBytes, &window) &&

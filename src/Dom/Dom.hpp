@@ -120,6 +120,8 @@ class Document {
   bool quirks_mode = false;
   // The <!DOCTYPE> the page began with (document.doctype); a page without one has none.
   bool has_doctype = false;
+  // An element got an onwheel handler, by attribute or script: scrolling with the wheel has to ask the page.
+  bool has_wheel_handler = false;
   String doctype_name, doctype_public, doctype_system;
   // What contentType says when the document is not HTML ("application/xml" ...); empty for a page of HTML.
   String content_type;

@@ -36,6 +36,157 @@ StringView attr(const dom::Node* n, const char* name) {
 
 namespace {
 
+void set_borders(Style* s, int32_t width_px100, BorderStyle style, uint32_t color) {
+  for (int i = 0; i < 4; ++i) {
+    s->border_px100[i] = width_px100;
+    s->border_style[i] = style;
+    s->border_color[i] = color;
+  }
+}
+void set_paddings(Style* s, int32_t top, int32_t right, int32_t bottom, int32_t left) {
+  s->padding[0] = Length::px(top);
+  s->padding[1] = Length::px(right);
+  s->padding[2] = Length::px(bottom);
+  s->padding[3] = Length::px(left);
+}
+
+constexpr uint32_t kControlInk = 0xFF000000u, kControlLine = 0xFF767676u, kControlLineOff = 0x4C767676u, kButtonFace = 0xFFEFEFEFu, kButtonFaceOff = 0x4CEFEFEFu, kButtonInkOff = 0x4C101010u,
+                   kFieldFace = 0xFFFFFFFFu, kFieldInkOff = 0xFF545454u;
+
+// The text in a control does not take after the text around it: its font, size and colour are its own unless the page says otherwise.
+void control_text(Style* s, uint32_t ink) {
+  const Style plain;
+  s->color = plain.color;
+  s->color_argb = ink;
+  s->color_argb_set = true;
+  s->color_text = TextRef();
+  s->font_px = 13;
+  s->font_weight = plain.font_weight;
+  s->font_stretch_x10 = plain.font_stretch_x10;
+  s->font_variant = plain.font_variant;
+  s->font_family = TextRef();
+  s->control_font = true;
+  s->bold = s->italic = s->code = s->underline = s->strike = s->pre = s->justify = false;
+  s->oblique_x10 = plain.oblique_x10;
+  s->heading = 0;
+  s->line_height_px100 = plain.line_height_px100;
+  s->line_height_num_x1000 = plain.line_height_num_x1000;
+  s->letter_spacing_px100 = s->word_spacing_px100 = 0;
+  s->text_indent_px100 = 0;
+  s->text_indent = Length();
+  s->text_shadow = TextRef();
+  s->transform = s->align = s->text_align_kw = s->white_space = 0;
+}
+
+}  // namespace
+
+// What a button looks like without any style of the page's.
+void button_defaults(Style* s, bool disabled) {
+  control_text(s, disabled ? kButtonInkOff : kControlInk);
+  s->align = 1;   // (it centres its label)
+  s->cursor = Cursor::Default;
+  set_paddings(s, 100, 600, 100, 600);
+  set_borders(s, 200, BorderStyle::Outset, disabled ? kControlLineOff : kControlInk);
+  s->background_argb = disabled ? kButtonFaceOff : kButtonFace;
+  s->sizing = BoxSizing::BorderBox;
+}
+
+namespace {
+
+// Form controls, with the sizes and colours browsers have agreed on. (own_background and own_border stay false: the layout then gives them the look of a control.)
+void control_defaults(const dom::Node* n, Style* s) {
+  const bool input = n->is_tag("input"), disabled = dom::is_disabled(n);
+  const dom::InputType type = input ? dom::input_type(n) : dom::InputType::Text;
+  if (dom::is_button(n) && type != dom::InputType::Image) {
+    button_defaults(s, disabled);
+    if (input) s->white_space = 2, s->pre = true;
+    return;
+  }
+  if (n->is_tag("fieldset")) {
+    s->margin[1] = s->margin[3] = Length::px(200);
+    set_paddings(s, s->font_px * 35, s->font_px * 75, s->font_px * 62, s->font_px * 75);
+    set_borders(s, 200, BorderStyle::Groove, 0xFFC0C0C0u);
+    s->min_width = Length::of(Length::MinContent);
+    return;
+  }
+  if (n->is_tag("legend")) {
+    set_paddings(s, 0, 200, 0, 200);
+    return;
+  }
+  if (n->is_tag("progress") || n->is_tag("meter")) {
+    s->sizing = BoxSizing::BorderBox;
+    s->vertical_align = 6;
+    s->vertical_shift = Length::px(-s->font_px * 20);
+    return;
+  }
+  if (n->is_tag("option") || n->is_tag("optgroup")) {   // (in a list that shows; a closed one shows only its text)
+    if (disabled) s->color_argb = kFieldInkOff, s->color_argb_set = true, s->color_text = TextRef();
+    s->display = Display::Block;
+    s->white_space = 1;
+    set_paddings(s, 100, 200, 100, 200);
+    if (n->is_tag("optgroup")) s->bold = true, s->font_weight = 700;
+    return;
+  }
+  const bool area = n->is_tag("textarea"), select = n->is_tag("select");
+  if (!input && !area && !select) return;
+  control_text(s, disabled ? (select ? kButtonInkOff : kFieldInkOff) : kControlInk);
+  const uint32_t line = disabled ? kControlLineOff : kControlLine, face = disabled ? kButtonFaceOff : kFieldFace;
+  if (area) {
+    s->code = true;
+    s->cursor = Cursor::Text;
+    s->white_space = 3;
+    s->pre = true;
+    set_paddings(s, 200, 200, 200, 200);
+    set_borders(s, 100, BorderStyle::Solid, line);
+    s->background_argb = face;
+    return;
+  }
+  if (select) {
+    s->cursor = Cursor::Default;
+    s->white_space = dom::select_is_list(n) ? 1 : 2;
+    set_borders(s, 100, BorderStyle::Solid, line);
+    s->background_argb = face;
+    s->sizing = BoxSizing::BorderBox;
+    if (dom::select_is_list(n)) s->vertical_align = 3;
+    return;
+  }
+  switch (type) {
+    case dom::InputType::Hidden: s->display = Display::None; return;
+    case dom::InputType::Checkbox:
+      s->margin[0] = s->margin[1] = s->margin[2] = Length::px(300), s->margin[3] = Length::px(400);
+      s->sizing = BoxSizing::BorderBox;
+      s->cursor = Cursor::Default;
+      return;
+    case dom::InputType::Radio:
+      s->margin[0] = s->margin[1] = Length::px(300), s->margin[2] = Length::px(0), s->margin[3] = Length::px(500);
+      s->sizing = BoxSizing::BorderBox;
+      s->cursor = Cursor::Default;
+      return;
+    case dom::InputType::Range:
+      for (Length& m : s->margin) m = Length::px(200);
+      s->cursor = Cursor::Default;
+      return;
+    case dom::InputType::Color:
+      set_paddings(s, 100, 200, 100, 200);
+      set_borders(s, 100, BorderStyle::Solid, line);
+      s->background_argb = disabled ? kButtonFaceOff : kButtonFace;
+      s->sizing = BoxSizing::BorderBox;
+      s->cursor = Cursor::Default;
+      return;
+    case dom::InputType::File: s->white_space = 2, s->pre = true; return;
+    case dom::InputType::Image: s->cursor = Cursor::Pointer; return;
+    case dom::InputType::Date: case dom::InputType::Time: case dom::InputType::DateTimeLocal: case dom::InputType::Month: case dom::InputType::Week: s->code = true; break;
+    case dom::InputType::Search: s->sizing = BoxSizing::BorderBox; break;
+    default: break;
+  }
+  set_paddings(s, 100, 200, 100, 200);
+  set_borders(s, 200, BorderStyle::Inset, line);
+  s->background_argb = face;
+  s->cursor = Cursor::Text;
+  s->white_space = 2;
+  s->pre = true;
+}
+
 // The defaults of an element's kind (what a browser's own style sheet and the page's old-style attributes say).
 void ua_defaults(const dom::Node* n, Style* s) {
   StringView value;
@@ -91,7 +242,8 @@ void ua_defaults(const dom::Node* n, Style* s) {
   if (n->is_tag("sup")) s->vertical_align = 5;
   if (tag_in(n, {"u", "ins"})) s->underline = true;
   if (tag_in(n, {"s", "strike", "del"})) s->strike = true;
-  if (tag_in(n, {"center", "caption", "th", "button"})) s->align = 1, s->text_align_kw = 0;   // (a button centres its label, as the browsers' own style sheets say)
+  if (tag_in(n, {"center", "caption", "th"})) s->align = 1, s->text_align_kw = 0;
+  if (tag_in(n, {"input", "button", "select", "textarea", "option", "optgroup", "fieldset", "legend", "progress", "meter"})) control_defaults(n, s);
   if (n->is_tag("table") && n->owner && n->owner->quirks_mode) s->align = 0, s->text_align_kw = 0;   // (in quirks mode a table does not pass on the text alignment it is in)
   if (tag_in(n, {"a"}) && dom::has_attribute(n, "href")) s->underline = true;
   if (dom::has_attribute(n, "hidden")) s->display = Display::None;

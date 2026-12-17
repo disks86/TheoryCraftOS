@@ -242,7 +242,7 @@ BlockOutcome LayoutContext::layout_block(BoxId id, LayoutUnit cb_width, const Wi
   } else if (b.inline_content) {
     content_height = layout_inline_content(id, content_width);
     children.empty = b.lines.count() == 0;
-    if (b.lines.count() > 0 && s.overflow_x == Overflow::Visible && s.overflow_y == Overflow::Visible) {
+    if (b.lines.count() > 0 && ((s.overflow_x == Overflow::Visible && s.overflow_y == Overflow::Visible) || b.look == ControlLook::Field || b.look == ControlLook::Menu || b.look == ControlLook::File)) {
       const LineInfo& last = b.lines[b.lines.count() - 1];
       b.baseline = last.y + last.baseline;   // (LineInfo::y is already relative to the border box)
       b.has_baseline = true;

@@ -125,13 +125,27 @@ class IDomHost {
   };
   virtual bool scroll_box(dom::Node* node, ScrollBox* out) { (void)node; (void)out; return false; }
   virtual void scroll_box_to(dom::Node* node, int32_t x, int32_t y) { (void)node; (void)x; (void)y; }
-  // Where the element is on the page as the last picture laid it out, in CSS pixels: x, y, width, height of its border box from the top left of the document, then
+  // Where the element is on the page as it is laid out now (while the page is still being read: what is there of it), in CSS pixels: x, y, width, height of its border box from the top left of the document, then
   // the width and height of its content box (0 for an inline box that is not replaced) and the padding at its left and top. False
-  // if it has no box (display: none, not in the document) or nothing was laid out yet; layout_ready() says whether anything was.
+  // if it has no box (display: none, not in the document) or there is nothing to lay text out with; layout_ready() says whether there was a picture of the page.
   virtual bool node_rect(dom::Node* node, double* rect8) { (void)node; (void)rect8; return false; }
+  // The boxes an element is drawn in, as node_rect() has them: one, or for an inline element one on each line it is on (x, y, width and height of each, in a row).
+  // False if it has none; `*out` is empty then.
+  struct NodeBox {
+    double x = 0, y = 0, width = 0, height = 0;
+  };
+  virtual bool node_boxes(dom::Node* node, List<NodeBox>* out) { (void)node; (void)out; return false; }
   // Does the element's box (the last picture's) cut off what sticks out of it (overflow other than visible)? -1 if it has no box there.
   virtual int node_clips(dom::Node* node) { (void)node; return -1; }
   virtual bool layout_ready() { return false; }
+  // document.fonts (see PageFonts): the face at `index` of the ones scripts added (one past the last: a new one) comes from `sources` (one on each line: an address,
+  // "local:" and a name, or "buffer:" and a number that font_source_store() gave bytes to), with what `descriptors` says in CSS (weight, style ...); and one taken out.
+  virtual bool font_face_set(uint32_t index, StringView family, StringView descriptors, StringView sources) { (void)index; (void)family; (void)descriptors; (void)sources; return false; }
+  virtual bool font_face_remove(uint32_t index) { (void)index; return false; }
+  // What is known of such a source (0 nothing yet, 1 it is a font, 2 it could not be had or is none), and what a script got from it: true if it is a font this
+  // system can use. For "" the bytes are only looked at; for a "local:" source they are not needed.
+  virtual int font_source_state(StringView source) { (void)source; return 0; }
+  virtual bool font_source_store(StringView source, ConstByteView bytes) { (void)source; (void)bytes; return false; }
   // document.elementsFromPoint(): the elements under viewport position (x, y), in CSS pixels, as the last picture painted them, front to back, each once (what
   // pointer-events: none or a clip hides is left out; the root element is last). False if the point is outside the viewport or nothing was painted yet.
   [[nodiscard]] virtual bool elements_at_point(double x, double y, List<dom::Node*>* out) { (void)x; (void)y; (void)out; return false; }
@@ -295,6 +309,9 @@ class IDomHost {
   ~IDomHost() = default;
 };
 
+// What the listeners for `wheel` of a page mean for scrolling with it: none, they hear of it, or they may prevent it.
+enum class WheelInterest : uint8_t { None, Told, Asked };
+
 struct EventInit {
   bool bubbles = true, cancelable = true;
   double detail = 0, client_x = 0, client_y = 0;
@@ -307,6 +324,7 @@ struct EventInit {
   double offset_x = 0, offset_y = 0;   // offsetX / offsetY: where in the target's box, when has_offset (else: as clientX / clientY)
   bool has_offset = false;
   bool composed = true;
+  double wheel_x = 0, wheel_y = 0;   // a wheel event: deltaX and deltaY, in CSS pixels
   // Keyboard events: key ("a", "Enter", "Backspace" ...; empty for other events), keyCode, and the modifiers held.
   char key[16] = {0};
   double key_code = 0;
@@ -369,6 +387,7 @@ class DomBindings {
   bool custom_validity(const dom::Node* control, String* message);
   // Does the page listen for keys wherever the focus is (on its window, document, root element or body)?
   bool hears_keys();
+  WheelInterest wheel_interest();
   // The window's listeners for keydown so far are the browser's own, which do not count for hears_keys(). After the library of the page has run.
   void own_key_listeners();
   // The element whose script is running now (document.currentScript).

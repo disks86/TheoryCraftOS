@@ -19,17 +19,20 @@
 #pragma once
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
+#include "Font/CffOutlines.hpp"
 #include "Font/FontTypes.hpp"
 #include "ObjectContainer/List.hpp"
 #include "Utility/ArrayView.hpp"
 #include "Utility/ByteStream.hpp"
 #include "Utility/String.hpp"
+#include "Utility/UniquePointer.hpp"
 
-// A bounds-checked TrueType (glyf outline) font reader. Everything is read through ByteReader / ConstByteView,
+// A bounds-checked reader of TrueType and OpenType fonts. Everything is read through ByteReader / ConstByteView,
 // so truncated or corrupt data makes parse() or the individual lookups fail - it never reads outside the file.
 //
 // Supported: head, maxp, hhea, hmtx, cmap (formats 4 and 12), loca, glyf (simple and composite glyphs), kern
-// (format 0 pair tables), OS/2 and name. CFF/OpenType-PostScript outlines, GPOS and variations are not
+// (format 0 pair tables), OS/2 and name, and the cubic outlines of "CFF " and "CFF2" (Font/CffOutlines.hpp), which come out as quadratic
+// ones like those of glyf. GPOS and variations are not: a variable font shows its default instance
 // (of GSUB, Font/JoiningForms.hpp reads the joining forms of Arabic).
 // The font file bytes are not copied: the view given to parse() must outlive the TrueTypeFont.
 namespace font {
@@ -94,7 +97,7 @@ class TrueTypeFont {
   TrueTypeFont& operator=(const TrueTypeFont&) = delete;
 
   // Reads the table directory and the tables needed to measure and draw. `face_index` selects a face of a
-  // 'ttcf' collection. False if the data is not a usable TrueType font (truncated, corrupt, CFF outlines).
+  // 'ttcf' collection. False if the data is not a usable font (truncated, corrupt, without outlines).
   // `embedded`: the font of a document, which has only what the document needs: it may lack the character map and the advances (they are the document's to
   // say), and tables that run past the end of the file are cut off there.
   bool parse(ConstByteView sfnt, uint32_t face_index = 0, bool embedded = false);
@@ -127,6 +130,8 @@ class TrueTypeFont {
   // Loads the outline of a glyph (composites expanded) in font units. An empty glyph (space) succeeds with no
   // points. False if the glyph does not exist or its data is corrupt; `out` is then cleared.
   bool load_outline(uint32_t glyph, Outline* out) const;
+  // Its outlines are CFF's: there is no glyf table to look into.
+  bool has_cff_outlines() const { return static_cast<bool>(cff_); }
 
   // The box of a glyph's outline in font units (y up); false if it has none.
   bool glyph_box(uint32_t glyph, GlyphBox* out) const;
@@ -151,6 +156,7 @@ class TrueTypeFont {
   void parse_os2(ConstByteView os2);
   void parse_names(ConstByteView name);
   bool glyph_data(uint32_t glyph, ConstByteView* out) const;
+  bool outline_box(uint32_t glyph, GlyphBox* out) const;
   bool append_glyph(uint32_t glyph, uint32_t depth, uint32_t* budget, Outline* out) const;
   bool append_simple(ByteReader& r, int32_t contours, Outline* out) const;
   bool append_composite(ByteReader& r, uint32_t depth, uint32_t* budget, Outline* out) const;
@@ -167,6 +173,7 @@ class TrueTypeFont {
   uint32_t num_glyphs_ = 0;
   uint32_t num_hmetrics_ = 0;
   bool long_loca_ = false;
+  UniquePointer<CffOutlines> cff_;   // (null: loca_ and glyf_ hold the outlines)
   FaceMetrics metrics_;
   String family_, style_, full_, postscript_;
 };

@@ -56,6 +56,9 @@ enum class DmaRemappingOutcome : uint8_t { WasOff, TurnedOff, Stuck };
 // The units that the ACPI tables "IVRS" (AMD) and "DMAR" (Intel) list, each once; either table may be empty. Returns how many were written to `out`.
 [[nodiscard]] uint32_t find_dma_remapping_units(ConstByteView ivrs, ConstByteView dmar, ArrayView<DmaRemappingUnit> out);
 
+// Whether the unit stands between devices and memory right now: it translates, protects memory ranges (VT-d) or stops every request.
+bool dma_remapping_on(DmaRemappingUnit::Kind kind, const MmioRegion& registers);
+
 // Device numbers are PCI requester ids: bus << 8 | device << 3 | function. Ranges include both ends.
 class IDmaRemappingVisitor {
  public:

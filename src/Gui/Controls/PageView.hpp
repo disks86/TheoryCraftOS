@@ -108,14 +108,21 @@ class PageView : public Control {
   // Every move, press and release over the page, in order (a move that nobody has read yet is replaced by the next one). The handler is fired when one comes;
   // take_mouse() reads them. (x, y) is a place in the page in CSS pixels, `node` the serial of what is there (0: nothing). A drag goes on outside the control.
   struct MouseInput {
-    enum class Kind : uint8_t { Move, Down, Up, Leave };
+    enum class Kind : uint8_t { Move, Down, Up, Leave, Wheel };
     Kind kind = Kind::Move;
     MouseButton button = MouseButton::None;
     bool left = false, right = false, middle = false;      // what is held after it
     uint8_t modifiers = 0, clicks = 1;                     // modifier:: bits; the how manieth press in a row
     uint32_t node = 0;
     int32_t x = 0, y = 0;
+    int32_t wheel = 0;                                     // a Wheel: the way it turned (up is positive) ...
+    bool waits = false;                                    // ... and whether nothing has scrolled yet: whoever reads it calls wheel_scroll() if the page lets it
+    int32_t view_x = 0, view_y = 0;                        // where in the control
   };
+  // What the page does about the wheel: nothing (0), its scripts hear of it (1), or they may prevent the scrolling, which then waits for them (2).
+  void set_wheel_interest(uint8_t interest) { UiGuard lock(this); wheel_interest_ = interest; }
+  // Scrolls what is at a place in the control (a box that scrolls, or the page) as the wheel does.
+  void wheel_scroll(int32_t x, int32_t y, int32_t wheel);
   void on_mouse_input(Handler handler) { UiGuard lock(this); mouse_handler_ = handler; }
   bool take_mouse(MouseInput* out);
   // The page took the press that is going on for itself (preventDefault() of mousedown): it selects no text.
@@ -316,6 +323,7 @@ class PageView : public Control {
   Handler pointer_handler_;
   void set_pointer(uint32_t node, bool pressed);
   static constexpr uint32_t kMouseQueue = 32;
+  uint8_t wheel_interest_ = 0;
   MouseInput mouse_queue_[kMouseQueue];
   uint32_t mouse_first_ = 0, mouse_count_ = 0;
   bool left_ = false, right_ = false, middle_ = false;      // the buttons held

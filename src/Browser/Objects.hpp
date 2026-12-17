@@ -132,19 +132,6 @@ class IObjectEnvironment {
 // Decodes a data: URL ("data:image/png;base64,....") into its bytes and media type. False if it is not one.
 bool decode_data_url(allocators::IAllocator& allocator, StringView url, ByteBuffer* out, String* media_type);
 
-// The fonts of the page, for text on canvases and in drawings.
-class ICanvasFonts {
- public:
-  // Null: there are none (the text is drawn in the screen font).
-  virtual font::FontSet* canvas_fonts() = 0;
-  // `text` is drawn with `font`: what that needs and is not loaded is to be loaded. (A canvas drawn before that has the text in another font, as in other browsers.)
-  virtual void want_glyphs(font::FontHandle font, StringView text) = 0;
-
- protected:
-  constexpr ICanvasFonts() = default;
-  ~ICanvasFonts() = default;
-};
-
 class PageObjects final : public IObjectSource, public IObjectPainter {
  public:
   static constexpr uint32_t kMaxImages = 64, kMaxVideos = 8;
@@ -361,6 +348,7 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
     SvgSlot() = default;
     uint32_t serial = 0, width = 0, height = 0;
     uint64_t version = 0;       // the version of the document it was drawn for
+    uint64_t fonts = 0;         // (and ICanvasFonts::fonts_version())
     bool seen = false;
     UniquePointer<CanvasBitmap> bitmap;
   };

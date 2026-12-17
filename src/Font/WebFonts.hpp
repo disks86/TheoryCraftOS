@@ -27,6 +27,7 @@
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/SharedPointer.hpp"
 #include "Utility/String.hpp"
+#include "Utility/StringView.hpp"
 
 namespace font {
 
@@ -60,5 +61,10 @@ struct WebFontList {
 
 // Unpacks and checks a downloaded font (what FontSet::add_web_font takes); null if it is not a font this system can use or is larger than `max_bytes` unpacked.
 SharedPointer<const WebFontFile> load_web_font(allocators::IAllocator& allocator, ConstByteView data, uint64_t max_bytes);
+
+// The font of this system that a page means with local("name"): `name` is the full name or the PostScript name of one face ("Arial Bold", "Arial-BoldMT"), in any
+// case. The system has its own faces, which answer to the names of the fonts they have the same widths as too (Arial, Helvetica, Times New Roman, Courier New and
+// their free equivalents); other names, also of fonts that only look alike, are not there: the next source of the rule is then the better one. Null: no such font.
+SharedPointer<const WebFontFile> load_local_font(allocators::IAllocator& allocator, StringView name, uint64_t max_bytes);
 
 }  // namespace font

@@ -19,9 +19,12 @@
 #include "Browser/Svg.hpp"
 #include "Browser/CanvasText.hpp"
 #include "Browser/Css.hpp"
+#include "Browser/Objects.hpp"
+#include "Browser/SvgFilter.hpp"
 #include "Dom/HtmlBuilder.hpp"
 #include "Dom/Form.hpp"
 #include "Math/FloatMath.hpp"
+#include "Media/ImageCodecs.hpp"
 
 namespace browser {
 
@@ -90,7 +93,7 @@ struct Paint {
 };
 
 struct Look {
-  explicit Look(allocators::IAllocator& a) : fill(a), stroke(a), families(a) { stroke.kind = Paint::Kind::None; }
+  explicit Look(allocators::IAllocator& a) : fill(a), stroke(a), families(a), filter(a) { stroke.kind = Paint::Kind::None; }
   Paint fill, stroke;
   uint32_t color = 0xFF000000u;
   uint32_t stop_color = 0xFF000000u;   // (of a gradient's <stop>; not inherited)
@@ -100,13 +103,27 @@ struct Look {
   bool even_odd = false, italic = false, hidden = false;
   uint16_t weight = 400;
   String families;                     // font-family; "": the default
+  // Of filters. (filter, flood-... and lighting-color are not inherited.)
+  String filter;                       // "": none
+  uint32_t flood_color = 0xFF000000u, lighting_color = 0xFFFFFFFFu;
+  double flood_opacity = 1;
+  bool linear_filters = true;          // color-interpolation-filters
+  // Of text.
+  enum class Baseline : uint8_t { Alphabetic, Top, Hanging, Middle, Central, Bottom };
+  Baseline baseline = Baseline::Alphabetic;
+  bool keep_space = false;             // white-space: pre, or xml:space="preserve"
+  double letter_spacing = 0, word_spacing = 0;
+  double raised = 0;                   // baseline-shift of the element and the ones around it, in pixels ...
+  double own_shift = 0;                // ... and of itself: pixels, or (shift_lines) lines of its font
+  bool shift_lines = false;
   double dash[8];
   uint32_t dash_count = 0;
 };
 
-class SvgDrawer {
+class SvgDrawer final : private ISvgFilterHost {
  public:
-  SvgDrawer(CanvasBitmap& bitmap, const dom::Node* root, ISvgStyles* styles, font::FontSet* fonts) : bitmap_(bitmap), root_(root), styles_(styles), fonts_(fonts), a_(root->owner->allocator()) {}
+  SvgDrawer(CanvasBitmap& bitmap, const dom::Node* root, ISvgStyles* styles, ICanvasFonts* fonts)
+      : bitmap_(&bitmap), root_(root), styles_(styles), glyphs_(fonts), fonts_(fonts ? fonts->canvas_fonts() : nullptr), a_(root->owner->allocator()) {}
 
   bool draw(const dom::Node* svg) {
     Look outside(a_);
@@ -130,6 +147,15 @@ class SvgDrawer {
   };
 
   // --- Look
+  // A length in text, where em is the size of its font.
+  static bool text_length(StringView s, double percent_of, double font_size, double* out) {
+    s = s.trimmed();
+    if (!read_length(s, percent_of, out)) return false;
+    if (s.ends_with("em") && !s.ends_with("rem")) *out *= font_size / 16;
+    else if (s.ends_with("ex") || s.ends_with("ch")) *out *= font_size / 2;
+    return true;
+  }
+
   bool paint_value(StringView v, Paint* p, const Look& base) {
     v = v.trimmed();
     if (v.empty() || v.equals_ignore_case("inherit")) return false;
@@ -184,6 +210,40 @@ class SvgDrawer {
       else if (parse_css_color_alpha(v, &c)) s->stop_color = c;
     } else if (name.equals("stop-opacity")) {
       number_value(v, &s->stop_opacity);
+    } else if (name.equals("filter")) {
+      if (v.equals_ignore_case("none")) s->filter.clear();
+      else (void)s->filter.assign(v);
+    } else if (name.equals("flood-color") || name.equals("lighting-color")) {
+      uint32_t c = s->color;
+      if (v.equals_ignore_case("currentcolor") || parse_css_color_alpha(v, &c)) (name.equals("flood-color") ? s->flood_color : s->lighting_color) = c;
+    } else if (name.equals("flood-opacity")) {
+      number_value(v, &s->flood_opacity);
+    } else if (name.equals("color-interpolation-filters")) {
+      s->linear_filters = !v.equals_ignore_case("srgb");
+    } else if (name.equals("dominant-baseline") || name.equals("alignment-baseline")) {
+      using Baseline = Look::Baseline;
+      static constexpr struct {
+        StringView name;
+        Baseline baseline;
+      } kBaselines[] = {{"auto", Baseline::Alphabetic}, {"alphabetic", Baseline::Alphabetic}, {"baseline", Baseline::Alphabetic}, {"middle", Baseline::Middle}, {"central", Baseline::Central},
+                        {"mathematical", Baseline::Central}, {"hanging", Baseline::Hanging}, {"text-before-edge", Baseline::Top}, {"before-edge", Baseline::Top}, {"text-top", Baseline::Top},
+                        {"top", Baseline::Top}, {"text-after-edge", Baseline::Bottom}, {"after-edge", Baseline::Bottom}, {"text-bottom", Baseline::Bottom}, {"bottom", Baseline::Bottom},
+                        {"ideographic", Baseline::Bottom}};
+      for (const auto& b : kBaselines)
+        if (v.equals_ignore_case(b.name)) s->baseline = b.baseline;
+    } else if (name.equals("baseline-shift")) {
+      double d = 0;
+      s->shift_lines = v.equals("sub") || v.equals("super");
+      if (s->shift_lines) s->own_shift = v.equals("super") ? 0.5 : -0.5;
+      else s->own_shift = text_length(v, s->font_size, s->font_size, &d) ? d : 0;
+    } else if (name.equals("letter-spacing") || name.equals("word-spacing")) {
+      double d = 0;
+      if (!v.equals("normal") && !text_length(v, s->font_size, s->font_size, &d)) return;
+      (name.equals("letter-spacing") ? s->letter_spacing : s->word_spacing) = d;
+    } else if (name.equals("white-space")) {
+      s->keep_space = v.starts_with("pre") && !v.equals("pre-line");
+    } else if (name.equals("xml:space")) {
+      s->keep_space = v.equals("preserve");
     } else if (name.equals("stroke-width")) {
       double d;
       if (read_length(v, 100, &d) && d >= 0) s->stroke_width = d;
@@ -270,6 +330,15 @@ class SvgDrawer {
     else if (name.equals("font-style")) s->italic = from.italic;
     else if (name.equals("font")) s->font_size = from.font_size, s->weight = from.weight, s->italic = from.italic, (void)s->families.assign(from.families);
     else if (name.equals("visibility")) s->hidden = from.hidden;
+    else if (name.equals("filter")) (void)s->filter.assign(from.filter);
+    else if (name.equals("flood-color")) s->flood_color = from.flood_color;
+    else if (name.equals("flood-opacity")) s->flood_opacity = from.flood_opacity;
+    else if (name.equals("lighting-color")) s->lighting_color = from.lighting_color;
+    else if (name.equals("color-interpolation-filters")) s->linear_filters = from.linear_filters;
+    else if (name.equals("dominant-baseline")) s->baseline = from.baseline;
+    else if (name.equals("letter-spacing")) s->letter_spacing = from.letter_spacing;
+    else if (name.equals("word-spacing")) s->word_spacing = from.word_spacing;
+    else if (name.equals("white-space")) s->keep_space = from.keep_space;
   }
 
   // What the <svg> takes from the page it is in: the colour and font of its box, and fill and the like where a rule gives them to an element around it.
@@ -306,7 +375,9 @@ class SvgDrawer {
     Look s = copy(parent);
     s.opacity = 1;   // (opacity is not inherited: it is applied where it is set)
     static const char* const kNames[] = {"fill", "stroke", "color", "stroke-width", "opacity", "fill-opacity", "stroke-opacity", "stroke-miterlimit", "stroke-dashoffset",
-                                         "stroke-linecap", "stroke-linejoin", "fill-rule", "stroke-dasharray", "font-size", "font-weight", "font-style", "font-family", "text-anchor", "visibility", "stop-color", "stop-opacity"};
+                                         "stroke-linecap", "stroke-linejoin", "fill-rule", "stroke-dasharray", "font-size", "font-weight", "font-style", "font-family", "text-anchor", "visibility", "stop-color", "stop-opacity",
+                                         "filter", "flood-color", "flood-opacity", "lighting-color", "color-interpolation-filters", "dominant-baseline", "alignment-baseline", "baseline-shift",
+                                         "letter-spacing", "word-spacing", "xml:space"};
     // (color first: currentColor is read through it)
     StringView v;
     if (dom::get_attribute(n, "color", &v)) property(&s, "color", v);
@@ -339,6 +410,12 @@ class SvgDrawer {
         i = end + 1;
       }
     }
+    double line = s.font_size;
+    if (s.shift_lines && fonts_) {
+      const font::ScaledMetrics m = fonts_->metrics(font_of(s));
+      line = static_cast<double>(m.ascent + m.descent) / font::kFixedOne;
+    }
+    s.raised = parent.raised + s.own_shift * (s.shift_lines ? line : 1);
     return s;
   }
 
@@ -366,6 +443,12 @@ class SvgDrawer {
     s.italic = p.italic;
     (void)s.families.assign(p.families);
     s.hidden = p.hidden;
+    s.linear_filters = p.linear_filters;
+    s.baseline = p.baseline;
+    s.keep_space = p.keep_space;
+    s.letter_spacing = p.letter_spacing;
+    s.word_spacing = p.word_spacing;
+    s.raised = p.raised;
     s.dash_count = p.dash_count;
     for (uint32_t i = 0; i < 8; ++i) s.dash[i] = p.dash[i];
     return s;
@@ -458,12 +541,16 @@ class SvgDrawer {
 
   // --- Shapes
   void paint_path(Path& path, const Look& s, const Box& box) {
-    CanvasState& st = bitmap_.state();
+    if (measuring_) {
+      measure_path(path, s);
+      return;
+    }
+    CanvasState& st = bitmap_->state();
     CanvasPaint paint;
     if (make_paint(s.fill, s, box, s.fill_opacity * s.opacity, &paint)) {
       st.fill = paint;
       (void)path;
-      ok_ &= bitmap_.fill_path(nullptr, s.even_odd);   // (the current path: its points went through the transform when they were added)
+      ok_ &= bitmap_->fill_path(nullptr, s.even_odd);   // (the current path: its points went through the transform when they were added)
     }
     CanvasPaint line;
     if (s.stroke_width > 0 && make_paint(s.stroke, s, box, s.stroke_opacity * s.opacity, &line)) {
@@ -475,7 +562,7 @@ class SvgDrawer {
       st.dash_count = s.dash_count;
       for (uint32_t i = 0; i < s.dash_count; ++i) st.dash[i] = s.dash[i];
       st.dash_offset = s.dash_offset;
-      ok_ &= bitmap_.stroke_path(nullptr);
+      ok_ &= bitmap_->stroke_path(nullptr);
       st.dash_count = 0;
     }
   }
@@ -665,16 +752,16 @@ class SvgDrawer {
       while (n < 6 && read_number(t, &i, &d)) v[n++] = d;
       while (i < t.size() && t[i] != ')') ++i;
       ++i;
-      if (name.equals("matrix") && n == 6) bitmap_.transform_by(make_transform(v[0], v[1], v[2], v[3], v[4], v[5]));
-      else if (name.equals("translate")) bitmap_.transform_by(make_transform(1, 0, 0, 1, v[0], n > 1 ? v[1] : 0));
-      else if (name.equals("scale")) bitmap_.transform_by(make_transform(v[0], 0, 0, n > 1 ? v[1] : v[0], 0, 0));
+      if (name.equals("matrix") && n == 6) bitmap_->transform_by(make_transform(v[0], v[1], v[2], v[3], v[4], v[5]));
+      else if (name.equals("translate")) bitmap_->transform_by(make_transform(1, 0, 0, 1, v[0], n > 1 ? v[1] : 0));
+      else if (name.equals("scale")) bitmap_->transform_by(make_transform(v[0], 0, 0, n > 1 ? v[1] : v[0], 0, 0));
       else if (name.equals("rotate")) {
         const double r = v[0] * kPi / 180, c = fmath::cos(r), s = fmath::sin(r);
-        if (n >= 3) bitmap_.transform_by(make_transform(1, 0, 0, 1, v[1], v[2]));
-        bitmap_.transform_by(make_transform(c, s, -s, c, 0, 0));
-        if (n >= 3) bitmap_.transform_by(make_transform(1, 0, 0, 1, -v[1], -v[2]));
-      } else if (name.equals("skewX")) bitmap_.transform_by(make_transform(1, 0, fmath::tan(v[0] * kPi / 180), 1, 0, 0));
-      else if (name.equals("skewY")) bitmap_.transform_by(make_transform(1, fmath::tan(v[0] * kPi / 180), 0, 1, 0, 0));
+        if (n >= 3) bitmap_->transform_by(make_transform(1, 0, 0, 1, v[1], v[2]));
+        bitmap_->transform_by(make_transform(c, s, -s, c, 0, 0));
+        if (n >= 3) bitmap_->transform_by(make_transform(1, 0, 0, 1, -v[1], -v[2]));
+      } else if (name.equals("skewX")) bitmap_->transform_by(make_transform(1, 0, fmath::tan(v[0] * kPi / 180), 1, 0, 0));
+      else if (name.equals("skewY")) bitmap_->transform_by(make_transform(1, fmath::tan(v[0] * kPi / 180), 0, 1, 0, 0));
     }
   }
 
@@ -683,54 +770,489 @@ class SvgDrawer {
     return read_length(attr(n, name), percent_of, &d) ? d : fallback;
   }
 
-  bool draw_line(StringView line, const Look& s, double x, double y, bool stroke) {
-    constexpr double kMost = 1e9;
-    if (!fonts_) return stroke ? bitmap_.stroke_text(line, x, y, kMost) : bitmap_.fill_text(line, x, y, kMost);
+  // --- Text
+  font::FontHandle font_of(const Look& s) {
     font::FontQuery query;
     query.families = s.families;
     query.weight = s.weight;
     query.style = s.italic ? font::FontStyle::Italic : font::FontStyle::Normal;
     query.size = canvas_font_size(s.font_size);
-    return draw_canvas_text(bitmap_, a_, {fonts_, fonts_->match(query), s.font_size < kMostFontSize ? s.font_size : kMostFontSize}, line, x, y, kMost, stroke);
+    return fonts_->match(query);
+  }
+  CanvasFont canvas_font_of(const Look& s) { return {fonts_, font_of(s), s.font_size < kMostFontSize ? s.font_size : kMostFontSize}; }
+
+  // Characters that are drawn in one go: they follow each other on the line, in one style.
+  struct TextRun {
+    uint32_t start = 0, length = 0;   // in TextLayout::text
+    uint32_t look = 0;                // in TextLayout::looks
+    bool has_x = false, has_y = false;
+    double x = 0, y = 0, dx = 0, dy = 0, rotate = 0;   // what the attributes say, and then where it is
+    double width = 0, stretch = 1;
+  };
+  struct TextLayout {
+    explicit TextLayout(allocators::IAllocator& a) : text(a), runs(a), looks(a) {}
+    String text;
+    List<TextRun> runs;
+    List<UniquePointer<Look>> looks;
+    bool space = true;        // the last character was white space (or there is none yet)
+    bool every = false;       // each character is a run of its own (textLength)
+  };
+  // An element whose x, y, dx, dy and rotate attributes give places to its characters, the ones of the elements in it included.
+  struct TextPlaces {
+    explicit TextPlaces(allocators::IAllocator& a) : x(a), y(a), dx(a), dy(a), rotate(a) {}
+    List<double> x, y, dx, dy, rotate;
+    uint64_t index = 0;       // of the next character
+    TextPlaces* around = nullptr;
+  };
+
+  bool length_list(const dom::Node* n, const char* name, double percent_of, double font_size, List<double>* out) {
+    const StringView v = attr(n, name);
+    uint64_t i = 0;
+    while (i < v.size()) {
+      while (i < v.size() && is_sep(v[i])) ++i;
+      const uint64_t start = i;
+      while (i < v.size() && !is_sep(v[i])) ++i;
+      double d;
+      if (start == i || !text_length(v.substr(start, i - start), percent_of, font_size, &d)) break;
+      if (!out->push_back(d)) [[unlikely]] return false;
+    }
+    return true;
+  }
+
+  // One character of the text: its place, and the run it goes to. False if memory ran out.
+  bool add_character(StringView c, uint32_t look, TextPlaces& places, TextLayout* t) {
+    TextRun run;
+    const auto given = [&](List<double> TextPlaces::*list, double* out) {
+      for (TextPlaces* p = &places; p; p = p->around)
+        if (p->index < (p->*list).count()) return *out = (p->*list)[p->index], true;
+      return false;
+    };
+    run.has_x = given(&TextPlaces::x, &run.x);
+    run.has_y = given(&TextPlaces::y, &run.y);
+    given(&TextPlaces::dx, &run.dx);
+    given(&TextPlaces::dy, &run.dy);
+    for (TextPlaces* p = &places; p; p = p->around)
+      if (p->rotate.count()) {   // (the last one goes on)
+        run.rotate = p->rotate[p->index < p->rotate.count() ? p->index : p->rotate.count() - 1];
+        break;
+      }
+    for (TextPlaces* p = &places; p; p = p->around) ++p->index;
+    const Look& s = *t->looks[look];
+    const bool own = t->every || t->runs.count() == 0 || t->runs[t->runs.count() - 1].look != look || run.has_x || run.has_y || run.dx != 0 || run.dy != 0 || run.rotate != 0 ||
+                     t->runs[t->runs.count() - 1].rotate != 0 || s.letter_spacing != 0 || (s.word_spacing != 0 && (c.equals(" ") || t->space));
+    if (own) {
+      run.start = static_cast<uint32_t>(t->text.size());
+      run.look = look;
+      if (!t->runs.push_back(run)) [[unlikely]] return false;
+    }
+    t->runs[t->runs.count() - 1].length += static_cast<uint32_t>(c.size());
+    return t->text.append(c);
+  }
+
+  // The characters in an element of a text, with the styles of the spans in it.
+  bool gather_text(const dom::Node* n, const Look& s, TextPlaces* around, TextLayout* t, int depth) {
+    constexpr uint64_t kMostText = 65536;
+    TextPlaces places(a_);
+    places.around = around;
+    if (!length_list(n, "x", view_w_, s.font_size, &places.x) || !length_list(n, "y", view_h_, s.font_size, &places.y) || !length_list(n, "dx", view_w_, s.font_size, &places.dx) ||
+        !length_list(n, "dy", view_h_, s.font_size, &places.dy) || !length_list(n, "rotate", 1, 1, &places.rotate)) [[unlikely]] return false;
+    UniquePointer<Look> kept = UniquePointer<Look>::make(a_, copy(s));
+    if (!kept) [[unlikely]] return false;
+    const uint32_t look = static_cast<uint32_t>(t->looks.count());
+    if (!t->looks.push_back(util::move(kept))) [[unlikely]] return false;
+    for (const dom::Node* c = n->first_child; c; c = c->next) {
+      if (c->type == dom::NodeType::Text) {
+        const StringView text = c->data.view();
+        for (uint64_t i = 0; i < text.size() && t->text.size() < kMostText;) {
+          uint64_t size = 1;
+          while (i + size < text.size() && (static_cast<uint8_t>(text[i + size]) & 0xC0) == 0x80) ++size;
+          const bool blank = text[i] == ' ' || text[i] == '\n' || text[i] == '\t' || text[i] == '\r';
+          const StringView character = blank ? StringView(" ") : text.substr(i, size);
+          i += size;
+          if (blank && t->space && !s.keep_space) continue;
+          if (!add_character(character, look, places, t)) [[unlikely]] return false;
+          t->space = blank;
+        }
+        continue;
+      }
+      if (!c->is_element() || depth > 24 || !(c->is_tag("tspan") || c->is_tag("a") || c->is_tag("textpath"))) continue;
+      bool none;
+      Look inner = style_of(c, s, &none);
+      inner.opacity *= s.opacity;
+      if (!none && !gather_text(c, inner, &places, t, depth + 1)) [[unlikely]] return false;
+    }
+    return true;
+  }
+
+  double run_width(const TextRun& run, const TextLayout& t) {
+    const Look& s = *t.looks[run.look];
+    const StringView text = t.text.view().substr(run.start, run.length);
+    double width;
+    CanvasTextMetrics m;
+    if (fonts_) {
+      if (!measure_canvas_text(a_, canvas_font_of(s), text, 2, 0, &m)) [[unlikely]] ok_ = false;
+      width = m.width;
+    } else {
+      bitmap_->state().font_size = s.font_size;
+      width = bitmap_->measure_text(text);
+    }
+    return width + s.letter_spacing + (text.equals(" ") ? s.word_spacing : 0);
+  }
+
+  // How far below the place of a run its alphabetic baseline is, and how far its letters go up and down from there.
+  double baseline_of(const Look& s, double* ascent, double* descent) {
+    *ascent = s.font_size * 0.75, *descent = s.font_size * 0.25;
+    if (fonts_) {
+      const font::ScaledMetrics m = fonts_->metrics(font_of(s));
+      *ascent = static_cast<double>(m.ascent) / font::kFixedOne;
+      *descent = static_cast<double>(m.descent) / font::kFixedOne;
+    }
+    using Baseline = Look::Baseline;
+    switch (s.baseline) {
+      case Baseline::Top: return *ascent - s.raised;
+      case Baseline::Hanging: return *ascent * 0.8 - s.raised;
+      case Baseline::Middle: return s.font_size * 0.26 - s.raised;   // (half the height of an x)
+      case Baseline::Central: return (*ascent - *descent) / 2 - s.raised;
+      case Baseline::Bottom: return -*descent - s.raised;
+      default: return -s.raised;
+    }
   }
 
   void text_element(const dom::Node* n, const Look& s) {
-    CanvasState& st = bitmap_.state();
-    String text(a_);
-    dom::text_content(n, &text);
-    // white space is collapsed
-    String line(a_);
-    bool space = true;
-    for (uint64_t i = 0; i < text.size(); ++i) {
-      const char c = text[i];
-      if (c == ' ' || c == '\n' || c == '\t' || c == '\r') {
-        if (!space) line.push_back(' ');
-        space = true;
-      } else {
-        line.push_back(c);
-        space = false;
+    TextLayout t(a_);
+    double wanted = 0;
+    const bool fitted = text_length(attr(n, "textlength"), view_w_, s.font_size, &wanted) && wanted > 0, with_glyphs = attr(n, "lengthadjust").equals("spacingAndGlyphs");
+    t.every = fitted && !with_glyphs;
+    if (!gather_text(n, s, nullptr, &t, 0)) [[unlikely]] {
+      ok_ = false;
+      return;
+    }
+    if (t.runs.count() && t.space && !t.looks[t.runs[t.runs.count() - 1].look]->keep_space) --t.runs[t.runs.count() - 1].length;   // (a space at the end is not there)
+    while (t.runs.count() && t.runs[t.runs.count() - 1].length == 0) t.runs.remove_at(t.runs.count() - 1);
+    if (t.runs.count() == 0) return;
+    // where each run is: after the one before it, but for what the attributes say
+    double x = 0, y = 0;
+    for (TextRun& run : t.runs) {
+      x = (run.has_x ? run.x : x) + run.dx;
+      y = (run.has_y ? run.y : y) + run.dy;
+      run.x = x, run.y = y;
+      run.width = run_width(run, t);
+      x += run.width;
+    }
+    if (fitted) {   // (spread over, or stretched to, the length the text should have)
+      const double start = t.runs[0].x, length = x - start, by = length > 0 ? wanted / length : 1, gap = t.runs.count() > 1 ? (wanted - length) / static_cast<double>(t.runs.count() - 1) : 0;
+      double index = 0;
+      for (TextRun& run : t.runs) {
+        run.x = with_glyphs ? start + (run.x - start) * by : run.x + index * gap;
+        run.stretch = with_glyphs ? by : 1;
+        run.width *= run.stretch;
+        index += 1;
       }
     }
-    while (line.size() && line[line.size() - 1] == ' ') line.truncate(line.size() - 1);
-    if (line.empty()) return;
-    const double x = length_attr(n, "x", view_w_), y = length_attr(n, "y", view_h_);
+    // a place of its own starts a part of the text that text-anchor is for
+    for (uint64_t first = 0; first < t.runs.count();) {
+      uint64_t end = first + 1;
+      while (end < t.runs.count() && !t.runs[end].has_x && !t.runs[end].has_y) ++end;
+      const uint8_t anchor = t.looks[t.runs[first].look]->anchor;
+      const double width = t.runs[end - 1].x + t.runs[end - 1].width - t.runs[first].x;
+      for (uint64_t i = first; i < end && anchor; ++i) t.runs[i].x -= anchor == 1 ? width / 2 : width;
+      first = end;
+    }
+    Box box;
+    for (TextRun& run : t.runs) {
+      double ascent, descent;
+      run.y += baseline_of(*t.looks[run.look], &ascent, &descent);
+      box.add(run.x, run.y - ascent);
+      box.add(run.x + run.width, run.y + descent);
+      if (measuring_) measure_run(run, *t.looks[run.look], ascent, descent);
+    }
+    if (measuring_) return;
+    for (const TextRun& run : t.runs) draw_run(run, *t.looks[run.look], t.text.view().substr(run.start, run.length), box);
+  }
+
+  void draw_run(const TextRun& run, const Look& s, StringView text, const Box& box) {
+    if (s.hidden) return;
+    CanvasState& st = bitmap_->state();
     st.font_size = s.font_size;
     st.font_bold = s.weight >= 600;
     st.font_text_length = 0;
-    st.text_align = s.anchor == 1 ? 4 : s.anchor == 2 ? 3 : 2;
+    st.text_align = 2;
     st.text_baseline = 0;
-    Box none;
+    if (fonts_ && glyphs_) glyphs_->want_glyphs(font_of(s), text);
+    double x = run.x, y = run.y;
+    const bool moved = run.rotate != 0 || run.stretch != 1;
+    if (moved) {
+      const double angle = run.rotate * kPi / 180, c = fmath::cos(angle), d = fmath::sin(angle);
+      bitmap_->save();
+      bitmap_->transform_by(make_transform(c * run.stretch, d * run.stretch, -d, c, x, y));
+      x = y = 0;
+    }
+    const auto draw = [&](bool stroke) {
+      constexpr double kMost = 1e9;
+      if (!fonts_) return stroke ? bitmap_->stroke_text(text, x, y, kMost) : bitmap_->fill_text(text, x, y, kMost);
+      return draw_canvas_text(*bitmap_, a_, canvas_font_of(s), text, x, y, kMost, stroke);
+    };
     CanvasPaint paint;
-    if (make_paint(s.fill, s, none, s.fill_opacity * s.opacity, &paint)) {
-      st.fill = paint;
-      ok_ &= draw_line(line, s, x, y, false);
+    if (make_paint(s.fill, s, box, s.fill_opacity * s.opacity, &paint)) {
+      bitmap_->state().fill = paint;
+      ok_ &= draw(false);
     }
     CanvasPaint outline;
-    if (s.stroke.kind != Paint::Kind::None && make_paint(s.stroke, s, none, s.stroke_opacity * s.opacity, &outline)) {
-      st.stroke = outline;
-      st.line_width = s.stroke_width;
-      ok_ &= draw_line(line, s, x, y, true);
+    if (s.stroke.kind != Paint::Kind::None && s.stroke_width > 0 && make_paint(s.stroke, s, box, s.stroke_opacity * s.opacity, &outline)) {
+      bitmap_->state().stroke = outline;
+      bitmap_->state().line_width = s.stroke_width;
+      ok_ &= draw(true);
     }
+    if (moved) bitmap_->restore();
+  }
+
+  // --- Layers: what is filtered, or see-through as a whole, is drawn on a picture of its own first
+  // Goes through an element without drawing it, for the box around its shapes (as filters mean it: no strokes) and the one around its ink, in its own user space.
+  struct Measure {
+    Transform inverse = Transform::Identity();   // from pixels to the user space of the element
+    Box box, ink;
+  };
+
+  void measure_point(double device_x, double device_y, double reach) {
+    double x, y;
+    transform_point(measuring_->inverse, device_x, device_y, &x, &y);
+    measuring_->box.add(x, y);
+    measuring_->ink.add(x - reach, y - reach);
+    measuring_->ink.add(x + reach, y + reach);
+  }
+  // How far the stroke of a shape in the current user space goes out, in the one of the element.
+  double stroke_reach(const Look& s) const {
+    if (s.stroke.kind == Paint::Kind::None || !(s.stroke_width > 0)) return 0;
+    const Transform m = transform_times(measuring_->inverse, bitmap_->state().ctm);
+    const double area = tr_a(m) * tr_d(m) - tr_b(m) * tr_c(m);
+    return s.stroke_width / 2 * (s.join == 0 && s.miter > 1.5 ? s.miter : 1.5) * fmath::sqrt(area < 0 ? -area : area);
+  }
+  void measure_path(const Path& path, const Look& s) {
+    List<CanvasPoint> points(a_);
+    List<Path::Sub> subs(a_);
+    if (!path.flatten(Transform::Identity(), &points, &subs)) [[unlikely]] {
+      ok_ = false;
+      return;
+    }
+    const double reach = stroke_reach(s);
+    for (const CanvasPoint& p : points) measure_point(p.x, p.y, reach);
+  }
+  void measure_run(const TextRun& run, const Look& s, double ascent, double descent) {
+    const double angle = run.rotate * kPi / 180, c = fmath::cos(angle), d = fmath::sin(angle), reach = stroke_reach(s) + s.font_size * 0.3;   // (letters that lean out of their box)
+    for (const double dx : {0.0, run.width})
+      for (const double dy : {-ascent, descent}) {
+        double x, y;
+        transform_point(bitmap_->state().ctm, run.x + c * dx - d * dy, run.y + d * dx + c * dy, &x, &y);
+        measure_point(x, y, reach);
+      }
+  }
+
+  // The steps of a filter property.
+  struct FilterStep {
+    const dom::Node* element = nullptr;   // url(): a <filter> ...
+    FilterBox region;                     // ... and where it works, in user space
+    SvgFilterStep function;
+  };
+  // Reads the property. False if it is to be left alone as a whole (a mistake, an address that is none of a filter); `*nothing`: the element is not shown.
+  bool filter_steps(const Look& s, const Box& bounds, List<FilterStep>* out, bool* nothing) {
+    const StringView v = s.filter.view();
+    for (uint64_t i = 0; i < v.size();) {
+      while (i < v.size() && is_sep(v[i])) ++i;
+      if (i >= v.size()) break;
+      const uint64_t open = v.find('(', i);
+      if (open == StringView::npos) return false;
+      uint64_t close = open;
+      for (uint32_t depth = 0; close < v.size(); ++close) {
+        depth += v[close] == '(';
+        if (v[close] == ')' && --depth == 0) break;
+      }
+      if (close >= v.size()) return false;
+      const StringView name = v.substr(i, open - i).trimmed();
+      StringView inside = v.substr(open + 1, close - open - 1).trimmed();
+      i = close + 1;
+      FilterStep step;
+      if (name.equals_ignore_case("url")) {
+        if (inside.size() >= 2 && (inside[0] == '"' || inside[0] == '\'')) inside = inside.substr(1, inside.size() - 2);
+        step.element = inside.starts_with('#') ? by_id(inside.substr(1)) : nullptr;
+        if (!step.element || !step.element->is_tag("filter")) return false;
+        const bool user = attr(step.element, "filterunits").trimmed().equals("userSpaceOnUse");
+        const double w = bounds.empty() ? 0 : bounds.x1 - bounds.x0, h = bounds.empty() ? 0 : bounds.y1 - bounds.y0;
+        if (!user && (w <= 0 || h <= 0)) *nothing = true;
+        const auto part = [&](const char* attribute, double fallback, double whole) {
+          double d;
+          const StringView text = attr(step.element, attribute);
+          if (user) return read_length(text, whole, &d) ? d : fallback * whole;
+          return (number_value(text, &d) ? d : fallback) * whole;   // (a fraction of the box)
+        };
+        step.region = {part("x", -0.1, user ? view_w_ : w), part("y", -0.1, user ? view_h_ : h), part("width", 1.2, user ? view_w_ : w), part("height", 1.2, user ? view_h_ : h)};
+        if (!user) step.region.x += bounds.x0, step.region.y += bounds.y0;
+        if (!(step.region.width > 0) || !(step.region.height > 0)) *nothing = true;
+      } else if (!parse_filter_function(name, inside, s.color, s.font_size, &step.function)) {
+        return false;
+      }
+      if (!out->push_back(step)) [[unlikely]] return ok_ = false;
+    }
+    return true;
+  }
+
+  // Draws the element on a layer, has the filter work on that, and puts it on the picture with the opacity of the element.
+  void layered(const dom::Node* n, StringView tag, const Look& s, int depth) {
+    Look inner = copy(s);
+    inner.opacity = 1;
+    const Transform ctm = bitmap_->state().ctm;
+    Measure measure;
+    if (!transform_invert(ctm, &measure.inverse)) return;
+    measuring_ = &measure;
+    bitmap_->save();
+    shape(n, tag, inner, depth);
+    bitmap_->restore();
+    measuring_ = nullptr;
+    List<FilterStep> steps(a_);
+    bool nothing = false;
+    if (!filter_steps(s, measure.box, &steps, &nothing)) steps.clear(), nothing = false;
+    if (nothing || !ok_) return;
+    // the part of the user space that the layer is for: the ink, the regions of the filters, and what blurs and shadows add
+    Box cover, reach = measure.ink;
+    const auto join = [&](const Box& b) {
+      if (b.empty()) return;
+      cover.add(b.x0, b.y0);
+      cover.add(b.x1, b.y1);
+    };
+    if (steps.count() == 0 || !steps[0].element) join(reach);
+    for (const FilterStep& step : steps) {
+      if (step.element) {
+        reach = Box();
+        reach.add(step.region.x, step.region.y);
+        reach.add(step.region.x + step.region.width, step.region.y + step.region.height);
+      } else if (!reach.empty() && (step.function.kind == SvgFilterStep::Kind::Blur || step.function.kind == SvgFilterStep::Kind::DropShadow)) {
+        const double soft = 3 * step.function.amount + 1, dx = step.function.dx, dy = step.function.dy;
+        reach = {reach.x0 - soft + (dx < 0 ? dx : 0), reach.y0 - soft + (dy < 0 ? dy : 0), reach.x1 + soft + (dx > 0 ? dx : 0), reach.y1 + soft + (dy > 0 ? dy : 0)};
+      }
+      join(reach);
+    }
+    if (cover.empty()) return;
+    const double scale_x = fmath::sqrt(tr_a(ctm) * tr_a(ctm) + tr_b(ctm) * tr_b(ctm)), scale_y = fmath::sqrt(tr_c(ctm) * tr_c(ctm) + tr_d(ctm) * tr_d(ctm));
+    if (!(scale_x > 0) || !(scale_y > 0)) return;
+    // what is far outside of the picture is left out (a little of it may be blurred into it)
+    const double margin = steps.count() ? 256 : 2, right = bitmap_->width() + margin, bottom = bitmap_->height() + margin;
+    Box seen;
+    for (const double cx : {-margin, right})
+      for (const double cy : {-margin, bottom}) {
+        double x, y;
+        transform_point(measure.inverse, cx, cy, &x, &y);
+        seen.add(x, y);
+      }
+    cover = {cover.x0 > seen.x0 ? cover.x0 : seen.x0, cover.y0 > seen.y0 ? cover.y0 : seen.y0, cover.x1 < seen.x1 ? cover.x1 : seen.x1, cover.y1 < seen.y1 ? cover.y1 : seen.y1};
+    if (!(cover.x1 > cover.x0) || !(cover.y1 > cover.y0)) return;
+    SvgFilterFrame frame;
+    frame.bounds = measure.box.empty() ? FilterBox() : FilterBox{measure.box.x0, measure.box.y0, measure.box.x1 - measure.box.x0, measure.box.y1 - measure.box.y0};
+    frame.view_width = view_w_;
+    frame.view_height = view_h_;
+    frame.scale_x = scale_x;
+    frame.scale_y = scale_y;
+    const double most = static_cast<double>(steps.count() ? SvgFilterFrame::kMaxPixels : CanvasBitmap::kMaxPixels / 4);
+    const double pixels = (cover.x1 - cover.x0) * scale_x * ((cover.y1 - cover.y0) * scale_y);
+    // pixel for pixel where the drawing is not turned: the layer then starts at a whole pixel of the picture
+    const bool exact = transform_axis_aligned(ctm) && tr_a(ctm) > 0 && tr_d(ctm) > 0 && pixels <= most;
+    int32_t left = 0, top = 0;
+    const auto floor_of = [](double v) { return static_cast<int32_t>(v) - (v < static_cast<int32_t>(v)); };
+    if (exact) {
+      left = floor_of(cover.x0 * tr_a(ctm) + tr_e(ctm));
+      top = floor_of(cover.y0 * tr_d(ctm) + tr_f(ctm));
+      frame.width = static_cast<uint32_t>(floor_of(cover.x1 * tr_a(ctm) + tr_e(ctm)) + 1 - left);
+      frame.height = static_cast<uint32_t>(floor_of(cover.y1 * tr_d(ctm) + tr_f(ctm)) + 1 - top);
+      frame.origin_x = (left - tr_e(ctm)) / tr_a(ctm);
+      frame.origin_y = (top - tr_f(ctm)) / tr_d(ctm);
+    } else {
+      const double by = pixels > most ? fmath::sqrt(most / pixels) : 1;
+      frame.scale_x = scale_x * by;
+      frame.scale_y = scale_y * by;
+      // where the drawing is mirrored, or turned by a quarter, the pixels of the layer still fall on those of the picture
+      const auto start = [&](double from, double scale, double along, double across, double e, double f) {
+        const double move = along != 0 ? (along > 0 ? e : -e) : (across > 0 ? f : -f), whole = from * scale + move;
+        return (whole - (along == 0 || across == 0 ? whole - floor_of(whole) : 0) - move) / scale;
+      };
+      frame.origin_x = start(cover.x0, frame.scale_x, tr_a(ctm), tr_b(ctm), tr_e(ctm), tr_f(ctm));
+      frame.origin_y = start(cover.y0, frame.scale_y, tr_c(ctm), tr_d(ctm), tr_e(ctm), tr_f(ctm));
+      const auto size = [](double length) {
+        const double pixels_needed = length + 1;
+        return static_cast<uint32_t>(pixels_needed < CanvasBitmap::kMaxDimension ? pixels_needed : CanvasBitmap::kMaxDimension);
+      };
+      frame.width = size((cover.x1 - frame.origin_x) * frame.scale_x);
+      frame.height = size((cover.y1 - frame.origin_y) * frame.scale_y);
+    }
+    UniquePointer<CanvasBitmap> layer = UniquePointer<CanvasBitmap>::make(a_, a_, frame.width, frame.height);
+    if (!layer || !layer->valid()) [[unlikely]] {
+      ok_ = false;
+      return;
+    }
+    layer->set_transform(make_transform(frame.scale_x, 0, 0, frame.scale_y, -frame.origin_x * frame.scale_x, -frame.origin_y * frame.scale_y));
+    CanvasBitmap* const picture = bitmap_;
+    bitmap_ = layer.get();
+    shape(n, tag, inner, depth);
+    bitmap_ = picture;
+    ImageSource drawn = layer->snapshot();
+    ArrayView<uint32_t> filtered;
+    if (steps.count() && ok_) {
+      SvgFilterRun run(a_, frame, *this);
+      bool good = run.begin(drawn);
+      for (uint64_t i = 0; i < steps.count() && good; ++i) good = steps[i].element ? run.run_element(steps[i].element, steps[i].region) : run.run_function(steps[i].function);
+      layer.reset();
+      filtered = allocate_view<uint32_t>(a_, uint64_t{frame.width} * frame.height);
+      ok_ = ok_ && good && run.finish(filtered);
+      drawn.pixels = filtered;
+      drawn.width = drawn.pitch = frame.width;
+      drawn.height = frame.height;
+    }
+    if (ok_ && drawn.valid()) {
+      bitmap_->state().global_alpha = s.opacity < 0 ? 0 : s.opacity > 1 ? 1 : s.opacity;
+      if (exact) {
+        bitmap_->set_transform(Transform::Identity());
+        ok_ &= bitmap_->draw_image(drawn, 0, 0, frame.width, frame.height, left, top, frame.width, frame.height);
+      } else {
+        ok_ &= bitmap_->draw_image(drawn, 0, 0, frame.width, frame.height, frame.origin_x, frame.origin_y, frame.width / frame.scale_x, frame.height / frame.scale_y);
+      }
+      bitmap_->state().global_alpha = 1;
+    }
+    release_view(a_, filtered);
+  }
+
+  // Does the opacity of the element have to be put on all of it at once (its parts may lie on each other)?
+  static bool needs_layer(StringView tag, const Look& s) {
+    if (s.opacity >= 1) return false;
+    const bool group = tag.equals("g") || tag.equals("svg") || tag.equals("a") || tag.equals("switch") || tag.equals("use") || tag.equals("text");
+    return group || (s.fill.kind != Paint::Kind::None && s.stroke.kind != Paint::Kind::None);
+  }
+
+  // ISvgFilterHost
+  SvgFilterLook filter_look(const dom::Node* primitive) override {
+    constexpr uint32_t kDeepest = 16;
+    const dom::Node* chain[kDeepest];
+    uint32_t count = 0;
+    for (const dom::Node* n = primitive; n && n->is_element() && n != root_ && count < kDeepest; n = n->parent) chain[count++] = n;
+    Look s(a_);
+    if (styles_) inherit(root_, &s);
+    bool none;
+    s = style_of(root_, s, &none);
+    while (count > 0) s = style_of(chain[--count], s, &none);
+    return {with_alpha(s.flood_color, s.flood_opacity), s.lighting_color, s.linear_filters};
+  }
+  bool draw_referenced(StringView id, CanvasBitmap* onto) override {
+    const dom::Node* target = by_id(id);
+    if (!target || use_depth_ > 6) return false;
+    CanvasBitmap* const picture = bitmap_;
+    bitmap_ = onto;
+    ++use_depth_;
+    node(target, Look(a_), 0);
+    --use_depth_;
+    bitmap_ = picture;
+    return true;
+  }
+  bool read_picture(StringView address, media::Image* out) override {
+    ByteBuffer bytes(a_);
+    String type(a_);
+    if (!address.starts_with("data:") || !decode_data_url(a_, address, &bytes, &type)) return false;   // (a drawing does not load anything from elsewhere)
+    return media::decode_image(bytes.view(), out) || rasterize_svg(a_, StringView(bytes.view()), out);
   }
 
   void node(const dom::Node* n, const Look& parent, int depth) {
@@ -743,11 +1265,14 @@ class SvgDrawer {
     bool none;
     Look s = style_of(n, parent, &none);
     if (none) return;
-    bitmap_.save();
+    bitmap_->save();
     StringView transform = attr(n, "transform");
     if (!transform.empty()) apply_transform(transform);
-    if (!s.hidden || tag.equals("g") || tag.equals("svg") || tag.equals("a") || tag.equals("switch")) shape(n, tag, s, depth);
-    bitmap_.restore();
+    if (!s.hidden || tag.equals("g") || tag.equals("svg") || tag.equals("a") || tag.equals("switch") || tag.equals("text")) {
+      if (!measuring_ && (!s.filter.empty() || needs_layer(tag, s))) layered(n, tag, s, depth);
+      else shape(n, tag, s, depth);
+    }
+    bitmap_->restore();
   }
 
   void children(const dom::Node* n, const Look& s, int depth) {
@@ -755,7 +1280,7 @@ class SvgDrawer {
   }
 
   void shape(const dom::Node* n, StringView tag, const Look& s, int depth) {
-    Path& path = bitmap_.path();
+    Path& path = bitmap_->path();
     path.clear();
     Box box;
     if (tag.equals("g") || tag.equals("a") || tag.equals("switch")) {
@@ -763,7 +1288,7 @@ class SvgDrawer {
       return;
     }
     if (tag.equals("svg")) {   // (nested: placed at x, y; its own viewBox is not applied)
-      bitmap_.transform_by(make_transform(1, 0, 0, 1, length_attr(n, "x", view_w_), length_attr(n, "y", view_h_)));
+      bitmap_->transform_by(make_transform(1, 0, 0, 1, length_attr(n, "x", view_w_), length_attr(n, "y", view_h_)));
       children(n, s, depth);
       return;
     }
@@ -773,7 +1298,7 @@ class SvgDrawer {
       if (!href.starts_with('#')) return;
       const dom::Node* target = by_id(href.substr(1));
       if (!target || target == n || use_depth_ > 6) return;
-      bitmap_.transform_by(make_transform(1, 0, 0, 1, length_attr(n, "x", view_w_), length_attr(n, "y", view_h_)));
+      bitmap_->transform_by(make_transform(1, 0, 0, 1, length_attr(n, "x", view_w_), length_attr(n, "y", view_h_)));
       ++use_depth_;
       if (target->is_tag("symbol")) children(target, s, depth);
       else node(target, s, depth + 1);
@@ -859,14 +1384,16 @@ class SvgDrawer {
   }
 
  private:
-  CanvasBitmap& bitmap_;
+  CanvasBitmap* bitmap_;   // (the picture itself, or the layer that is being drawn)
   const dom::Node* root_;
   ISvgStyles* styles_;
+  ICanvasFonts* glyphs_;
   font::FontSet* fonts_;
   allocators::IAllocator& a_;
   double view_w_ = 300, view_h_ = 150;
   int use_depth_ = 0;
   bool ok_ = true;
+  Measure* measuring_ = nullptr;   // an element is gone through for its size: nothing is drawn
 };
 
 bool parse_view_box(const dom::Node* svg, double* v) {
@@ -902,7 +1429,7 @@ void svg_natural_size(const dom::Node* svg, uint32_t* width, uint32_t* height, b
   *height = static_cast<uint32_t>(h < 1 ? 1 : h > 4096 ? 4096 : h);
 }
 
-bool draw_svg(const dom::Node* svg, CanvasBitmap* bitmap, ISvgStyles* styles, font::FontSet* fonts) {
+bool draw_svg(const dom::Node* svg, CanvasBitmap* bitmap, ISvgStyles* styles, ICanvasFonts* fonts) {
   const double W = bitmap->width(), H = bitmap->height();
   double vb[4];
   double minx = 0, miny = 0, vw = W, vh = H;
@@ -939,6 +1466,17 @@ bool looks_like_svg(StringView text) {
 }
 
 namespace {
+
+// The fonts for the text of an SVG file, which has none of its own.
+class FileFonts final : public ICanvasFonts {
+ public:
+  explicit FileFonts(font::FontSet* fonts) : fonts_(fonts) {}
+  font::FontSet* canvas_fonts() override { return fonts_; }
+  void want_glyphs(font::FontHandle, StringView) override {}
+
+ private:
+  font::FontSet* fonts_;
+};
 
 // The style sheets in an SVG file (its <style> elements).
 class FileStyles final : public ISvgStyles {
@@ -990,7 +1528,8 @@ bool rasterize_svg(allocators::IAllocator& allocator, StringView text, media::Im
   if (h > 2048) h = 2048;
   CanvasBitmap bitmap(allocator, w, h);
   FileStyles styles(allocator, doc);
-  if (!bitmap.valid() || !draw_svg(svg, &bitmap, styles.any() ? &styles : nullptr, fonts)) return false;
+  FileFonts file_fonts(fonts);
+  if (!bitmap.valid() || !draw_svg(svg, &bitmap, styles.any() ? &styles : nullptr, &file_fonts)) return false;
   const ImageSource pixels = bitmap.snapshot();
   if (!pixels.valid() || !out->create(w, h)) return false;
   for (uint32_t y = 0; y < h; ++y)

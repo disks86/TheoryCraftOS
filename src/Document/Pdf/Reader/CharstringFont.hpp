@@ -23,6 +23,7 @@
 #pragma once
 #include "Document/Pdf/Reader/PdfObject.hpp"
 #include "Document/Xps/XpsRaster.hpp"
+#include "Font/CffOutlines.hpp"
 #include "ObjectContainer/Dictionary.hpp"
 #include "Utility/String.hpp"
 
@@ -46,17 +47,18 @@ class IOutlineFont {
   ~IOutlineFont() = default;
 };
 
+// (The outlines are src/Font/CffOutlines.hpp's; here are the names and the encoding, which only documents use.)
 class CffFont final : public IOutlineFont {
  public:
-  explicit CffFont(allocators::IAllocator& allocator) : allocator_(allocator), charset_(allocator) {}
+  explicit CffFont(allocators::IAllocator& allocator) : cff_(allocator) {}
 
   // `data` must outlive the font. False if it is not a CFF font, or its outlines cannot be found.
   [[nodiscard]] bool parse(ConstByteView data);
   // A font of CIDs (its charset says which glyph each is); its glyphs have no names.
-  bool is_cid() const { return cid_; }
+  bool is_cid() const { return cff_.is_cid(); }
   uint32_t glyph_for_cid(uint32_t cid) const;   // kNoGlyph
 
-  uint32_t glyph_count() const override { return static_cast<uint32_t>(charstrings_.count); }
+  uint32_t glyph_count() const override { return cff_.glyph_count(); }
   uint32_t glyph_named(StringView name) const override;
   uint32_t glyph_encoded(uint8_t code) const override;
   StringView name_encoded(uint8_t code) const override;
@@ -64,49 +66,12 @@ class CffFont final : public IOutlineFont {
   double advance(uint32_t glyph) const override;
 
  private:
-  struct Index {
-    ConstByteView offsets, data;   // data starts at the byte before the first object, as offsets count from 1
-    uint32_t count = 0;
-    uint8_t offset_size = 1;
-    ConstByteView operator[](uint32_t i) const;
-  };
-  struct Private {
-    Index subrs;
-    double default_width = 0, nominal_width = 0;
-  };
-  struct TopDict {
-    uint32_t charset = 0, encoding = 0, charstrings = 0, private_size = 0, private_offset = 0, fd_array = 0, fd_select = 0;
-    double matrix[6] = {0.001, 0, 0, 0.001, 0, 0};
-    bool has_matrix = false, cid = false;
-    int32_t charstring_type = 2;
-  };
-  struct Run;
-  static constexpr uint32_t kMaxFontDicts = 256;
-
-  static bool read_index(ConstByteView data, uint64_t* at, Index* out);
-  static bool read_dict(ConstByteView dict, TopDict* top, Private* priv, uint32_t* subrs);
-  bool read_private(const TopDict& top, Private* out) const;
-  bool read_charset(uint32_t offset);
   bool read_encoding(uint32_t offset);
-  uint32_t font_dict_of(uint32_t glyph) const;
   StringView string(uint32_t sid) const;
-  bool run(ConstByteView program, Run* run, uint32_t depth) const;
-  bool run_glyph(uint32_t glyph, xps::PathData* path, double* width, double x, double y, uint32_t depth) const;
 
-  allocators::IAllocator& allocator_;
+  font::CffOutlines cff_;
   ConstByteView data_;
-  Index strings_, global_subrs_, charstrings_;
-  List<uint16_t> charset_;          // glyph to string number, or to CID
   uint16_t encoding_[256] = {};     // code to glyph, 0: none
-  bool cid_ = false;
-  double matrix_[6] = {0.001, 0, 0, 0.001, 0, 0};
-  struct FontDict {
-    Private priv;
-    double matrix[6];
-  };
-  FontDict dicts_[kMaxFontDicts];
-  uint32_t dict_count_ = 1;
-  ConstByteView fd_select_;
 };
 
 class Type1Font final : public IOutlineFont {

@@ -5967,7 +5967,8 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     var done = Promise.resolve().then(function () { return typeof callback === 'function' ? callback() : undefined; });
     return { ready: done, finished: done, updateCallbackDone: done, skipTransition: function () {} };
   });
-  // --- CSS Font Loading: FontFace, FontFaceSet (document.fonts), FontFaceSetLoadEvent. Loading checks that the data is there and looks like a font; the renderer reads @font-face itself.
+  // --- CSS Font Loading: FontFace, FontFaceSet (document.fonts), FontFaceSetLoadEvent. The engine keeps the files and draws with them (PageFonts): it loads the
+  // ones of @font-face rules that text needs by itself and says so in __font_news(); a face made here is handed over as it is added to document.fonts, and loaded here.
   var ffDom = function (message, name) { return new DOMException(message, name); };
   var FF_DESCRIPTORS = ['style', 'weight', 'stretch', 'unicodeRange', 'variant', 'featureSettings', 'variationSettings', 'display', 'ascentOverride', 'descentOverride', 'lineGapOverride'];
   var FF_DEFAULTS = { style: 'normal', weight: 'normal', stretch: 'normal', unicodeRange: 'U+0-10FFFF', variant: 'normal', featureSettings: 'normal', variationSettings: 'normal', display: 'auto', ascentOverride: 'normal', descentOverride: 'normal', lineGapOverride: 'normal' };
@@ -5991,10 +5992,12 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     });
     return out;
   };
+  // Is the face for any of the characters?
   var ffCovers = function (face, text) {
+    if (face.unicodeRange === FF_DEFAULTS.unicodeRange) return true;
     var ranges = ffRanges(face.unicodeRange);
-    for (var ch of String(text)) { var cp = ch.codePointAt(0), hit = false; for (var i = 0; i < ranges.length; i++) if (cp >= ranges[i][0] && cp <= ranges[i][1]) { hit = true; break; } if (!hit) return false; }
-    return true;
+    for (var ch of String(text)) { var cp = ch.codePointAt(0); for (var i = 0; i < ranges.length; i++) if (cp >= ranges[i][0] && cp <= ranges[i][1]) return true; }
+    return false;
   };
   var ffSetDescriptor = function (face, name, value) {
     var v = String(value).trim();
@@ -6011,23 +6014,39 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     }
     out.push(cur.trim()); return out;
   };
-  var ffParseSource = function (text) {
+  // The sources of a src descriptor: `key` is what the engine knows one by. Ones in a format, or for a technology, that it does not have are left out.
+  var ffParseSource = function (text, fromRule) {
     var parts = ffSplitSources(String(text)), out = [];
     for (var i = 0; i < parts.length; i++) {
-      var m = /^(url|local)\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]*))\s*\)(?:\s+format\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\))?(?:\s+tech\([^)]*\))?$/i.exec(parts[i]);
+      var m = /^(url|local)\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]*(?:\s+[^)\s]+)*))\s*\)(?:\s+format\(\s*(?:"([^"]*)"|'([^']*)'|([^)\s]*))\s*\))?(?:\s+tech\(([^)]*)\))?$/i.exec(parts[i]);
       if (!m) return null;
-      out.push({ kind: m[1].toLowerCase(), value: m[2] !== undefined ? m[2] : m[3] !== undefined ? m[3] : m[4] });
+      var value = m[2] !== undefined ? m[2] : m[3] !== undefined ? m[3] : m[4], format = m[5] || m[6] || m[7], kind = m[1].toLowerCase(), key = value;
+      if (kind === 'url' && m[4] !== undefined && /\s/.test(value)) return null;
+      if (format && !/^(?:woff2?|truetype|opentype|collection)(?:-variations)?$/i.test(format)) continue;
+      if (m[8] && !m[8].split(',').every(function (t) { return /^(?:variations|features-opentype|palettes|incremental)$/i.test(t.trim()); })) continue;
+      if (kind === 'local') key = 'local:' + value.replace(/[\r\n]/g, ' ');
+      else if (!fromRule) { try { key = new URL(value, document.baseURI).href; } catch (e) { return null; } }
+      out.push({ kind: kind, value: value, key: key });
     }
     return out;
   };
-  var ffLooksLikeFont = function (bytes) {
-    if (bytes.length < 4) return false;
-    var tag = String.fromCharCode(bytes[0], bytes[1], bytes[2], bytes[3]);
-    return tag === 'OTTO' || tag === 'true' || tag === 'wOFF' || tag === 'wOF2' || tag === 'ttcf' || tag === 'typ1' || (bytes[0] === 0 && bytes[1] === 1 && bytes[2] === 0 && bytes[3] === 0);
+  var ffBuffers = 0;
+  // What the engine knows of a face from its sources: 'loaded', 'error' (none of them is any good) or 'unloaded'.
+  var ffKnown = function (face) {
+    for (var i = 0; i < face.__src.length; i++) { var state = __font_state(face.__src[i].key); if (state === 1) return 'loaded'; if (state === 0) return 'unloaded'; }
+    return 'error';
   };
-  var ffInit = function (face, family, source, descriptors) {
+  var ffFamily = function (face) { return face.__family.trim().replace(/^(["'])(.*)\1$/, '$2'); };
+  // Hands the face over to the engine as number `index` of the ones scripts added.
+  var ffPut = function (face, index) {
+    var css = ''; ['style', 'weight', 'stretch', 'unicodeRange', 'display'].forEach(function (n) { if (face.__d[n] !== FF_DEFAULTS[n]) css += FF_CSSNAME[n] + ':' + face.__d[n] + ';'; });
+    if (face.__bytes && face.__status === 'loaded') __font_store(face.__key, face.__bytes);
+    __font_set(index, ffFamily(face), css, face.__bytes ? face.__key : face.__src.map(function (s) { return s.key; }).join('\n'));
+  };
+  var ffChanged = function (face) { face.__sets.forEach(function (s) { var i = s.__faces.indexOf(face); if (i >= 0) ffPut(face, i); }); };
+  var ffInit = function (face, family, source, descriptors, fromRule) {
     var d = {}; FF_DESCRIPTORS.forEach(function (n) { d[n] = FF_DEFAULTS[n]; });
-    hide(face, '__d', d); hide(face, '__family', String(family)); hide(face, '__status', 'unloaded'); hide(face, '__sets', []); hide(face, '__src', null); hide(face, '__bytes', null); hide(face, '__error', null);
+    hide(face, '__d', d); hide(face, '__family', String(family)); hide(face, '__status', 'unloaded'); hide(face, '__sets', []); hide(face, '__src', null); hide(face, '__bytes', null); hide(face, '__error', null); hide(face, '__key', '');
     var resolve, reject, p = new Promise(function (a, b) { resolve = a; reject = b; }); p.catch(function () {});
     hide(face, '__loaded', p); hide(face, '__resolve', resolve); hide(face, '__reject', reject);
     var failure = null;
@@ -6036,13 +6055,19 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
       try { Object.keys(descriptors || {}).forEach(function (n) { if (FF_DESCRIPTORS.indexOf(n) >= 0) ffSetDescriptor(face, n, descriptors[n]); }); } catch (e) { failure = e.message; }
     }
     if (!failure) {
-      if (typeof source === 'string') { var list = ffParseSource(source); if (!list) failure = 'The source is not valid.'; else face.__src = list; }
+      if (typeof source === 'string') { var list = ffParseSource(source, fromRule); if (!list) failure = 'The source is not valid.'; else face.__src = list; }
       else if (source instanceof ArrayBuffer) face.__bytes = new Uint8Array(source.slice(0));
       else if (ArrayBuffer.isView(source)) face.__bytes = new Uint8Array(source.buffer.slice(source.byteOffset, source.byteOffset + source.byteLength));
       else failure = 'The source is not valid.';
     }
     if (failure) ffFail(face, ffDom(failure, 'SyntaxError'), true);
-    else if (face.__bytes) { ffBegin(face); Promise.resolve().then(function () { if (ffLooksLikeFont(face.__bytes)) ffSucceed(face); else ffFail(face, ffDom('The font data could not be decoded.', 'SyntaxError')); }); }
+    else if (face.__bytes) {
+      face.__key = 'buffer:' + (++ffBuffers); ffBegin(face);
+      Promise.resolve().then(function () {   // (only looked at while no set has it: it is handed over when one gets it)
+        if (__font_store(face.__sets.length ? face.__key : '', face.__bytes)) ffSucceed(face);
+        else ffFail(face, ffDom('The font data could not be decoded.', 'SyntaxError'));
+      });
+    }
   };
   var ffNotify = function (face, from, to) { face.__sets.slice().forEach(function (s) { ffSetChanged(s, face, from, to); }); };
   var ffBegin = function (face) { var was = face.__status; face.__status = 'loading'; ffNotify(face, was, 'loading'); };
@@ -6053,9 +6078,9 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     if (arguments.length < 2) throw new TypeError("Failed to construct 'FontFace': 2 arguments required, but only " + arguments.length + ' present.');
     ffInit(this, family, source, descriptors);
   }
-  Object.defineProperty(FontFace.prototype, 'family', { get: function () { return this.__family; }, set: function (v) { this.__family = String(v); }, enumerable: true, configurable: true });
+  Object.defineProperty(FontFace.prototype, 'family', { get: function () { return this.__family; }, set: function (v) { this.__family = String(v); ffChanged(this); }, enumerable: true, configurable: true });
   FF_DESCRIPTORS.forEach(function (n) {
-    Object.defineProperty(FontFace.prototype, n, { get: function () { return this.__d[n]; }, set: function (v) { ffSetDescriptor(this, n, v); }, enumerable: true, configurable: true });
+    Object.defineProperty(FontFace.prototype, n, { get: function () { return this.__d[n]; }, set: function (v) { ffSetDescriptor(this, n, v); ffChanged(this); }, enumerable: true, configurable: true });
   });
   Object.defineProperty(FontFace.prototype, 'status', { get: function () { return this.__status; }, enumerable: true, configurable: true });
   Object.defineProperty(FontFace.prototype, 'loaded', { get: function () { return this.__loaded; }, enumerable: true, configurable: true });
@@ -6063,17 +6088,16 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     var face = this;
     if (face.__status === 'unloaded') {
       ffBegin(face);
-      var sources = (face.__src || []).filter(function (s) { return s.kind === 'url' || s.kind === 'local'; }), index = 0;
+      var index = 0;
       var attempt = function () {
-        if (index >= sources.length) { ffFail(face, ffDom('A network error occurred.', 'NetworkError')); return; }
-        var s = sources[index++];
-        if (s.kind === 'local') { ffSucceed(face); return; }
-        if (typeof g.fetch !== 'function') { attempt(); return; }
+        if (face.__status !== 'loading') return;   // (the engine was faster: ffNews)
+        if (index >= face.__src.length) { ffFail(face, ffDom('A network error occurred.', 'NetworkError')); return; }
+        var s = face.__src[index++], state = __font_state(s.key);
+        if (state === 1 || (state === 0 && s.kind === 'local' && __font_store(s.key, null))) { ffSucceed(face); return; }
+        if (state === 2 || s.kind === 'local') { attempt(); return; }
         g.fetch(new URL(s.value, document.baseURI).href).then(function (r) { if (!r.ok) throw 0; return r.arrayBuffer(); }).then(function (buf) {
-          var bytes = new Uint8Array(buf);
-          if (!ffLooksLikeFont(bytes)) { ffFail(face, ffDom('The font data could not be decoded.', 'SyntaxError')); return; }
-          face.__bytes = bytes; ffSucceed(face);
-        }, function () { attempt(); });
+          if (__font_store(s.key, new Uint8Array(buf))) { if (face.__status === 'loading') ffSucceed(face); } else attempt();
+        }, function () { __font_store(s.key, null); attempt(); });
       };
       Promise.resolve().then(attempt);
     }
@@ -6108,10 +6132,12 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
   var ffNewSet = function () {
     var set = Object.create(FontFaceSet.prototype);
     hide(set, '__faces', []); hide(set, '__css', new Map()); hide(set, '__status', 'loaded'); hide(set, '__pending', []); hide(set, '__errors', []); hide(set, '__done', []);
-    hide(set, '__ready', Promise.resolve(set)); hide(set, '__readyResolve', null);
+    hide(set, '__ready', null); hide(set, '__readyResolve', null); hide(set, '__settled', false);
+    set.__ready = new Promise(function (r) { set.__readyResolve = r; });   // (kept back until the page was laid out, when it is known which fonts it needs)
     return set;
   };
-  var ffCssFaces = function (set) {
+  // The faces of the @font-face rules. One that is met for the first time has the state the engine's has, or starts as unloaded (`fresh`) for ffNews() to tell of it.
+  var ffCssFaces = function (set, fresh) {
     var out = [], seen = new Set();
     try {
       var sheets = document.styleSheets;
@@ -6125,7 +6151,10 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
             if (!face) {
               var st = r.style, family = st.getPropertyValue('font-family').replace(/^["']|["']$/g, ''), src = st.getPropertyValue('src'), desc = {};
               FF_DESCRIPTORS.forEach(function (n) { var v = st.getPropertyValue(FF_CSSNAME[n]); if (v) desc[n] = v; });
-              face = new FontFace(family, src || 'local("")', desc); face.__sets.push(set); set.__css.set(r, face);
+              face = Object.create(FontFace.prototype); ffInit(face, family, src || 'local("")', desc, true);
+              var known = face.__status === 'unloaded' && !fresh ? ffKnown(face) : '';
+              if (known === 'loaded') ffSucceed(face); else if (known === 'error') ffFail(face, ffDom('A network error occurred.', 'NetworkError'), true);
+              face.__sets.push(set); set.__css.set(r, face);
             }
             out.push(face);
           } else if (r.cssRules && r.type !== 7) walk(r.cssRules, depth + 1);
@@ -6143,36 +6172,60 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
       if (set.__pending.indexOf(face) < 0) set.__pending.push(face);
       if (set.__status !== 'loading') {
         set.__status = 'loading'; set.__errors = []; set.__done = [];
-        set.__ready = new Promise(function (r) { set.__readyResolve = r; });
-        ffFire(set, 'loading', []);
+        if (!set.__readyResolve) set.__ready = new Promise(function (r) { set.__readyResolve = r; });
+        Promise.resolve().then(function () { ffFire(set, 'loading', []); });
       }
     } else if (to === 'loaded' || to === 'error') {
       var i = set.__pending.indexOf(face); if (i < 0) return;
       set.__pending.splice(i, 1); (to === 'loaded' ? set.__done : set.__errors).push(face);
-      if (!set.__pending.length) {
-        var okay = set.__done, bad = set.__errors; set.__status = 'loaded'; set.__done = []; set.__errors = [];
-        Promise.resolve().then(function () {
-          ffFire(set, 'loadingdone', okay); if (bad.length) ffFire(set, 'loadingerror', bad);
-          var r = set.__readyResolve; set.__readyResolve = null; if (r) r(set);
-        });
-      }
+      ffFinish(set);
     }
   };
+  var ffReady = function (set) { if (set.__settled && set.__status === 'loaded' && set.__readyResolve) { var r = set.__readyResolve; set.__readyResolve = null; r(set); } };
+  var ffFinish = function (set) {
+    if (set.__pending.length || set.__status !== 'loading') return;
+    var okay = set.__done, bad = set.__errors; set.__status = 'loaded'; set.__done = []; set.__errors = [];
+    Promise.resolve().then(function () { ffFire(set, 'loadingdone', okay); if (bad.length) ffFire(set, 'loadingerror', bad); ffReady(set); });
+  };
+  // How far a face is from what is asked for, by the rules of font matching (stretch, then style, then weight): the least wins, and the last one of those that are equal.
+  var FF_STRETCH = { 'ultra-condensed': 50, 'extra-condensed': 62.5, 'condensed': 75, 'semi-condensed': 87.5, 'normal': 100, 'auto': 100, 'semi-expanded': 112.5, 'expanded': 125, 'extra-expanded': 150, 'ultra-expanded': 200 };
+  var ffSpan = function (text, names) { var v = text.split(/\s+/).map(function (w) { return names[w] !== undefined ? names[w] : parseFloat(w); }); return [v[0], v.length > 1 ? v[1] : v[0]]; };
+  var ffDistance = function (face, want) {
+    var s = ffSpan(face.stretch, FF_STRETCH), w = ffSpan(face.weight, { normal: 400, auto: 400, bold: 700 }), kind = face.style.split(/\s/)[0], away;
+    var stretch = want.stretch < s[0] ? s[0] - want.stretch + (want.stretch <= 100 ? 1000 : 0) : want.stretch > s[1] ? want.stretch - s[1] + (want.stretch > 100 ? 1000 : 0) : 0;
+    var style = { normal: ['normal', 'oblique', 'italic'], italic: ['italic', 'oblique', 'normal'], oblique: ['oblique', 'italic', 'normal'] }[want.style].indexOf(kind);
+    if (want.weight >= w[0] && want.weight <= w[1]) away = 0;
+    else if (want.weight >= 400 && want.weight <= 500) away = w[0] > want.weight && w[0] <= 500 ? w[0] - want.weight : w[1] < want.weight ? 1000 + want.weight - w[1] : 3000 + w[0] - want.weight;
+    else if (want.weight < 400) away = w[1] < want.weight ? want.weight - w[1] : 2000 + w[0] - want.weight;
+    else away = w[0] > want.weight ? w[0] - want.weight : 2000 + want.weight - w[1];
+    return stretch * 1e6 + style * 1e5 + away;
+  };
   var ffMatch = function (set, font, text, what) {
-    var parsed = ffParseFont(font, what), t = text === undefined ? ' ' : String(text);
-    return ffAll(set).filter(function (f) { return parsed.families.indexOf(f.family.replace(/^["']|["']$/g, '').toLowerCase()) >= 0 && ffCovers(f, t); });
+    var parsed = ffParseFont(font, what), t = text === undefined ? ' ' : String(text), all = ffAll(set), out = [];
+    var want = { style: 'normal', weight: 400, stretch: 100 };
+    parsed.prefix.toLowerCase().split(/\s+/).forEach(function (w) {
+      if (w === 'bold' || w === 'bolder') want.weight = 700; else if (w === 'lighter') want.weight = 100; else if (w === 'italic' || w === 'oblique') want.style = w; else if (/^\d+$/.test(w)) want.weight = +w; else if (w !== 'normal' && FF_STRETCH[w]) want.stretch = FF_STRETCH[w];
+    });
+    parsed.families.forEach(function (family) {
+      var faces = all.filter(function (f) { return ffFamily(f).toLowerCase() === family; }).map(function (f) { return { face: f, away: ffDistance(f, want) }; });
+      var best = faces.reduce(function (least, f) { return Math.min(least, f.away); }, Infinity);   // (several as good: the parts of one font, split by unicode-range)
+      faces.forEach(function (f) { if (f.away === best && ffCovers(f.face, t) && out.indexOf(f.face) < 0) out.push(f.face); });
+    });
+    return out;
   };
   method(FontFaceSet.prototype, 'add', function (face) {
     if (!(face instanceof FontFace)) throw new TypeError("Failed to execute 'add' on 'FontFaceSet': parameter 1 is not of type 'FontFace'.");
     if (this.__faces.indexOf(face) >= 0) return this;
     if (face.__status === 'error' && face.__error) throw ffDom("Failed to execute 'add' on 'FontFaceSet': Cannot add a FontFace that has failed to parse.", 'InvalidModificationError');
-    this.__faces.push(face); face.__sets.push(this);
+    this.__faces.push(face); face.__sets.push(this); ffPut(face, this.__faces.length - 1);
     if (face.__status === 'loading') ffSetChanged(this, face, 'unloaded', 'loading');
     return this;
   });
   method(FontFaceSet.prototype, 'delete', function (face) {
     var i = this.__faces.indexOf(face); if (i < 0) return false;
-    this.__faces.splice(i, 1); var j = face.__sets.indexOf(this); if (j >= 0) face.__sets.splice(j, 1); return true;
+    this.__faces.splice(i, 1); __font_remove(i); var j = face.__sets.indexOf(this); if (j >= 0) face.__sets.splice(j, 1);
+    var waiting = this.__pending.indexOf(face); if (waiting >= 0) { this.__pending.splice(waiting, 1); ffFinish(this); }
+    return true;
   });
   method(FontFaceSet.prototype, 'clear', function () { var set = this; this.__faces.slice().forEach(function (f) { set.delete(f); }); });
   method(FontFaceSet.prototype, 'has', function (face) { return ffAll(this).indexOf(face) >= 0; });
@@ -6208,7 +6261,24 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
   });
   Object.defineProperty(FontFaceSet.prototype, Symbol.toStringTag, { value: 'FontFaceSet', configurable: true });
   hide(g, 'FontFace', FontFace); hide(g, 'FontFaceSet', FontFaceSet); hide(g, 'FontFaceSetLoadEvent', FontFaceSetLoadEvent);
-  hide(doc, 'fonts', ffNewSet());
+  var ffPageSet = ffNewSet(), ffUsed = false;   // (a page that never looks at document.fonts is spared the walk over its style rules)
+  Object.defineProperty(doc, 'fonts', { get: function () { ffUsed = true; return ffPageSet; }, configurable: true });
+  // After a picture: the engine may have loaded fonts for it. `asked`: the numbers of the faces scripts added that it needs.
+  hide(g, '__font_news', function (asked) {
+    var set = ffPageSet;
+    if (asked) asked.split(',').map(function (i) { return set.__faces[+i]; }).forEach(function (f) { if (f) f.load(); });
+    if (ffUsed) {
+      var moved = [];
+      ffCssFaces(set, true).forEach(function (f) { if (f.__status === 'unloaded' || f.__status === 'loading') { var known = ffKnown(f); if (known !== 'unloaded') moved.push([f, known]); } });
+      moved.forEach(function (m) { if (m[0].__status === 'unloaded') ffBegin(m[0]); });
+      moved.forEach(function (m) { if (m[1] === 'loaded') ffSucceed(m[0]); else ffFail(m[0], ffDom('A network error occurred.', 'NetworkError')); });
+    }
+    set.__settled = true; ffReady(set);
+  });
+  hide(g, '__font_load_end', function (pending) {
+    var settle = function () { ffPageSet.__settled = true; ffReady(ffPageSet); };
+    if (pending) g.setTimeout(settle, 3000); else settle();
+  });
   if (doc.designMode === undefined) doc.designMode = 'off';
   if (doc.dir === undefined) doc.dir = '';
 
@@ -8288,7 +8358,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     if (plainRect) {
       method(EP, 'getBoundingClientRect', function () { var r = plainRect.call(this); return new DOMRect(r.x, r.y, r.width, r.height); });
       var plainRects = EP.getClientRects;
-      if (plainRects) method(EP, 'getClientRects', function () { var l = plainRects.call(this); var out = []; for (var i = 0; i < l.length; i++) out.push(new DOMRect(l[i].x, l[i].y, l[i].width, l[i].height)); return out; });
+      if (plainRects) method(EP, 'getClientRects', function () { var l = plainRects.call(this); var out = []; for (var i = 0; i < l.length; i++) out.push(new DOMRect(l[i].x, l[i].y, l[i].width, l[i].height)); Object.defineProperty(out, 'item', { value: function (i) { return out[i >>> 0] || null; } }); return out; });
     }
   }());
 
