@@ -10,14 +10,24 @@ conformance suites passes is in [ConformanceTests.md](ConformanceTests.md). This
 |---|---|
 | `Font/Woff2Decode.cpp`, `Media/Brotli.cpp` | WOFF2: the compressed stream, the transformed `glyf`/`loca` and `hmtx` tables |
 | `Font/CffOutlines.cpp` | OpenType fonts with CFF outlines (`OTTO`), also in PDF and XPS documents |
+| `Font/Variations.cpp` | variable fonts: `fvar`, `avar`, `gvar`, `HVAR`, `MVAR`, and the blends of `CFF2` |
+| `Font/OpenTypeLayout.cpp` | `GSUB`, `GPOS` and `GDEF`: ligatures, kerning, marks, the features a style turns on |
+| `Font/ComplexShaper.cpp` | text to glyphs: directions, scripts, Arabic joining, and the fallback for fonts without those tables |
 | `Browser/PageFonts` | the `@font-face` rules of a page and the fonts of its scripts: what is loaded, when, and what hears of it |
 
 A web font is fetched when text on the page, on a canvas or in a drawing needs a character of it. `local()` sources are looked for among the bundled fonts by full or
 PostScript name. `FontFace` and `document.fonts` load fonts for real: states, promises and the `loading`, `loadingdone` and `loadingerror` events follow the files,
 and a font that arrives is drawn in the page and on canvases.
 
-Not there: the axes of variable fonts (the default instance shows), kerning from `GPOS` and ligatures from `GSUB`, `size-adjust` and the `*-override` descriptors,
-`document.fonts` in workers.
+Text is shaped as HarfBuzz does it; `tests/FontShapingReferenceTest.cpp` compares glyph by glyph with the HarfBuzz of the host. A face without layout tables takes a
+short path with its `kern` table. `font-kerning`, `font-variant-*`, `font-feature-settings`, `font-optical-sizing` and `font-variation-settings` reach the shaper through
+`paint::FontSpec`; what an `@font-face` rule says of features and axes comes first and the element's own last. A variable font takes the weight, width and slant of
+the element within the ranges the rule gives. Each place in the space of its axes is a face of its own, made when text needs it (`FontSet::varied_face`).
+
+`fonts` in a worker is a set of its own. Its faces are drawn with on the worker's `OffscreenCanvas`.
+
+Not there: small capitals made of capitals where a font has none, the language systems `lang` picks, the reordering Indic, Khmer and Myanmar scripts need,
+`@font-feature-values`, and `fontKerning`, `letterSpacing` and the like as properties of a canvas.
 
 ## Drawings (SVG)
 
@@ -57,7 +67,11 @@ Boxes with `position: fixed` need neither. They are laid out in the coordinates 
 (`PushTransform` with `kWindowTransform`) that the painter, hit testing and the selection of text put where the window is. What is in window coordinates says so:
 `BoxRect::window`, `ScrollArea::fixed`, `PageElement::fixed`. A fixed box inside an element with a `transform` belongs to that element and scrolls with the page.
 
-Not there: the wheel only scrolls vertically, and `getBoundingClientRect()` measures the layout, without the `transform` of an element or of those around it.
+`getBoundingClientRect()`, `getClientRects()`, `IntersectionObserver`, `offsetX` / `offsetY` and `scrollIntoView()` go by where a box is drawn: `Page::record_geometry` keeps
+with each box what the transforms of the element and of those around it do to it (`paint::box_transform`, which the painter uses too). `offsetWidth`, `clientWidth`,
+`ResizeObserver` and the computed `width` measure the layout, before that, as the standards have it. 3D transforms are flattened, for drawing and measuring alike.
+
+Not there: the wheel only scrolls vertically.
 
 ## Frames
 
@@ -65,17 +79,22 @@ Each `<iframe>` has a `Page` of its own, as large as the box it is shown in. `Pa
 it), and once more when the layout gives a frame another size. The painter then puts a frame's display list into that of the page (`DisplayList::append`), moved to the
 box, cut to it and scrolled. A frame without a background shows the page behind it.
 
-- The top byte of an element's serial says which frame it is in (0: none), in display lists, scroll areas and everything the view tells the page.
-  `PagePicture::node()`, `inside()` and `hit()` understand such serials. The numbers stay a frame's own for as long as the frame is there.
+- The upper 12 bits of an element's serial say which frame it is in (0: none), in display lists, scroll areas and everything the view tells the page (`Dom/FrameSerial.hpp`).
+  `PagePicture::node()`, `inside()` and `hit()` understand such serials. The numbers stay a frame's own for as long as the frame is shown.
 - A picture keeps the documents of its frames, so the view can look up what was under the pointer after a frame has gone to another page.
-- Pictures, videos and canvases are drawn through `Page::object_painter()`, which finds the frame by that byte, and web fonts are only found by the page that declared them
+- Pictures, videos and canvases are drawn through `Page::object_painter()`, which finds the frame by that number, and web fonts are only found by the page that declared them
   (`WebFontList::scopes`).
 - Clicks and pointer events reach the frame in its own coordinates, also when it is scrolled, fixed or transformed. A button pressed in a frame is let go in it. Tab goes through
   the controls of a frame where the frame is in the page, and the wheel goes on to the page when the frame is at its end.
 
 `Page::render`, the text engine, still draws the pages in frames as text.
 
-Not there: a change in a frame lays out the page around it again as well; more than eight frames on a page, or frames more than three deep, stay empty.
+- A page keeps the boxes of its last picture (`Page::KeptLayout`). When only the pages in its frames changed or scrolled, or the caret blinked, the next picture is
+  painted from them without working out styles or the layout again. `Page::kept_layout_holds` says what else makes them stale; what is added to the layout that does not move
+  the document's version has to be checked there.
+
+A window has at most 1000 frames, those in frames included (as in Chromium), nested at most 16 deep: loading and drawing a frame runs inside of that of the page around
+it, on the same stack. Those beyond that stay empty. So does an `<iframe>` whose address is that of its own page or of one around it, as HTML asks.
 
 ## Canvas text
 

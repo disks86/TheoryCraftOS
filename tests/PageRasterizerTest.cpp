@@ -118,26 +118,25 @@ struct FrameDrawing {
     int32_t w = 0, h = 0;
     while (!__atomic_load_n(&d->stop, __ATOMIC_ACQUIRE))
       for (uint32_t tag = 1; tag <= 3; ++tag)
-        if (d->painter->background_image_size(tag << 24 | 7, "x", &w, &h)) __atomic_add_fetch(&d->drawn, 1, __ATOMIC_RELAXED);
+        if (d->painter->background_image_size(dom::framed_serial(tag, 7), "x", &w, &h)) __atomic_add_fetch(&d->drawn, 1, __ATOMIC_RELAXED);
     return nullptr;
   }
 };
 void test_frames_come_and_go() {
+  HeapAllocator a;
   FrameObjects own, inner;
-  browser::FramePainter page(own), middle(inner);
+  browser::FramePainter page(a, own), middle(a, inner);
   int32_t w = 0, h = 0;
-  CHECK(page.background_image_size(7, "x", &w, &h) && own.last == 7 && !page.background_image_size(1u << 24 | 7, "x", &w, &h));
+  CHECK(page.background_image_size(7, "x", &w, &h) && own.last == 7 && !page.background_image_size(dom::framed_serial(1, 7), "x", &w, &h));
   FrameDrawing drawing{&page};
   pthread_t thread;
   CHECK(pthread_create(&thread, nullptr, &FrameDrawing::run, &drawing) == 0);
   for (uint32_t round = 0; round < 300; ++round) {
     FrameObjects objects;
-    browser::FramePainter frame(objects);
-    middle.set(5, &frame, 0);   // (a frame in a frame)
-    page.set(1, &frame, 0);
-    page.set(2, &middle, 5);
-    page.set(0, &frame, 0);     // (no frame has these numbers)
-    page.set(256, &frame, 0);
+    browser::FramePainter frame(a, objects);
+    CHECK(middle.set(5, &frame, 0) && page.set(1, &frame, 0) && page.set(2, &middle, 5));   // (the last: a frame in a frame)
+    CHECK(!page.set(0, &frame, 0) && !page.set(dom::kMaxFrameTag + 1, &frame, 0));           // (no frame has these numbers)
+    CHECK(page.set(300 + round, &frame, 0));
     if (round % 50 == 0) {
       const uint32_t before = __atomic_load_n(&drawing.drawn, __ATOMIC_RELAXED);
       while (__atomic_load_n(&drawing.drawn, __ATOMIC_RELAXED) < before + 4) kernel::sleep_us(50);

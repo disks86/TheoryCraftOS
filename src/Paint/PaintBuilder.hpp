@@ -68,4 +68,8 @@ struct PaintOptions {
 // Builds the list for `tree` (replacing what `out` had). The page's extent is that of the root box. False if memory ran out or no measurer was given.
 bool build_display_list(const layout::BoxTree& tree, const PaintOptions& options, DisplayList* out);
 
+// What the transform, translate, rotate and scale of a box whose border box is at (x, y) do to it and to what is in it, as it is drawn: the 3D parts are flattened.
+// False if it has none (an inline box is not transformed).
+[[nodiscard]] bool box_transform(const layout::Box& box, layout::LayoutUnit x, layout::LayoutUnit y, const browser::StyleSheet& sheet, Affine* out);
+
 }  // namespace paint

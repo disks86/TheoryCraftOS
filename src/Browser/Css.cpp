@@ -1473,7 +1473,8 @@ enum Prop : uint16_t {
   pRowGap, pColumnGap, pGridTemplateColumns, pGridTemplateRows, pGridTemplateAreas, pGridAutoColumns, pGridAutoRows, pGridAutoFlow, pGridColumnStart, pGridColumnEnd,
   pGridRowStart, pGridRowEnd, pContent, pCounterReset, pCounterIncrement, pColumnCount, pColumnWidth, pBorderCollapse, pBorderSpacing, pTableLayout, pCaptionSide,
   // the pixel engine's longhands (the corners, the outline and the column rule keep their order: they are indexed from the first)
-  pFontFamily, pFontStretch, pFontVariantCaps, pFontVariantNumeric, pFontVariantLigatures, pLetterSpacing, pWordSpacing,
+  pFontFamily, pFontStretch, pFontVariantCaps, pFontVariantNumeric, pFontVariantLigatures, pFontVariantEastAsian, pFontVariantPosition, pFontVariantAlternates,
+  pFontKerning, pFontFeatureSettings, pFontVariationSettings, pFontOpticalSizing, pLetterSpacing, pWordSpacing,
   pBorderTopLeftRadius, pBorderTopRightRadius, pBorderBottomRightRadius, pBorderBottomLeftRadius, pBoxShadow, pTextShadow,
   pBackgroundImage, pBackgroundSize, pBackgroundPosition, pBackgroundRepeat, pBackgroundClip, pBackgroundOrigin, pBackgroundAttachment,
   pTransform, pTranslate, pRotate, pScale, pTransformOrigin, pOutlineWidth, pOutlineStyle, pOutlineColor, pOutlineOffset,
@@ -1492,6 +1493,83 @@ enum Prop : uint16_t {
   pBorderColorAll, pOverflow, pInset, pFlex, pFlexFlow, pGap, pGridColumn, pGridRow, pGridArea, pGridTemplate, pGrid, pPlaceContent, pPlaceItems, pPlaceSelf, pColumns,
   pBorderRadius, pOutline, pColumnRule, pTransition, pAnimation, pOverscrollBehavior, pFontVariant, pContainer, pAll, pMask,
 };
+
+// A value of font-stretch, as a percentage x10.
+bool read_font_stretch(StringView v, uint16_t* out) {
+  v = v.trimmed();
+  static const struct { const char* name; uint16_t x10; } kStretch[] = {{"ultra-condensed", 500}, {"extra-condensed", 625}, {"condensed", 750}, {"semi-condensed", 875},
+                                                                         {"normal", 1000}, {"semi-expanded", 1125}, {"expanded", 1250}, {"extra-expanded", 1500},
+                                                                         {"ultra-expanded", 2000}};
+  for (const auto& k : kStretch)
+    if (v.equals_ignore_case(k.name)) { *out = k.x10; return true; }
+  double d;
+  U unit;
+  if (parse_dimension(v, &d, &unit) && unit == U::Percent && d >= 0) {
+    const double clamped = d < 50 ? 50 : d > 200 ? 200 : d;
+    *out = static_cast<uint16_t>(clamped * 10 + 0.5);
+    return true;
+  }
+  return false;
+}
+
+// The bits of Style::font_variant a property stands for.
+constexpr uint32_t variant_mask(Prop p) {
+  switch (p) {
+    case pFontVariantCaps: return variant::kCapsMask;
+    case pFontVariantNumeric: return variant::kNumericMask;
+    case pFontVariantLigatures: return variant::kLigaturesMask;
+    case pFontVariantEastAsian: return variant::kEastAsianMask;
+    case pFontVariantPosition: return variant::kPositionMask;
+    case pFontVariantAlternates: return variant::kAlternatesMask;
+    default: return ~0u;
+  }
+}
+
+// The keywords of font-variant, or of the one of its longhands that `mask` is for. False if it is not a value: keywords that exclude each other, one that is twice, or one of another property.
+bool read_font_variant(StringView value, uint32_t mask, uint32_t* out) {
+  struct Keyword {
+    const char* name;
+    uint32_t bits, group;   // (one of a group only)
+  };
+  using namespace variant;
+  static constexpr Keyword kKeywords[] = {
+      {"small-caps", kSmallCaps, kCapsMask}, {"all-small-caps", kAllSmallCaps, kCapsMask}, {"petite-caps", kPetiteCaps, kCapsMask}, {"all-petite-caps", kAllPetiteCaps, kCapsMask},
+      {"unicase", kUnicase, kCapsMask}, {"titling-caps", kTitlingCaps, kCapsMask},
+      {"tabular-nums", kTabularNums, kTabularNums | kProportionalNums}, {"proportional-nums", kProportionalNums, kTabularNums | kProportionalNums},
+      {"lining-nums", kLiningNums, kLiningNums | kOldstyleNums}, {"oldstyle-nums", kOldstyleNums, kLiningNums | kOldstyleNums}, {"slashed-zero", kSlashedZero, kSlashedZero},
+      {"ordinal", kOrdinal, kOrdinal}, {"diagonal-fractions", kDiagonalFractions, kDiagonalFractions | kStackedFractions},
+      {"stacked-fractions", kStackedFractions, kDiagonalFractions | kStackedFractions},
+      {"common-ligatures", kCommonLigatures, kCommonLigatures | kNoCommonLigatures}, {"no-common-ligatures", kNoCommonLigatures, kCommonLigatures | kNoCommonLigatures},
+      {"discretionary-ligatures", kDiscretionaryLigatures, kDiscretionaryLigatures | kNoDiscretionaryLigatures},
+      {"no-discretionary-ligatures", kNoDiscretionaryLigatures, kDiscretionaryLigatures | kNoDiscretionaryLigatures},
+      {"historical-ligatures", kHistoricalLigatures, kHistoricalLigatures | kNoHistoricalLigatures}, {"no-historical-ligatures", kNoHistoricalLigatures, kHistoricalLigatures | kNoHistoricalLigatures},
+      {"contextual", kContextual, kContextual | kNoContextual}, {"no-contextual", kNoContextual, kContextual | kNoContextual},
+      {"sub", kSub, kPositionMask}, {"super", kSuper, kPositionMask}, {"historical-forms", kHistoricalForms, kHistoricalForms},
+      {"jis78", kJis78, kEastAsianForm}, {"jis83", kJis83, kEastAsianForm}, {"jis90", kJis90, kEastAsianForm}, {"jis04", kJis04, kEastAsianForm}, {"simplified", kSimplified, kEastAsianForm},
+      {"traditional", kTraditional, kEastAsianForm}, {"full-width", kFullWidth, kFullWidth | kProportionalWidth}, {"proportional-width", kProportionalWidth, kFullWidth | kProportionalWidth},
+      {"ruby", kRuby, kRuby}};
+  uint32_t bits = 0, words = 0;
+  uint64_t at = 0;
+  StringView part;
+  bool alone = false;
+  while (next_part(value, &at, &part)) {
+    ++words;
+    const bool normal = part.equals_ignore_case("normal"), none = part.equals_ignore_case("none") && (mask & kLigaturesMask);
+    if (normal || none) {
+      alone = true;
+      if (none) bits |= kNoLigatures;
+      continue;
+    }
+    const Keyword* found = nullptr;
+    for (const Keyword& k : kKeywords)
+      if (part.equals_ignore_case(k.name)) found = &k;
+    if (!found || !(found->group & mask) || (bits & found->group)) return false;
+    bits |= found->bits;
+  }
+  if (words == 0 || (alone && words > 1)) return false;
+  *out = bits;
+  return true;
+}
 
 struct PropertyName {
   const char* name;
@@ -1529,6 +1607,8 @@ const PropertyName kProperties[] = {
     {"column-width", pColumnWidth}, {"border-collapse", pBorderCollapse}, {"border-spacing", pBorderSpacing}, {"table-layout", pTableLayout},
     {"caption-side", pCaptionSide},
     {"font-family", pFontFamily}, {"font-stretch", pFontStretch}, {"font-width", pFontStretch}, {"font-variant", pFontVariant}, {"font-variant-caps", pFontVariantCaps},
+    {"font-variant-east-asian", pFontVariantEastAsian}, {"font-variant-position", pFontVariantPosition}, {"font-variant-alternates", pFontVariantAlternates}, {"font-kerning", pFontKerning},
+    {"font-feature-settings", pFontFeatureSettings}, {"-webkit-font-feature-settings", pFontFeatureSettings}, {"font-variation-settings", pFontVariationSettings}, {"font-optical-sizing", pFontOpticalSizing},
     {"font-variant-numeric", pFontVariantNumeric}, {"font-variant-ligatures", pFontVariantLigatures}, {"letter-spacing", pLetterSpacing}, {"word-spacing", pWordSpacing},
     {"border-radius", pBorderRadius}, {"-webkit-border-radius", pBorderRadius}, {"border-top-left-radius", pBorderTopLeftRadius}, {"border-top-right-radius", pBorderTopRightRadius},
     {"border-bottom-right-radius", pBorderBottomRightRadius}, {"border-bottom-left-radius", pBorderBottomLeftRadius}, {"border-start-start-radius", pBorderTopLeftRadius},
@@ -1578,10 +1658,10 @@ uint32_t longhands_of(Prop p, Prop* out) {
       break;
     case pMask: add(pMaskImage); add(pMaskPosition); add(pMaskSize); add(pMaskRepeat); break;
     case pFont:
-      add(pFontStyle); add(pFontWeight); add(pFontSize); add(pLineHeight); add(pFontFamily); add(pFontStretch); add(pFontVariantCaps); add(pFontVariantNumeric);
-      add(pFontVariantLigatures);
+      add(pFontStyle); add(pFontWeight); add(pFontSize); add(pLineHeight); add(pFontFamily); add(pFontStretch);
+      for (int i = pFontVariantCaps; i <= pFontOpticalSizing; ++i) add(static_cast<Prop>(i));
       break;
-    case pFontVariant: add(pFontVariantCaps); add(pFontVariantNumeric); add(pFontVariantLigatures); break;
+    case pFontVariant: for (int i = pFontVariantCaps; i <= pFontVariantAlternates; ++i) add(static_cast<Prop>(i)); break;
     case pBorderRadius: for (int i = 0; i < 4; ++i) add(static_cast<Prop>(pBorderTopLeftRadius + i)); break;
     case pOutline: add(pOutlineWidth); add(pOutlineStyle); add(pOutlineColor); break;
     case pColumnRule: add(pColumnRuleWidth); add(pColumnRuleStyle); add(pColumnRuleColor); break;
@@ -1700,9 +1780,15 @@ void copy_property(Prop p, const Style& from, Style* to) {
     case pCaptionSide: to->caption_bottom = from.caption_bottom; break;
     case pFontFamily: to->font_family = from.font_family; to->control_font = from.control_font; to->code = from.code; break;
     case pFontStretch: to->font_stretch_x10 = from.font_stretch_x10; break;
-    case pFontVariantCaps: to->font_variant = static_cast<uint16_t>((to->font_variant & ~kVariantCapsMask) | (from.font_variant & kVariantCapsMask)); break;
-    case pFontVariantNumeric: to->font_variant = static_cast<uint16_t>((to->font_variant & ~kVariantNumericMask) | (from.font_variant & kVariantNumericMask)); break;
-    case pFontVariantLigatures: to->font_variant = static_cast<uint16_t>((to->font_variant & ~kVariantNoLigatures) | (from.font_variant & kVariantNoLigatures)); break;
+    case pFontVariantCaps: case pFontVariantNumeric: case pFontVariantLigatures: case pFontVariantEastAsian: case pFontVariantPosition: case pFontVariantAlternates: {
+      const uint32_t mask = variant_mask(p);
+      to->font_variant = (to->font_variant & ~mask) | (from.font_variant & mask);
+      break;
+    }
+    case pFontKerning: to->font_kerning = from.font_kerning; break;
+    case pFontFeatureSettings: to->font_features = from.font_features; break;
+    case pFontVariationSettings: to->font_variations = from.font_variations; break;
+    case pFontOpticalSizing: to->font_optical_sizing = from.font_optical_sizing; break;
     case pLetterSpacing: to->letter_spacing_px100 = from.letter_spacing_px100; break;
     case pWordSpacing: to->word_spacing_px100 = from.word_spacing_px100; break;
     case pBorderTopLeftRadius: case pBorderTopRightRadius: case pBorderBottomRightRadius: case pBorderBottomLeftRadius:
@@ -1816,7 +1902,8 @@ bool inherited_property(Prop p) {
   switch (p) {
     case pColor: case pFontSize: case pFontWeight: case pFontStyle: case pLineHeight: case pTextAlign: case pTextIndent: case pTextTransform: case pTextDecorationLine:
     case pWhiteSpace: case pWordBreak: case pOverflowWrap: case pListStyleType: case pListStylePosition: case pVisibility: case pBorderCollapse: case pBorderSpacing:
-    case pCaptionSide: case pFontFamily: case pFontStretch: case pFontVariantCaps: case pFontVariantNumeric: case pFontVariantLigatures: case pLetterSpacing:
+    case pCaptionSide: case pFontFamily: case pFontStretch: case pFontVariantCaps: case pFontVariantNumeric: case pFontVariantLigatures: case pFontVariantEastAsian: case pFontVariantPosition:
+    case pFontVariantAlternates: case pFontKerning: case pFontFeatureSettings: case pFontVariationSettings: case pFontOpticalSizing: case pLetterSpacing:
     case pQuotes: case pTabSize: case pAccentColor: case pWordSpacing: case pTextShadow: case pCursor: case pPointerEvents: case pUserSelect: case pWritingMode: case pDirection: case pColorScheme: case pListStyleImage:
       return true;
     default: return false;
@@ -3482,7 +3569,7 @@ struct CssApply {
   bool font_stretch_value(StringView v, uint16_t* out) const;
   bool parse_edge_color(StringView v, uint32_t* out) const;
   void set_outline_like(StringView value, int32_t* width, BorderStyle* border, bool* auto_style, uint32_t* color);
-  void set_font_variant(StringView value, bool caps, bool numeric, bool ligatures);
+  void set_font_variant(StringView value, uint32_t mask);
   void set_background_shorthand(StringView value, bool mask = false);
   void set_transition_shorthand(StringView value);
   void set_animation_shorthand(StringView value);
@@ -3626,7 +3713,10 @@ void CssApply::apply_value(Prop p, StringView value) {
       style->font_weight = weight_set ? weight : 400;
       style->bold = style->font_weight >= 600;
       style->font_stretch_x10 = stretch;
-      style->font_variant = small_caps ? kVariantSmallCaps : 0;
+      style->font_variant = small_caps ? variant::kSmallCaps : 0;
+      style->font_kerning = font::FontKerning::Auto;
+      style->font_optical_sizing = true;
+      style->font_features = style->font_variations = TextRef();
       set_font_size(size_part);
       if (!lh_part.empty()) set_line_height(lh_part);
       else style->line_height_px100 = -1;
@@ -4066,10 +4156,34 @@ void CssApply::apply_value(Prop p, StringView value) {
       if (font_stretch_value(value, &st)) style->font_stretch_x10 = st;
       break;
     }
-    case pFontVariantCaps: set_font_variant(value, true, false, false); break;
-    case pFontVariantNumeric: set_font_variant(value, false, true, false); break;
-    case pFontVariantLigatures: set_font_variant(value, false, false, true); break;
-    case pFontVariant: set_font_variant(value, true, true, true); break;
+    case pFontVariantCaps: case pFontVariantNumeric: case pFontVariantLigatures: case pFontVariantEastAsian: case pFontVariantPosition: case pFontVariantAlternates: case pFontVariant:
+      set_font_variant(value, variant_mask(p));
+      break;
+    case pFontKerning: {
+      static const KeywordValue kKinds[] = {{"auto", 0}, {"normal", 1}, {"none", 2}};
+      int k;
+      if (KEYWORD(value, kKinds, &k)) style->font_kerning = static_cast<font::FontKerning>(k);
+      break;
+    }
+    case pFontOpticalSizing:
+      if (eq(value, "auto") || eq(value, "none")) style->font_optical_sizing = eq(value, "auto");
+      break;
+    case pFontFeatureSettings: {
+      List<font::FontFeature> read(sheet.allocator_);
+      if (!value.trimmed().empty() && font::parse_feature_settings(value, &read)) {
+        if (read.empty()) style->font_features = TextRef();
+        else keep_text(value.trimmed(), &style->font_features);
+      }
+      break;
+    }
+    case pFontVariationSettings: {
+      List<font::FontVariation> read(sheet.allocator_);
+      if (!value.trimmed().empty() && font::parse_variation_settings(value, &read)) {
+        if (read.empty()) style->font_variations = TextRef();
+        else keep_text(value.trimmed(), &style->font_variations);
+      }
+      break;
+    }
     case pLetterSpacing:
       if (eq(value, "normal")) style->letter_spacing_px100 = 0;
       else if (parse_length(value, false, &l, false) && l.is_px()) style->letter_spacing_px100 = l.px100;
@@ -4396,22 +4510,7 @@ bool CssApply::font_weight_number(StringView v, uint16_t* out) const {
   return false;
 }
 
-bool CssApply::font_stretch_value(StringView v, uint16_t* out) const {
-  v = v.trimmed();
-  static const struct { const char* name; uint16_t x10; } kStretch[] = {{"ultra-condensed", 500}, {"extra-condensed", 625}, {"condensed", 750}, {"semi-condensed", 875},
-                                                                         {"normal", 1000}, {"semi-expanded", 1125}, {"expanded", 1250}, {"extra-expanded", 1500},
-                                                                         {"ultra-expanded", 2000}};
-  for (const auto& k : kStretch)
-    if (eq(v, k.name)) { *out = k.x10; return true; }
-  double d;
-  U unit;
-  if (parse_dimension(v, &d, &unit) && unit == U::Percent && d >= 0) {
-    const double clamped = d < 50 ? 50 : d > 200 ? 200 : d;
-    *out = static_cast<uint16_t>(clamped * 10 + 0.5);
-    return true;
-  }
-  return false;
-}
+bool CssApply::font_stretch_value(StringView v, uint16_t* out) const { return read_font_stretch(v, out); }
 
 // A colour of an outline or a rule: currentcolor (and invert) follow the text colour (0), transparent is kTransparentBorder.
 bool CssApply::parse_edge_color(StringView v, uint32_t* out) const {
@@ -4443,40 +4542,9 @@ void CssApply::set_outline_like(StringView value, int32_t* width, BorderStyle* b
   *color = c;
 }
 
-void CssApply::set_font_variant(StringView value, bool caps, bool numeric, bool ligatures) {
-  uint16_t bits = 0;
-  uint64_t at = 0;
-  StringView part;
-  bool valid = true;
-  while (next_part(value, &at, &part)) {
-    static const struct { const char* name; uint16_t bit; bool is_caps, is_numeric, is_ligatures; } kTokens[] = {
-        {"small-caps", kVariantSmallCaps, true, false, false}, {"all-small-caps", kVariantAllSmallCaps, true, false, false}, {"petite-caps", kVariantPetiteCaps, true, false, false},
-        {"all-petite-caps", kVariantAllPetiteCaps, true, false, false}, {"unicase", kVariantUnicase, true, false, false}, {"titling-caps", kVariantTitlingCaps, true, false, false},
-        {"tabular-nums", kVariantTabularNums, false, true, false}, {"proportional-nums", kVariantProportionalNums, false, true, false},
-        {"lining-nums", kVariantLiningNums, false, true, false}, {"oldstyle-nums", kVariantOldstyleNums, false, true, false}, {"slashed-zero", kVariantSlashedZero, false, true, false},
-        {"ordinal", kVariantOrdinal, false, true, false}, {"diagonal-fractions", kVariantDiagonalFractions, false, true, false},
-        {"stacked-fractions", kVariantStackedFractions, false, true, false}, {"none", kVariantNoLigatures, false, false, true}};
-    bool found = false;
-    if (eq(part, "normal")) continue;
-    if (eq(part, "common-ligatures") || eq(part, "no-common-ligatures") || eq(part, "discretionary-ligatures") || eq(part, "no-discretionary-ligatures") ||
-        eq(part, "historical-ligatures") || eq(part, "no-historical-ligatures") || eq(part, "contextual") || eq(part, "no-contextual")) {
-      if (eq(part, "no-common-ligatures") && ligatures) bits |= kVariantNoLigatures;
-      continue;
-    }
-    for (const auto& t : kTokens) {
-      if (!eq(part, t.name)) continue;
-      found = true;
-      if ((t.is_caps && !caps) || (t.is_numeric && !numeric) || (t.is_ligatures && !ligatures)) valid = false;
-      else bits = static_cast<uint16_t>(bits | t.bit);
-    }
-    if (!found && !(eq(part, "sub") || eq(part, "super") || eq(part, "traditional") || eq(part, "ruby") || eq(part, "jis78") || eq(part, "full-width") || eq(part, "proportional-width"))) valid = false;
-  }
-  if (!valid || value.trimmed().empty()) return;
-  uint16_t clear = 0;
-  if (caps) clear |= kVariantCapsMask;
-  if (numeric) clear |= kVariantNumericMask;
-  if (ligatures) clear |= kVariantNoLigatures;
-  style->font_variant = static_cast<uint16_t>((style->font_variant & ~clear) | bits);
+void CssApply::set_font_variant(StringView value, uint32_t mask) {
+  uint32_t bits = 0;
+  if (read_font_variant(value, mask, &bits)) style->font_variant = (style->font_variant & ~mask) | bits;
 }
 
 // transform-origin: x [y [z]]
@@ -6274,9 +6342,14 @@ bool StyleSheet::parse_font_face(StringView body) {
       }
     } else if (is("font-weight")) {
       uint64_t at = 0;
-      StringView a, b, extra;
+      StringView a;
       double w[2];
       uint32_t n = 0;
+      if (value.trimmed().equals_ignore_case("auto")) {
+        face.weight_auto = true;
+        face.weight_min = face.weight_max = 400;
+        return;
+      }
       while (next_part(value, &at, &a)) {
         if (n == 2) return;
         if (a.equals_ignore_case("normal")) w[n++] = 400;
@@ -6285,7 +6358,7 @@ bool StyleSheet::parse_font_face(StringView body) {
         else ++n;
       }
       if (n == 0) return;
-      (void)b; (void)extra;
+      face.weight_auto = false;
       face.weight_min = static_cast<uint16_t>(w[0] + 0.5);
       face.weight_max = static_cast<uint16_t>((n == 2 ? w[1] : w[0]) + 0.5);
       if (face.weight_min > face.weight_max) { const uint16_t t = face.weight_min; face.weight_min = face.weight_max; face.weight_max = t; }
@@ -6293,7 +6366,8 @@ bool StyleSheet::parse_font_face(StringView body) {
       uint64_t at = 0;
       StringView a;
       if (!next_part(value, &at, &a)) return;
-      if (a.equals_ignore_case("normal")) face.style = 0;
+      face.style_auto = a.equals_ignore_case("auto");
+      if (a.equals_ignore_case("normal") || face.style_auto) face.style = 0;
       else if (a.equals_ignore_case("italic")) face.style = 1;
       else if (a.equals_ignore_case("oblique")) {
         face.style = 2;
@@ -6304,6 +6378,11 @@ bool StyleSheet::parse_font_face(StringView body) {
           if (!angle_degrees(angle, ctx, &deg[n])) return;
           ++n;
         }
+        if (n == 2 && deg[0] > deg[1]) {
+          const double first = deg[0];
+          deg[0] = deg[1];
+          deg[1] = first;
+        }
         face.oblique_min_x100 = to_px100(deg[0]);
         face.oblique_max_x100 = to_px100(n == 2 ? deg[1] : deg[0]);
       }
@@ -6312,6 +6391,11 @@ bool StyleSheet::parse_font_face(StringView body) {
       StringView a;
       uint16_t v[2];
       uint32_t n = 0;
+      if (value.trimmed().equals_ignore_case("auto")) {
+        face.stretch_auto = true;
+        face.stretch_min = face.stretch_max = 1000;
+        return;
+      }
       static const struct { const char* name; uint16_t x10; } kStretch[] = {{"ultra-condensed", 500}, {"extra-condensed", 625}, {"condensed", 750}, {"semi-condensed", 875},
                                                                              {"normal", 1000}, {"semi-expanded", 1125}, {"expanded", 1250}, {"extra-expanded", 1500},
                                                                              {"ultra-expanded", 2000}};
@@ -6327,8 +6411,28 @@ bool StyleSheet::parse_font_face(StringView body) {
         v[n++] = static_cast<uint16_t>((d < 50 ? 50 : d > 200 ? 200 : d) * 10 + 0.5);
       }
       if (n == 0) return;
+      face.stretch_auto = false;
       face.stretch_min = v[0] < (n == 2 ? v[1] : v[0]) ? v[0] : (n == 2 ? v[1] : v[0]);
       face.stretch_max = v[0] < (n == 2 ? v[1] : v[0]) ? (n == 2 ? v[1] : v[0]) : v[0];
+    } else if (is("size-adjust") || is("ascent-override") || is("descent-override") || is("line-gap-override")) {
+      double d;
+      U unit;
+      const bool normal = value.trimmed().equals_ignore_case("normal");
+      if (is("size-adjust")) {
+        if (parse_dimension(value.trimmed(), &d, &unit) && unit == U::Percent && d >= 0) face.adjustment.size = static_cast<float>(d / 100);
+        return;
+      }
+      if (!normal && (!parse_dimension(value.trimmed(), &d, &unit) || unit != U::Percent || d < 0)) return;
+      float& part = is("ascent-override") ? face.adjustment.ascent : is("descent-override") ? face.adjustment.descent : face.adjustment.line_gap;
+      part = normal ? -1 : static_cast<float>(d / 100);
+    } else if (is("font-feature-settings")) {
+      List<font::FontFeature> read(allocator_);
+      if (font::parse_feature_settings(value, &read) && !keep_span(read.empty() ? StringView() : value.trimmed(), &face.features)) ok = false;
+    } else if (is("font-variation-settings")) {
+      List<font::FontVariation> read(allocator_);
+      if (font::parse_variation_settings(value, &read) && !keep_span(read.empty() ? StringView() : value.trimmed(), &face.variations)) ok = false;
+    } else if (is("font-variant")) {
+      (void)read_font_variant(value, ~0u, &face.variant);
     } else if (is("unicode-range")) {
       uint64_t at = 0;
       StringView item;
@@ -6358,6 +6462,15 @@ bool StyleSheet::parse_font_face(StringView body) {
   return font_faces_.push_back(face);
 }
 
+bool StyleSheet::font_variant_of(StringView value, uint32_t* bits) { return read_font_variant(value, ~0u, bits); }
+
+bool StyleSheet::font_stretch_of(StringView value, uint16_t* percent) {
+  uint16_t x10;
+  if (!read_font_stretch(value, &x10)) return false;
+  *percent = static_cast<uint16_t>(x10 / 10);
+  return true;
+}
+
 bool StyleSheet::font_face(uint32_t index, FontFace* out) const {
   if (index >= font_faces_.count()) return false;
   const FontFaceData& d = font_faces_[index];
@@ -6379,6 +6492,13 @@ bool StyleSheet::font_face(uint32_t index, FontFace* out) const {
   out->stretch_min_x10 = d.stretch_min;
   out->stretch_max_x10 = d.stretch_max;
   out->display = d.display;
+  out->weight_auto = d.weight_auto;
+  out->style_auto = d.style_auto;
+  out->stretch_auto = d.stretch_auto;
+  out->adjustment = d.adjustment;
+  out->variant = d.variant;
+  out->features = span_text(d.features);
+  out->variations = span_text(d.variations);
   if (d.range_count > 0 && d.first_range <= unicode_ranges_.count() && d.range_count <= unicode_ranges_.count() - d.first_range)
     out->unicode_ranges = ArrayView<const UnicodeRange>(unicode_ranges_.view()).subview(d.first_range, d.range_count);
   return true;
@@ -6878,6 +6998,11 @@ void StyleSheet::each_svg_declaration(const dom::Node* element, StringView inlin
       case pFontStyle: name = "font-style"; break;
       case pFontFamily: name = "font-family"; break;
       case pFont: name = "font"; break;
+      case pFontStretch: name = "font-stretch"; break;
+      case pFontKerning: name = "font-kerning"; break;
+      case pFontFeatureSettings: name = "font-feature-settings"; break;
+      case pFontVariationSettings: name = "font-variation-settings"; break;
+      case pFontVariant: name = "font-variant"; break;
       case pFilter: name = "filter"; break;
       case pLetterSpacing: name = "letter-spacing"; break;
       case pWordSpacing: name = "word-spacing"; break;

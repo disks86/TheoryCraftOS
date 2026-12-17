@@ -885,7 +885,9 @@ add_executable(BOOTX64
   src/Font/FontDataSymbols.cpp
   src/Font/FontDataArabic.cpp
   src/Font/Bidi.cpp
-  src/Font/JoiningForms.cpp
+  src/Font/OpenTypeLayout.cpp
+  src/Font/Variations.cpp
+  src/Font/FontFeatures.cpp
   src/Font/ComplexShaper.cpp
   src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp
   src/Hardware/GraphicsProcessingUnit/SystemGpu.cpp

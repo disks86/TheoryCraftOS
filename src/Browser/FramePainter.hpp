@@ -16,27 +16,30 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// Draws the pictures, videos and canvases of a page and of the pages in its frames: the top byte of a serial says which frame an element is in. The thread that
+// Draws the pictures, videos and canvases of a page and of the pages in its frames: a serial says which frame an element is in (Dom/FrameSerial.hpp). The thread that
 // paints asks while the page's own thread loads and drops frames: a frame that is dropped is first forgotten here, which waits for a drawing of its in progress.
 #pragma once
 #include "Browser/ObjectTypes.hpp"
+#include "Dom/FrameSerial.hpp"
 #include "Kernel/Sync.hpp"
+#include "ObjectContainer/List.hpp"
 
 namespace browser {
 
 class FramePainter final : public IObjectPainter {
  public:
-  static constexpr uint32_t kTags = 256;
-
-  explicit FramePainter(IObjectPainter& own) : own_(own) {}
+  FramePainter(allocators::IAllocator& allocator, IObjectPainter& own) : own_(own), frames_(allocator) {}
   FramePainter(const FramePainter&) = delete;
   FramePainter& operator=(const FramePainter&) = delete;
 
-  // The elements with `tag` (1 to 255) in the top byte are those of `page`, where the byte is `inner`.
-  void set(uint32_t tag, FramePainter* page, uint32_t inner) {
-    if (tag == 0 || tag >= kTags) return;
+  // The elements with `tag` (not 0) are those of `page`, where they have the tag `inner`. False if memory ran out.
+  [[nodiscard]] bool set(uint32_t tag, FramePainter* page, uint32_t inner) {
+    if (tag == 0 || tag > dom::kMaxFrameTag) [[unlikely]] return false;
     kernel::ScopedMutex guard(mutex_);
+    while (frames_.count() <= tag)
+      if (!frames_.push_back(Entry())) [[unlikely]] return false;
     frames_[tag] = {page, inner};
+    return true;
   }
   // That page goes: nothing is drawn for its elements any more.
   void forget(const FramePainter* page) {
@@ -69,16 +72,16 @@ class FramePainter final : public IObjectPainter {
   // (the lock is held while it draws, so that the page stays; a frame's own lock is only ever taken inside of the one of the page around it)
   template <class Fn>
   bool with(uint32_t node, Fn&& fn) {
-    const uint32_t tag = node >> 24, serial = node & 0xFFFFFF;
+    const uint32_t tag = dom::frame_tag_of(node), serial = dom::serial_in_frame(node);
     if (tag == 0) return fn(own_, serial);
     kernel::ScopedMutex guard(mutex_);
-    const Entry& e = frames_[tag];
-    return e.page && fn(*e.page, e.inner << 24 | serial);
+    const Entry e = tag < frames_.count() ? frames_[tag] : Entry();
+    return e.page && fn(*e.page, dom::framed_serial(e.inner, serial));
   }
 
   IObjectPainter& own_;
   kernel::Mutex mutex_;
-  Entry frames_[kTags];
+  List<Entry> frames_;   // by tag
 };
 
 }  // namespace browser

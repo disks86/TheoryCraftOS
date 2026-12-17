@@ -929,6 +929,46 @@ static std::string utf8_of(std::initializer_list<uint32_t> cps) {
   return s;
 }
 
+// A font's layout tables, each cut short and with flipped bits, used on some glyphs: whatever that gives, the glyphs stay the font's and memory is left alone.
+static void damage_layout(const TrueTypeFont& f, ArrayView<const uint32_t> scripts, bool rtl, ArrayView<const uint32_t> glyphs, TestAllocator& a, uint64_t step) {
+  ConstByteView tables[3] = {f.table(ot::tag('G', 'S', 'U', 'B')), f.table(ot::tag('G', 'P', 'O', 'S')), f.table(ot::tag('G', 'D', 'E', 'F'))};
+  const auto use = [&] {
+    OpenTypeLayout layout(a);
+    layout.parse(tables[0], tables[1], tables[2], f.glyph_count());
+    OpenTypeLayout::Plan plan(a);
+    const FontFeature features[] = {{ot::tag('s', 'a', 'l', 't'), 2}, {ot::tag('s', 'm', 'c', 'p'), 1}};
+    CHECK(layout.make_plan(scripts, rtl, features, &plan));
+    GlyphBuffer buffer(a);
+    uint32_t item = 0;
+    for (uint32_t round = 0; round < 2; ++round)
+      for (const uint32_t glyph : glyphs) {
+        LayoutGlyph g;
+        g.item = g.cluster = item++;
+        g.glyph = glyph;
+        g.mask = OpenTypeLayout::kMaskAll | (item % 3 == 0 ? OpenTypeLayout::kMaskInitial : item % 3 == 1 ? OpenTypeLayout::kMaskMedial : OpenTypeLayout::kMaskFinal);
+        layout.classify(&g, false);
+        CHECK(buffer.push_back(g));
+      }
+    CHECK(layout.substitute(plan, &buffer) && layout.position(plan, &buffer));
+  };
+  for (ConstByteView& table : tables) {
+    const ConstByteView whole = table;
+    for (uint64_t size = 0; size < whole.size(); size += size < 200 ? 1 : 13) {
+      const std::vector<uint8_t> cut(whole.data(), whole.data() + size);   // (a copy of exactly that size, so that a read past it is seen)
+      table = ConstByteView(cut.data(), cut.size());
+      use();
+    }
+    std::vector<uint8_t> flipped(whole.data(), whole.data() + whole.size());
+    table = ConstByteView(flipped.data(), flipped.size());
+    for (uint64_t bit = 0; bit < whole.size() * 8 && !g_failed; bit += bit < 1600 ? 1 : step) {
+      flipped[bit / 8] ^= uint8_t(1 << (bit % 8));
+      use();
+      flipped[bit / 8] ^= uint8_t(1 << (bit % 8));
+    }
+    table = whole;
+  }
+}
+
 // Arabic letters join, lam takes its alef in, marks sit on their letter, and the glyphs come from left to right.
 static void test_arabic() {
   TestAllocator a;
@@ -1015,10 +1055,10 @@ static void test_arabic() {
     shape(utf8_of({0x628}), rtl);
     const Fixed plain = run.width;
     shape(utf8_of({0x628, 0x64E, 0x651, 0x650}), rtl);   // beh with fatha, shadda and kasra
-    CHECK(run.glyphs.count() == 4 && run.width == plain && is(0, 0x628) && is(1, 0x64E) && is(2, 0x651) && is(3, 0x650));
-    CHECK(run.glyphs[1].cluster == 2 && run.glyphs[3].cluster == 6 && (run.glyphs[1].flags & ShapedGlyph::kMark));
+    CHECK(run.glyphs.count() == 4 && run.width == plain && is(0, 0x628) && is(1, 0x651) && is(2, 0x64E) && is(3, 0x650));   // (in the order fonts expect)
+    CHECK(run.glyphs[1].cluster == 4 && run.glyphs[3].cluster == 6 && (run.glyphs[1].flags & ShapedGlyph::kMark));
     for (uint64_t i = 1; i < 4; ++i) CHECK(abs(middle(box(i)) - middle(box(0))) <= 2 && run.glyphs[i].advance == 0);
-    CHECK(box(2).bottom >= box(0).top && box(1).bottom >= box(2).top && box(3).top <= box(0).bottom);   // shadda, then fatha over it; kasra below
+    CHECK(box(1).bottom >= box(0).top && box(2).bottom >= box(1).top && box(3).top <= box(0).bottom);   // shadda, then fatha over it; kasra below
     CHECK(caret_position(run, 0) == run.width && caret_position(run, 8) == 0 && caret_position(run, 2) == 0);
     shape(utf8_of({0x628, 0x64E, 0x628, 0x64E}), rtl);   // a mark does not keep letters from joining, and stays with its own
     CHECK(run.glyphs.count() == 4 && is(0, 0xFE90) && is(1, 0x64E) && is(2, 0xFE91) && is(3, 0x64E) && abs(middle(box(1)) - middle(box(0))) <= 2 && abs(middle(box(3)) - middle(box(2))) <= 2);
@@ -1092,36 +1132,13 @@ static void test_arabic() {
   }
   CHECK(a.live == 0);
 
-  // The GSUB reader on tables that are cut short and have flipped bits.
+  // The tables of the Arabic font, cut short and with flipped bits.
   ByteBuffer sfnt(a);
   TrueTypeFont f(a);
   CHECK(font_to_sfnt(bundled_arabic_faces()[0].woff, &sfnt, 4 << 20) && f.parse(sfnt.view()));
-  const ConstByteView gsub = f.table(0x47535542);
-  const auto use = [&](ConstByteView table) {
-    JoiningForms forms;
-    forms.parse(table);
-    for (uint32_t g = 0; g < f.glyph_count(); g += 7) {
-      for (uint32_t k = 0; k < 4; ++k) (void)forms.form(static_cast<JoiningForm>(k), g);
-      (void)forms.ligature(g, f.glyph_for_codepoint(0xFE8E));
-    }
-    return forms.form(JoiningForm::Initial, f.glyph_for_codepoint(0x628)) == f.glyph_for_codepoint(0xFE91) &&
-           forms.ligature(f.glyph_for_codepoint(0xFEDF), f.glyph_for_codepoint(0xFE8E)) == f.glyph_for_codepoint(0xFEFB);
-  };
-  CHECK(use(gsub));
-  CHECK(!use(ConstByteView()));
-  for (uint64_t size = 0; size < gsub.size(); size += size < 200 ? 1 : 13) {
-    // (a copy of exactly that size, so that a read past it is seen)
-    std::vector<uint8_t> cut(gsub.data(), gsub.data() + size);
-    cut.shrink_to_fit();
-    use(ConstByteView(cut.data(), cut.size()));
-  }
-  ByteBuffer flipped(a);
-  CHECK(flipped.append(gsub));
-  for (uint64_t bit = 0; bit < gsub.size() * 8; bit += bit < 1600 ? 1 : 37) {
-    flipped.writable_view()[bit / 8] ^= uint8_t(1 << (bit % 8));
-    use(flipped.view());
-    flipped.writable_view()[bit / 8] ^= uint8_t(1 << (bit % 8));
-  }
+  constexpr uint32_t kScripts[] = {ot::tag('a', 'r', 'a', 'b')};
+  const uint32_t letters[] = {f.glyph_for_codepoint(0x644), f.glyph_for_codepoint(0x627), f.glyph_for_codepoint(0x628), f.glyph_for_codepoint(0x64E), f.glyph_for_codepoint(0x647)};
+  damage_layout(f, kScripts, true, letters, a, 37);
 }
 
 static void load_test_font(const char* name, ByteBuffer* out) {
@@ -1264,10 +1281,133 @@ static void test_open_type() {
   CHECK(a.live == 0);
 }
 
+// The tables of a font that say how its glyphs go together, and variable fonts. (That they mean what they should is checked against HarfBuzz by FontShapingReferenceTest.)
+static void test_layout_and_variations() {
+  TestAllocator a;
+  {
+    List<FontFeature> features(a);
+    CHECK(parse_feature_settings("normal", &features) && features.empty());
+    CHECK(parse_feature_settings(" 'smcp', \"liga\" off ,\"salt\" 3,\"kern\" ON ", &features) && features.count() == 4);
+    CHECK(features[0] == (FontFeature{ot::tag('s', 'm', 'c', 'p'), 1}) && features[1].value == 0 && features[2].value == 3 && features[3].value == 1);
+    for (const char* bad : {"smcp", "\"smc\"", "\"smcpx\"", "\"smcp\" -1", "\"smcp\" 1.5", "\"smcp\",", "\"smcp\" yes", ",", "\"smcp' 1"}) CHECK(!parse_feature_settings(bad, &features) && features.count() == 4);
+    List<FontVariation> variations(a);
+    CHECK(parse_variation_settings("\"wght\" 650.5, 'slnt' -1.5e1", &variations) && variations.count() == 2 && variations[0].value == 650.5f && variations[1].value == -15);
+    for (const char* bad : {"\"wght\"", "\"wght\" on", "\"wght\" 1e", "\"wght\" 1 2", "wght 1"}) CHECK(!parse_variation_settings(bad, &variations) && variations.count() == 2);
+    features.clear();
+    CHECK(add_variant_features(variant::kAllSmallCaps | variant::kNoCommonLigatures | variant::kJis04, &features) && features.count() == 5);
+    CHECK(features[4].tag == ot::tag('j', 'p', '0', '4'));
+  }
+  {
+    ByteBuffer file(a);
+    load_test_font("layout.ttf", &file);
+    FontSet fonts(a);
+    WebFontDescriptor d;
+    d.family = "L";
+    CHECK(fonts.add_web_font(d, file.view()));
+    FontQuery q;
+    q.families = "L";
+    q.size = 1000;   // (a unit of the font is one of 1/64 pixel)
+    const auto width = [&](const char* text, Fixed spacing = 0) {
+      ShapeOptions options;
+      options.letter_spacing = spacing;
+      return fonts.measure(fonts.match(q), text, options);
+    };
+    const auto advance = [](uint32_t glyph) { return static_cast<Fixed>(400 + 7 * glyph); };
+    GlyphRun run(a);
+    CHECK(fonts.shape(fonts.match(q), "ffi", {}, &run) && run.glyphs.count() == 3 && run.glyphs[0].glyph == 55 && (run.glyphs[0].flags & ShapedGlyph::kLigature));
+    CHECK(run.glyphs[1].face == FontSet::kFaceNone && run.glyphs[2].face == FontSet::kFaceNone && run.width == advance(55));
+    CHECK(caret_position(run, 1) == run.glyphs[0].advance && caret_position(run, 3) == run.width);
+    CHECK(width("ffi", 64) == 2 * advance(6) + advance(9) + 3 * 64);   // with space between them letters stay letters
+    q.variant = variant::kNoCommonLigatures;
+    CHECK(width("ffi") == 2 * advance(6) + advance(9));
+    q.features = "\"liga\"";
+    CHECK(width("ffi") == advance(55) && width("ffi", 64) == advance(55) + 64);   // what font-feature-settings says comes last
+    q.variant = 0;
+    q.features = "\"salt\" 2";
+    CHECK(fonts.shape(fonts.match(q), "a", {}, &run) && run.glyphs.count() == 1 && run.glyphs[0].glyph == 28);
+    q.features = StringView();
+    const Fixed kerned = width("av");
+    q.kerning = FontKerning::None;
+    CHECK(kerned == width("av") - 19 && width("av") == advance(1) + advance(22));
+    q.kerning = FontKerning::Auto;
+    // A letter with an accent is one step for the caret, and the accent takes no room.
+    CHECK(fonts.shape(fonts.match(q), "a\xCC\x81" "b", {}, &run) && run.glyphs.count() == 3 && (run.glyphs[1].flags & ShapedGlyph::kMark) && run.glyphs[1].advance == 0);
+    // Measured word by word or at once: the same.
+    CHECK(width("av a ffi") == width("av") + width(" ") + width("a") + width(" ") + width("ffi"));
+
+    TrueTypeFont f(a);
+    CHECK(f.parse(file.view()));
+    std::vector<uint32_t> glyphs;
+    for (const char c : std::string("xyzpqrstubcedgyyjkllkwmffiav")) glyphs.push_back(static_cast<uint32_t>(c - 'a' + 1));
+    glyphs.insert(glyphs.end(), {53, 54});
+    constexpr uint32_t kScripts[] = {ot::tag('l', 'a', 't', 'n')};
+    damage_layout(f, kScripts, false, {glyphs.data(), glyphs.size()}, a, 3);
+  }
+  for (const char* name : {"variable.ttf", "variable-no-hvar.ttf", "variable-cff2.otf"}) {
+    ByteBuffer file(a);
+    load_test_font(name, &file);
+    TrueTypeFont plain(a);
+    CHECK(plain.parse(file.view()) && plain.axes().size() == 5 && plain.axes()[0].min == 100 && plain.axes()[0].max == 900);
+    FontSet fonts(a);
+    WebFontDescriptor d;
+    d.family = "V";
+    uint32_t face = 0;
+    CHECK(fonts.add_web_font(d, file.view(), &face));
+    FontQuery q;
+    q.families = "V";
+    q.size = 1000;
+    q.optical_sizing = false;
+    GlyphRun run(a);
+    CHECK(fonts.shape(fonts.match(q), "A", {}, &run) && run.glyphs.count() == 1 && run.glyphs[0].face == face && run.glyphs[0].glyph == 2);
+    const Fixed normal = run.width;
+    q.variations = "\"wght\" 900";
+    CHECK(fonts.shape(fonts.match(q), "A", {}, &run) && run.glyphs.count() == 1 && run.glyphs[0].face >= 4096 && run.glyphs[0].glyph == 7);   // another glyph when it is heavy
+    const uint32_t heavy = run.glyphs[0].face;
+    CHECK(fonts.font_of(heavy) && fonts.sfnt_of(heavy).data() == fonts.sfnt_of(face).data());
+    q.variations = "\"wdth\" 150";
+    CHECK(fonts.shape(fonts.match(q), "A", {}, &run) && run.width != normal && run.glyphs[0].face != heavy && run.glyphs[0].glyph == 2);
+    // An animation: ever new places, and the ones that are not used any more go.
+    for (int i = 0; i < 1500 && !g_failed; ++i) {
+      char css[32];
+      snprintf(css, sizeof css, "\"wdth\" %d.%02d", 50 + i % 100, i / 100);
+      q.variations = css;
+      CHECK(fonts.shape(fonts.match(q), "OAV", {}, &run) && run.glyphs.count() == 3 && fonts.font_of(run.glyphs[0].face));
+    }
+    // Broken files, at a place in the design space.
+    const auto use = [&](ConstByteView data) {
+      TrueTypeFont f(a);
+      if (!f.parse(data)) return;
+      const FontVariation settings[] = {{ot::tag('w', 'g', 'h', 't'), 800}, {ot::tag('w', 'd', 't', 'h'), 60}, {ot::tag('G', 'R', 'A', 'D'), 0.5f}};
+      List<int16_t> place(a);
+      CHECK(f.place_for(settings, &place));
+      (void)f.set_place(place.view());
+      for (uint32_t g = 0; g < f.glyph_count() && g < 12; ++g) {
+        Outline outline(a);
+        GlyphBox box;
+        (void)f.load_outline(g, &outline);
+        (void)f.glyph_box(g, &box);
+        (void)f.advance_units(g);
+      }
+    };
+    for (uint64_t size = 0; size < file.size(); size += 3) {
+      const std::vector<uint8_t> cut(file.view().data(), file.view().data() + size);
+      use(ConstByteView(cut.data(), cut.size()));
+    }
+    std::vector<uint8_t> flipped(file.view().data(), file.view().data() + file.size());
+    for (uint64_t bit = 0; bit < flipped.size() * 8; ++bit) {
+      flipped[bit / 8] ^= uint8_t(1 << (bit % 8));
+      use(ConstByteView(flipped.data(), flipped.size()));
+      flipped[bit / 8] ^= uint8_t(1 << (bit % 8));
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   test_open_type();
   test_arabic();
+  test_layout_and_variations();
   test_font_files();
   test_parse_and_metrics();
   test_outlines();

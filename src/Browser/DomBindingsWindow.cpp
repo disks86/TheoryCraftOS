@@ -484,6 +484,21 @@ NATIVE(node_page_rect) {
   return true;
 }
 
+// __bounds(element): [x, y, width, height] of the rectangle it takes up on the page as it is drawn, transforms included; null if it has no box.
+NATIVE(node_page_bounds) {
+  (void)self;
+  dom::Node* n = node_of(arg_at(args, argc, 0));
+  IDomHost::NodeBox b;
+  if (!n || !impl(vm).host.node_bounds(n, &b)) {
+    *result = Value::make_null();
+    return true;
+  }
+  JsObject* a = vm.new_array();
+  *result = Value::make_object(a);
+  for (const double v : {b.x, b.y, b.width, b.height}) vm.array_push(a, num_value(v));
+  return true;
+}
+
 NATIVE(node_clips_native) {   // (IntersectionObserver: does an ancestor's box cut its targets off? From the boxes, not the style: no style is worked out)
   (void)self;
   dom::Node* n = node_of(arg_at(args, argc, 0));
@@ -1372,6 +1387,7 @@ bool install_window(DomBindings::Impl& c) {
   vm.define_native(g, "__pip_element", pip_element, 0);
   vm.define_native(g, "__set_hidden", set_hidden, 1);
   vm.define_native(g, "__rect", node_page_rect, 1);
+  vm.define_native(g, "__bounds", node_page_bounds, 1);
   vm.define_native(g, "__clips", node_clips_native, 1);
   vm.define_native(g, "__classic_script_source", classic_script_source, 1);
   vm.define_native(g, "__layout_ready", layout_ready_native, 0);

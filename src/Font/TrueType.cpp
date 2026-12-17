@@ -57,6 +57,8 @@ int32_t clamp_coordinate(int64_t v) {
   return static_cast<int32_t>(v < -kLimit ? -kLimit : v > kLimit ? kLimit : v);
 }
 
+int32_t whole_units(float v) { return clamp_coordinate(static_cast<int64_t>(v + (v < 0 ? -0.5f : 0.5f))); }
+
 // (a*x + c*y) >> 14 for an F2Dot14 matrix entry pair.
 int32_t transform14(int32_t m1, int32_t x, int32_t m2, int32_t y) {
   const int64_t sum = int64_t{m1} * x + int64_t{m2} * y;
@@ -151,7 +153,7 @@ bool append_name_string(String* out, ConstByteView raw, bool utf16) {
 }  // namespace
 
 TrueTypeFont::TrueTypeFont(allocators::IAllocator& allocator)
-    : allocator_(allocator), family_(allocator), style_(allocator), full_(allocator), postscript_(allocator) {}
+    : allocator_(allocator), axes_(allocator), place_(allocator), varied_advances_(allocator), family_(allocator), style_(allocator), full_(allocator), postscript_(allocator) {}
 
 bool TrueTypeFont::find_table(uint32_t t, ConstByteView* out) const {
   for (uint32_t i = 0; i < table_count_; ++i) {
@@ -175,6 +177,8 @@ bool TrueTypeFont::parse(ConstByteView sfnt, uint32_t face_index, bool embedded)
   full_.clear();
   postscript_.clear();
   metrics_ = FaceMetrics();
+  axes_.clear();
+  place_.clear();
 
   ByteReader r(sfnt);
   uint32_t version = r.be32();
@@ -225,7 +229,7 @@ bool TrueTypeFont::parse(ConstByteView sfnt, uint32_t face_index, bool embedded)
   const int32_t loca_format = be16s_at(head, 50, &ok);
   if (!ok || upem < 16 || upem > 16384 || (loca_format != 0 && loca_format != 1)) return false;
   long_loca_ = loca_format == 1;
-  metrics_.units_per_em = upem;
+  metrics_.units_per_em = design_units_ = upem;
   metrics_.bold = (mac_style & 1) != 0;
   metrics_.italic = (mac_style & 2) != 0;
   metrics_.weight = metrics_.bold ? 700 : 400;
@@ -260,6 +264,8 @@ bool TrueTypeFont::parse(ConstByteView sfnt, uint32_t face_index, bool embedded)
   if (find_table(tag('k', 'e', 'r', 'n'), &kern)) parse_kern(kern);  // optional: a bad kern table just means no kerning
   if (find_table(tag('O', 'S', '/', '2'), &os2)) parse_os2(os2);
   if (find_table(tag('n', 'a', 'm', 'e'), &name)) parse_names(name);
+  ConstByteView fvar;
+  if (find_table(tag('f', 'v', 'a', 'r'), &fvar) && !read_axes(fvar, &axes_)) [[unlikely]] return false;
   valid_ = true;
   return true;
 }
@@ -388,6 +394,51 @@ void TrueTypeFont::parse_names(ConstByteView name) {
     if (targets[id] && ranks[id] > 0) append_name_string(targets[id], chosen[id], utf16[id]);
 }
 
+bool TrueTypeFont::set_place(Coordinates place) {
+  place_.clear();
+  varied_advances_.clear();
+  bool anywhere = false;
+  for (const int16_t c : place) anywhere = anywhere || c != 0;
+  if (!valid_ || !anywhere) return true;
+  if (!place_.append(place)) [[unlikely]] return false;
+  if (cff_) cff_->set_place(place_.view());
+  else glyph_variations_ = GlyphVariations(table(tag('g', 'v', 'a', 'r')));
+  const ConstByteView hvar = table(tag('H', 'V', 'A', 'R')), mvar = table(tag('M', 'V', 'A', 'R'));
+  if (ot::u16_at(hvar, 0) == 1) {
+    advance_variations_ = ItemVariationStore(ot::table32_at(hvar, 4));
+    advance_map_ = ot::table32_at(hvar, 8);
+  }
+  const ItemVariationStore store(ot::table_at(mvar, 10));
+  const uint32_t size = ot::count_at(mvar, 6), count = size < 8 ? 0 : ot::count_at(mvar, 8);
+  for (uint32_t i = 0; i < count && !store.empty(); ++i) {
+    const uint64_t record = 12 + uint64_t{i} * size;
+    const uint32_t name = ot::u32_at(mvar, record);
+    int32_t* const number = name == tag('h', 'a', 's', 'c')   ? &metrics_.ascent
+                            : name == tag('h', 'd', 's', 'c') ? &metrics_.descent
+                            : name == tag('h', 'l', 'g', 'p') ? &metrics_.line_gap
+                            : name == tag('x', 'h', 'g', 't') ? &metrics_.x_height
+                            : name == tag('c', 'p', 'h', 't') ? &metrics_.cap_height
+                                                              : nullptr;
+    if (!number) continue;
+    const float delta = store.delta(ot::count_at(mvar, record + 4), ot::count_at(mvar, record + 6), place_.view());
+    const int32_t whole = clamp_coordinate(static_cast<int64_t>(delta + (delta < 0 ? -0.5f : 0.5f)));
+    *number += number == &metrics_.descent ? -whole : whole;   // (the file has it as a place below the baseline: negative)
+  }
+  return true;
+}
+
+void TrueTypeFont::adjust(const FontAdjustment& a) {
+  const auto of_em = [&](float part) { return static_cast<int32_t>(part * static_cast<float>(design_units_) + 0.5f); };
+  constexpr float kMost = 100;
+  if (a.ascent >= 0) metrics_.ascent = of_em(a.ascent < kMost ? a.ascent : kMost);
+  if (a.descent >= 0) metrics_.descent = of_em(a.descent < kMost ? a.descent : kMost);
+  if (a.line_gap >= 0) metrics_.line_gap = of_em(a.line_gap < kMost ? a.line_gap : kMost);
+  if (!(a.size >= 0)) return;
+  const float units = a.size > 0 ? static_cast<float>(design_units_) / a.size : 1e9f;
+  constexpr float kMostUnits = 1 << 24;   // (a font of size 0: nothing of it is as large as a pixel)
+  metrics_.units_per_em = units < 1 ? 1 : units > kMostUnits ? static_cast<uint32_t>(kMostUnits) : static_cast<uint32_t>(units + 0.5f);
+}
+
 ScaledMetrics TrueTypeFont::scaled_metrics(Fixed size) const {
   ScaledMetrics m;
   const uint32_t upem = metrics_.units_per_em;
@@ -469,7 +520,27 @@ uint32_t TrueTypeFont::advance_units(uint32_t glyph) const {
   const uint32_t index = glyph < num_hmetrics_ ? glyph : num_hmetrics_ - 1;
   bool ok = true;
   const uint32_t advance = be16_at(hmtx_, uint64_t{index} * 4, &ok);
-  return ok ? advance : 0;
+  if (!ok || place_.empty()) return ok ? advance : 0;
+  const auto with = [advance](float delta) {
+    const float varied = static_cast<float>(advance) + delta + 0.5f;
+    return varied < 0 ? 0u : varied > 65535 ? 65535u : static_cast<uint32_t>(varied);
+  };
+  if (!advance_variations_.empty()) {
+    const uint32_t item = map_delta_set(advance_map_, glyph);
+    return with(item == ot::kMissing ? 0 : advance_variations_.delta(item >> 16, item & 0xFFFF, place_.view()));
+  }
+  if (cff_) return advance;
+  if (varied_advances_.empty()) {
+    if (!varied_advances_.resize(num_glyphs_)) [[unlikely]] return advance;
+    for (int32_t& a : varied_advances_.view()) a = -1;
+  }
+  int32_t& known = varied_advances_[glyph];
+  if (known < 0) {
+    Outline outline(allocator_);
+    Edges edges;
+    known = static_cast<int32_t>(with(load_glyf(glyph, &outline, &edges) ? edges.right - edges.left : 0));
+  }
+  return static_cast<uint32_t>(known);
 }
 
 int32_t TrueTypeFont::kerning_units(uint32_t left, uint32_t right) const {
@@ -511,7 +582,7 @@ bool TrueTypeFont::glyph_data(uint32_t glyph, ConstByteView* out) const {
 }
 
 bool TrueTypeFont::glyph_box(uint32_t glyph, GlyphBox* out) const {
-  if (cff_) return outline_box(glyph, out);
+  if (cff_ || !place_.empty()) return outline_box(glyph, out);
   ConstByteView data;
   if (!valid_ || !glyph_data(glyph, &data) || data.size() < 10) return false;
   bool ok = true;
@@ -529,7 +600,7 @@ static constexpr int32_t floor_of(double v) {
 }
 static constexpr int32_t ceil_of(double v) { return -floor_of(-v); }
 
-// CFF keeps no boxes: it is found by drawing the glyph.
+// CFF keeps no boxes, and those in the file of a variable font are of another place: it is found by drawing the glyph.
 bool TrueTypeFont::outline_box(uint32_t glyph, GlyphBox* out) const {
   Outline outline(allocator_);
   if (!load_outline(glyph, &outline) || outline.points.count() == 0) return false;
@@ -545,13 +616,20 @@ bool TrueTypeFont::outline_box(uint32_t glyph, GlyphBox* out) const {
   uint32_t start = 0;
   for (const uint32_t end : outline.contour_ends.view()) {
     const ArrayView<const OutlinePoint> points = ArrayView<const OutlinePoint>(outline.points.view()).subview(start, end - start + 1);
-    for (uint64_t i = 0; i < points.size(); ++i) {   // (QuadraticSink puts a point on the curve on both sides of every other)
+    const auto between = [](const OutlinePoint& p, const OutlinePoint& near) {   // the end of a curve: a point on it, or the middle to the next that is not
+      struct Place {
+        double x, y;
+      };
+      return near.on_curve ? Place{double(near.x), double(near.y)} : Place{(double(p.x) + near.x) / 2, (double(p.y) + near.y) / 2};
+    };
+    for (uint64_t i = 0; i < points.size(); ++i) {
       const OutlinePoint& p = points[i];
       if (p.on_curve) {
         reach(p.x, p.y);
         continue;
       }
-      const OutlinePoint &a = points[i == 0 ? points.size() - 1 : i - 1], &b = points[i + 1 == points.size() ? 0 : i + 1];
+      const auto a = between(p, points[i == 0 ? points.size() - 1 : i - 1]), b = between(p, points[i + 1 == points.size() ? 0 : i + 1]);
+      reach(a.x, a.y);
       const auto turn = [&](double from, double over, double to) {   // where the curve turns back, if it does between its ends
         const double bend = from - 2 * over + to, t = bend != 0 ? (from - over) / bend : 0;
         return t > 0 && t < 1 ? t : 0;
@@ -570,31 +648,48 @@ bool TrueTypeFont::load_outline(uint32_t glyph, Outline* out) const {
   out->clear();
   if (!valid_) return false;
   if (cff_) {
-    QuadraticSink sink(*out, metrics_.units_per_em);
+    QuadraticSink sink(*out, design_units_);
     if (glyph < num_glyphs_ && cff_->outline(glyph, sink)) return true;
     out->clear();
     return false;
   }
-  uint32_t budget = kMaxComponents;
-  if (append_glyph(glyph, 0, &budget, out)) return true;
-  out->clear();
-  return false;
+  Edges edges;
+  return load_glyf(glyph, out, &edges);
 }
 
-bool TrueTypeFont::append_glyph(uint32_t glyph, uint32_t depth, uint32_t* budget, Outline* out) const {
+bool TrueTypeFont::load_glyf(uint32_t glyph, Outline* out, Edges* edges) const {
+  uint32_t budget = kMaxComponents;
+  if (!append_glyph(glyph, 0, &budget, out, edges)) {
+    out->clear();
+    return false;
+  }
+  // The outline is drawn from the left edge of the glyph, which may have moved.
+  if (const int32_t shift = whole_units(edges->left); shift != 0)
+    for (OutlinePoint& p : out->points.view()) p.x = clamp_coordinate(int64_t{p.x} - shift);
+  return true;
+}
+
+bool TrueTypeFont::append_glyph(uint32_t glyph, uint32_t depth, uint32_t* budget, Outline* out, Edges* edges) const {
   if (depth > kMaxCompositeDepth) return false;
   ConstByteView data;
   if (!glyph_data(glyph, &data)) return false;
-  if (data.empty()) return true;  // no outline (a space)
+  if (data.empty()) {  // no outline (a space)
+    List<PointDelta> deltas(allocator_);
+    if (place_.empty()) return true;
+    if (!glyph_variations_.deltas(glyph, {}, {}, place_.view(), allocator_, &deltas)) [[unlikely]] return false;
+    *edges = {deltas[0].x, deltas[1].x};
+    return true;
+  }
   ByteReader r(data);
   const int32_t contours = static_cast<int16_t>(r.be16());
   r.skip(8);  // bounding box
   if (!r.ok()) [[unlikely]] return false;
-  return contours >= 0 ? append_simple(r, contours, out) : append_composite(r, depth, budget, out);
+  return contours >= 0 ? append_simple(r, glyph, contours, out, edges) : append_composite(r, glyph, depth, budget, out, edges);
 }
 
-bool TrueTypeFont::append_simple(ByteReader& r, int32_t contours, Outline* out) const {
+bool TrueTypeFont::append_simple(ByteReader& r, uint32_t glyph, int32_t contours, Outline* out, Edges* edges) const {
   if (contours == 0) return true;
+  const uint64_t first_contour = out->contour_ends.count();
   const uint64_t base = out->points.count();
   uint32_t last = 0;
   for (int32_t c = 0; c < contours; ++c) {
@@ -651,11 +746,45 @@ bool TrueTypeFont::append_simple(ByteReader& r, int32_t contours, Outline* out) 
     if (!r.ok()) [[unlikely]] return false;
     out->points[base + i].y = clamp_coordinate(v);
   }
+  if (place_.empty()) return true;
+  List<GlyphVariations::Point> points(allocator_);
+  List<uint32_t> ends(allocator_);
+  List<PointDelta> deltas(allocator_);
+  if (!points.reserve(total) || !ends.reserve(static_cast<uint64_t>(contours))) [[unlikely]] return false;
+  for (const OutlinePoint& p : out->points.view().dropped(base))
+    if (!points.push_back({p.x, p.y})) [[unlikely]] return false;
+  for (const uint32_t end : out->contour_ends.view().dropped(first_contour))
+    if (!ends.push_back(static_cast<uint32_t>(end - base))) [[unlikely]] return false;
+  if (!glyph_variations_.deltas(glyph, points.view(), ends.view(), place_.view(), allocator_, &deltas)) [[unlikely]] return false;
+  for (uint64_t i = 0; i < total; ++i) {
+    OutlinePoint& p = out->points[base + i];
+    p.x = clamp_coordinate(int64_t{p.x} + whole_units(deltas[i].x));
+    p.y = clamp_coordinate(int64_t{p.y} + whole_units(deltas[i].y));
+  }
+  *edges = {deltas[total].x, deltas[total + 1].x};
   return true;
 }
 
-bool TrueTypeFont::append_composite(ByteReader& r, uint32_t depth, uint32_t* budget, Outline* out) const {
-  uint32_t flags;
+// How many components a composite glyph has, whose records start where the reader is.
+static uint32_t component_count(ByteReader r) {
+  uint32_t count = 0, flags;
+  do {
+    flags = r.be16();
+    r.skip(2 + ((flags & 1) ? 4 : 2) + ((flags & 8) ? 2 : (flags & 0x40) ? 4 : (flags & 0x80) ? 8 : 0));
+    ++count;
+  } while (r.ok() && (flags & 0x20) && count < 4096);
+  return count;
+}
+
+bool TrueTypeFont::append_composite(ByteReader& r, uint32_t glyph, uint32_t depth, uint32_t* budget, Outline* out, Edges* edges) const {
+  uint32_t flags, number = 0;
+  List<PointDelta> deltas(allocator_);   // (of a composite glyph it is the places of its components that vary)
+  if (!place_.empty()) {
+    const uint32_t components = component_count(r);
+    List<GlyphVariations::Point> points(allocator_);
+    if (!points.resize(components) || !glyph_variations_.deltas(glyph, points.view(), {}, place_.view(), allocator_, &deltas)) [[unlikely]] return false;
+    *edges = {deltas[components].x, deltas[components + 1].x};
+  }
   do {
     flags = r.be16();
     const uint32_t component = r.be16();
@@ -686,7 +815,14 @@ bool TrueTypeFont::append_composite(ByteReader& r, uint32_t depth, uint32_t* bud
     --*budget;
 
     const uint64_t start = out->points.count();
-    if (!append_glyph(component, depth + 1, budget, out)) [[unlikely]] return false;
+    Edges own;
+    if (!append_glyph(component, depth + 1, budget, out, &own)) [[unlikely]] return false;
+    if (flags & 0x200) *edges = own;   // USE_MY_METRICS
+    if (number < deltas.count() && (flags & 2)) {
+      arg1 += whole_units(deltas[number].x);
+      arg2 += whole_units(deltas[number].y);
+    }
+    ++number;
     const uint64_t end = out->points.count();
 
     const bool identity = m00 == 0x4000 && m01 == 0 && m10 == 0 && m11 == 0x4000;

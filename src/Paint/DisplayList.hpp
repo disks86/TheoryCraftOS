@@ -23,6 +23,7 @@
 // Transforms, filters, blurred shadows, clip paths and background pictures are operations too: groups (PushTransform / PushFilter) carry the
 // bounds of what is inside, and the data that does not fit an Op (matrices, filter chains, shapes) lives in tables of the list.
 #pragma once
+#include "Dom/FrameSerial.hpp"
 #include "Font/FontSet.hpp"
 #include "Graphics/Graphics2D/IRenderer2D.hpp"
 #include "ObjectContainer/List.hpp"
@@ -182,8 +183,8 @@ struct Op {
   IRect rect;                            // where it draws (Text: the content area of the run, for hit testing and culling)
   uint32_t color = 0;                    // FillRect, Text: 0xAARRGGBB
   graphics::CornerRadii radii;           // FillRect, Border, Gradient, PushClip
-  uint32_t node = 0;                     // Text, Object and Hit: the serial of the element it belongs to (0: none); the top byte says which frame it is in (0: none, the page
-                                         // itself). Image, PushMask: only that byte means something. PushTransform: the <iframe> whose page is in it (0: it is no frame)
+  uint32_t node = 0;                     // Text, Object and Hit: the serial of the element it belongs to (0: none), with the frame it is in (dom::frame_tag_of; 0: none, the
+                                         // page itself). Image, PushMask: only the frame means something. PushTransform: the <iframe> whose page is in it (0: it is no frame)
   uint32_t data = 0;                     // PushTransform, PushFilter, PushClipPath, Shadow, Image, PushMask: an index into the list's table of that kind
 
   // Border
@@ -244,14 +245,18 @@ struct GradientData {
 
 // A font as the style asked for it (what FontSet::match() takes), with the family list kept here.
 struct FontSpec {
-  explicit FontSpec(allocators::IAllocator& allocator) : families(allocator) {}
-  String families;
+  explicit FontSpec(allocators::IAllocator& allocator) : families(allocator), features(allocator), variations(allocator) {}
+  String families, features, variations;
   uint16_t weight = 400;
   font::FontStyle style = font::FontStyle::Normal;
   uint16_t stretch = 100;
   font::Fixed size = 16 * font::kFixedOne;
   font::GenericFamily default_generic = font::GenericFamily::Serif;
-  uint8_t scope = 0;   // the page whose web fonts it can be (the top byte of the serials of its elements)
+  font::FontKerning kerning = font::FontKerning::Auto;
+  bool optical_sizing = true;
+  int16_t slant = 14;
+  uint32_t variant = 0;
+  uint16_t scope = 0;   // the page whose web fonts it can be (dom::frame_tag_of the serials of its elements)
 
   font::FontQuery query() const {
     font::FontQuery q;
@@ -262,7 +267,31 @@ struct FontSpec {
     q.size = size;
     q.default_generic = default_generic;
     q.scope = scope;
+    q.features = features.view();
+    q.variations = variations.view();
+    q.kerning = kerning;
+    q.optical_sizing = optical_sizing;
+    q.slant = slant;
+    q.variant = variant;
     return q;
+  }
+  [[nodiscard]] bool assign(const font::FontQuery& q) {
+    weight = q.weight;
+    style = q.style;
+    stretch = q.stretch;
+    size = q.size;
+    default_generic = q.default_generic;
+    scope = q.scope;
+    kerning = q.kerning;
+    optical_sizing = q.optical_sizing;
+    slant = q.slant;
+    variant = q.variant;
+    return families.assign(q.families) && features.assign(q.features) && variations.assign(q.variations);
+  }
+  bool is(const font::FontQuery& q) const {
+    return weight == q.weight && style == q.style && stretch == q.stretch && size == q.size && default_generic == q.default_generic && scope == q.scope && kerning == q.kerning &&
+           optical_sizing == q.optical_sizing && slant == q.slant && variant == q.variant && families.view().equals(q.families) && features.view().equals(q.features) &&
+           variations.view().equals(q.variations);
   }
 };
 
@@ -335,21 +364,13 @@ class DisplayList {
   bool add_font(const font::FontQuery& query, uint32_t* index) {
     // (the fonts of a page are few: look at the last ones first, where a repeat usually is)
     for (uint64_t i = fonts_.count(); i > 0 && fonts_.count() - i < 16; --i) {
-      const FontSpec& f = fonts_[i - 1];
-      if (f.weight == query.weight && f.style == query.style && f.stretch == query.stretch && f.size == query.size && f.default_generic == query.default_generic && f.scope == query.scope &&
-          f.families.view().equals(query.families)) {
+      if (fonts_[i - 1].is(query)) {
         *index = static_cast<uint32_t>(i - 1);
         return true;
       }
     }
     FontSpec spec(allocator_);
-    spec.weight = query.weight;
-    spec.style = query.style;
-    spec.stretch = query.stretch;
-    spec.size = query.size;
-    spec.default_generic = query.default_generic;
-    spec.scope = query.scope;
-    if (!spec.families.assign(query.families)) [[unlikely]] return false;
+    if (!spec.assign(query)) [[unlikely]] return false;
     *index = static_cast<uint32_t>(fonts_.count());
     return fonts_.push_back(util::move(spec));
   }
@@ -387,7 +408,7 @@ class DisplayList {
   }
 
   // Appends the entries of `other`, the page of a frame of this one. `node_of` gives the number an element of it has in this list (never 0 for one that is not);
-  // the top byte of that also tells its fonts and its pictures from this page's. What is fixed to the window of that page goes where it is while it is
+  // the tag in that also tells its fonts and its pictures from this page's. What is fixed to the window of that page goes where it is while it is
   // scrolled to `window_y`. False if memory ran out.
   template <class NodeOf>
   [[nodiscard]] bool append(const DisplayList& other, int32_t window_y, NodeOf&& node_of) {
@@ -399,7 +420,7 @@ class DisplayList {
     List<uint32_t> fonts(allocator_);
     for (const FontSpec& f : other.fonts_) {
       font::FontQuery q = f.query();
-      q.scope = static_cast<uint8_t>(node_of(uint32_t{f.scope} << 24 | 1) >> 24);
+      q.scope = static_cast<uint16_t>(dom::frame_tag_of(node_of(dom::framed_serial(f.scope, 1))));
       uint32_t index = 0;
       ok = ok && add_font(q, &index) && fonts.push_back(index);
     }

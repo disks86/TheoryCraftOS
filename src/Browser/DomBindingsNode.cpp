@@ -1845,12 +1845,12 @@ NATIVE(el_insert_adjacent_text) {
 
 NATIVE(el_rect) {
   // (viewport coordinates: the box on the page minus where the page is scrolled to; an element with no box has an all-zero rectangle)
-  double box[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  IDomHost::NodeBox box;
   dom::Node* n = node_of(self);
-  if (!n || !impl(vm).host.node_rect(n, box)) box[0] = box[1] = box[2] = box[3] = 0;
-  else box[1] -= impl(vm).scroll_line;
+  if (!n || !impl(vm).host.node_bounds(n, &box)) box = IDomHost::NodeBox();
+  else box.y -= impl(vm).scroll_line;
   JsObject* r = vm.new_plain();
-  const double v[8] = {box[0], box[1], box[2], box[3], box[1], box[0], box[0] + box[2], box[1] + box[3]};
+  const double v[8] = {box.x, box.y, box.width, box.height, box.y, box.x, box.x + box.width, box.y + box.height};
   const char* names[8] = {"x", "y", "width", "height", "top", "left", "right", "bottom"};
   for (int i = 0; i < 8; ++i) vm.define_named(r, names[i], num_value(v[i]));
   *result = Value::make_object(r);

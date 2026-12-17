@@ -21,6 +21,8 @@
 #include "Allocators/IAllocator.hpp"
 #include "Font/CffOutlines.hpp"
 #include "Font/FontTypes.hpp"
+#include "Font/FontFeatures.hpp"
+#include "Font/Variations.hpp"
 #include "ObjectContainer/List.hpp"
 #include "Utility/ArrayView.hpp"
 #include "Utility/ByteStream.hpp"
@@ -32,8 +34,8 @@
 //
 // Supported: head, maxp, hhea, hmtx, cmap (formats 4 and 12), loca, glyf (simple and composite glyphs), kern
 // (format 0 pair tables), OS/2 and name, and the cubic outlines of "CFF " and "CFF2" (Font/CffOutlines.hpp), which come out as quadratic
-// ones like those of glyf. GPOS and variations are not: a variable font shows its default instance
-// (of GSUB, Font/JoiningForms.hpp reads the joining forms of Arabic).
+// ones like those of glyf; and of variable fonts fvar, avar, gvar, HVAR, MVAR and what CFF2 has of its own: set_place() picks the place in the design
+// space whose outlines, advances and metrics are given from then on. GSUB and GPOS are Font/OpenTypeLayout.hpp's.
 // The font file bytes are not copied: the view given to parse() must outlive the TrueTypeFont.
 namespace font {
 
@@ -110,6 +112,15 @@ class TrueTypeFont {
     return data;
   }
 
+  // The axes of a variable font (empty: it is none), and the place the settings mean; false if memory ran out.
+  ArrayView<const FontAxis> axes() const { return axes_.view(); }
+  [[nodiscard]] bool place_for(ArrayView<const FontVariation> settings, List<int16_t>* place) const { return place_of(axes_.view(), table(ot::tag('a', 'v', 'a', 'r')), settings, allocator_, place); }
+  // Moves the font to that place in its design space, once after parse(). False if memory ran out.
+  [[nodiscard]] bool set_place(Coordinates place);
+  Coordinates place() const { return place_.view(); }
+  // A size that is adjusted shows in units_per_em(): the glyphs and everything else that is measured in units become larger by making the units larger.
+  void adjust(const FontAdjustment& adjustment);
+
   uint32_t units_per_em() const { return metrics_.units_per_em; }
   uint32_t glyph_count() const { return num_glyphs_; }
   const FaceMetrics& metrics() const { return metrics_; }
@@ -157,9 +168,14 @@ class TrueTypeFont {
   void parse_names(ConstByteView name);
   bool glyph_data(uint32_t glyph, ConstByteView* out) const;
   bool outline_box(uint32_t glyph, GlyphBox* out) const;
-  bool append_glyph(uint32_t glyph, uint32_t depth, uint32_t* budget, Outline* out) const;
-  bool append_simple(ByteReader& r, int32_t contours, Outline* out) const;
-  bool append_composite(ByteReader& r, uint32_t depth, uint32_t* budget, Outline* out) const;
+  // How the left and the right edge of a glyph move with the place in the design space.
+  struct Edges {
+    float left = 0, right = 0;
+  };
+  bool append_glyph(uint32_t glyph, uint32_t depth, uint32_t* budget, Outline* out, Edges* edges) const;
+  bool append_simple(ByteReader& r, uint32_t glyph, int32_t contours, Outline* out, Edges* edges) const;
+  bool append_composite(ByteReader& r, uint32_t glyph, uint32_t depth, uint32_t* budget, Outline* out, Edges* edges) const;
+  bool load_glyf(uint32_t glyph, Outline* out, Edges* edges) const;
   uint32_t lookup_format4(ConstByteView sub, uint32_t cp) const;
   uint32_t lookup_format12(ConstByteView sub, uint32_t cp) const;
 
@@ -175,6 +191,13 @@ class TrueTypeFont {
   bool long_loca_ = false;
   UniquePointer<CffOutlines> cff_;   // (null: loca_ and glyf_ hold the outlines)
   FaceMetrics metrics_;
+  uint32_t design_units_ = 1000;     // units_per_em as the file has it
+  List<FontAxis> axes_;
+  List<int16_t> place_;              // empty: where the font is by itself
+  GlyphVariations glyph_variations_;
+  ItemVariationStore advance_variations_;
+  ConstByteView advance_map_;
+  mutable List<int32_t> varied_advances_;   // of a font whose advances only follow from its outlines: what was found out (negative: nothing yet)
   String family_, style_, full_, postscript_;
 };
 

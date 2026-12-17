@@ -51,7 +51,11 @@ class FontMeasurer final : public ITextMeasurer {
  private:
   struct CacheEntry {
     bool used = false;
-    uint32_t family_offset = 0, family_length = 0;
+    browser::TextRef family, features, variations;
+    uint32_t variant = 0;
+    int16_t slant = 0;
+    font::FontKerning kerning = font::FontKerning::Auto;
+    bool optical_sizing = true;
     uint16_t weight = 0, stretch = 0, size = 0;
     bool italic = false, code = false, control = false;
     font::FontHandle handle;

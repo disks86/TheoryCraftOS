@@ -3676,7 +3676,7 @@ static void test_iframe() {
               "window.addEventListener('message', function(e) { console.log('got ' + e.data + ' ' + (e.origin === 'http://example.com')) });"
               "document.getElementById('ask').addEventListener('click', function() { document.getElementById('f').contentWindow.postMessage('hello', '*') })</script></body></html>");
     const uint32_t input = node_of_text(page, "[ ");   // (the first control of the frame)
-    CHECK(input >> 24 == 1);
+    CHECK(dom::frame_tag_of(input) == 1);
     page.click(input, 0, 0);
     CHECK(page.has_focus());
     type_text(page, "abc");
@@ -5843,6 +5843,78 @@ static void test_script_fonts() {
   CHECK(a.live == 0);
 }
 
+// Ligatures, kerning and the other features of a font, variable fonts, and what @font-face says about the size and the height of one.
+static void test_font_settings() {
+  TestAllocator a;
+  MediaEnvironment media;
+  media.width = 800;
+  media.height = 600;
+  {
+    FakeEnvironment env(a);
+    for (const char* name : {"variable.ttf", "layout.ttf"}) env.blobs[std::string("https://app.example/") + name] = read_text_file((std::string("tests/data/webfonts/") + name).c_str());
+    font::FontSet fonts(a);
+    fonts.add_bundled_fonts();
+    Page page(a, env, "https://app.example/page.html", media, true);
+    page.set_layout_fonts(&fonts);
+    PageTalk talk{page};
+    // (both fonts have 1000 units to the em: with letters of 100 pixels ten are one)
+    page.load((std::string(kRunner) + "<style>@font-face{font-family:V;src:url(variable.ttf) format('truetype-variations')} @font-face{font-family:Set;src:url(variable.ttf);font-weight:400}"
+              "@font-face{font-family:L;src:url(layout.ttf)} @font-face{font-family:Half;src:url(layout.ttf);size-adjust:50%;ascent-override:100%;descent-override:20%;line-gap-override:0%}"
+              "@font-face{font-family:Lig;src:url(layout.ttf);font-feature-settings:'liga' 0}"
+              "div{font:100px V;font-optical-sizing:none} .l{font-family:L} span{white-space:pre}</style>"
+              "<div><span id=v>A</span> <span id=v7 style='font-weight:700'>A</span> <span id=v9 style='font-weight:900'>A</span> <span id=s9 style='font-variation-settings:\"wght\" 900'>A</span>"
+              "<span id=set style='font-family:Set;font-weight:900'>A</span> <span id=wide style='font-stretch:150%'>A</span> <span id=w2 style='font-variation-settings:\"wdth\" 150'>A</span>"
+              "<span id=up style='font-variation-settings:\"wght\" 650, \"wdth\" 120'>A</span></div>"
+              "<div class=l><span id=ffi>ffi</span> <span id=no style='font-variant-ligatures:none'>ffi</span> <span id=off style='font-feature-settings:\"liga\" off'>ffi</span> <span id=gap style='letter-spacing:1px'>ffi</span>"
+              "<span id=face style='font-family:Lig'>ffi</span> <span id=av>av</span> <span id=av0 style='font-kerning:none'>av</span> <span id=small style='font-feature-settings:\"smcp\"'>a</span>"
+              "<span id=half style='font-family:Half'>a</span> <span id=lig-a>a</span></div><div id=line style='font-family:Half;width:50px;line-height:normal'>a</div>"
+              "<script>var w = function (id) { return Math.round(document.getElementById(id).getBoundingClientRect().width * 10) / 10; };</script>").c_str());
+    PagePicture picture(a);
+    for (int i = 0; i < 4; ++i) {
+      CHECK(page.render_picture(&picture, fonts));
+      page.run_due_timers(1e18);
+    }
+    CHECK(talk.run("console.log(w('v') !== w('v7'), w('v7') !== w('v9'), w('s9') === w('v9'), w('set') === w('v'), w('wide') === w('w2'), w('wide') !== w('v'))") == "true true true true true true\n");
+    // (advances of layout.ttf are 400 and 7 for each number of a glyph: f is 6, i is 9, ffi is 55)
+    CHECK(talk.run("console.log(w('ffi'), w('no'), w('off'), w('gap'), w('face'), w('av0') - w('av') > 1, w('small') > w('lig-a'), w('half') * 2 === w('lig-a'))") == "78.5 134.7 134.7 137.7 134.7 true true true\n");
+    CHECK(talk.run("console.log(document.getElementById('line').offsetHeight)") == "60\n");
+    CHECK(talk.run("var c = getComputedStyle(document.getElementById('no')); console.log(c.fontVariantLigatures, c.fontVariant, c.fontKerning, c.fontFeatureSettings, c.fontVariationSettings, c.fontOpticalSizing);"
+                   "console.log(getComputedStyle(document.getElementById('s9')).fontVariationSettings, CSS.supports('font-variation-settings', '\"wght\" 1'))") ==
+          "none none auto normal normal none\n\"wght\" 900 true\n");
+    // The numbers of variations are mixed one by one in an animation.
+    CHECK(talk.run("var up = document.getElementById('up'), anim = up.animate([{fontVariationSettings: '\"wght\" 400, \"wdth\" 100'}, {fontVariationSettings: '\"wght\" 900, \"wdth\" 140'}], 1000); anim.pause(); anim.currentTime = 500;"
+                   "console.log(getComputedStyle(up).fontVariationSettings); var mid = w('up'); anim.cancel(); console.log(w('up') !== mid, (up.style.fontVariationSettings = '\"wght\" 650, \"wdth\" 120', w('up') === mid))") ==
+          "\"wght\" 650, \"wdth\" 120\nfalse true\n");
+    // The same from a script.
+    CHECK(talk.run("var f = new FontFace('S', 'url(layout.ttf)', {sizeAdjust: '200%', featureSettings: '\"liga\" off'}); document.fonts.add(f); console.log(f.sizeAdjust, f.ascentOverride); document.getElementById('half').style.fontFamily = 'S';"
+                   "f.load().then(function () { console.log(w('half') === w('lig-a') * 2); }); try { f.sizeAdjust = 'normal'; } catch (e) { console.log(e.name); }") == "200% normal\nSyntaxError\n");
+    for (int i = 0; i < 4; ++i) {
+      CHECK(page.render_picture(&picture, fonts));
+      page.run_due_timers(1e18);
+    }
+    const std::string log(page.log().data(), page.log().size());
+    CHECK(log.size() > 5 && log.substr(log.size() - 5) == "true\n");
+  }
+  {   // a worker has fonts of its own for its canvases; what it adds is not the page's
+    FakeEnvironment env(a);
+    env.blobs["https://app.example/layout.ttf"] = read_text_file("tests/data/webfonts/layout.ttf");
+    env.net.answers["GET https://app.example/layout.ttf"] = {200, "Content-Type: font/ttf\r\n", env.blobs["https://app.example/layout.ttf"]};
+    font::FontSet fonts(a);
+    fonts.add_bundled_fonts();
+    Page page(a, env, "https://app.example/page.html", media, true);
+    page.set_layout_fonts(&fonts);
+    page.load((std::string(kRunner) + "<script>var src = \"var x = new OffscreenCanvas(50, 50).getContext('2d'), f = new FontFace('W', 'url(https://app.example/layout.ttf)'), got = [typeof document, self.fonts.size, f.status];"
+              "var width = function () { x.font = '100px W, serif'; return Math.round(x.measureText('ffi').width * 10) / 10; }; fonts.add(f); got.push(fonts.size, fonts instanceof FontFaceSet, width() === 78.5);"
+              "fonts.onloadingdone = function (e) { got.push(e.type, e.fontfaces.length, f.status, width(), fonts.check('10px W')); postMessage(got.join()); };\";"
+              "var w = new Worker(URL.createObjectURL(new Blob([src]))); w.onmessage = function (e) { console.log(e.data, document.fonts.size); }; w.onerror = function (e) { console.log(e.message); };</script>").c_str());
+    for (int i = 0; i < 8; ++i) page.run_due_timers(1e18);
+    const std::string log(page.log().data(), page.log().size());
+    CHECK(log == "undefined,0,unloaded,1,true,false,loadingdone,1,loaded,78.5,true 0\n");
+    if (log.find("78.5") == std::string::npos) printf("%s\n", log.c_str());
+  }
+  CHECK(a.live == 0);
+}
+
 // Boxes on a page that scroll by themselves (overflow: auto and scroll), and what scripts and the painter see of them.
 static void test_inner_scrolling_with(TestAllocator& a) {
   MediaEnvironment media;
@@ -6241,7 +6313,7 @@ static void test_fixed_boxes_with(TestAllocator& a) {
       CHECK(talk.run("console.log(document.elementFromPoint(210, 110).id, document.elementFromPoint(300, 10).id, inner.offsetTop, inner.offsetLeft, inner.offsetParent, held.offsetTop, held.offsetParent.id)") ==
             "inner bar 100 200 null 10 moved\n");
       char held[64];
-      snprintf(held, sizeof(held), "20 %d 40 20\n", 90 + 10 - scroll);   // (90: the margin and the box before it; what is measured is the layout, without the transform)
+      snprintf(held, sizeof(held), "30 %d 40 20\n", 90 + 5 + 10 - scroll);   // (90: the margin and the box before it; 10 and 5: the transform)
       CHECK(rect("held") == held);
     }
     page.set_scroll(0);
@@ -6312,7 +6384,7 @@ static void test_frame_pictures_with(TestAllocator& a) {
     const auto in = [&](const dom::Document* d, uint32_t tag) -> uint32_t {
       StringView v;
       for (uint32_t serial = 1; const dom::Node* n = d->by_serial(serial); ++serial)
-        if (n->is_element() && dom::get_attribute(n, "id", &v) && v.equals(id)) return tag << 24 | serial;
+        if (n->is_element() && dom::get_attribute(n, "id", &v) && v.equals(id)) return dom::framed_serial(tag, serial);
       return 0;
     };
     uint32_t found = in(picture.document, 0);
@@ -6356,14 +6428,14 @@ static void test_frame_pictures_with(TestAllocator& a) {
     CHECK(draw(page, &picture) && talk.said() == "200 100\n");   // (its window is as large as the box from the start)
     CHECK(picture.frames.count() == 1 && picture.frames[0].iframe == serial_with_id(page, "f") && picture.frames[0].address.view().equals("http://example.com/"));
     const uint32_t frame = serial_with_id(page, "f"), red = find(picture, "red"), end = find(picture, "end"), input = find(picture, "i"), link = find(picture, "link");
-    CHECK(red >> 24 == 1 && end >> 24 == 1);
+    CHECK(dom::frame_tag_of(red) == 1 && dom::frame_tag_of(end) == 1);
     {
       const WindowPixels shown(a, picture, fonts, &page.object_painter(), 400, 300, 0);
       CHECK(shown.at(56, 36) == 0xFF0000 && shown.at(94, 54) == 0xFF0000 && shown.at(96, 36) == 0xFFFFFF && shown.at(54, 36) == 0x0000FF);   // (it has no background: the page shows)
       CHECK(shown.at(56, 133) == 0xFFFFFF && shown.at(56, 136) == 0x0000FF && shown.at(56, 141) == 0xFFFFFF);   // (cut to the box)
     }
-    CHECK(hit(picture, 60, 40).node == red && hit(picture, 60, 40).link == 0 && hit(picture, 60, 80).link == link && hit(picture, 20, 20).node >> 24 == 0);
-    CHECK(hit(picture, 200, 40).node >> 24 == 1 && hit(picture, 52, 40).node == frame);   // (where it is empty; its border is the page's)
+    CHECK(hit(picture, 60, 40).node == red && hit(picture, 60, 40).link == 0 && hit(picture, 60, 80).link == link && dom::frame_tag_of(hit(picture, 20, 20).node) == 0);
+    CHECK(dom::frame_tag_of(hit(picture, 200, 40).node) == 1 && hit(picture, 52, 40).node == frame);   // (where it is empty; its border is the page's)
     CHECK(picture.inside(red, frame) && picture.inside(red, red) && !picture.inside(red, end) && !picture.inside(frame, red) && !picture.inside(serial_with_id(page, "after"), frame));
     page.click(red, 60, 45);
     CHECK(talk.said() == "click red 5 10 10\n");
@@ -6377,7 +6449,7 @@ static void test_frame_pictures_with(TestAllocator& a) {
     type_text(page, "abc");
     CHECK(page.changed() && draw(page, &picture));
     bool typed = false;
-    for (uint64_t i = 0; i < picture.list.count(); ++i) typed = typed || (picture.list.op(i).kind == paint::OpKind::Text && picture.list.op(i).node >> 24 == 1 && picture.list.text(picture.list.op(i)).equals("abc"));
+    for (uint64_t i = 0; i < picture.list.count(); ++i) typed = typed || (picture.list.op(i).kind == paint::OpKind::Text && dom::frame_tag_of(picture.list.op(i).node) == 1 && picture.list.text(picture.list.op(i)).equals("abc"));
     CHECK(typed);
     // scrolling: the frame is an area like any box that scrolls
     const paint::ScrollArea* area = area_of(picture, frame);
@@ -6443,7 +6515,7 @@ static void test_frame_pictures_with(TestAllocator& a) {
       CHECK(WindowPixels(a, picture, fonts, nullptr, 400, 300, scroll).at(325, 115) == 0x00FF00);
       const paint::HitResult r = hit(picture, 325, 115, scroll);
       const PagePicture::Frame* in = picture.frame_of(r.node);
-      CHECK(r.link == r.node && in && in->address.view().equals("http://example.com/sub/inner.html") && in->iframe >> 24 != 0);
+      CHECK(r.link == r.node && in && in->address.view().equals("http://example.com/sub/inner.html") && dom::frame_tag_of(in->iframe) != 0);
       CHECK(picture.inside(r.node, serial_with_id(page, "fixed")) && !picture.inside(r.node, serial_with_id(page, "big")) && picture.inside(r.node, in->iframe));
       pointer(page, Kind::Down, r.node, 325, 115 + scroll, 1);
       pointer(page, Kind::Up, r.node, 325, 115 + scroll, 0);
@@ -6457,13 +6529,13 @@ static void test_frame_pictures_with(TestAllocator& a) {
     CHECK(talk.said() == "deep 25 5\n");
     uint32_t boxes = 0;
     for (const paint::ScrollArea& area : picture.scroll_areas) {
-      if (area.node >> 24 == 0) continue;
+      if (dom::frame_tag_of(area.node) == 0) continue;
       ++boxes;
       CHECK(area.fixed ? area.view.x == 320 && area.view.y == 120 && area.view.height == 20 : area.view.x == 40 && area.view.y == 40 && area.view.height == 40);
       page.scroll_area_to(area.node, 0, 30);
     }
     CHECK(boxes == 2 && page.changed() && draw(page, &picture));
-    for (const paint::ScrollArea& area : picture.scroll_areas) CHECK(area.node >> 24 == 0 || area.y == 30);
+    for (const paint::ScrollArea& area : picture.scroll_areas) CHECK(dom::frame_tag_of(area.node) == 0 || area.y == 30);
   }
   {   // pictures and fonts of a frame are its own; they come from its address
     FakeEnvironment env(a);
@@ -6491,7 +6563,7 @@ static void test_frame_pictures_with(TestAllocator& a) {
     (void)fonts.use_web_fonts(picture.fonts);
     for (uint64_t i = 0; i < picture.list.count(); ++i) {
       const paint::Op& op = picture.list.op(i);
-      if (op.kind == paint::OpKind::Text && picture.list.text(op).equals("iiii")) widths[op.node >> 24] = static_cast<int32_t>(fonts.measure(fonts.match(picture.list.font_spec(op.font).query()), "iiii"));
+      if (op.kind == paint::OpKind::Text && picture.list.text(op).equals("iiii")) widths[dom::frame_tag_of(op.node)] = static_cast<int32_t>(fonts.measure(fonts.match(picture.list.font_spec(op.font).query()), "iiii"));
     }
     CHECK(widths[0] > 0 && widths[1] > widths[0]);   // (the page names the font too, and has none of that name)
     page.scroll_area_to(serial_with_id(page, "f"), 0, 1);
@@ -6505,7 +6577,7 @@ static void test_frame_pictures_with(TestAllocator& a) {
     }
     PagePicture next(a);
     CHECK(page.changed() && draw(page, &next));
-    CHECK(hit(picture, 5, 25).node == find(picture, "b") && find(picture, "b") >> 24 == 1);
+    CHECK(hit(picture, 5, 25).node == find(picture, "b") && dom::frame_tag_of(find(picture, "b")) == 1);
     (void)WindowPixels(a, picture, fonts, &page.object_painter(), 400, 300, 0);
     CHECK(WindowPixels(a, next, fonts, &page.object_painter(), 400, 300, 0).at(5, 25) == 0x00FF00 && !next.fonts);
   }
@@ -6549,6 +6621,275 @@ static void test_frame_pictures_with(TestAllocator& a) {
 static void test_frame_pictures() {
   TestAllocator a;
   test_frame_pictures_with(a);
+  CHECK(a.live == 0);
+}
+
+// What scripts measure of boxes with a transform, and of boxes in them: where they are drawn. Their layout (offsetWidth ...) is not changed by it.
+static void test_transformed_geometry_with(TestAllocator& a) {
+  MediaEnvironment media;
+  media.width = 400;
+  media.height = 300;
+  font::FontSet fonts(a);
+  fonts.add_bundled_fonts();
+  FakeEnvironment env(a);
+  Page page(a, env, "http://example.com/", media, true);
+  page.set_layout_fonts(&fonts);
+  PageTalk talk{page};
+  page.load((std::string("<!doctype html><style>body{margin:0;position:relative} .b{position:absolute;width:40px;height:20px;background:#ccc}</style>") + kRunner +
+             "<div id=plain class=b style='left:5px;top:6px'></div>"
+             "<div id=moved class=b style='left:100px;top:0;transform:translate(10px,50%)'></div>"
+             "<div id=twice class=b style='left:0;top:40px;transform:scale(2);transform-origin:0 0'><div id=inner class=b style='left:10px;top:5px;rotate:90deg'></div>"
+             "<span id=text>ab</span></div>"
+             "<div id=turned class=b style='left:200px;top:100px;transform:rotate(45deg)'></div>"
+             "<div id=flat class=b style='left:0;top:200px;transform:scale(0)'></div>"
+             "<div id=mirror class=b style='left:300px;top:0;transform:matrix(-1,0,0,1,0,0);transform-origin:0 0'></div>"
+             "<div id=lines style='position:absolute;left:0;top:500px;width:60px;font:20px monospace;transform:translateX(7px)'><span id=two>aaaa bbbb</span></div>"
+             "<div id=window class=b style='position:fixed;left:10px;top:250px;translate:3px 4px'><div id=inwindow class=b style='left:1px;top:2px;scale:.5;transform-origin:0 0'></div></div>"
+             "<div id=clip style='position:absolute;left:0;top:130px;width:50px;height:50px;overflow:hidden;transform:translateX(250px)'><div id=seen style='width:100px;height:50px'></div></div>"
+             "<div id=scroller style='position:absolute;left:0;top:700px;width:50px;height:50px;overflow:auto;transform:translate(60px,20px)'><div style='height:300px'></div></div>"
+             "<div style='height:2000px'></div><script>1</script>").c_str());
+  PagePicture picture(a);
+  CHECK(page.render_picture(&picture, fonts) && !page.changed());
+  const auto rect = [&](const char* name) {
+    return talk.run((std::string("var r = document.getElementById('") + name + "').getBoundingClientRect(); console.log(+r.x.toFixed(2), +r.y.toFixed(2), +r.width.toFixed(2), +r.height.toFixed(2))").c_str());
+  };
+  CHECK(rect("plain") == "5 6 40 20\n" && rect("moved") == "110 10 40 20\n" && rect("twice") == "0 40 80 40\n");
+  // (turned around its middle at 30, 15 in the box that is twice as large)
+  CHECK(rect("inner") == "40 30 40 80\n");
+  CHECK(rect("turned") == "198.79 88.79 42.43 42.43\n" && rect("flat") == "20 210 0 0\n" && rect("mirror") == "260 0 40 20\n");
+  CHECK(talk.run("console.log(turned.offsetLeft, turned.offsetTop, turned.offsetWidth, turned.offsetHeight, inner.offsetLeft, inner.offsetTop, getComputedStyle(turned).width, twice.clientWidth)") == "200 100 40 20 10 5 40px 40\n");
+  // an inline box: each of its pieces, and the rectangle around them
+  CHECK(talk.run("var l = two.getClientRects(), r = two.getBoundingClientRect(); console.log(l.length, l[0].x, l[1].x, l[0].y === r.y, l[1].bottom === r.bottom, r.x, r.width === l[0].width)") == "2 7 7 true true 7 true\n");
+  CHECK(talk.run("var t = text.getBoundingClientRect(), p = text.parentNode.getBoundingClientRect(); console.log(t.x === p.x, Math.abs(t.width - 2 * text.offsetWidth) < 1.1)") == "true true\n");
+  // a box fixed to the window stays there, transformed or not; the others go with the page
+  CHECK(rect("window") == "13 254 40 20\n" && rect("inwindow") == "14 256 20 10\n");
+  page.set_scroll(30);
+  CHECK(rect("window") == "13 254 40 20\n" && rect("inwindow") == "14 256 20 10\n" && rect("moved") == "110 -20 40 20\n" && rect("inner") == "40 0 40 80\n");
+  page.set_scroll(0);
+  // what is measured is what is drawn there
+  CHECK(talk.run("console.log([[41, 31], [79, 109], [111, 11], [230, 120], [238, 102], [261, 1]].map(function (p) { var e = document.elementFromPoint(p[0], p[1]); return e.id || e.tagName }).join())") ==
+        "inner,inner,moved,turned,DIV,mirror\n");
+  // a script that changes a transform measures the new place at once
+  CHECK(talk.run("plain.style.transform = 'translateX(100px)'; console.log(plain.getBoundingClientRect().x); plain.style.transform = ''; console.log(plain.getBoundingClientRect().x)").size() > 0);
+  CHECK(page.render_picture(&picture, fonts) && rect("plain") == "5 6 40 20\n");
+  // where in the box the pointer is (offsetX, offsetY), in the box's own pixels
+  const auto move = [&](const char* name, int32_t x, int32_t y) {
+    Page::PointerInput in;
+    in.kind = Page::PointerInput::Kind::Move;
+    in.node = serial_with_id(page, name);
+    in.x = x;
+    in.y = y;
+    talk.said();
+    (void)page.pointer(in);
+    return talk.said();
+  };
+  (void)talk.run("[inner, mirror].forEach(function (e) { e.onmousemove = function (v) { console.log(+v.offsetX.toFixed(6), +v.offsetY.toFixed(6), v.clientX, v.clientY); v.stopPropagation(); } })");
+  CHECK(move("mirror", 290, 5) == "10 5 290 5\n" && move("inner", 60, 40) == "5 10 60 40\n");
+  // intersection observers look at what shows
+  (void)talk.run("new IntersectionObserver(function (l) { l.forEach(function (e) { var b = e.boundingClientRect, i = e.intersectionRect; console.log(e.target.id, b.x, b.width, i.x, i.width, e.intersectionRatio) }) }).observe(seen)");
+  page.run_due_timers(2e12);
+  CHECK(talk.said() == "seen 250 100 250 50 0.5\n");
+  // the box that scrolls answers to the wheel where it is drawn
+  CHECK(page.render_picture(&picture, fonts));
+  bool found = false;
+  for (const paint::ScrollArea& area : picture.scroll_areas)
+    if (area.node == serial_with_id(page, "scroller")) found = area.view.x == 60 && area.view.y == 720 && area.view.width == 50 && area.visible.x == 60 && area.visible.y == 720;
+  CHECK(found);
+  // scrollIntoView() goes to where the element is drawn
+  (void)page.take_scroll_request();
+  (void)talk.run("plain.style.cssText = 'top:400px;transform:translateY(100px)'; plain.scrollIntoView()");
+  CHECK(page.render_picture(&picture, fonts) && page.take_scroll_request() == 500);
+}
+static void test_transformed_geometry() {
+  TestAllocator a;
+  test_transformed_geometry_with(a);
+  CHECK(a.live == 0);
+}
+
+// What changes in a frame draws the page around it again without laying it out; what changes on the page itself does not go unnoticed for that.
+static void test_kept_layout_with(TestAllocator& a) {
+  MediaEnvironment media;
+  media.width = 400;
+  media.height = 300;
+  font::FontSet fonts(a);
+  fonts.add_bundled_fonts();
+  FakeEnvironment env(a);
+  env.blobs["http://example.com/dot.png"] = make_picture(a, 2, 2, 0xFFFF0000u);
+  Page page(a, env, "http://example.com/", media, true);
+  page.set_layout_fonts(&fonts);
+  PageTalk talk{page};
+  page.load((std::string("<!doctype html><style>body{margin:0} iframe{border:0;display:block;width:100px;height:60px}</style>") + kRunner +
+             "<iframe id=f srcdoc=\"<!doctype html><style>body{margin:0}</style><div id=b style='height:20px;background:#f00'></div><iframe id=g style='border:0;display:block;width:50px;height:20px' "
+             "srcdoc='<body style=margin:0><div id=c style=height:9px;background:#0f0></div>'></iframe><div style='height:500px'></div><script>1</script>\"></iframe>"
+             "<input id=i value=x><div id=d style='height:10px;width:400px;background:#00f'></div><img id=m><div style='height:900px'></div><script>1</script>").c_str());
+  PagePicture picture(a);
+  uint64_t before = 0;
+  // Draws the page: 0 if its boxes were not laid out for it, 1 if they were, 2 if something is left to do.
+  const auto draw = [&] {
+    before = page.layouts();
+    if (!page.render_picture(&picture, fonts) || page.changed()) return 2;
+    return page.layouts() != before ? 1 : 0;
+  };
+  const auto pixels = [&](int32_t scroll = 0) { return WindowPixels(a, picture, fonts, nullptr, 400, 300, scroll); };
+  const auto in_frame = [&](const char* code) { (void)talk.run((std::string("new f.contentWindow.Function(\"") + code + "\")()").c_str()); };
+  CHECK(draw() == 1 && pixels().at(5, 5) == 0xFF0000 && pixels().at(5, 25) == 0x00FF00);
+  CHECK(draw() == 0 && pixels().at(5, 5) == 0xFF0000);   // (drawn again for nothing)
+  // (talk.run() changes the page itself, so the frame's script is started first and changes the frame by a timer)
+  in_frame("var n = 0; setInterval(function () { b.style.background = ++n % 2 ? '#123456' : '#654321' }, 100)");
+  CHECK(draw() == 1);
+  const double start = static_cast<double>(env.now_ms());
+  page.run_due_timers(start + 150);
+  CHECK(page.changed() && draw() == 0 && pixels().at(5, 5) == 0x123456 && pixels().at(5, 25) == 0x00FF00);
+  page.run_due_timers(start + 250);
+  CHECK(draw() == 0 && pixels().at(5, 5) == 0x654321);
+  // ... what is in a frame of the frame too, with its place on the page and what is under the pointer
+  page.scroll_area_to(serial_with_id(page, "f"), 0, 10);
+  CHECK(page.changed() && draw() == 0 && pixels().at(5, 12) == 0x00FF00 && pixels().at(5, 8) == 0x654321);
+  paint::HitResult hit;
+  CHECK(picture.hit(5, 12, 0, &hit) && dom::frame_tag_of(hit.node) == 2);
+  CHECK(picture.hit(5, 70, 0, &hit) && dom::frame_tag_of(hit.node) == 0);
+  // the caret blinks: no layout; typing, and moving it, is one
+  page.click(serial_with_id(page, "i"), 5, 65);
+  CHECK(draw() == 1);
+  page.set_caret_visible(false);
+  CHECK(page.changed() && draw() == 0);
+  page.set_caret_visible(true);
+  CHECK(draw() == 0);
+  CHECK(page.key(Page::FormKey::Character, 'y', 0) && draw() == 1);
+  // the page changes: text, size of the window, a picture that arrives, a box that scrolls
+  const int32_t blue = [&] { for (int32_t y = 60; y < 200; ++y) if (pixels().at(200, y) == 0x0000FF) return y; return 0; }();
+  CHECK(blue > 0);
+  (void)talk.run("f.style.height = '80px'");
+  CHECK(draw() == 1 && pixels().at(200, blue) != 0x0000FF && pixels().at(200, blue + 20) == 0x0000FF);
+  MediaEnvironment narrow = media;
+  narrow.width = 390;
+  page.set_media(narrow);
+  CHECK(draw() == 1 && picture.width() == 390);
+  (void)talk.run("m.src = 'dot.png'");
+  CHECK(draw() == 1);
+  // a script that measures in between leaves nothing behind that does not fit
+  (void)talk.run("d.style.height = '30px'; console.log(d.offsetHeight)");
+  CHECK(draw() == 1 && pixels().at(200, blue + 45) == 0x0000FF);
+  // a sticky box goes where the window is, also when a frame changes at the same time
+  (void)talk.run("d.style.cssText = 'position:sticky;top:0;height:10px;width:400px;background:#00f'");
+  CHECK(draw() == 1);
+  page.set_scroll(200);
+  page.run_due_timers(start + 350);
+  CHECK(draw() == 1 && pixels(200).at(200, 5) == 0x0000FF);
+  page.run_due_timers(start + 450);
+  CHECK(draw() == 0 && pixels(200).at(200, 5) == 0x0000FF);
+}
+static void test_kept_layout() {
+  TestAllocator a;
+  test_kept_layout_with(a);
+  CHECK(a.live == 0);
+}
+
+// Pages with many frames, and with frames in frames.
+static void test_many_frames_with(TestAllocator& a) {
+  MediaEnvironment media;
+  media.width = 400;
+  media.height = 300;
+  font::FontSet fonts(a);
+  fonts.add_bundled_fonts();
+  PagePicture picture(a);
+  const auto settle = [&](Page& page) {
+    for (int i = 0; i < 40; ++i) {
+      if (!page.render_picture(&picture, fonts)) return false;
+      if (!page.changed()) return true;
+    }
+    return false;
+  };
+  {   // 300 of them, side by side: more than a byte can tell apart
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, true);
+    page.set_layout_fonts(&fonts);
+    PageTalk talk{page};
+    page.load((std::string("<!doctype html><style>body{margin:0;line-height:0} iframe{border:0;width:10px;height:10px;vertical-align:top}</style>") + kRunner +
+               "<div id=all></div><script>var h = ''; for (var i = 0; i < 300; i++) h += '<iframe srcdoc=\"<body style=\\'margin:0;background:rgb(' + (i & 255) + ',' + (i >> 8) + ',77)\\'><a href=' + i + ' style=\\'display:block;height:10px\\'></a>\"></iframe>';"
+               " all.innerHTML = h</script>").c_str());
+    CHECK(settle(page) && picture.frames.count() == 300);
+    const WindowPixels shown(a, picture, fonts, &page.object_painter(), 400, 300, 0);
+    uint32_t wrong = 0;
+    for (int32_t i = 0; i < 300; ++i) {
+      const int32_t x = i % 40 * 10 + 5, y = i / 40 * 10 + 5;
+      paint::HitResult r;
+      const bool hit = picture.hit(x, y, 0, &r) && r.link != 0;
+      StringView href;
+      char number[8];
+      snprintf(number, sizeof(number), "%d", i);
+      wrong += shown.at(x, y) != static_cast<uint32_t>((i & 255) << 16 | (i >> 8) << 8 | 77) || !hit || !dom::get_attribute(picture.node(r.link), "href", &href) || !href.equals(number);
+    }
+    CHECK(wrong == 0);
+    // a click reaches the last one's page
+    (void)talk.run("all.lastChild.contentWindow.onclick = function (e) { console.log('last', e.clientX, e.clientY); e.preventDefault() }");
+    CHECK(settle(page));
+    paint::HitResult last;
+    CHECK(picture.hit(195, 75, 0, &last) && dom::frame_tag_of(last.node) >= 300);
+    page.click(last.node, 195, 75);
+    CHECK(talk.said() == "last 5 5\n");
+    // they go and others come, over and over: the numbers do not run out
+    for (int round = 0; round < 20; ++round) {
+      (void)talk.run("all.innerHTML = ''");
+      CHECK(settle(page) && picture.frames.count() == 0);
+      (void)talk.run("all.innerHTML = h");
+      CHECK(settle(page) && picture.frames.count() == 300);
+      if (g_failed) break;
+    }
+    CHECK(picture.hit(195, 75, 0, &last) && dom::frame_tag_of(last.node) != 0);
+  }
+  {   // no more than a window can have
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, false);
+    page.set_layout_fonts(&fonts);
+    std::string html = "<!doctype html><style>iframe{border:0;width:1px;height:1px}</style>";
+    for (int i = 0; i < 1010; ++i) html += "<iframe></iframe>";
+    page.load(html.c_str());
+    CHECK(settle(page) && picture.frames.count() == 1000);
+  }
+  {   // one in the other, ten deep: the innermost is drawn and takes a click
+    FakeEnvironment env(a);
+    for (int i = 1; i <= 10; ++i) {
+      const std::string own = "http://example.com/" + std::to_string(i), next = std::to_string(i + 1);
+      env.files[own.c_str()] = i < 10 ? "<!doctype html><body style='margin:2px'><iframe style='border:0;display:block;width:90%;height:200px' src=/" + next + "></iframe><script>1</script>"
+                                      : std::string("<!doctype html><body style='margin:0;background:#0000ff'><p id=deep style='margin:0;height:50px' onclick='top.console.log(\"deep\", event.clientX, event.clientY)'></p><script>1</script>");
+    }
+    Page page(a, env, "http://example.com/", media, true);
+    page.set_layout_fonts(&fonts);
+    PageTalk talk{page};
+    page.load("<!doctype html><body style='margin:0'><iframe style='border:0;width:400px;height:300px' src=/1></iframe><script>1</script>");
+    CHECK(settle(page) && picture.frames.count() == 10);
+    CHECK(WindowPixels(a, picture, fonts, &page.object_painter(), 400, 300, 0).at(30, 30) == 0x0000FF);
+    paint::HitResult r;
+    CHECK(picture.hit(30, 30, 0, &r) && picture.inside(r.node, serial_with_id(page, "none")) == false);
+    page.click(r.node, 30, 30);
+    CHECK(talk.said() == "deep 12 12\n");
+  }
+  {   // a page in itself, directly and by way of another one, stays empty there; with another query it is another page, down to where nesting ends
+    FakeEnvironment env(a);
+    env.files["http://example.com/self"] = "<!doctype html><iframe id=f src='/self#part'></iframe><iframe src=/other></iframe><script>1</script>";
+    env.files["http://example.com/other"] = "<!doctype html><iframe src=/self></iframe>";
+    Page page(a, env, "http://example.com/self", media, true);
+    page.set_layout_fonts(&fonts);
+    page.load(env.files["http://example.com/self"].c_str());
+    CHECK(settle(page) && picture.frames.count() == 3);   // (two empty ones, and the other page)
+    uint32_t empty = 0;
+    for (const PagePicture::Frame& f : picture.frames) empty += f.address.view().equals("about:blank");
+    CHECK(empty == 2);
+  }
+  {
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, true);
+    page.set_layout_fonts(&fonts);
+    page.load("<!doctype html><script>function nest(w) { var f = w.document.createElement('iframe'); f.srcdoc = '<body><script>parent.parent && top.again(window)<\\/script>'; w.document.body.appendChild(f); } function again(w) { nest(w) }</script><body><script>nest(window)</script>");
+    CHECK(settle(page));
+    page.run_due_timers(2e12);
+    CHECK(settle(page) && picture.frames.count() == 16);
+  }
+}
+static void test_many_frames() {
+  TestAllocator a;
+  test_many_frames_with(a);
   CHECK(a.live == 0);
 }
 
@@ -8999,6 +9340,9 @@ static int run_real_wpt(const char* root, const char* file) {
   _Exit(0);   // (no leak check, no teardown: the runs are for the list of results)
 }
 
+// PAGE_TEST=test_name runs only that one.
+#define RUN(test) do { const char* only = getenv("PAGE_TEST"); if (!only || !strcmp(only, #test)) test(); } while (0)
+
 int main(int argc, char** argv) {
   if (const char* real = getenv("WPT_REAL_FILE")) return run_real_wpt(getenv("WPT_ROOT") ? getenv("WPT_ROOT") : ".", real);
   if (const char* html_file = getenv("PROBE_HTML")) {   // loads a saved page as the document at https://app.example/ (PROBE_ROOT serves its files) and prints the log
@@ -9189,14 +9533,14 @@ int main(int argc, char** argv) {
   if (getenv("ONLY_GL")) {   // (just the WebGL and WebGPU tests)
     test_webgl();
     test_webgpu();
-  test_webgpu_mapping();
-  test_webgpu_compressed();
-  test_webgpu_rg11b10();
-  test_etc2_eac();
-  test_webgpu_sliced_3d();
-  test_webgl_pbo();
-  test_webgl_compressed();
-  test_webgl_bptc_astc();
+  RUN(test_webgpu_mapping);
+  RUN(test_webgpu_compressed);
+  RUN(test_webgpu_rg11b10);
+  RUN(test_etc2_eac);
+  RUN(test_webgpu_sliced_3d);
+  RUN(test_webgl_pbo);
+  RUN(test_webgl_compressed);
+  RUN(test_webgl_bptc_astc);
     printf(g_failed ? "%d check(s) failed\n" : "webgl and webgpu tests passed\n", g_failed);
     return g_failed ? 1 : 0;
   }
@@ -9229,15 +9573,16 @@ int main(int argc, char** argv) {
   if (getenv("ONLY_FONTS")) {   // (just the fonts of pages)
     test_page_fonts();
     test_script_fonts();
+  RUN(test_font_settings);
     test_canvas_fonts();
     printf(g_failed ? "%d check(s) failed\n" : "page font tests passed\n", g_failed);
     return g_failed ? 1 : 0;
   }
   if (getenv("ONLY_LAYOUT")) {   // (just measuring while the page loads)
     test_early_layout();
-  test_control_looks();
-  test_sticky_wheel_direction();
-  test_fixed_boxes();
+  RUN(test_control_looks);
+  RUN(test_sticky_wheel_direction);
+  RUN(test_fixed_boxes);
     printf(g_failed ? "%d check(s) failed\n" : "measuring tests passed\n", g_failed);
     return g_failed ? 1 : 0;
   }
@@ -9245,6 +9590,9 @@ int main(int argc, char** argv) {
     test_sticky_wheel_direction();
     test_fixed_boxes();
     test_frame_pictures();
+    test_transformed_geometry();
+    test_kept_layout();
+    test_many_frames();
     printf(g_failed ? "%d check(s) failed\n" : "sticky, wheel and direction tests passed\n", g_failed);
     return g_failed ? 1 : 0;
   }
@@ -9264,94 +9612,97 @@ int main(int argc, char** argv) {
     printf("%s\n", run_async(argv[1], "https://app.example/dir/page.html", wpt_site, 4000).c_str());
     return 0;
   }
-  test_tree();
-  test_attributes();
-  test_style();
-  test_selectors_js();
-  test_events();
-  test_timers_and_window();
-  test_shadow_rendering();
-  test_url();
-  test_search_params();
-  test_headers();
-  test_blob_text();
-  test_abort();
-  test_fetch();
-  test_xhr();
-  test_fetch_wire();
-  test_storage();
-  test_cookies_web();
-  test_navigation();
-  test_clipboard();
-  test_wasm();
-  test_cache_api();
-  test_webrtc();
-  test_messaging();
-  test_history_api();
-  test_scripts_during_load();
-  test_page_rendering();
-  test_pointer_events();
-  test_clicks_and_resize();
-  test_external_and_errors();
-  test_document_encoding();
-  test_modules();
-  test_inserted_classic_scripts();
-  test_images();
-  test_page_fonts();
-  test_script_fonts();
-  test_inner_scrolling();
-  test_keyboard_focus();
-  test_early_layout();
-  test_control_looks();
-  test_sticky_wheel_direction();
-  test_fixed_boxes();
-  test_frame_pictures();
-  test_styled_svg();
-  test_svg_filters_and_text();
-  test_svg_web_font();
-  test_canvas_fonts();
-  test_picture_paint();
-  test_canvas_scripts();
-  test_webgl();
-  test_webgpu();
-  test_webgpu_mapping();
-  test_webgpu_compressed();
-  test_webgpu_rg11b10();
-  test_etc2_eac();
-  test_webgpu_sliced_3d();
-  test_webgl_pbo();
-  test_webgl_compressed();
-  test_webgl_bptc_astc();
-  test_page_text();
-  test_page_text_right_to_left();
-  test_streamed_video();
-  test_video();
-  test_audio();
-  test_media_api();
-  test_mse();
-  test_eme();
-  test_eme_playback();
-  test_blob_media();
-  test_webm_page();
-  test_text_tracks();
-  test_dash_page();
-  test_dashjs();
-  test_fullscreen();
-  test_fullscreen_more();
-  test_picture_in_picture();
-  test_platform();
-  test_fetch_xhr_full();
-  test_streams();
-  test_forms();
-  test_table_wrap();
-  test_details_and_dialog();
-  test_template();
-  test_iframe();
-  test_interface_surface();
-  test_reference_surface();
-  test_svg();
-  test_input_more();
-  test_wpt();
+  RUN(test_tree);
+  RUN(test_attributes);
+  RUN(test_style);
+  RUN(test_selectors_js);
+  RUN(test_events);
+  RUN(test_timers_and_window);
+  RUN(test_shadow_rendering);
+  RUN(test_url);
+  RUN(test_search_params);
+  RUN(test_headers);
+  RUN(test_blob_text);
+  RUN(test_abort);
+  RUN(test_fetch);
+  RUN(test_xhr);
+  RUN(test_fetch_wire);
+  RUN(test_storage);
+  RUN(test_cookies_web);
+  RUN(test_navigation);
+  RUN(test_clipboard);
+  RUN(test_wasm);
+  RUN(test_cache_api);
+  RUN(test_webrtc);
+  RUN(test_messaging);
+  RUN(test_history_api);
+  RUN(test_scripts_during_load);
+  RUN(test_page_rendering);
+  RUN(test_pointer_events);
+  RUN(test_clicks_and_resize);
+  RUN(test_external_and_errors);
+  RUN(test_document_encoding);
+  RUN(test_modules);
+  RUN(test_inserted_classic_scripts);
+  RUN(test_images);
+  RUN(test_page_fonts);
+  RUN(test_script_fonts);
+  RUN(test_inner_scrolling);
+  RUN(test_keyboard_focus);
+  RUN(test_early_layout);
+  RUN(test_control_looks);
+  RUN(test_sticky_wheel_direction);
+  RUN(test_fixed_boxes);
+  RUN(test_frame_pictures);
+  RUN(test_transformed_geometry);
+  RUN(test_kept_layout);
+  RUN(test_many_frames);
+  RUN(test_styled_svg);
+  RUN(test_svg_filters_and_text);
+  RUN(test_svg_web_font);
+  RUN(test_canvas_fonts);
+  RUN(test_picture_paint);
+  RUN(test_canvas_scripts);
+  RUN(test_webgl);
+  RUN(test_webgpu);
+  RUN(test_webgpu_mapping);
+  RUN(test_webgpu_compressed);
+  RUN(test_webgpu_rg11b10);
+  RUN(test_etc2_eac);
+  RUN(test_webgpu_sliced_3d);
+  RUN(test_webgl_pbo);
+  RUN(test_webgl_compressed);
+  RUN(test_webgl_bptc_astc);
+  RUN(test_page_text);
+  RUN(test_page_text_right_to_left);
+  RUN(test_streamed_video);
+  RUN(test_video);
+  RUN(test_audio);
+  RUN(test_media_api);
+  RUN(test_mse);
+  RUN(test_eme);
+  RUN(test_eme_playback);
+  RUN(test_blob_media);
+  RUN(test_webm_page);
+  RUN(test_text_tracks);
+  RUN(test_dash_page);
+  RUN(test_dashjs);
+  RUN(test_fullscreen);
+  RUN(test_fullscreen_more);
+  RUN(test_picture_in_picture);
+  RUN(test_platform);
+  RUN(test_fetch_xhr_full);
+  RUN(test_streams);
+  RUN(test_forms);
+  RUN(test_table_wrap);
+  RUN(test_details_and_dialog);
+  RUN(test_template);
+  RUN(test_iframe);
+  RUN(test_interface_surface);
+  RUN(test_reference_surface);
+  RUN(test_svg);
+  RUN(test_input_more);
+  RUN(test_wpt);
   if (g_failed) {
     printf("%d check(s) failed\n", g_failed);
     return 1;

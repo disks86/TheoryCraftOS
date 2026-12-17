@@ -17,8 +17,11 @@
  */
 #include "Font/FontSet.hpp"
 #include "Font/Shaper.hpp"
+#include "Script/UnicodeText.hpp"
 
 namespace font {
+
+uint32_t combining_class(uint32_t cp) { return script::unicode_text::combining_class(cp); }
 
 bool is_invisible(uint32_t cp) {
   if (cp < 0x20 || (cp >= 0x7F && cp < 0xA0)) return true;
@@ -42,6 +45,7 @@ Fixed FontSet::advance_of(uint32_t face, uint32_t glyph, Fixed size) {
 
 Fixed FontSet::shape_into(FontHandle font, StringView text, const ShapeOptions& options, GlyphRun* run, Shaped* outcome) {
   *outcome = Shaped::Done;
+  if (varied_.count() >= kMaxVariedFaces) forget_varied();   // (an animation of an axis asks for ever new ones)
   bool asked = false;   // whether the text has characters that run from right to left is asked once, at the first that could be one
   Instance* instance = instance_at(font.instance);
   int64_t width = 0;
@@ -60,9 +64,15 @@ Fixed FontSet::shape_into(FontHandle font, StringView text, const ShapeOptions& 
     if (cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f') cp = ' ';  // layout collapses white space before this; a stray one is a space
     if (is_invisible(cp)) continue;
     uint32_t glyph = 0;
-    const uint32_t face = resolve(*instance, cp, &glyph);
+    uint32_t face = resolve(*instance, cp, &glyph);
+    // (a font that says how its glyphs go together is asked, and so is whoever puts marks on letters)
+    if (face < faces_.count() && cp != ' ' && cp != 0xA0 && (!faces_[face]->loaded->layout.empty() || (cp >= 0x300 && combining_class(cp) != 0))) {
+      *outcome = Shaped::Complex;
+      return 0;
+    }
+    face = varied_face(*instance, face, font.size);
     int64_t advance = advance_of(face, glyph, font.size);
-    if (options.kerning && face == previous_face && face != kFaceBitmap && face != kFaceTofu) {
+    if (options.kerning && instance->kerning != FontKerning::None && face == previous_face && face != kFaceBitmap && face != kFaceTofu) {
       if (const TrueTypeFont* tt = load(face)) {
         const Fixed k = tt->kerning(previous_glyph, glyph, font.size);
         if (k != 0) {

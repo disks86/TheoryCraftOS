@@ -369,23 +369,12 @@ class Builder {
     const Style& s = b.style;
     const double w = static_cast<double>(b.width.to_px100()) / 100.0, h = static_cast<double>(b.height.to_px100()) / 100.0;
     const double px = static_cast<double>(ax.to_px100()) / 100.0, py = static_cast<double>(ay.to_px100()) / 100.0;
-    if (!s.transform_value.empty() || !s.translate.empty() || !s.rotate.empty() || !s.scale.empty()) {
-      double m[16];
-      if (options_.sheet->transform_matrix(s, w, h, m, true)) {
-        Affine local;   // (the 3D parts are flattened: the matrix's x and y columns and its translation)
-        local.a = m[0];
-        local.b = m[1];
-        local.c = m[4];
-        local.d = m[5];
-        local.e = m[12];
-        local.f = m[13];
-        const Affine page = Affine::translation(px, py) * local * Affine::translation(-px, -py);
-        Op op;
-        op.kind = OpKind::PushTransform;
-        failed_ |= !out_.add_transform(page, &op.data);
-        e.transform_op = out_.count();
-        add(op);
-      }
+    if (Affine page; box_transform(b, ax, ay, *options_.sheet, &page)) {
+      Op op;
+      op.kind = OpKind::PushTransform;
+      failed_ |= !out_.add_transform(page, &op.data);
+      e.transform_op = out_.count();
+      add(op);
     }
     if (!s.clip_path.empty()) {
       browser::ClipPath cp;
@@ -1570,6 +1559,25 @@ class Builder {
 };
 
 }  // namespace
+
+bool box_transform(const layout::Box& box, layout::LayoutUnit x, layout::LayoutUnit y, const browser::StyleSheet& sheet, Affine* out) {
+  const browser::Style& s = box.style;
+  if (s.transform_value.empty() && s.translate.empty() && s.rotate.empty() && s.scale.empty()) return false;
+  using layout::BoxKind;
+  if (box.kind == BoxKind::Root || box.kind == BoxKind::Inline || box.kind == BoxKind::Text || box.kind == BoxKind::LineBreak || box.kind == BoxKind::Marker) return false;
+  double m[16];
+  if (!sheet.transform_matrix(s, static_cast<double>(box.width.to_px100()) / 100.0, static_cast<double>(box.height.to_px100()) / 100.0, m, true)) return false;
+  Affine local;   // (flattened: the matrix's x and y columns and its translation)
+  local.a = m[0];
+  local.b = m[1];
+  local.c = m[4];
+  local.d = m[5];
+  local.e = m[12];
+  local.f = m[13];
+  const double px = static_cast<double>(x.to_px100()) / 100.0, py = static_cast<double>(y.to_px100()) / 100.0;
+  *out = Affine::translation(px, py) * local * Affine::translation(-px, -py);
+  return true;
+}
 
 bool build_display_list(const BoxTree& tree, const PaintOptions& options, DisplayList* out) {
   if (!options.measurer) return false;

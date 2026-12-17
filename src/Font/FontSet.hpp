@@ -20,9 +20,10 @@
 #include "Allocators/IAllocator.hpp"
 #include "Font/Bidi.hpp"
 #include "Font/BundledFonts.hpp"
+#include "Font/FontFeatures.hpp"
 #include "Font/FontTypes.hpp"
 #include "Font/GlyphCache.hpp"
-#include "Font/JoiningForms.hpp"
+#include "Font/OpenTypeLayout.hpp"
 #include "Font/Shaper.hpp"
 #include "Font/TrueType.hpp"
 #include "Font/WebFonts.hpp"
@@ -57,6 +58,9 @@
 // query names, the bundled sans, the bundled wide-coverage fallback, then the 8x16 console bitmap font (printable
 // ASCII only) and finally a "tofu" box, so every character gets some glyph.
 //
+// A variable font is one face to choose, and another one to draw with for every place in its design space that text asks for (its weight, width and slant, its size
+// for an optical size axis, font-variation-settings): those get numbers of their own, which glyphs are kept under like any other face's.
+//
 // Thread safety: none. A FontSet belongs to the thread that lays out and paints (the browser guards it like the
 // rest of the page state).
 namespace font {
@@ -74,7 +78,12 @@ struct FontQuery {
   uint16_t stretch = 100;                               // percent: 50 ultra-condensed .. 100 normal .. 200 ultra-expanded
   Fixed size = 16 * kFixedOne;                          // computed font-size in px
   GenericFamily default_generic = GenericFamily::Serif; // used when no listed family exists (the UA's standard font)
-  uint8_t scope = 0;                                    // whose web fonts it can be drawn with (WebFontList::scopes)
+  uint16_t scope = 0;                                    // whose web fonts it can be drawn with (WebFontList::scopes)
+  FontKerning kerning = FontKerning::Auto;              // font-kerning
+  bool optical_sizing = true;                           // font-optical-sizing: auto
+  int16_t slant = 14;                                   // of an oblique style, in degrees: what a variable font that can lean leans
+  uint32_t variant = 0;                                 // font-variant: the bits of font::variant
+  StringView features, variations;                      // font-feature-settings, font-variation-settings as written
 };
 
 // A resolved font at a size: what layout holds per text style. Plain data, freely copied.
@@ -109,6 +118,7 @@ class FontSet {
   static constexpr uint64_t kMaxWebFontBytes = 32ull * 1024 * 1024;  // all web fonts together (decoded)
   static constexpr uint64_t kMaxSingleFontBytes = 8ull * 1024 * 1024;
   static constexpr uint32_t kMaxInstances = 2048;
+  static constexpr uint32_t kMaxVariedFaces = 256;
 
   explicit FontSet(allocators::IAllocator& allocator, GlyphCacheLimits cache_limits = GlyphCacheLimits());
   // A number no other FontSet of this run has had (face numbers mean something only within one FontSet): to tell their glyphs apart where they are kept together.
@@ -164,15 +174,24 @@ class FontSet {
   static constexpr uint32_t kUnresolved = 0xFFFFFFFDu;
   static constexpr uint32_t kNone = 0xFFFFFFFFu;
   struct LoadedFont {
-    explicit LoadedFont(allocators::IAllocator& a) : storage(a), font(a) {}
+    explicit LoadedFont(allocators::IAllocator& a) : storage(a), font(a), layout(a), plans(a) {}
     ByteBuffer storage;                     // the sfnt; `font` views into it ...
     SharedPointer<const WebFontFile> file;  // ... or the page's file it is in
     ConstByteView sfnt() const { return file ? file->sfnt.view() : storage.view(); }
     TrueTypeFont font;
-    JoiningForms forms;  // (views into `storage` too)
+    OpenTypeLayout layout;  // (views into `storage` too)
+    struct CachedPlan {
+      explicit CachedPlan(allocators::IAllocator& a) : features(a), plan(a) {}
+      uint32_t script = 0;
+      bool right_to_left = false;
+      List<FontFeature> features;
+      OpenTypeLayout::Plan plan;
+    };
+    List<UniquePointer<CachedPlan>> plans;   // the lookups for each script and set of features it was used with
+    void read_layout();
   };
   struct Face {
-    explicit Face(allocators::IAllocator& a) : family(a), ranges(a) {}
+    explicit Face(allocators::IAllocator& a) : family(a), ranges(a), features(a), variations(a) {}
     String family;
     uint16_t weight = 400, weight_max = 400;    // (a web font can serve a range of weights and widths; the others: both the same)
     FontStyle style = FontStyle::Normal;
@@ -180,20 +199,44 @@ class FontSet {
     bool bundled = false;
     bool pending = false;        // declared by the page, its file not loaded: passed over when a glyph is looked for
     uint32_t web_index = kNone;  // its place in the list of use_web_fonts()
-    uint8_t scope = 0;           // ... and whose it is
+    uint16_t scope = 0;           // ... and whose it is
     ConstByteView bundled_data;
     List<CodepointRange> ranges;
+    List<FontFeature> features;
+    List<FontVariation> variations;
+    FontAdjustment adjustment;
+    float slant_min = 14, slant_max = 14;
     UniquePointer<LoadedFont> loaded;
     bool broken = false;
   };
+  // A variable font at a place in its design space.
+  struct VariedFace {
+    explicit VariedFace(allocators::IAllocator& a) : loaded(a) {}
+    uint32_t face = 0;   // the one it is a variation of
+    LoadedFont loaded;
+  };
+  struct VariedUse {
+    uint32_t face = 0;
+    Fixed size = 0;
+    uint32_t varied = 0;
+  };
   struct Instance {
-    explicit Instance(allocators::IAllocator& a) : families(a), group_faces(a), group_starts(a), ascii_face(a), ascii_glyph(a) {}
+    explicit Instance(allocators::IAllocator& a)
+        : families(a), features_css(a), variations_css(a), features(a), spaced_features(a), variations(a), varied(a), group_faces(a), group_starts(a), ascii_face(a), ascii_glyph(a) {}
     String families;
     uint16_t weight = 400;
     FontStyle style = FontStyle::Normal;
     uint16_t stretch = 100;
     GenericFamily default_generic = GenericFamily::Serif;
-    uint8_t scope = 0;
+    uint16_t scope = 0;
+    FontKerning kerning = FontKerning::Auto;
+    bool optical_sizing = true;
+    int16_t slant = 14;
+    uint32_t variant = 0;
+    String features_css, variations_css;
+    List<FontFeature> features, spaced_features;   // what they come to; with letter-spacing, letters are not drawn together
+    List<FontVariation> variations;
+    List<VariedUse> varied;                        // the variable fonts it was drawn with
     uint32_t generation = 0xFFFFFFFFu;  // of the face list the groups were built from
     List<uint32_t> group_faces;         // face ids, family group after family group
     List<uint32_t> group_starts;        // index into group_faces where each group begins (the last group ends at count())
@@ -209,6 +252,11 @@ class FontSet {
   void append_group(Instance& instance, StringView name);
   void append_family_faces(Instance& instance, StringView family);
   TrueTypeFont* load(uint32_t face_id);
+  LoadedFont* loaded_font(uint32_t face_id);   // load(), with what is kept beside the font
+  // The face to draw with for a face that was chosen: itself, or the place in the design space of a variable font that the text asks for.
+  uint32_t varied_face(Instance& instance, uint32_t face, Fixed size);
+  void forget_varied();
+  const OpenTypeLayout::Plan* plan_for(LoadedFont& loaded, const Face& face, const Instance& instance, bool spaced, ArrayView<const uint32_t> scripts, bool right_to_left);
   bool covers(const Face& face, uint32_t codepoint) const;
   uint64_t rank(const Face& face, const Instance& instance) const;
   uint32_t pick(const Instance& instance, uint32_t begin, uint32_t end, uint32_t codepoint, uint32_t* glyph);
@@ -221,10 +269,18 @@ class FontSet {
   struct Item {
     uint32_t codepoint, cluster;
   };
+  struct LayoutCharacter {
+    uint32_t codepoint = 0, item = 0;   // (of the items it is, or is part of)
+    uint8_t order = 0;                  // mark_order
+    bool mark = false;
+  };
   struct ComplexText {   // kept between calls, so that shaping a word does not allocate
-    explicit ComplexText(allocators::IAllocator& a) : items(a), codepoints(a), links(a), levels(a), piece_starts(a), piece_levels(a), piece_order(a), paragraph(a), piece(a), scratch(a) {}
+    explicit ComplexText(allocators::IAllocator& a) : items(a), codepoints(a), characters(a), buffer(a), pens(a), links(a), levels(a), piece_starts(a), piece_levels(a), piece_order(a), paragraph(a), piece(a), scratch(a) {}
     List<Item> items;
     List<uint32_t> codepoints;
+    List<LayoutCharacter> characters;
+    GlyphBuffer buffer;
+    List<Fixed> pens;
     List<uint8_t> links, levels;
     List<uint32_t> piece_starts;
     List<uint8_t> piece_levels;
@@ -235,19 +291,29 @@ class FontSet {
   };
   [[nodiscard]] bool shape_complex(FontHandle font, StringView utf8, const ShapeOptions& options, GlyphRun* run);
   [[nodiscard]] bool shape_piece(Instance& instance, Fixed size, uint64_t begin, uint64_t end, bool rtl, const ShapeOptions& options);
+  // Adds a character to those a font shapes, in the way the font can show it best: split into letter and marks if marks follow, or if it lacks the whole.
+  [[nodiscard]] bool add_character(const TrueTypeFont& font, uint32_t codepoint, uint32_t item, bool split);
+  [[nodiscard]] bool split_character(const TrueTypeFont& font, uint32_t codepoint, uint32_t item, bool shortest, bool* done);
+  void order_and_compose(const TrueTypeFont& font, bool arabic);
+  // A piece of [begin, end) that one font shapes by its own tables: from `begin` to the place it returns; `begin` itself if the font at hand has none, `end` + 1
+  // if memory ran out.
+  [[nodiscard]] uint64_t shape_open_type(Instance& instance, Fixed size, uint64_t begin, uint64_t end, bool rtl, const ShapeOptions& options);
   uint32_t joined_glyph(uint32_t face, uint32_t glyph, uint32_t codepoint, uint8_t links);
-  uint32_t lam_alef_glyph(uint32_t face, uint32_t lam_glyph, uint32_t alef_glyph, uint32_t alef, bool joins_previous);
+  uint32_t lam_alef_glyph(uint32_t face, uint32_t alef, bool joins_previous);
   void place_marks(Fixed size, ArrayView<ShapedGlyph> cell);
   const GlyphBitmap* special_bitmap(const GlyphKey& key, uint32_t codepoint, Fixed size);
 
   allocators::IAllocator& allocator_;
+  uint64_t serial_ = 0;
   List<UniquePointer<Face>> faces_;
+  // Numbered from kMaxFaces on; a number is not used again, so that a glyph that was shaped before they were forgotten is at worst missing.
+  List<UniquePointer<VariedFace>> varied_;
+  uint32_t first_varied_ = kMaxFaces;
   List<UniquePointer<Instance>> instances_;
   Dictionary<uint64_t, uint32_t> instance_index_;
   GlyphCache cache_;
   Instance fallback_;  // plain sans-serif: the handle of a request that could not get an instance of its own
   ComplexText complex_;
-  uint64_t serial_ = 0;
   uint32_t generation_ = 0;
   uint64_t web_font_bytes_ = 0;
   SharedPointer<const WebFontList> web_fonts_;   // (use_web_fonts)
