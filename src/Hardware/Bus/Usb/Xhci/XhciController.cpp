@@ -264,15 +264,22 @@ void XhciController::shutdown() {
 // ---------------------------------------------------------------- events
 
 bool XhciController::wait_event(uint32_t type, uint64_t pointer, Trb* out, uint32_t timeout_ms) {
+  return wait_event(type, ArrayView<const uint64_t>(&pointer, 1), out, timeout_ms);
+}
+
+bool XhciController::wait_event(uint32_t type, ArrayView<const uint64_t> pointers, Trb* out, uint32_t timeout_ms) {
   const uint64_t interrupter = runtime_ + kRtInterrupter0;
   for (uint32_t waited = 0; waited <= timeout_ms * 10; ++waited) {
     Trb event;
     while (event_ring_.pop(&event)) {
       // Tell the controller how far we have read (and clear the busy flag).
       write64(interrupter + kIrDequeue, event_ring_.dequeue_address() | kIrDequeueBusy);
-      if (trb_type(event.control) == type && event.parameter == pointer) {
-        *out = event;
-        return true;
+      if (trb_type(event.control) == type) {
+        for (uint64_t pointer : pointers) {
+          if (event.parameter != pointer || !pointer) continue;
+          *out = event;
+          return true;
+        }
       }
       handle_event(event);  // interrupt-endpoint data that arrived while we waited
     }
@@ -567,10 +574,11 @@ bool XhciController::transfer(Device& d, uint8_t request_type, uint8_t request, 
   constexpr uint32_t kTransferTypeIn = 3u << 16, kTransferTypeOut = 2u << 16;  // setup TRB TRT field; 0 = no data stage
   const bool data_out = !data_in && length > 0;
 
-  d.control_ring.push(setup, 8,
+  const uint64_t setup_trb = d.control_ring.push(setup, 8,
                       (kTrbSetupStage << 10) | kTrbImmediateData | (data_in ? kTransferTypeIn : data_out ? kTransferTypeOut : 0));
+  uint64_t data_trb = 0;
   if (data_in || data_out)
-    d.control_ring.push(reinterpret_cast<uint64_t>(buffer_.data()), length,
+    data_trb = d.control_ring.push(reinterpret_cast<uint64_t>(buffer_.data()), length,
                         (kTrbDataStage << 10) | (data_in ? kTrbDirectionIn : 0));
   // The status stage runs opposite to the data: host-to-device after an IN data
   // stage, device-to-host when there was no data stage.
@@ -578,10 +586,20 @@ bool XhciController::transfer(Device& d, uint8_t request_type, uint8_t request, 
       0, 0, (kTrbStatusStage << 10) | kTrbIoc | (data_in ? 0 : kTrbDirectionIn));
   ring_doorbell(d.slot, 1);  // endpoint context index 1 = EP0
 
+  // The status stage reports success. A device that refuses the request (STALL, part of normal operation) or does not answer ends it at the stage it was at,
+  // whose event is the only one to come; the endpoint is halted then and takes no further request before it was restarted.
+  const uint64_t stages[3] = {setup_trb, data_trb, status_trb};
   Trb event;
-  if (!wait_event(kTrbTransferEvent, status_trb, &event, kRingTimeoutMs)) return false;
-  const uint32_t code = completion_code(event.status);
-  return code == kCompletionSuccess || code == kCompletionShortPacket;
+  if (wait_event(kTrbTransferEvent, ArrayView<const uint64_t>(stages), &event, kRingTimeoutMs)) {
+    const uint32_t code = completion_code(event.status);
+    if (code == kCompletionSuccess || code == kCompletionShortPacket)
+      if (event.parameter == status_trb || wait_event(kTrbTransferEvent, status_trb, &event, kRingTimeoutMs)) {
+        const uint32_t last = completion_code(event.status);
+        if (last == kCompletionSuccess || last == kCompletionShortPacket) return true;
+      }
+  }
+  (void)restart_endpoint(d, 1, d.control_ring);
+  return false;
 }
 
 // ---------------------------------------------------------- class driver API
@@ -1029,19 +1047,33 @@ bool XhciController::bulk_transfer(uint32_t port, uint8_t endpoint_address, Byte
   return false;
 }
 
+// Makes an endpoint take new requests after one that failed or never ended: out of the halted state (Reset Endpoint), or stopped where it still waits
+// for the device (Stop Endpoint), and its ring abandoned where it stands: it goes on at the next free TRB.
+bool XhciController::restart_endpoint(Device& d, uint32_t context_id, xhci::ProducerRing& ring) {
+  constexpr uint32_t kRunning = 1, kHalted = 2;
+  const uint32_t target = (context_id << 16) | (uint32_t{d.slot} << 24);
+  ByteView context;
+  if (!d.output_context.try_subview(Slice(uint64_t{context_id} * context_size_, 4), &context)) [[unlikely]] return false;
+  const uint32_t state = *reinterpret_cast<volatile const uint32_t*>(context.data()) & 7;   // (the controller writes it; contexts are 32-byte aligned)
+  Trb completion;
+  if (state == kHalted) {
+    if (!run_command(0, (kTrbResetEndpoint << 10) | target, &completion)) return false;
+  } else if (state == kRunning) {
+    if (!run_command(0, (kTrbStopEndpoint << 10) | target, &completion) &&
+        !run_command(0, (kTrbResetEndpoint << 10) | target, &completion))   // (it halted just before the command)
+      return false;
+  }
+  const uint64_t next_trb = ring.next_address();  // may wrap, so ask for the cycle state afterwards
+  return run_command(next_trb | ring.cycle(), (kTrbSetTrDequeuePointer << 10) | target, &completion);
+}
+
 bool XhciController::reset_bulk_endpoint(uint32_t port, uint8_t endpoint_address) {
   kernel::ScopedMutex lock_guard(lock_);
   if (!handle_valid(port) || !devices_[port].present) return false;
   Device& d = devices_[port];
   for (BulkEndpoint& e : d.bulk) {
     if (!e.active || e.address != endpoint_address) continue;
-    Trb completion;
-    const uint32_t target = (uint32_t{e.context_id} << 16) | (uint32_t{d.slot} << 24);
-    if (!run_command(0, (kTrbResetEndpoint << 10) | target, &completion)) return false;
-    // The ring is abandoned where it stands: dequeue continues at the next free TRB.
-    const uint64_t next_trb = e.ring.next_address();  // may wrap, so ask for the cycle state afterwards
-    const uint64_t next = next_trb | e.ring.cycle();
-    return run_command(next, (kTrbSetTrDequeuePointer << 10) | target, &completion);
+    return restart_endpoint(d, e.context_id, e.ring);
   }
   return false;
 }

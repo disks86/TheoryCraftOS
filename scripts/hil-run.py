@@ -526,6 +526,7 @@ class LogReceiver:
         self.restarted = False                   # (a second boot: the log began again)
         self.closed = False                      # (the machine closed the connection itself, as it does when it shuts down)
         self.last_sign = self.last_growth = time.monotonic()
+        self.longest_silence = 0.0                   # (seconds between two signs of life of one connection)
 
     def poll(self):
         """Takes what has come; returns the whole lines not returned before."""
@@ -546,7 +547,9 @@ class LogReceiver:
         if self.machine:
             try:
                 while data := self.machine.recv(65536):
-                    self.last_sign = time.monotonic()
+                    now = time.monotonic()
+                    self.longest_silence = max(self.longest_silence, now - self.last_sign)
+                    self.last_sign = now
                     self.take(data)
                 self.end_connection(closed=True)
             except BlockingIOError:
@@ -925,6 +928,8 @@ def command_run(args):
         return outcome
     print(f"hil-run: log {log_path} ({len(receiver.lines)} lines)" +
           (f", screen {os.path.join(folder, 'screen.jpg')}" if os.path.exists(os.path.join(folder, "screen.jpg")) else ""))
+    if receiver.longest_silence > 5:
+        print(f"hil-run: the machine was silent for {receiver.longest_silence:.0f} s at the longest (a heartbeat comes every second)")
     for line in receiver.lines:
         if any(r.search(line) for r in picks):
             print(line)

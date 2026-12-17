@@ -99,13 +99,19 @@ void test_amd() {
   static Registers r;
   r.store(0x18, 0x1004);   // the command buffer and the event log run, translation does not
   CHECK(turn_off_dma_remapping(Kind::AmdVi, r.region()) == DmaRemappingOutcome::WasOff && r.load(0x18) == 0x1004);
+  CHECK(!dma_remapping_on(Kind::AmdVi, r.region()));
   r.store(0x18, 0x1005);
+  CHECK(dma_remapping_on(Kind::AmdVi, r.region()));
   CHECK(turn_off_dma_remapping(Kind::AmdVi, r.region()) == DmaRemappingOutcome::TurnedOff && r.load(0x18) == 0x1004);
 }
 
 void test_intel() {
   static Registers r;
   r.store(0x1C, 1u << 30);
+  CHECK(!dma_remapping_on(Kind::VtD, r.region()));
+  r.store(0x64, 1u << 31);
+  CHECK(dma_remapping_on(Kind::VtD, r.region()));
+  r.store(0x64, 0);
   CHECK(turn_off_dma_remapping(Kind::VtD, r.region()) == DmaRemappingOutcome::WasOff && r.load(0x18) == 0);
   // Translation, the root table pointer (a one-shot bit) and queued invalidation on: the command keeps the last only. Nothing answers here: stuck.
   r.store(0x1C, (1u << 31) | (1u << 30) | (1u << 26));

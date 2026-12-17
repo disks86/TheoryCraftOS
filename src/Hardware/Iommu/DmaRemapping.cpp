@@ -79,6 +79,11 @@ uint32_t find_dma_remapping_units(ConstByteView ivrs, ConstByteView dmar, ArrayV
   return count;
 }
 
+bool dma_remapping_on(DmaRemappingUnit::Kind kind, const MmioRegion& registers) {
+  if (kind == DmaRemappingUnit::Kind::AmdVi) return registers.read32(kAmdControl) & kAmdEnable;
+  return (registers.read32(kVtdGlobalStatus) & kVtdTranslation) || (registers.read32(kVtdProtectedMemory) & kVtdProtectedEnable);
+}
+
 DmaRemappingOutcome turn_off_dma_remapping(DmaRemappingUnit::Kind kind, const MmioRegion& registers) {
   if (kind == DmaRemappingUnit::Kind::AmdVi) {
     if (!(registers.read32(kAmdControl) & kAmdEnable)) return DmaRemappingOutcome::WasOff;

@@ -77,6 +77,7 @@
 #include "Hardware/Bus/SystemPciBus.hpp"
 #include "Hardware/Acpi/AcpiTables.hpp"
 #include "Hardware/Bus/Usb/UsbBus.hpp"
+#include "Hardware/Bus/Pci/FirmwareDriverDetach.hpp"
 #include "Hardware/Iommu/DmaRemapping.hpp"
 #include "Hardware/SecurityKey/UsbSecurityKey.hpp"
 #include "SmartCard/SmartCardService.hpp"
@@ -1060,12 +1061,19 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     hardware::DmaRemappingUnit units[hardware::kMaxDmaRemappingUnits];
     const uint32_t unit_count =
         remapping_tables.initialize() ? hardware::find_dma_remapping_units(remapping_tables.find("IVRS"), remapping_tables.find("DMAR"), units) : 0;
+    hardware::MmioRegion windows[hardware::kMaxDmaRemappingUnits];
+    bool mapped[hardware::kMaxDmaRemappingUnits] = {};
+    bool any_on = false;
     for (uint32_t i = 0; i < unit_count; ++i) {
-      hardware::MmioRegion window;
+      mapped[i] = register_mapper.map_registers(units[i].base, hardware::kDmaRemappingRegisterBytes, &windows[i]);
+      any_on = any_on || (mapped[i] && hardware::dma_remapping_on(units[i].kind, windows[i]));
+    }
+    if (any_on) hardware::release_devices_from_firmware(st, pci);   // (its drivers work through the IOMMU: they have to stop first)
+    for (uint32_t i = 0; i < unit_count; ++i) {
       const char* said = "its registers cannot be reached";
       Level level = Level::Warning;
-      if (register_mapper.map_registers(units[i].base, hardware::kDmaRemappingRegisterBytes, &window)) {
-        const hardware::DmaRemappingOutcome outcome = hardware::turn_off_dma_remapping(units[i].kind, window);
+      if (mapped[i]) {
+        const hardware::DmaRemappingOutcome outcome = hardware::turn_off_dma_remapping(units[i].kind, windows[i]);
         if (outcome != hardware::DmaRemappingOutcome::Stuck) level = Level::Info;
         said = outcome == hardware::DmaRemappingOutcome::WasOff ? "off" : outcome == hardware::DmaRemappingOutcome::TurnedOff ? "the firmware left it on, turned off" : "cannot be turned off";
       }

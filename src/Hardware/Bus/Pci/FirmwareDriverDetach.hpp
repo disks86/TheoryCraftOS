@@ -33,4 +33,10 @@ bool detach_firmware_drivers(efi::SystemTable* st, PciAddress address);
 // controller). The device must be idle and reset.
 bool reattach_firmware_drivers(efi::SystemTable* st, PciAddress address);
 
+// Takes every device that moves data by itself (disks, network, sound, USB, wireless) away from the firmware's drivers, for good: from then on
+// detach_firmware_drivers() has nothing left to do and reattach_firmware_drivers() does nothing and returns false. For a machine whose firmware left
+// the IOMMU translating, before that is turned off: the firmware's drivers work through it, and one that is asked to stop without it may wait
+// for ever (seen with the NVMe driver of a Framework Desktop). The display keeps its driver, whose framebuffer is in use.
+void release_devices_from_firmware(efi::SystemTable* st, IPciBus& pci);
+
 }  // namespace hardware

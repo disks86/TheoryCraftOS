@@ -40,6 +40,9 @@ enum class DmaRemappingOutcome : uint8_t { WasOff, TurnedOff, Stuck };
 // The units that the ACPI tables "IVRS" (AMD) and "DMAR" (Intel) list, each once; either table may be empty. Returns how many were written to `out`.
 [[nodiscard]] uint32_t find_dma_remapping_units(ConstByteView ivrs, ConstByteView dmar, ArrayView<DmaRemappingUnit> out);
 
+// Whether the unit translates, or protects memory ranges (VT-d), right now.
+bool dma_remapping_on(DmaRemappingUnit::Kind kind, const MmioRegion& registers);
+
 // Ends a unit's translation, and the protected memory ranges of VT-d. `registers` is its window, at least kDmaRemappingRegisterBytes long.
 [[nodiscard]] DmaRemappingOutcome turn_off_dma_remapping(DmaRemappingUnit::Kind kind, const MmioRegion& registers);
 
