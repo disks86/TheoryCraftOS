@@ -4,7 +4,7 @@
 is for what an emulator does not have: the firmware, the GPU, the NPU, the network card and the timing of the machine itself.
 
 It is written for a GL.iNet GLKVM and the PiKVM software that is built on (`kvmd`). The KVM is the machine's USB drive, keyboard, screen
-and, with a power board, its reset button. The log does not go through the KVM: the kernel sends it over the machine's own network.
+and, with a power board, its power button. The log does not go through the KVM: the kernel sends it over the machine's own network.
 
 ```
 this computer  --- HTTPS: image, keys, reset, pictures --->  KVM  --- USB, HDMI, (ATX) --->  machine
@@ -25,7 +25,8 @@ this computer  <--- TCP 47110: the log, from the first line on -----------------
    ```
 
 3. **Restarting the machine.** With an ATX power board on the KVM there is nothing to do. `status` says whether the
-   machine is on; **a run presses reset on a running machine**, so save what is open on it first. Without one, choose one of:
+   machine is on; **a run forces a running machine off and starts it again**, so save what is open on it
+   first. (Not its reset button: through a GLKVM that switched a Framework Desktop off and left it off.) Without one, choose one of:
 
    | `config --power` | What happens |
    |---|---|
@@ -41,7 +42,8 @@ this computer  <--- TCP 47110: the log, from the first line on -----------------
    ```
 
    `--boot-key` is pressed over and over from the restart on, `--boot-menu` once after that. `scripts/hil-run.py snapshot screen.jpg` shows
-   which entry the menu has the drive at.
+   which entry the menu has the drive at. With the word `attach` among the menu's keys the drive is plugged in at that point instead of
+   before the restart (`'wait:2 attach wait:4 ArrowDown Enter'`), for a firmware whose keyboard stops working with the drive there.
 5. **Secure Boot off.** The kernel is not signed, so the firmware would refuse it.
 6. **The firewall** of this computer must let in TCP port 47110 from the machine (`config --port` for another one).
 
