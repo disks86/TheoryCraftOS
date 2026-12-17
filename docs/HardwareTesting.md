@@ -52,6 +52,9 @@ scripts/hil-run.py run --make --until 'Boot: .*starting the desktop'
 scripts/hil-run.py run --until 'starting the desktop' --fail 'PANIC' --grep 'NPU|GPU' --timeout 300
 ```
 
+The boot file goes onto the drive without its debugging information (about 370 of 420 MB), because the firmware reads all of it through the
+KVM's USB link before the kernel starts. The build's own file is left whole.
+
 The runner makes a 2 GB image as the installer would, uploads all of it, attaches it, restarts the machine and follows the log. A
 `TCOS_AUTORUN` build, a selftest or a Wine test build ends by itself, as under QEMU.
 
@@ -117,3 +120,6 @@ started" and the log says how far the kernel got. A hang before the disk is moun
 `tests/hil_qemu.py` runs the real runner against `tests/fake_glkvm.py`, a pretend KVM whose machine is QEMU: the login, a good and a failing
 run, a KVM without room, a panic, a freeze and a machine without a network. `tests/run_host_tests.sh HardwareTestTest` has the request's
 parser, the commands and the ring.
+
+If the KVM's page says "No HDMI signal" although the machine runs, and a power cycle of the machine does not help, restart the KVM itself
+(this happened on a real GLKVM around the firmware's boot menu). It ends the login: run `scripts/hil-run.py login` again.

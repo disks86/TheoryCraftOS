@@ -681,6 +681,30 @@ def cmake_build(build, targets):
         raise HilError("the build failed")
 
 
+def strip_debug_data(build, staged):
+    """Most of a build's boot file is debugging information, which the kernel does not use but a firmware reads (through a KVM's slow USB link) before
+    it starts the kernel. The build keeps its own file whole, for the debugger."""
+    boot = os.path.join(staged, "EFI", "BOOT")
+    tool = cached(build, "CMAKE_STRIP")
+    for name in os.listdir(boot):
+        if not name.upper().endswith(".EFI"):
+            continue
+        path = os.path.join(boot, name)
+        before = os.path.getsize(path)
+        try:
+            done = subprocess.run([tool or "strip", "--strip-debug", "-o", path + ".small", path], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            error = done.stderr.strip()[-300:] if done.returncode else None
+        except OSError as e:
+            error = str(e)
+        if error is not None:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(path + ".small")
+            say(f"WARNING: {name} keeps its debugging information, a slow start ({error})")
+            continue
+        os.replace(path + ".small", path)
+        say(f"{name}: {before / 1e6:.0f} MB, {os.path.getsize(path) / 1e6:.0f} MB without its debugging information")
+
+
 def make_image(args, build, folder, request):
     if args.make:
         say("building")
@@ -695,6 +719,7 @@ def make_image(args, build, folder, request):
     os.makedirs(os.path.join(staged, "hardware-test"), exist_ok=True)
     with open(os.path.join(staged, "hardware-test", "request.txt"), "w") as f:
         f.write(request)
+    strip_debug_data(build, staged)
     image = os.path.join(folder, "tcos-hil.img")
     # (a build that starts a program of its own has it on the primary disk, outside the system's folders)
     everything = args.everything or bool(cached(build, "TCOS_AUTORUN"))
