@@ -96,6 +96,7 @@ class SystemNeuralProcessingUnit {
   INeuralProcessingUnit* active_ = nullptr;
   INeuralProcessingUnit* resting_ = nullptr;  // the one in storage_: what the machine has before a driver runs
   FixedString<256> description_;
+  FixedString<96> name_;   // which NPU it is ("AMD NPU (npu5, Strix Halo (Ryzen AI Max))"): a start's report begins again from it, so the line stays short
   PciDeviceInfo intel_device_;
   IntelNpuInfo intel_info_;
   bool intel_found_ = false;
