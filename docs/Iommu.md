@@ -18,6 +18,9 @@ With the build option `TCOS_IOMMU=OFF` (the default is ON) the units are only sw
 
 Addresses do not change: a device uses the physical address. So drivers work the same with and without an IOMMU.
 
+If the firmware left its IOMMU translating, its drivers let go of every device that moves data before the units are set up anew, and do not get them
+back (`release_devices_from_firmware`): they work through the firmware's own tables, and one that is stopped without those may never return.
+
 The firmware's drivers stay alive beside ours (UEFI boot services), and their buffers can be anywhere. A function counts as theirs if one of their
 drivers has its `EFI_PCI_IO_PROTOCOL` open, or if it was a bus master at boot. The boot log says how many there are, and after the drivers started,
 which functions are left.
@@ -60,7 +63,9 @@ which functions are left.
 
 ## Not done
 
-- **Never run on a real machine.** Only simulated units and QEMU's have been tried.
+- **VT-d has never run on a real machine**, only in QEMU and simulated. AMD-Vi has: a Framework Desktop (Ryzen AI Max+ 395, December 2026) boots to the
+  desktop with it. There it stopped one request: the USB4 router (PCI 0xc6:0x0.5) wrote to 0x3aa900 after our driver had reported that it does not
+  answer. Not looked into yet.
 - Devices are not kept apart from each other: all share one set of device memory.
 - Interrupts: a device can send any interrupt message. Interrupt remapping is not used for protection.
 - Graphics cards that the firmware showed its picture with keep reaching all memory: their drivers copy from ordinary memory.
