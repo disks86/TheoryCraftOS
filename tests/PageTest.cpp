@@ -2095,7 +2095,7 @@ static void test_canvas_scripts() {
   CHECK(canvas_script("ctx.strokeStyle = 'black'; ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(10, 30); ctx.lineTo(90, 30); ctx.stroke(); console.log(ctx.isPointInStroke(50, 31), ctx.isPointInStroke(50, 40))", nullptr, &shown) == "true false");
   CHECK(shown_pixel(shown, 50, 30) == 0xFF000000u && shown_pixel(shown, 50, 40) == 0xFFFFFFFFu);
   CHECK(canvas_script("ctx.beginPath(); ctx.rect(0, 0, 10, 10); ctx.rect(2, 2, 6, 6); ctx.fillStyle = 'red'; ctx.fill('evenodd'); ctx.fillStyle = 'blue'; ctx.beginPath(); ctx.moveTo(20, 0); ctx.quadraticCurveTo(30, 20, 40, 0); ctx.bezierCurveTo(40, 10, 20, 10, 20, 0); ctx.closePath(); ctx.fill(); ctx.beginPath(); ctx.moveTo(60, 5); ctx.arcTo(90, 5, 90, 30, 10); ctx.lineTo(90, 30); ctx.stroke(); ctx.ellipse(50, 45, 20, 8, 0, 0, 6.2831853, false); ctx.fill(); ctx.roundRect(0, 40, 30, 20, 8); ctx.fill()", nullptr, &shown) == "");
-  CHECK(shown_pixel(shown, 1, 1) == 0xFFFF0000u && shown_pixel(shown, 5, 5) == 0xFFFFFFFFu && shown_pixel(shown, 30, 9) == 0xFF0000FFu);
+  CHECK(shown_pixel(shown, 1, 1) == 0xFFFF0000u && shown_pixel(shown, 5, 5) == 0xFFFFFFFFu && shown_pixel(shown, 30, 8) == 0xFF0000FFu);
   CHECK(canvas_script("try { ctx.arc(0, 0, -5, 0, 1) } catch (e) { console.log(e.name) } try { ctx.addColorStop } catch (e) {} var g = ctx.createLinearGradient(0, 0, 10, 0); try { g.addColorStop(2, 'red') } catch (e) { console.log(e.name) } try { g.addColorStop(0.5, 'nonsense') } catch (e) { console.log(e.name) } try { ctx.fillRect(1) } catch (e) { console.log(e.name) } try { ctx.drawImage({}, 0, 0) } catch (e) { console.log(e.name) }") ==
         "IndexSizeError | IndexSizeError | SyntaxError | TypeError | TypeError");
   // gradients, patterns
@@ -3434,7 +3434,7 @@ static void test_details_and_dialog() {
     page.click(page.document().element_by_id("g2")->first_child->serial, 0, 0);   // (the group keeps one open)
     CHECK(!dom::has_attribute(page.document().element_by_id("g1"), "open") && dom::has_attribute(page.document().element_by_id("g2"), "open"));
     // keyboard: Tab to a summary, Enter opens it
-    page.key(Page::FormKey::Tab, 0, 0);   // (leaves the last one)
+    CHECK(!page.key(Page::FormKey::Tab, 0, 0));   // (leaves the last one: the window goes on from there)
     page.key(Page::FormKey::Tab, 0, 0);
     CHECK(page.focused() && page.focused()->serial == serial_of(page, "s"));
     page.key(Page::FormKey::Enter, 0, 0);
@@ -5900,6 +5900,57 @@ static void test_keyboard_focus() {
 }
 
 // Style sheets apply to drawings: the page's to those in it, the file's own to a file. Text in a colour with alpha keeps it.
+// Text on a canvas and in a drawing comes from the page's fonts: the same widths as the page's own text, web fonts once they are here, and soft edges.
+static void test_canvas_fonts() {
+  TestAllocator a;
+  MediaEnvironment media;
+  media.width = 400;
+  media.height = 300;
+  {
+    FakeEnvironment env(a);
+    font::FontSet fonts(a);
+    fonts.add_bundled_fonts();
+    Page page(a, env, "http://example.com/", media, true);
+    page.set_layout_fonts(&fonts);
+    page.load("<span id=s style='font:bold 20px sans-serif'>Wide iii</span><canvas id=c width=200 height=60></canvas>"
+              "<svg width=100 height=30><text x=2 y=20 style='font: italic bold 20px monospace'>mmm</text></svg><script>"
+              "var x = document.getElementById('c').getContext('2d');"
+              "x.font = 'bold 20px sans-serif'; var b = x.measureText('Wide iii').width;"
+              "console.log(x.font); setTimeout(function () { console.log(Math.abs(b - document.getElementById('s').getBoundingClientRect().width) < 0.1); }, 5);"
+              "x.font = '20px sans-serif'; console.log(x.measureText('Wide iii').width < b);"
+              "x.font = '20px monospace'; var m = x.measureText('mi'); console.log(m.width === x.measureText('im').width, m.actualBoundingBoxAscent > 8 && m.actualBoundingBoxDescent < 2);"
+              "x.font = 'nonsense'; console.log(x.font);"
+              "x.fillText('Mi', 10, 30); var d = x.getImageData(0, 0, 200, 60).data, whole = 0, part = 0, out = 0;"
+              "for (var i = 3; i < d.length; i += 4) { if (d[i] === 255) ++whole; else if (d[i]) ++part; if (d[i] && ((i >> 2) % 200 < 9 || (i >> 2) % 200 > 36 || i > 200 * 4 * 32)) ++out; }"
+              "console.log(whole > 20, part > 20, out);"
+              "x.font = '2em serif'; x.textAlign = 'center'; console.log(x.measureText('').width, Math.round(x.measureText('abc').actualBoundingBoxLeft - x.measureText('abc').width / 2) <= 0);"
+              "</script>");
+    const std::string said = page_log(page);
+    CHECK(said == "bold 20px sans-serif | true | true true | 20px monospace | true true 0 | 0 true");
+    if (said != "bold 20px sans-serif | true | true true | 20px monospace | true true 0 | 0 true") printf("%s", said.c_str());
+    PagePicture picture(a);
+    CHECK(page.render_picture(&picture, fonts));
+    page.run_due_timers(1e18);
+    CHECK(page_log(page) == said + " | true");
+    uint32_t inked = 0, soft = 0, right = 0;
+    HtmlDocument doc(page.document().allocator());
+    page.render(&doc);
+    const Run* run = find_object(doc, ObjectKind::Svg, 0);
+    CHECK(run != nullptr);
+    Surface32 target(a, 100, 30);
+    graphics::SoftwareRenderer2D renderer(target.surface);
+    renderer.fill_rect({0, 0, 100, 30}, 0xFFFFFFFFu);
+    if (run) page.objects().paint_object(renderer, run->node, ObjectKind::Svg, 0, 0, 100, 30, Rect2D{0, 0, 100, 30});
+    for (int32_t y = 0; y < 30; ++y)
+      for (int32_t x = 0; x < 100; ++x) {
+        const uint32_t p = target.at(x, y) & 0xFF;
+        inked += p < 255, soft += p > 0 && p < 255, right += p < 255 && x > 46;
+      }
+    CHECK(inked > 60 && soft > 20 && right == 0);
+  }
+  CHECK(a.live == 0);
+}
+
 static void test_styled_svg() {
   TestAllocator a;
   MediaEnvironment media;
@@ -8221,6 +8272,7 @@ int main(int argc, char** argv) {
   test_inner_scrolling();
   test_keyboard_focus();
   test_styled_svg();
+  test_canvas_fonts();
   test_picture_paint();
   test_canvas_scripts();
   test_webgl();

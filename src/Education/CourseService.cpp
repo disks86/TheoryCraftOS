@@ -34,13 +34,6 @@ constexpr uint64_t kMaxSettingsBytes = 16u << 20;
 // Small letters, of the Latin alphabet without accents only.
 constexpr char lower(char c) { return static_cast<uint8_t>(c - 'A') < 26 ? static_cast<char>(c | 0x20) : c; }
 
-bool comes_before(StringView a, StringView b) {
-  const uint64_t n = a.size() < b.size() ? a.size() : b.size();
-  for (uint64_t i = 0; i < n; ++i)
-    if (lower(a[i]) != lower(b[i])) return static_cast<uint8_t>(lower(a[i])) < static_cast<uint8_t>(lower(b[i]));
-  return a.size() < b.size();
-}
-
 bool has_word(StringView text, StringView word) {
   for (uint64_t at = 0; word.size() <= text.size() - at; ++at) {
     uint64_t same = 0;
@@ -79,6 +72,13 @@ StringView last_part(StringView path) {
 
 }  // namespace
 
+bool CourseService::comes_before(StringView a, StringView b) {
+  const uint64_t n = a.size() < b.size() ? a.size() : b.size();
+  for (uint64_t i = 0; i < n; ++i)
+    if (lower(a[i]) != lower(b[i])) return static_cast<uint8_t>(lower(a[i])) < static_cast<uint8_t>(lower(b[i]));
+  return a.size() < b.size();
+}
+
 struct CourseService::Files {
   explicit Files(allocators::IAllocator& a) : list(a), known(a) {}
   List<ContentFile> list;
@@ -93,7 +93,7 @@ struct CourseService::Files {
 };
 
 CourseService::CourseService(allocators::IAllocator& a, const EducationHost& host)
-    : allocator_(a), host_(host), store_(a, *host.files, host.clock), registry_(a), status_(a), channels_(a), offers_(a), learners_(a), jobs_(a) {
+    : allocator_(a), host_(host), store_(a, *host.files, host.clock), registry_(a), status_(a), channels_(a), offers_(a), learners_(a), classroom_(a), jobs_(a) {
   progress_[0].changed = &CourseService::on_progress;
   progress_[0].context = this;
 }
@@ -125,6 +125,7 @@ void CourseService::start() {
     for (UniquePointer<Learner>& l : read) (void)learners_.push_back(util::move(l));
   }
   load_settings();
+  load_classes();
   load_queue();
   Id id;
   if (people.empty() && !add_learner("Learner 1", &id)) [[unlikely]] finished("Learner 1", Result::FileError, {}, {});
@@ -188,7 +189,7 @@ bool CourseService::status(EducationStatus* out) const {
   out->asking = out->asking || status_.asking;
   out->stopped = paused_ && out->waiting;
   out->failed = status_.failed;
-  out->courses_serial = status_.courses_serial, out->offers_serial = status_.offers_serial, out->learners_serial = status_.learners_serial;
+  out->courses_serial = status_.courses_serial, out->offers_serial = status_.offers_serial, out->learners_serial = status_.learners_serial, out->classes_serial = status_.classes_serial;
   return out->job.assign(status_.job) && out->result.assign(status_.result) && out->detail.assign(status_.detail);
 }
 
@@ -857,7 +858,7 @@ Id CourseService::fresh_id() {
   while (true) {
     dice_ += host_.clock.now() + (host_.today ? host_.today(host_.context) : 0) + 1;
     const Id id{mix_hash(dice_), mix_hash(~dice_)};
-    if (!id.empty() && !learner_of(id)) return id;
+    if (!id.empty() && !learner_of(id) && !classroom_.find(id) && !classroom_.plan(id, nullptr)) return id;
   }
 }
 
@@ -948,9 +949,12 @@ bool CourseService::remove_learner(const Id& id) {
       if (learners_[i]->id() == id) (void)learners_.remove_at(i);
     if (learner_ == id) learner_ = learners_[0]->id();
     ++status_.learners_serial;
+    for (UniquePointer<SchoolClass>& c : classroom_.classes())
+      for (uint64_t i = c->members.count(); i-- > 0;)
+        if (c->members[i] == id) (void)c->members.remove_at(i);
   }
   (void)save_settings();
-  tell();
+  (void)save_classes();
   return true;
 }
 

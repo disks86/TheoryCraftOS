@@ -6858,6 +6858,9 @@ void StyleSheet::each_svg_declaration(const dom::Node* element, StringView inlin
       case pDisplay: name = "display"; break;
       case pFontSize: name = "font-size"; break;
       case pFontWeight: name = "font-weight"; break;
+      case pFontStyle: name = "font-style"; break;
+      case pFontFamily: name = "font-family"; break;
+      case pFont: name = "font"; break;
       default: return;
     }
     value = value.trimmed();

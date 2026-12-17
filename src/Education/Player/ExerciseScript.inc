@@ -12,9 +12,10 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: th
   const random = () => { seed = (seed * 1664525 + 1013904223) >>> 0; seed ^= seed << 13; seed >>>= 0; seed ^= seed >>> 17; seed ^= seed << 5; seed >>>= 0; return seed / 4294967296; };
 
   // --- Pictures. The files of an exercise are under files/; a drawing of Khan Academy's is an SVG and a file with its labels.
+  let files = 'files/';
   function local(url) {
     const m = /images\/([^?#]+)$/.exec(String(url || '').replace(/\\/g, '/'));
-    return m ? 'files/images/' + m[1].split('/').map((p) => encodeURIComponent(decode(p))).join('/') : null;
+    return m ? files + 'images/' + m[1].split('/').map((p) => encodeURIComponent(decode(p))).join('/') : null;
   }
   const decode = (t) => { try { return decodeURIComponent(t); } catch (e) { return t; } };
   function picture(url, alt, sizes) {
@@ -42,7 +43,7 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: th
   }
 
   // --- A text with its widgets. Returns the widget that stands for them all: {score, lock, unsupported, reveal}.
-  const packed = (url) => { const m = /^\$\{☣ LOCALPATH\}\/(.+)$/.exec(String(url || '')); return local(url) || (m ? 'files/' + m[1].split('/').map((p) => encodeURIComponent(decode(p))).join('/') : null); };
+  const packed = (url) => { const m = /^\$\{☣ LOCALPATH\}\/(.+)$/.exec(String(url || '')); return local(url) || (m ? files + m[1].split('/').map((p) => encodeURIComponent(decode(p))).join('/') : null); };
   function fill(host, part, changed, around) {
     const source = part || {}, widgets = [], missing = [], shared = around || { parts: {} };
     const marks = { image: (url, alt) => picture(url, alt, source.images), link: (url, html) => '<span class="link" title="' + Tex.escape(url) + '">' + html + '</span>' };      // (a link leads out of the library: its address can be read, not opened)
@@ -83,6 +84,10 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: th
       },
     };
   }
+
+  // A quiz is another page with the same questions (QuizScript.inc).
+  window.Exercise = { fill, files: (path) => { files = path; } };
+  if (state.quiz) return;
 
   // --- The run through the questions
   let order = [], item = null, question = null, hints = [], shown = 0, sent = false, done = false, busy = false;

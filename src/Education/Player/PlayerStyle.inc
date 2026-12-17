@@ -36,6 +36,15 @@ h1{font-size:18px;margin:0 0 4px;line-height:1.3}
 .track{display:block;width:120px;height:10px;border:1px solid #80868b;background:#fff}
 #bar{display:block;height:8px;background:#2b6e1f}
 main{max-width:760px;padding:16px 20px 90px}
+#questions nav{display:flex;flex-wrap:wrap;gap:4px;margin-top:8px}
+.number{min-width:32px;padding:2px 6px;border:1px solid #80868b;border-radius:4px;background:#fff;color:#1b1b1b}
+.number.done{background:#dbe7f7;border-color:#2a5ea8}
+.number.now{outline:2px solid #1b1b1b;font-weight:bold}
+.quiz-question[hidden]{display:none}
+.score{font-size:24px;font-weight:bold}
+.marks li{margin:4px 0}
+.marks .yes{color:#2b6e1f}
+.marks .no{color:#b3241c}
 footer{position:fixed;left:0;right:0;bottom:0;background:#f3f5f8;border-top:1px solid #c4c7cc;padding:8px 20px;display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 #said{flex:1 1 200px;min-height:24px}
 #said.right{color:#2b6e1f;font-weight:bold}

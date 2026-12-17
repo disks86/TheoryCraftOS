@@ -17,6 +17,7 @@
  */
 
 #include "Browser/Svg.hpp"
+#include "Browser/CanvasText.hpp"
 #include "Browser/Css.hpp"
 #include "Dom/HtmlBuilder.hpp"
 #include "Dom/Form.hpp"
@@ -89,21 +90,23 @@ struct Paint {
 };
 
 struct Look {
-  explicit Look(allocators::IAllocator& a) : fill(a), stroke(a) { stroke.kind = Paint::Kind::None; }
+  explicit Look(allocators::IAllocator& a) : fill(a), stroke(a), families(a) { stroke.kind = Paint::Kind::None; }
   Paint fill, stroke;
   uint32_t color = 0xFF000000u;
   uint32_t stop_color = 0xFF000000u;   // (of a gradient's <stop>; not inherited)
   double stop_opacity = 1;
   double stroke_width = 1, opacity = 1, fill_opacity = 1, stroke_opacity = 1, miter = 4, dash_offset = 0, font_size = 16;
   uint8_t cap = 0, join = 0, anchor = 0;
-  bool even_odd = false, bold = false, hidden = false;
+  bool even_odd = false, italic = false, hidden = false;
+  uint16_t weight = 400;
+  String families;                     // font-family; "": the default
   double dash[8];
   uint32_t dash_count = 0;
 };
 
 class SvgDrawer {
  public:
-  SvgDrawer(CanvasBitmap& bitmap, const dom::Node* root, ISvgStyles* styles) : bitmap_(bitmap), root_(root), styles_(styles), a_(root->owner->allocator()) {}
+  SvgDrawer(CanvasBitmap& bitmap, const dom::Node* root, ISvgStyles* styles, font::FontSet* fonts) : bitmap_(bitmap), root_(root), styles_(styles), fonts_(fonts), a_(root->owner->allocator()) {}
 
   bool draw(const dom::Node* svg) {
     Look outside(a_);
@@ -213,7 +216,20 @@ class SvgDrawer {
       double d;
       if (read_length(v, 16, &d) && d > 0) s->font_size = d;
     } else if (name.equals("font-weight")) {
-      s->bold = v.equals("bold") || v.equals("bolder") || (v.size() == 3 && v[0] >= '6');
+      uint64_t number = 0;
+      if (v.equals("bold") || v.equals("bolder")) s->weight = 700;
+      else if (v.equals("normal")) s->weight = 400;
+      else if (v.equals("lighter")) s->weight = 300;
+      else if (v.parse_uint(&number) && number >= 1 && number <= 1000) s->weight = static_cast<uint16_t>(number);
+    } else if (name.equals("font-family")) {
+      (void)s->families.assign(v);
+    } else if (name.equals("font")) {
+      CanvasFontSpec font;
+      if (!parse_canvas_font(v, s->font_size, &font)) return;
+      s->font_size = font.size, s->weight = font.weight, s->italic = font.italic;
+      (void)s->families.assign(font.families);
+    } else if (name.equals("font-style")) {
+      s->italic = v.starts_with("italic") || v.starts_with("oblique");
     } else if (name.equals("text-anchor")) {
       s->anchor = v.equals("middle") ? 1 : v.equals("end") ? 2 : 0;
     } else if (name.equals("display")) {
@@ -249,6 +265,10 @@ class SvgDrawer {
     else if (name.equals("fill-opacity")) s->fill_opacity = from.fill_opacity;
     else if (name.equals("stroke-opacity")) s->stroke_opacity = from.stroke_opacity;
     else if (name.equals("font-size")) s->font_size = from.font_size;
+    else if (name.equals("font-family")) (void)s->families.assign(from.families);
+    else if (name.equals("font-weight")) s->weight = from.weight;
+    else if (name.equals("font-style")) s->italic = from.italic;
+    else if (name.equals("font")) s->font_size = from.font_size, s->weight = from.weight, s->italic = from.italic, (void)s->families.assign(from.families);
     else if (name.equals("visibility")) s->hidden = from.hidden;
   }
 
@@ -258,7 +278,9 @@ class SvgDrawer {
     if (styles_->svg_style(svg, &own)) {
       s->color = own.color_argb_set ? own.color_argb : own.color ? own.color : 0xFF000000u;
       if (own.font_px > 0) s->font_size = own.font_px;
-      s->bold = own.bold;
+      s->weight = own.font_weight ? own.font_weight : own.bold ? 700 : 400;
+      s->italic = own.italic;
+      (void)s->families.assign(styles_->svg_sheet().text(own.font_family));
     }
     constexpr uint32_t kDeepest = 64;
     const dom::Node* around[kDeepest];
@@ -284,7 +306,7 @@ class SvgDrawer {
     Look s = copy(parent);
     s.opacity = 1;   // (opacity is not inherited: it is applied where it is set)
     static const char* const kNames[] = {"fill", "stroke", "color", "stroke-width", "opacity", "fill-opacity", "stroke-opacity", "stroke-miterlimit", "stroke-dashoffset",
-                                         "stroke-linecap", "stroke-linejoin", "fill-rule", "stroke-dasharray", "font-size", "font-weight", "text-anchor", "visibility", "stop-color", "stop-opacity"};
+                                         "stroke-linecap", "stroke-linejoin", "fill-rule", "stroke-dasharray", "font-size", "font-weight", "font-style", "font-family", "text-anchor", "visibility", "stop-color", "stop-opacity"};
     // (color first: currentColor is read through it)
     StringView v;
     if (dom::get_attribute(n, "color", &v)) property(&s, "color", v);
@@ -340,7 +362,9 @@ class SvgDrawer {
     s.join = p.join;
     s.anchor = p.anchor;
     s.even_odd = p.even_odd;
-    s.bold = p.bold;
+    s.weight = p.weight;
+    s.italic = p.italic;
+    (void)s.families.assign(p.families);
     s.hidden = p.hidden;
     s.dash_count = p.dash_count;
     for (uint32_t i = 0; i < 8; ++i) s.dash[i] = p.dash[i];
@@ -659,6 +683,17 @@ class SvgDrawer {
     return read_length(attr(n, name), percent_of, &d) ? d : fallback;
   }
 
+  bool draw_line(StringView line, const Look& s, double x, double y, bool stroke) {
+    constexpr double kMost = 1e9;
+    if (!fonts_) return stroke ? bitmap_.stroke_text(line, x, y, kMost) : bitmap_.fill_text(line, x, y, kMost);
+    font::FontQuery query;
+    query.families = s.families;
+    query.weight = s.weight;
+    query.style = s.italic ? font::FontStyle::Italic : font::FontStyle::Normal;
+    query.size = canvas_font_size(s.font_size);
+    return draw_canvas_text(bitmap_, a_, {fonts_, fonts_->match(query), s.font_size < kMostFontSize ? s.font_size : kMostFontSize}, line, x, y, kMost, stroke);
+  }
+
   void text_element(const dom::Node* n, const Look& s) {
     CanvasState& st = bitmap_.state();
     String text(a_);
@@ -680,7 +715,7 @@ class SvgDrawer {
     if (line.empty()) return;
     const double x = length_attr(n, "x", view_w_), y = length_attr(n, "y", view_h_);
     st.font_size = s.font_size;
-    st.font_bold = s.bold;
+    st.font_bold = s.weight >= 600;
     st.font_text_length = 0;
     st.text_align = s.anchor == 1 ? 4 : s.anchor == 2 ? 3 : 2;
     st.text_baseline = 0;
@@ -688,13 +723,13 @@ class SvgDrawer {
     CanvasPaint paint;
     if (make_paint(s.fill, s, none, s.fill_opacity * s.opacity, &paint)) {
       st.fill = paint;
-      ok_ &= bitmap_.fill_text(line.view(), x, y, 1e9);
+      ok_ &= draw_line(line, s, x, y, false);
     }
     CanvasPaint outline;
     if (s.stroke.kind != Paint::Kind::None && make_paint(s.stroke, s, none, s.stroke_opacity * s.opacity, &outline)) {
       st.stroke = outline;
       st.line_width = s.stroke_width;
-      ok_ &= bitmap_.stroke_text(line.view(), x, y, 1e9);
+      ok_ &= draw_line(line, s, x, y, true);
     }
   }
 
@@ -827,6 +862,7 @@ class SvgDrawer {
   CanvasBitmap& bitmap_;
   const dom::Node* root_;
   ISvgStyles* styles_;
+  font::FontSet* fonts_;
   allocators::IAllocator& a_;
   double view_w_ = 300, view_h_ = 150;
   int use_depth_ = 0;
@@ -866,7 +902,7 @@ void svg_natural_size(const dom::Node* svg, uint32_t* width, uint32_t* height, b
   *height = static_cast<uint32_t>(h < 1 ? 1 : h > 4096 ? 4096 : h);
 }
 
-bool draw_svg(const dom::Node* svg, CanvasBitmap* bitmap, ISvgStyles* styles) {
+bool draw_svg(const dom::Node* svg, CanvasBitmap* bitmap, ISvgStyles* styles, font::FontSet* fonts) {
   const double W = bitmap->width(), H = bitmap->height();
   double vb[4];
   double minx = 0, miny = 0, vw = W, vh = H;
@@ -890,7 +926,7 @@ bool draw_svg(const dom::Node* svg, CanvasBitmap* bitmap, ISvgStyles* styles) {
     ty = -miny * s + (aspect.contains("YMin") ? 0 : aspect.contains("YMax") ? room_y : room_y / 2);
   }
   bitmap->set_transform(make_transform(sx, 0, 0, sy, tx, ty));
-  SvgDrawer drawer(*bitmap, svg, styles);
+  SvgDrawer drawer(*bitmap, svg, styles, fonts);
   drawer.set_view(vw, vh);
   return drawer.draw(svg);
 }
@@ -940,7 +976,7 @@ class FileStyles final : public ISvgStyles {
 
 }  // namespace
 
-bool rasterize_svg(allocators::IAllocator& allocator, StringView text, media::Image* out) {
+bool rasterize_svg(allocators::IAllocator& allocator, StringView text, media::Image* out, font::FontSet* fonts) {
   if (!looks_like_svg(text)) return false;
   dom::Document doc(allocator);
   if (!dom::build_document(doc, text, nullptr)) return false;
@@ -954,7 +990,7 @@ bool rasterize_svg(allocators::IAllocator& allocator, StringView text, media::Im
   if (h > 2048) h = 2048;
   CanvasBitmap bitmap(allocator, w, h);
   FileStyles styles(allocator, doc);
-  if (!bitmap.valid() || !draw_svg(svg, &bitmap, styles.any() ? &styles : nullptr)) return false;
+  if (!bitmap.valid() || !draw_svg(svg, &bitmap, styles.any() ? &styles : nullptr, fonts)) return false;
   const ImageSource pixels = bitmap.snapshot();
   if (!pixels.valid() || !out->create(w, h)) return false;
   for (uint32_t y = 0; y < h; ++y)

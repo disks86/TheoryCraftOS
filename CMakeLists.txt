@@ -609,6 +609,7 @@ add_executable(BOOTX64
   src/Browser/ResourcePrefetcher.cpp
   src/Browser/SessionHistory.cpp
   src/Browser/Canvas.cpp
+  src/Browser/CanvasText.cpp
   src/Browser/Objects.cpp
   src/Browser/MseClip.cpp
   src/Browser/Svg.cpp
@@ -1057,9 +1058,12 @@ add_executable(BOOTX64
   src/Desktop/BibleReader.cpp
   src/Desktop/ChatView.cpp
   src/Desktop/MapAreaDialog.cpp
+  src/Desktop/ClassesPanel.cpp
   src/Desktop/EducationWindow.cpp
   src/Desktop/KnowledgeWindow.cpp
   src/Education/Catalog.cpp
+  src/Education/ClassService.cpp
+  src/Education/Classroom.cpp
   src/Education/Channel.cpp
   src/Education/CoursePages.cpp
   src/Education/CourseService.cpp

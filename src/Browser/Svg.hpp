@@ -29,6 +29,7 @@
 #include "Browser/Canvas.hpp"
 #include "Browser/Css.hpp"
 #include "Dom/Dom.hpp"
+#include "Font/FontSet.hpp"
 #include "Media/Image.hpp"
 
 namespace browser {
@@ -47,10 +48,11 @@ class ISvgStyles {
 };
 
 // Draws the content of the <svg> onto `bitmap` (blank, any size): the viewBox is fitted into the bitmap. False if memory ran out.
-bool draw_svg(const dom::Node* svg, CanvasBitmap* bitmap, ISvgStyles* styles = nullptr);
+// `fonts`: for its text (null: the screen font).
+bool draw_svg(const dom::Node* svg, CanvasBitmap* bitmap, ISvgStyles* styles = nullptr, font::FontSet* fonts = nullptr);
 // Does this file look like an SVG (an <svg> element within its first bytes)?
 bool looks_like_svg(StringView text);
 // Reads an SVG file and draws it as a picture of its natural size (at most 2048 x 2048). False if it is not one.
-bool rasterize_svg(allocators::IAllocator& allocator, StringView text, media::Image* out);
+bool rasterize_svg(allocators::IAllocator& allocator, StringView text, media::Image* out, font::FontSet* fonts = nullptr);
 
 }  // namespace browser

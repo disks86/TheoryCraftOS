@@ -46,6 +46,9 @@ constexpr StringView kWidgetScript =
 constexpr StringView kExerciseScript =
 #include "Education/Player/ExerciseScript.inc"
     ;
+constexpr StringView kQuizScript =
+#include "Education/Player/QuizScript.inc"
+    ;
 constexpr StringView kMediaScript =
 #include "Education/Player/MediaScript.inc"
     ;
@@ -57,9 +60,10 @@ struct Part {
   StringView path, text;
 };
 constexpr Part kScripts[] = {{"player/tex.js", kTexScript},       {"player/markdown.js", kMarkdownScript}, {"player/algebra.js", kAlgebraScript},  {"player/graph.js", kGraphScript},
-                             {"player/widget.js", kWidgetScript}, {"player/exercise.js", kExerciseScript}, {"player/media.js", kMediaScript}};
+                             {"player/widget.js", kWidgetScript}, {"player/exercise.js", kExerciseScript}, {"player/quiz.js", kQuizScript},
+                             {"player/media.js", kMediaScript}};
 
-constexpr StringView kScheme = "https://", kLessonDomain = ".lesson.internal", kAppDomain = ".app.internal";
+constexpr StringView kScheme = "https://", kLessonDomain = ".lesson.internal", kAppDomain = ".app.internal", kQuizDomain = ".quiz.internal";
 constexpr StringView kHtml = "text/html; charset=utf-8", kJson = "application/json; charset=utf-8", kScriptType = "text/javascript; charset=utf-8", kStyleType = "text/css; charset=utf-8";
 constexpr uint32_t kMostQuestions = 5000, kMostSeconds = 120, kMostChapters = 5000;
 
@@ -112,6 +116,16 @@ bool progress_json(allocators::IAllocator& a, const Study& s, ai::Value* out) {
   for (uint32_t i = s.recent_count(); i-- > 0;)
     if (!recent.push(ai::Value::boolean(s.recent >> i & 1))) [[unlikely]] return false;
   return out->set("progress", ai::Value::number(part_of(s))) && out->set("complete", ai::Value::boolean(s.complete)) && out->set("recent", recent);
+}
+
+// Which questions of a quiz have an answer; and, when it is over, which are right.
+bool marks_json(allocators::IAllocator& a, const Quiz& quiz, ai::Value* out) {
+  ai::Value answered = ai::Value::array(a), right = ai::Value::array(a);
+  for (uint32_t i = 0; i < quiz.questions.count() && i < QuizTry::kMaxQuestions; ++i) {
+    const bool is = quiz.tried.answered >> i & 1;
+    if (!answered.push(ai::Value::boolean(is)) || !right.push(ai::Value::boolean(is && (quiz.tried.right >> i & 1)))) [[unlikely]] return false;
+  }
+  return out->set("answered", answered) && out->set("over", ai::Value::boolean(quiz.over)) && (!quiz.over || out->set("right", right));
 }
 
 const ContentFile* first_of(const Lesson& lesson, ContentFile::Role role) {
@@ -179,7 +193,7 @@ bool address_of(const Id& node, StringView domain, String* out) { return out->as
 struct CoursePages::Address {
   explicit Address(allocators::IAllocator& a) : path(a) {}
   Id node;
-  bool app = false;
+  bool app = false, quiz = false;      // (quiz: `node` is its number)
   String path;      // decoded, without the leading slash
 };
 
@@ -267,11 +281,18 @@ bool CoursePages::parse(StringView text, Address* out) const {
   if (!browser::WebUrl::parse(allocator_, text, nullptr, &url) || url.scheme != "https") return false;
   const StringView host = url.host.view();
   out->app = host.ends_with(kAppDomain);
-  if (!out->app && !host.ends_with(kLessonDomain)) return false;
+  out->quiz = host.ends_with(kQuizDomain);
+  if (!out->app && !out->quiz && !host.ends_with(kLessonDomain)) return false;
   const StringView path = url.path.view().starts_with('/') ? url.path.view().without_prefix(1) : url.path.view();
-  return parse_id(host.without_suffix(out->app ? kAppDomain.size() : kLessonDomain.size()), &out->node) && browser::WebUrl::percent_decode(path, &out->path);
+  return parse_id(host.without_suffix(out->app ? kAppDomain.size() : out->quiz ? kQuizDomain.size() : kLessonDomain.size()), &out->node) && browser::WebUrl::percent_decode(path, &out->path);
 }
 
+bool quiz_address(const Id& quiz, String* out) { return address_of(quiz, kQuizDomain, out); }
+bool parse_quiz_address(allocators::IAllocator& a, StringView address, Id* quiz) {
+  browser::WebUrl url(a);
+  return browser::WebUrl::parse(a, address, nullptr, &url) && url.scheme == "https" && url.host.view().ends_with(kQuizDomain) &&
+         parse_id(url.host.view().without_suffix(kQuizDomain.size()), quiz);
+}
 bool parse_address(allocators::IAllocator& a, StringView address, Id* node) {
   browser::WebUrl url(a);
   if (!browser::WebUrl::parse(a, address, nullptr, &url) || url.scheme != "https") return false;
@@ -283,7 +304,7 @@ bool parse_address(allocators::IAllocator& a, StringView address, Id* node) {
 bool CoursePages::is_allowed(const browser::NetRequest& request, const Address& address) const {
   if (request.initiator.empty()) return true;
   Address page(allocator_);
-  return parse(request.initiator, &page) && page.node == address.node && page.app == address.app;
+  return parse(request.initiator, &page) && page.node == address.node && page.app == address.app && page.quiz == address.quiz;
 }
 
 SharedPointer<CoursePages::Package> CoursePages::package(const ContentFile& file) {
@@ -324,22 +345,97 @@ UniquePointer<media::IByteSource> CoursePages::open_source(const browser::NetReq
   return UniquePointer<FileByteSource>::make(allocator_, util::move(opened));
 }
 
+// --- The questions of an exercise
+
+namespace {
+
+constexpr uint64_t kMostJson = 16u << 20;
+
+// The names of those that are really in the package.
+bool read_names(allocators::IAllocator& a, media::ZipReader& zip, List<String>* out) {
+  ByteBuffer text(a);
+  const media::ZipEntry* e = zip.find("exercise.json");
+  if (!e || !zip.extract(*e, kMostJson, &text)) return false;
+  const ai::Value exercise = ai::parse_json(a, StringView(text.view()));
+  const ai::Value& all = exercise.get("all_assessment_items");
+  String file(a);
+  for (uint64_t i = 0; i < all.size() && i < kMostQuestions; ++i) {
+    const StringView item = all.at(i).as_text();
+    if (item.empty() || !file.assign(item) || !file.append(".json") || !zip.find(file)) continue;
+    String name(a);
+    if (!name.assign(item) || !out->push_back(util::move(name))) [[unlikely]] return false;
+  }
+  return true;
+}
+
+// The parts of questions (widgets of Perseus) that have an answer which Player/*WidgetScript.inc can check, and those that only show something. Any other makes a
+// question unfit for a quiz: what somebody writes freely, and programs that are not in the course.
+constexpr StringView kChecked[] = {"input-number", "numeric-input", "expression", "radio", "dropdown", "categorizer", "label-image", "sorter", "matcher", "orderer", "matrix", "table", "group",
+                                   "grapher", "interactive-graph", "plotter", "number-line", "unit-input", "lights-puzzle", "transformer", "fill-in-the-blank"};
+constexpr StringView kShown[] = {"image", "explanation", "definition", "measurer", "interaction", "molecule", "molecule-renderer", "reaction-diagram", "simulator", "passage", "passage-ref",
+                                 "passage-ref-target", "video", "phet-simulation", "python-program", "deprecated-standin"};
+
+bool is_among(StringView name, ArrayView<const StringView> names) {
+  for (const StringView n : names)
+    if (n == name) return true;
+  return false;
+}
+
+// Adds the parts that are checked; false if one of them cannot be.
+bool count_checked(const ai::Value& content, uint32_t depth, uint32_t* checked) {
+  const ai::Value& widgets = content.get("widgets");
+  if (!widgets.is_object()) return true;
+  for (uint64_t i = 0; i < widgets.size(); ++i) {
+    const ai::Value& w = widgets.at(i);
+    if (w.get("static").as_bool() || (w.get("graded").is_bool() && !w.get("graded").as_bool())) continue;
+    const StringView kind = w.get("type").as_text();
+    if (is_among(kind, {kShown, sizeof kShown / sizeof kShown[0]})) continue;
+    if (!is_among(kind, {kChecked, sizeof kChecked / sizeof kChecked[0]})) return false;
+    if (kind == "group") {
+      if (depth == 0 || !count_checked(w.get("options"), depth - 1, checked)) return false;
+    } else {
+      ++*checked;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+struct ExerciseFile::Opened {
+  Opened(allocators::IAllocator& a, UniquePointer<filesystem::IFile> file) : source(util::move(file)), zip(a, source) {}
+  FileZipSource source;
+  media::ZipReader zip;
+};
+ExerciseFile::~ExerciseFile() = default;
+
+bool ExerciseFile::open(CourseStore& store, const Lesson& lesson) {
+  const ContentFile* file = nullptr;
+  UniquePointer<filesystem::IFile> opened;
+  names_.clear();
+  if (lesson.node().kind != Kind::Exercise || look_of(store, lesson, &file) != Look::Page || !file || !store.open(file->md5, file->type, &opened)) return false;
+  opened_ = UniquePointer<Opened>::make(allocator_, allocator_, util::move(opened));
+  return opened_ && opened_->zip.open() && read_names(allocator_, opened_->zip, &names_);
+}
+
+bool ExerciseFile::can_check(StringView name) {
+  String path(allocator_);
+  ByteBuffer text(allocator_);
+  const media::ZipEntry* e = opened_ && path.assign(name) && path.append(".json") ? opened_->zip.find(path) : nullptr;
+  if (!e || !opened_->zip.extract(*e, kMostJson, &text)) return false;
+  const ai::Value item = ai::parse_json(allocator_, StringView(text.view()));
+  uint32_t checked = 0;
+  return count_checked(item.get("question"), 4, &checked) && checked != 0;
+}
+
 bool CoursePages::exercise_page(const Lesson& lesson, Package& package, browser::NetResponse* r) {
-  constexpr uint64_t kMost = 16u << 20;
   ai::Value state = ai::Value::object(allocator_), names = ai::Value::array(allocator_);
   {
     kernel::ScopedMutex guard(package.lock);
-    ByteBuffer text(allocator_);
-    const media::ZipEntry* e = package.zip.find("exercise.json");
-    if (!e || !package.zip.extract(*e, kMost, &text)) return damaged(r);
-    const ai::Value exercise = ai::parse_json(allocator_, StringView(text.view()));
-    const ai::Value& all = exercise.get("all_assessment_items");
-    String name(allocator_);
-    for (uint64_t i = 0; i < all.size() && i < kMostQuestions; ++i) {
-      const StringView item = all.at(i).as_text();
-      if (item.empty() || !name.assign(item) || !name.append(".json")) continue;
-      if (package.zip.find(name) && !names.push(all.at(i))) [[unlikely]] return false;
-    }
+    List<String> all(allocator_);
+    if (!read_names(allocator_, package.zip, &all)) return damaged(r);
+    for (const String& name : all)
+      if (!names.push(ai::Value::text(allocator_, name))) [[unlikely]] return false;
   }
   if (names.size() == 0) return message(500, "There are no questions in this exercise", "Its makers left them out, or its file is damaged.", r);
   const Node& node = lesson.node();
@@ -360,7 +456,7 @@ bool CoursePages::exercise_page(const Lesson& lesson, Package& package, browser:
                    "<button type=\"button\" id=\"next\" hidden>Next question</button><div id=\"said\" role=\"status\"></div></footer><script type=\"application/json\" id=\"state\">") ||
       !append_state(state, &page) || !page.append("</script>")) [[unlikely]] return false;
   for (const Part& p : kScripts)
-    if (p.path != "player/media.js" && !append_script(p.path, &page)) [[unlikely]] return false;
+    if (p.path != "player/media.js" && p.path != "player/quiz.js" && !append_script(p.path, &page)) [[unlikely]] return false;
   return page.append("</body></html>") && answer(200, kHtml, page, r);
 }
 
@@ -393,6 +489,64 @@ bool CoursePages::media_page(const Lesson& lesson, browser::NetResponse* r) {
                      "<main><div id=\"media\"></div><div id=\"said\" role=\"status\"></div><p>") &&
          append_escaped(lesson.channel->text(lesson.node().description), &page) && page.append("</p></main><script type=\"application/json\" id=\"state\">") && append_state(state, &page) && page.append("</script>") &&
          append_script("player/media.js", &page) && page.append("</body></html>") && answer(200, kHtml, page, r);
+}
+
+// --- Quizzes
+
+bool CoursePages::quiz_pages(const browser::NetRequest& request, const Address& address, browser::NetResponse* r) {
+  const StringView path = address.path;
+  Quiz quiz(allocator_);
+  if (!courses_.quiz(address.node, &quiz)) return message(410, "This quiz is not here", "It was taken away, or it is for another learner.", r);
+  if (request.method == "POST") {
+    if (request.initiator.empty()) return answer(403, kJson, "{}", r);      // (only from the page itself)
+    if (path == "answer") {
+      const ai::Value said = ai::parse_json(allocator_, StringView(request.body));
+      const int64_t question = said.get("question").as_int(-1);
+      if (question < 0 || static_cast<uint64_t>(question) >= quiz.questions.count() || !said.get("correct").is_bool()) return answer(400, kJson, "{}", r);
+      return answer(courses_.quiz_answer(address.node, static_cast<uint32_t>(question), said.get("correct").as_bool()) ? 200 : 409, kJson, "{}", r);
+    }
+    if (path != "finish") return answer(404, kJson, "{}", r);
+    if ((!quiz.over && !courses_.quiz_finish(address.node)) || !courses_.quiz(address.node, &quiz)) return answer(409, kJson, "{}", r);
+    ai::Value state = ai::Value::object(allocator_);
+    String text(allocator_);
+    return marks_json(allocator_, quiz, &state) && ai::write_json(state, ai::JsonStyle{}, &text) && answer(200, kJson, text, r);
+  }
+  if (path.empty()) return quiz_page(quiz, r);
+  if (path == "player/style.css") return answer(200, kStyleType, kPlayerStyle, r);
+  for (const Part& p : kScripts)
+    if (p.path == path) return answer(200, kScriptType, p.text, r);
+  // q<number>/files/<what is in the package of the exercise>
+  constexpr StringView kFiles = "/files/";
+  const uint64_t slash = path.find('/');
+  uint64_t number = 0;
+  if (!path.starts_with('q') || slash == StringView::npos || !path.first(slash).without_prefix(1).parse_uint(&number) || number >= quiz.questions.count() ||
+      !path.without_prefix(slash).starts_with(kFiles)) return answer(404, "text/plain", {}, r);
+  Lesson lesson;
+  const ContentFile* file = nullptr;
+  if (!courses_.lesson(quiz.questions[number]->node, &lesson) || lesson.node().kind != Kind::Exercise || look_of(courses_.store(), lesson, &file) != Look::Page || !file) return not_here(r);
+  const SharedPointer<Package> p = package(*file);
+  return p ? from_package(*p, path.without_prefix(slash + kFiles.size()), r) : not_here(r);
+}
+
+bool CoursePages::quiz_page(const Quiz& quiz, browser::NetResponse* r) {
+  ai::Value state = ai::Value::object(allocator_), about = ai::Value::object(allocator_), questions = ai::Value::array(allocator_);
+  for (const UniquePointer<Quiz::Question>& q : quiz.questions.view()) {
+    ai::Value one = ai::Value::object(allocator_);
+    if (!one.set_text("item", q->item) || !one.set_text("from", q->title) || !questions.push(one)) [[unlikely]] return false;
+  }
+  const uint64_t seed = mix_hash(courses_.store().clock().now()) & 0x7FFFFFFF;
+  String page(allocator_);
+  if (!marks_json(allocator_, quiz, &about) || !about.set("questions", questions) || !state.set_text("title", quiz.title) || !state.set("seed", ai::Value::integer(static_cast<int64_t>(seed))) ||
+      !state.set("quiz", about)) [[unlikely]] return false;
+  if (!page.assign("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>") || !append_escaped(quiz.title, &page) ||
+      !page.append("</title><link rel=\"stylesheet\" href=\"/player/style.css\"></head><body><header><h1 id=\"title\"></h1><div class=\"goal-row\"><span id=\"goal\"></span><span id=\"part\"></span></div>"
+                   "<div id=\"questions\"></div></header><main><div id=\"question\"></div></main><footer><button type=\"button\" id=\"back\">Back</button>"
+                   "<button type=\"button\" id=\"next\" class=\"main\">Next</button><button type=\"button\" id=\"hand-in\">Hand In</button><div id=\"said\" role=\"status\"></div></footer>"
+                   "<script type=\"application/json\" id=\"state\">") ||
+      !append_state(state, &page) || !page.append("</script>")) [[unlikely]] return false;
+  for (const Part& p : kScripts)
+    if (p.path != "player/media.js" && !append_script(p.path, &page)) [[unlikely]] return false;
+  return page.append("</body></html>") && answer(200, kHtml, page, r);
 }
 
 bool CoursePages::take_report(const browser::NetRequest& request, const Lesson& lesson, bool answered, browser::NetResponse* r) {
@@ -557,6 +711,7 @@ bool CoursePages::exchange(const browser::NetRequest& request, browser::NetRespo
   const bool post = request.method == "POST", head = request.method == "HEAD";
   const bool told = post && address.app && address.path == kH5pReport;      // (an activity says what was done with it, and an app may not)
   if ((!post || (address.app && !told)) && !head && !(request.method == "GET")) return answer(405, "text/plain", {}, r);
+  if (address.quiz) return quiz_pages(request, address, r) && (!head || (r->body.clear(), true));
   if (!courses_.lesson(address.node, &lesson)) return message(410, "The course is not here any more", "It was deleted, or a newer version without this part took its place.", r);
   if (!address.app) {
     if (!lesson_page(request, lesson, address, r)) return false;

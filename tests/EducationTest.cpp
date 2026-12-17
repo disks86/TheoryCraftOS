@@ -388,6 +388,104 @@ void people() {
   }
 }
 
+// Classes, lessons and quizzes
+std::string question(const char* kind, const char* more = "") {
+  return std::string(R"({"question": {"content": "How many? [[x 1]]", "images": {}, "widgets": {"x 1": {"type": ")") + kind + R"(", "graded": true)" + more + R"(, "options": {}}}}, "hints": []})";
+}
+
+void classroom() {
+  Setup t;
+  const School& s = t.school;
+  t.school.questions = zip(g_a, {{"exercise.json", R"({"all_assessment_items": ["q1", "q2", "gone", "essay", "plain", "still", "q3"]})"}, {"q1.json", question("numeric-input")}, {"q2.json", question("radio")},
+                                 {"essay.json", question("free-response")}, {"plain.json", R"({"question": {"content": "2 + 2", "widgets": {}}})"}, {"still.json", question("radio", R"(, "static": true)")},
+                                 {"q3.json", question("expression")}, {"images/a.svg", "<svg/>"}});
+  t.school.serve(g_a, &t.studio);
+  CHECK(t.add() && t.get(s.maths));
+  CourseService& c = *t.service;
+  Id ann, bob, first = c.learner(), three, lesson, quiz, none{1, 1};
+  CHECK(c.add_learner("Ann", &ann) && c.add_learner("bob", &bob));
+  CHECK(!c.add_class("  ", &three) && c.add_class(" Class 3 ", &three) && c.set_member(three, ann, true) && c.set_member(three, bob, true) && c.set_member(three, bob, true) && !c.set_member(three, none, true) &&
+        !c.set_member(none, ann, true) && c.is_member(three, ann) && !c.is_member(three, first));
+  ClassList classes(g_a);
+  CHECK(c.classes(&classes) && classes.count() == 1 && classes[0]->name == "Class 3" && classes[0]->members == 2);
+
+  // A lesson: a topic brings what is in it, without what is for teachers, and nothing twice.
+  uint32_t added = 0;
+  CHECK(c.add_plan(three, "Week 1", false, &lesson) && c.give(lesson) == CourseService::Given::Empty && c.add_to_plan(lesson, t.lesson(s.exercise), &added) && added == 1);
+  CHECK(c.add_to_plan(lesson, t.lesson(s.maths), &added) && added == 2 && c.add_to_plan(lesson, t.lesson(s.maths), &added) && added == 0);
+  ReportList lines(g_a);
+  CHECK(c.report_parts(lesson, &lines) && lines.count() == 3 && lines[0]->name == "Adding exercise" && lines[0]->of == 2);
+  CHECK(c.move_part(lesson, 0, true) && !c.move_part(lesson, 0, false) && !c.move_part(lesson, 2, true) && c.report_parts(lesson, &lines) && lines[1]->name == "Adding exercise");
+  AssignedList given(g_a);
+  List<Lesson> things(g_a);
+  String title(g_a);
+  CHECK(c.learner() == bob && c.assigned(&given) && given.empty() && !c.lessons_of(lesson, &title, &things));      // (a draft)
+  CHECK(c.give(lesson) == CourseService::Given::Ok && c.assigned(&given) && given.count() == 1 && given[0]->of == 3 && given[0]->from == "Class 3" && !given[0]->quiz);
+  CHECK(c.lessons_of(lesson, &title, &things) && title == "Week 1" && things.count() == 3 && things[1].title() == "Adding exercise");
+  CHECK(c.finish(t.lesson(s.video)) && c.assigned(&given) && given[0]->done == 1 && c.report_learners(lesson, &lines) && lines.count() == 2 && lines[0]->name == "Ann" && lines[0]->done == 0 && lines[1]->done == 1);
+  CHECK(c.report_parts(lesson, &lines) && lines[0]->done + lines[1]->done + lines[2]->done == 1);
+  CHECK(c.choose_learner(first) && c.assigned(&given) && given.empty() && !c.lessons_of(lesson, &title, &things));      // (not in the class)
+  CHECK(c.close_plan(lesson) && !c.close_plan(lesson) && c.choose_learner(bob) && c.assigned(&given) && given.empty() && c.give(lesson) == CourseService::Given::Ok);
+
+  // A quiz: only questions that can be checked, each once.
+  CHECK(c.add_plan(three, "Quiz 1", true, &quiz) && c.add_to_plan(quiz, t.lesson(s.video), &added) && added == 0 && c.add_to_plan(quiz, t.lesson(s.maths), &added) && added == 1 && c.set_questions(quiz, 20) &&
+        !c.set_questions(quiz, 0) && !c.set_questions(quiz, 65));
+  const std::string place = "https://" + [&] { String digits(g_a); CHECK(append_id(quiz, &digits)); return text(digits); }() + ".quiz.internal";
+  CHECK(t.ask(place + "/").status == 410 && c.give(quiz) == CourseService::Given::Ok && !c.set_questions(quiz, 5) && !c.remove_part(quiz, 0) && !c.add_to_plan(quiz, t.lesson(s.maths), &added));
+  Quiz q(g_a);
+  CHECK(c.quiz(quiz, &q) && q.questions.count() == 3 && !q.over && q.tried.answered == 0);
+  std::string names;
+  for (const auto& one : q.questions.view()) names += text(one->item) + " ";
+  CHECK(has(names, "q1 ") && has(names, "q2 ") && has(names, "q3 ") && !has(names, "gone"));
+  Id found;
+  String address(g_a);
+  CHECK(quiz_address(quiz, &address) && text(address) == place + "/" && parse_quiz_address(g_a, address, &found) && found == quiz && !parse_quiz_address(g_a, "https://example.com/", &found));
+  auto g = t.ask(place + "/");
+  CHECK(g.status == 200 && has(g.body, "player/quiz.js") && has(g.body, "\"answered\":[false,false,false]") && !has(g.body, "\"right\"") && t.ask(place + "/player/quiz.js", place).status == 200);
+  CHECK(has(t.ask(place + "/q0/files/" + text(q.questions[0]->item) + ".json", place).body, "How many?") && has(t.ask(place + "/q2/files/images/a.svg", place).headers, "image/svg+xml"));
+  for (const char* bad : {"/q3/files/q1.json", "/q/files/q1.json", "/q0/other", "/q0", "/q99999999999999999999/files/q1.json", "/none"}) CHECK(t.ask(place + bad, place).status == 404);
+  const std::string stranger = "https://" + s.app + ".app.internal", right = R"({"question": 1, "correct": true})";
+  CHECK(t.ask(place + "/answer", "", "POST", right).status == 403 && t.ask(place + "/answer", stranger, "POST", right).status == 403 && t.ask(place + "/", stranger).status == 403);
+  for (const char* bad : {"", "{}", R"({"question": 3, "correct": true})", R"({"question": -1, "correct": true})", R"({"question": 1})"}) CHECK(t.ask(place + "/answer", place, "POST", bad).status == 400);
+  g = t.ask(place + "/answer", place, "POST", right);
+  CHECK(g.status == 200 && g.body == "{}" && t.ask(place + "/answer", place, "POST", R"({"question": 0, "correct": true})").status == 200 && t.ask(place + "/answer", place, "POST", R"({"question": 0, "correct": false})").status == 200);
+  CHECK(c.assigned(&given) && given.count() == 2 && given[0]->quiz && given[0]->tried && given[0]->done == 2 && !given[0]->over);
+  t.begin();      // (it goes on after a restart)
+  CourseService& d = *t.service;
+  CHECK(has(t.ask(place + "/").body, "\"answered\":[true,true,false]") && d.report_learners(quiz, &lines) && lines[1]->done == 2 && lines[1]->right == 1 && !lines[1]->over && lines[0]->begun == 0);
+  g = t.ask(place + "/finish", place, "POST", "{}");
+  CHECK(g.status == 200 && has(g.body, "\"right\":[false,true,false]") && t.ask(place + "/answer", place, "POST", right).status == 409 && has(t.ask(place + "/").body, "\"over\":true"));
+  CHECK(d.report_parts(quiz, &lines) && lines.count() == 3 && lines[0]->done == 1 && lines[0]->right == 0 && lines[1]->right == 1 && lines[2]->done == 0);
+  PlanList plans(g_a);
+  CHECK(d.plans(three, &plans) && plans.count() == 2 && plans[0]->quiz && plans[0]->finished == 1 && plans[0]->members == 2 && plans[0]->questions == 3 && plans[1]->title == "Week 1");
+  // Ann never begins; when the teacher ends it, it goes away for her, and stays with its result for the other.
+  CHECK(d.choose_learner(ann) && d.assigned(&given) && given.count() == 2 && d.close_plan(quiz) && d.assigned(&given) && given.count() == 1 && t.ask(place + "/answer", place, "POST", right).status == 410);
+  CHECK(d.choose_learner(bob) && d.assigned(&given) && given.count() == 2 && given[0]->over && given[0]->right == 1);
+
+  // What is written can be read at every length; what is gone is left out.
+  String path(g_a), bytes(g_a), again(g_a);
+  CHECK(load_text(t.files, g_a, filesystem::layout::kEducationClasses, 1 << 20, &bytes));
+  Classroom room(g_a);
+  CHECK(room.read(bytes) && room.classes().count() == 1 && room.write(&again) && again == bytes.view());
+  for (uint64_t n = 0; n < bytes.size(); ++n) CHECK(room.read(bytes.view().first(n)));
+  for (uint64_t n = 0; n < bytes.size(); ++n) {
+    std::string bent = text(bytes);
+    bent[n] = static_cast<char>(bent[n] ^ 1 << n % 7);
+    CHECK(room.read(view(bent)));
+    for (const auto& one : room.classes().view())
+      for (const auto& p : one->plans.view())
+        for (const auto& w : p->questions.view()) CHECK(w->part < p->parts.count());
+  }
+
+  // Without its course a lesson keeps its names. Then everything goes, with the answers.
+  CHECK(d.remove_channel(parsed(s.channel)) && d.report_parts(lesson, &lines) && lines.count() == 3 && d.lessons_of(lesson, &title, &things) && things.empty());
+  CHECK(t.ask(place + "/q0/files/q1.json", place).status == 404 && d.rename_plan(lesson, "Week one") && d.rename_class(three, "Third"));
+  CHECK(d.remove_learner(ann) && d.report_learners(lesson, &lines) && lines.count() == 1);
+  CHECK(d.remove_plan(quiz) && !d.remove_plan(quiz) && !d.quiz(quiz, &q) && d.remove_class(three) && d.classes(&classes) && classes.empty() && d.assigned(&given) && given.empty());
+  Learner one(g_a, bob);
+  CHECK(one.load(t.files) && !one.find_quiz(quiz));
+}
+
 void pages() {
   Setup t;
   const School& s = t.school;
@@ -576,6 +674,7 @@ int main() {
   small_and_new();
   import();
   people();
+  classroom();
   pages();
   activities();
   if (const char* folder = getenv("TCOS_EDUCATION_SAMPLES")) samples(folder);

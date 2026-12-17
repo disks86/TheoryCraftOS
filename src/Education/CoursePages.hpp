@@ -19,6 +19,7 @@
 // Hands what is in the courses to the browser's page view, as if everything in them were a web site of its own:
 //
 //   https://<number of the node>.lesson.internal/     the page made here around an exercise, a video, a recording or slides
+//   https://<number of the quiz>.quiz.internal/       the page made here around the questions of a quiz that a teacher gave
 //   https://<number of the node>.app.internal/<path>  what is in the package of an interactive app, of a book or of an H5P activity
 //
 // The programs in an app come from outside and are not trusted: they have an address of their own, so that they reach neither other things in the courses nor what
@@ -53,6 +54,38 @@ struct Report {
   uint32_t place = 0;                    // Played, Read: where the learner is
 };
 
+// A quiz as the learner sees it.
+struct Quiz {
+  struct Question {
+    explicit Question(allocators::IAllocator& a) : item(a), title(a) {}
+    Id node;                             // the exercise it is from
+    String item, title;                  // its name there, and the exercise's
+  };
+  explicit Quiz(allocators::IAllocator& a) : title(a), questions(a) {}
+  String title;
+  List<UniquePointer<Question>> questions;
+  QuizTry tried;
+  bool over = false;                     // handed in, or closed by the teacher: no more answers
+};
+
+// The questions of an exercise.
+class ExerciseFile {
+ public:
+  explicit ExerciseFile(allocators::IAllocator& a) : allocator_(a), names_(a) {}
+  ~ExerciseFile();
+  // False if it is not here or cannot be read.
+  [[nodiscard]] bool open(CourseStore& store, const Lesson& lesson);
+  ArrayView<const String> names() const { return names_.view(); }
+  // Whether the player can show all of the question and tell a right answer from a wrong one.
+  bool can_check(StringView name);
+
+ private:
+  struct Opened;
+  allocators::IAllocator& allocator_;
+  UniquePointer<Opened> opened_;
+  List<String> names_;
+};
+
 // Where the courses are found (CourseService). Used by several threads at once.
 class ICourses {
  public:
@@ -63,6 +96,11 @@ class ICourses {
   virtual Study study(const Lesson& lesson) const = 0;
   // Adds to it; *now is how it stands then. False if it could not be kept.
   [[nodiscard]] virtual bool report(const Lesson& lesson, const Report& report, Study* now) = 0;
+  // A quiz that the learner was given. False if there is none of that number, or not for this one.
+  [[nodiscard]] virtual bool quiz(const Id& id, Quiz* out) = 0;
+  // An answer to one of its questions; a later one takes its place. False if the quiz is over, or it could not be kept.
+  [[nodiscard]] virtual bool quiz_answer(const Id& id, uint32_t question, bool right) = 0;
+  [[nodiscard]] virtual bool quiz_finish(const Id& id) = 0;
 
  protected:
   constexpr ICourses() = default;
@@ -80,6 +118,8 @@ enum class Look : uint8_t {
 [[nodiscard]] bool lesson_address(const Lesson& lesson, String* out);
 // The node an address of this kind belongs to. False for any other address.
 [[nodiscard]] bool parse_address(allocators::IAllocator& allocator, StringView address, Id* node);
+[[nodiscard]] bool quiz_address(const Id& quiz, String* out);
+[[nodiscard]] bool parse_quiz_address(allocators::IAllocator& allocator, StringView address, Id* quiz);
 
 class CoursePages final : public browser::IPageLoader {
  public:
@@ -107,6 +147,8 @@ class CoursePages final : public browser::IPageLoader {
   bool h5p_pages(const browser::NetRequest& request, const Lesson& lesson, const ContentFile& file, const Address& address, browser::NetResponse* r);
   bool book_page(const Lesson& lesson, Package& package, StringView path, browser::NetResponse* r);
   bool lesson_page(const browser::NetRequest& request, const Lesson& lesson, const Address& address, browser::NetResponse* r);
+  bool quiz_pages(const browser::NetRequest& request, const Address& address, browser::NetResponse* r);
+  bool quiz_page(const Quiz& quiz, browser::NetResponse* r);
   bool take_report(const browser::NetRequest& request, const Lesson& lesson, bool answer, browser::NetResponse* r);
 
   ICourses& courses_;

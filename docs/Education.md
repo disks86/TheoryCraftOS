@@ -36,6 +36,19 @@ or when the learner says so: *Finished* (Ctrl+D). *Start Over* forgets the progr
 
 **Learners** lists who learns here, how much each has finished and how long that took. There are no passwords.
 
+**Classes** is for teachers and parents:
+
+- A class has a name and learners: *Add to Class* (or Enter in the list). Somebody can be in several classes. For a group inside a class, make another class.
+- A *lesson* is a list of things from any courses, in the order they are to be done. A *quiz* takes 5 to 50 questions, in turn, from the exercises put into it. *New Lesson* and
+  *New Quiz* make one; then find something on the Learn page and choose *Add to "..."* (Ctrl+L, in the Class menu and the list's menu) for a lesson, a topic or a whole course.
+  A quiz takes only exercises that are downloaded, and only those of their questions that the computer can check.
+- *Give* shows it to the learners of the class, first on their Learn page. The questions of a quiz are chosen then and are the same for everybody. *Close* takes a lesson away again and ends a quiz.
+- The learner answers the questions of a quiz in any order, can change an answer until *Hand In*, and sees what was right only after that. Nothing says so before, there are no hints, and quizzes do not
+  change the progress in the courses.
+- The table below shows how far the class is, by learner or by contents (for a quiz: by question). *Save Report...* writes it as a table (CSV) for a spreadsheet.
+
+All of this is on one computer, where the learners take turns or each has a name to choose; nothing is sent to other computers.
+
 ## Where things are
 
 | | |
@@ -44,6 +57,7 @@ or when the learner says so: *Finished* (Ctrl+D). *Start Over* forgets the progr
 | `/AppStore/Education/content/storage/a/b/<md5>.<ending>` | the files, as Kolibri names them. One that several lessons use is there once |
 | `/AppStore/Education/Downloads` | what is not finished |
 | `/AppStore/Education/Learners/<learner>.json` | the name and the progress of a learner |
+| `/AppStore/Education/classes.json` | the classes with their lessons and quizzes. The answers are in the files of the learners |
 | `/AppStore/Education/channels.json`, `files.list`, `queue.json`, `settings.json` | the list as it was last fetched, what is here, the downloads that wait, settings |
 
 The only server is `studio.learningequality.org` (the list, the tables of contents and the files). Requests say `TheoryCraftOS-Education/1.0` and nothing about the user;
@@ -57,31 +71,43 @@ progress never leaves the computer.
 | `Catalog` | the list of the courses there are |
 | `CourseStore`, `CourseDownload` | the folder, which files are here; downloads that go on, with their checksums |
 | `Learners` | names, progress, and when a lesson is finished |
+| `Classroom`, `ClassService` | the classes; what a learner was given, quizzes, and the reports |
+| `H5p` | activities in the H5P format, see below |
 | `CoursePages` | a lesson as something the page view can load, see below |
-| `Player/*.inc` | the pages made here: the player for videos, sounds and slides, and the one for exercises, which draws Khan Academy's questions ("Perseus"): text with formulas, and 38 kinds of parts with their checks |
+| `Player/*.inc` | the pages made here: the player for videos, sounds and slides, the one for quizzes, and the one for exercises, which draws Khan Academy's questions ("Perseus"): text with formulas, and 38 kinds of parts with their checks |
 | `CourseService` | all of it on threads that exist only while there is something to do |
-| `EducationWindow` | the window. Pages are shown by the web browser, embedded in its viewer mode, PDF documents by `gui::PdfView` |
+| `EducationWindow`, `ClassesPanel` | the window. Pages are shown by the web browser, embedded in its viewer mode, PDF documents by `gui::PdfView` |
 
-Pages come from two kinds of made-up addresses, and no other is answered, so that a lesson never reaches the network, whatever its scripts ask for:
+Pages come from three kinds of made-up addresses, and no other is answered, so that a lesson never reaches the network, whatever its scripts ask for:
 
 - `https://<lesson>.lesson.internal/` is the system's own player. Only it may report answers and progress.
+- `https://<quiz>.quiz.internal/` is the player again, for a quiz of the learner's class. Only it may hand in answers.
 - `https://<lesson>.app.internal/` has the files of an app or a book. Its scripts are the course's: they see only their own files, and cannot report anything.
 
 A link to the Internet asks first and then opens in the web browser. Everything that comes from a file or a server is checked: tables with missing columns, trees that go
 round in circles, names, sizes after unpacking.
 
+### Activities in the H5P format
+
+H5P activities carry their own program, but need the core library of [h5p-php-library](https://github.com/h5p/h5p-php-library) around it, which is under the GPL 3 (with jQuery, MIT). It is not in this
+repository, so a build has it only if you put it there:
+
+1. `python3 scripts/make_h5p_core.py --list` prints the addresses of the files that are needed, of one fixed version. Put them in `build/h5p-core`, in the folders they have there (`js`, `styles`, ...).
+2. Configure again. CMake says "with H5P's core library" when it found them; `-DTCOS_H5P_CORE=<folder>` names another folder.
+
+A build without it says "Cannot be shown here" at these lessons, and does not count them as something to finish.
+
 ## Limits
 
-- Activities in the H5P format cannot be shown: they need H5P's own program library, which is not part of this system. 14 of the 158 courses looked at have some; the lists say so, and they are not counted
-  as lessons to finish.
+- Activities in the H5P format need a build with H5P's core library, see above. 14 of the 158 courses looked at have some.
 - Khan Academy questions whose answer is checked by a program on the Internet (programs to write, embedded pages) are not supported; such a question says so and is not counted. Videos, simulations and Python
   programs that are not in the course are named where they would stand, and the rest of the question counts. An answer in words cannot be checked: a question with nothing else lets the learner go on.
 - Courses in Arabic, Persian and Urdu are shown with joined letters from right to left, in one plain style (not the sloping Nastaliq of
   printed Urdu). Some letters of other languages (one of Pashto's, U+06CD, and all of U+0750 to 077F
   and U+08A0 to 08FF) and Quranic reading marks are missing. Titles in the window's own lists and labels use the system's fixed-width font, which has no Arabic:
   they show question marks there.
-- Kolibri's tools for a class (lessons and quizzes put together by a teacher, reports for coaches, sharing with other devices on the network) are not here.
-- Apps that write on a canvas do so with the system's bitmap font, so their text looks coarse. Some that need newer features of a browser may not run.
+- Classes are on one computer. Kolibri's sharing with other devices on the network, its accounts with passwords, and groups inside a class are not here.
+- Some apps that need newer features of a browser may not run.
 
 ## Tests
 

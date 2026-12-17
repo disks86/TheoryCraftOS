@@ -22,13 +22,21 @@ R"PLAYER(
       licenseCC010: 'CC0 1.0 Public Domain', licensePDM: 'Public Domain Mark', licenseC: 'Copyright', offlineDialogHeader: 'The result could not be kept', offlineDialogBody: '', offlineDialogRetryMessage: '',
       offlineDialogRetryButtonLabel: 'Try again', offlineSuccessfulSubmit: 'The results were kept.', connectionLost: '', connectionReestablished: '', resubmitScores: '' } },
   };
+  let slides = 0;
+  try {
+    const show = JSON.parse(state.content).presentation;
+    slides = show && Array.isArray(show.slides) ? show.slides.length : 0;
+  } catch (e) { /* (the core says what is wrong with it) */ }
   // The core makes window.H5P; it is listened to when all scripts have run, before it starts the activity.
   document.addEventListener('DOMContentLoaded', () => {
     const H5P = window.H5P;
     if (!H5P || !H5P.externalDispatcher) return;
     H5P.externalDispatcher.on('xAPI', (event) => {
       const said = event.data && event.data.statement, verb = said && said.verb && String(said.verb.id).split('/').pop(), within = said && said.context && said.context.contextActivities;
-      if (!['completed', 'answered', 'passed', 'mastered', 'consumed'].includes(verb) || (within && within.parent && within.parent.length)) return;
+      // A slide show tells of its end only on its page of results, which not all have: its last slide is the end as well.
+      const reached = said && said.object && said.object.definition && said.object.definition.extensions;
+      const ended = verb === 'progressed' && slides > 0 && reached && reached['http://id.tincanapi.com/extension/ending-point'] >= slides;
+      if (!(ended || ['completed', 'answered', 'passed', 'mastered', 'consumed'].includes(verb)) || (within && within.parent && within.parent.length)) return;
       fetch('/h5p-report', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"complete":true}' }).catch(() => {});
     });
   });

@@ -1648,6 +1648,11 @@ void WebBrowser::on_form_key(void* self, Control&) {
     bool taken;
     if (k == Key::Character && (character < 32 || character > 126)) taken = false;
     else taken = b->live_->key(k, character, mods);
+    if (!taken && k == Key::Tab && !control) {      // past the last thing on the page (or before the first): on to the next control of the window
+      UiGuard lock(&b->page_);
+      if (b->page_.focused() && b->window()) b->window()->focus_next(!(args.modifiers & hardware::modifier::kShift));
+      continue;
+    }
     if (!taken && !b->view_key(args)) b->page_.scroll_key(args);
   }
   b->settle();

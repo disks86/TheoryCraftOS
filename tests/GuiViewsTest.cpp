@@ -10359,10 +10359,10 @@ static void test_web_navigation() {
       b->page().scroll_to_y(0);
       const paint::IRect track = area().track(true, paint::kScrollBarThickness), thumb = area().thumb(true, paint::kScrollBarThickness);
       w.mouse_move(at.x + thumb.x + 5, at.y + thumb.y + 5);
-      w.mouse_down(at.x + thumb.x + 5, at.y + thumb.y + 5);
+      w.mouse_button(at.x + thumb.x + 5, at.y + thumb.y + 5, MouseButton::Left, true);
       w.mouse_move(at.x + thumb.x + 5, at.y + track.y + 5);
       CHECK(area().y == 0);
-      w.mouse_up(at.x + thumb.x + 5, at.y + track.y + 5);
+      w.mouse_button(at.x + thumb.x + 5, at.y + track.y + 5, MouseButton::Left, false);
       w.mouse_move(at.x + thumb.x + 5, at.y + track.bottom() - 5);
       CHECK(area().y == 0);
       click(w, at.x + track.x + 5, at.y + track.bottom() - 5);
@@ -10375,6 +10375,7 @@ static void test_web_navigation() {
       click(w, at.x + 400, at.y + 50);   // (beside it: the keys are the page's again)
       press(w, key::kDown);
       CHECK(area().y == 0 && b->page().scroll_y() > 0);
+      CHECK(b->go_back() && b->address().equals("http://manual.test/"));
     }
     // Reload keeps the place too
     b->page().scroll_to_y(500);

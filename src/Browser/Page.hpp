@@ -158,7 +158,7 @@ class IPageEnvironment : public IObjectEnvironment {
   ~IPageEnvironment() = default;
 };
 
-class Page final : public script::IHost, public IDomHost, public dom::IScriptRunner, public IStyleSource, public IFrameSource, public IContainerSizes, private ISvgStyles {
+class Page final : public script::IHost, public IDomHost, public dom::IScriptRunner, public IStyleSource, public IFrameSource, public IContainerSizes, private ISvgStyles, private ICanvasFonts {
  public:
   static constexpr uint32_t kMaxExternalScripts = 96, kMaxStyleSheets = 32;
   static constexpr uint64_t kMaxScriptBytes = 16u << 20, kMaxStyleSheetBytes = 8u << 20;   // (a big site's script bundle is 10 MB, its style sheet 4: what a fetch may return is capped at 16 MiB by the loader)
@@ -459,6 +459,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool start_engine();
   // (ISvgStyles)
   const StyleSheet& svg_sheet() override { return style_sheet(); }
+  font::FontSet* canvas_fonts() override;
+  void want_glyphs(font::FontHandle font, StringView text) override;
   bool svg_style(const dom::Node* element, Style* out) override { return computed_style(element, out); }
   void find_scroll_target();
   void resolve_scroll_target();
@@ -520,7 +522,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool fire(dom::Node* target, StringView type, bool bubbles = true, bool cancelable = false, dom::Node* submitter = nullptr);
   void send_form(dom::Node* form, dom::Node* submitter);
   void input_changed(dom::Node* control, bool final_change);
-  void move_focus(int32_t direction);
+  bool move_focus(int32_t direction);      // false: there is nothing further that way, and nothing has the focus now
   void toggle_list(dom::Node* select);
   void choose_option(dom::Node* option);
   bool press_key(dom::Node* n, FormKey key, char character, uint8_t modifiers);
@@ -652,6 +654,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   String focus_value_, invalid_text_;                         // (what the focused control held when it got the focus; what to tell about the invalid one)
   // the style sheets as of now, for getComputedStyle
   StyleSheet style_cache_;
+  List<uint32_t> canvas_wanted_;  // of them, those that text on a canvas needs
   PageFonts web_fonts_;          // what its @font-face rules say (read with the rules)
   uint32_t pointer_node_ = 0;
   bool pointer_pressed_ = false;

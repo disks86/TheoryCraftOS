@@ -105,6 +105,25 @@ void busy() {
       CHECK(s.add_learner("Ann", &ann) && s.rename_learner(ann, "Anna") && s.choose_learner(first) && s.remove_learner(ann));
     }
   });
+  std::thread teacher([&] {
+    const auto c = s.channel(parsed(school.channel));
+    while (!stop) {
+      Id room, lesson, quiz;
+      uint32_t added = 0;
+      const Id who = s.learner();
+      CHECK(s.add_class("Class", &room) && s.add_plan(room, "Lesson", false, &lesson) && s.add_plan(room, "Quiz", true, &quiz) && s.add_to_plan(lesson, {c, 0}, &added) && s.add_to_plan(quiz, {c, 0}, &added));
+      (void)s.set_member(room, who, true);      // (somebody else may have been deleted meanwhile)
+      CHECK(s.give(lesson) == CourseService::Given::Ok);
+      (void)s.give(quiz);      // (its exercise may not be here)
+      AssignedList given(g_a);
+      PlanList plans(g_a);
+      ReportList lines(g_a);
+      CHECK(s.assigned(&given) && s.plans(room, &plans) && plans.count() == 2 && s.report_learners(lesson, &lines) && s.report_parts(quiz, &lines));
+      (void)s.quiz_answer(quiz, 0, true);
+      (void)s.quiz_finish(quiz);
+      CHECK(s.remove_plan(quiz) && s.remove_class(room));
+    }
+  });
   const auto c = s.channel(parsed(school.channel));
   for (int round = 0; round < 6; ++round) {
     (void)s.download(*c, c->find(parsed(school.maths)));
@@ -116,7 +135,7 @@ void busy() {
     (void)s.remove(*c, c->find(parsed(school.maths)));
   }
   stop = true;
-  reader.join(), learner.join(), people.join();
+  reader.join(), learner.join(), people.join(), teacher.join();
   (void)s.download(*c, 0);
   CHECK(wait(s, 30) && s.amount(*c, 0).here == 8 && told > 0);
 }

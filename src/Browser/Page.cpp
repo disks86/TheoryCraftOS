@@ -136,6 +136,7 @@ Page::Page(allocators::IAllocator& allocator, IPageEnvironment& environment, Str
       focus_value_(allocator),
       invalid_text_(allocator),
       style_cache_(allocator),
+      canvas_wanted_(allocator),
       web_fonts_(allocator),
       sockets_(allocator),
       rtc_ids_(allocator),
@@ -148,6 +149,7 @@ Page::Page(allocators::IAllocator& allocator, IPageEnvironment& environment, Str
       scroll_areas_(allocator),
       scrolled_(allocator) {
   address_.assign(address);
+  objects_.set_canvas_fonts(this);
   style_cache_media_ = media;
   hub_id_ = env_.page_hub().add_page();
   hub_seen_ = env_.page_hub().serial();
@@ -715,6 +717,7 @@ const StyleSheet& Page::style_sheet() {
       computed_cache_.clear();
       style_cache_.clear();
       collect_style_sheets(doc_, options, &style_cache_);
+      canvas_wanted_.clear();
       if (!web_fonts_.declare(style_cache_, address_.view())) [[unlikely]] note_error("Out of memory reading the page's @font-face rules");
       style_sources_ = sources;
     }
@@ -1694,6 +1697,15 @@ void Page::fetch_css_images(const paint::DisplayList& list) {
   objects_.fetch_css_images(object_environment(), address_.view());
 }
 
+font::FontSet* Page::canvas_fonts() {
+  if (layout_fonts_ && !layout_fonts_->use_web_fonts(web_fonts_.list())) [[unlikely]] note_error("Out of memory taking up the page's fonts");
+  return layout_fonts_;
+}
+
+void Page::want_glyphs(font::FontHandle font, StringView text) {
+  if (web_fonts_.list() && layout_fonts_ && !layout_fonts_->find_wanted(font, text, &canvas_wanted_)) [[unlikely]] note_error("Out of memory looking for the page's fonts");
+}
+
 bool Page::load_wanted_fonts(const paint::DisplayList& list, font::FontSet& fonts) {
   if (!web_fonts_.list()) return false;
   List<font::FontHandle> handles(allocator_);
@@ -1710,6 +1722,8 @@ bool Page::load_wanted_fonts(const paint::DisplayList& list, font::FontSet& font
     ok = handles.push_back(fonts.match(query)) && ok;
   }
   List<uint32_t> wanted(allocator_);
+  for (const uint32_t face : canvas_wanted_.view()) ok = wanted.push_back(face) && ok;
+  canvas_wanted_.clear();
   for (uint64_t i = 0; i < list.count() && ok; ++i) {
     const paint::Op& op = list.op(i);
     if (op.kind == paint::OpKind::Text && op.font < handles.count()) ok = fonts.find_wanted(handles[op.font], list.text(op), &wanted);
@@ -2491,7 +2505,7 @@ bool Page::shows(const dom::Node* n) {
   return true;
 }
 
-void Page::move_focus(int32_t direction) {
+bool Page::move_focus(int32_t direction) {
   List<dom::Node*> order(allocator_);
   dom::Node* modal = modal_dialog();
   for (dom::Node* n = doc_.root(); n; n = dom::next_in_tree(n, doc_.root()))
@@ -2504,17 +2518,18 @@ void Page::move_focus(int32_t direction) {
       order[k - 1] = order[k];
       order[k] = later;
     }
-  if (order.count() == 0) return;
+  if (order.count() == 0) return false;
   int64_t at = -1;
   for (uint64_t i = 0; i < order.count(); ++i)
     if (order[i]->serial == focus_) at = static_cast<int64_t>(i);
   int64_t next = at < 0 ? (direction > 0 ? 0 : static_cast<int64_t>(order.count()) - 1) : at + direction;
   if (next < 0 || next >= static_cast<int64_t>(order.count())) {
     set_focus(nullptr);
-    return;
+    return false;
   }
   set_focus(order[static_cast<uint64_t>(next)]);
   reveal_node_ = focus_;
+  return true;
 }
 
 bool Page::key(FormKey k, char character, uint8_t modifiers) {
@@ -2587,8 +2602,7 @@ bool Page::key_without_focus(FormKey k, char character, uint8_t modifiers) {
     return false;
   }
   if (k != FormKey::Tab) return false;
-  move_focus((modifiers & 1) ? -1 : 1);
-  return true;
+  return move_focus((modifiers & 1) ? -1 : 1);
 }
 
 bool Page::press_key(dom::Node* n, FormKey k, char ch, uint8_t modifiers) {
@@ -2601,8 +2615,7 @@ bool Page::press_key(dom::Node* n, FormKey k, char ch, uint8_t modifiers) {
     }
   }
   if (k == FormKey::Tab) {
-    move_focus(shift ? -1 : 1);
-    return true;
+    return move_focus(shift ? -1 : 1);
   }
   if (k == FormKey::Escape) {
     dom::Node* modal = open_select_ ? nullptr : modal_dialog();
