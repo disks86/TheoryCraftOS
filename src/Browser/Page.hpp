@@ -467,6 +467,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   void tell_font_news();
   font::FontSet* canvas_fonts() override;
   void want_glyphs(font::FontHandle font, StringView text) override;
+  uint64_t fonts_version() override { return web_fonts_.version(); }
   bool svg_style(const dom::Node* element, Style* out) override { return computed_style(element, out); }
   void find_scroll_target();
   void resolve_scroll_target();

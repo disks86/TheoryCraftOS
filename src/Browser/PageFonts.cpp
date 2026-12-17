@@ -135,6 +135,7 @@ bool PageFonts::settle(Face& entry, bool* changed) {
 }
 
 bool PageFonts::publish() {
+  ++version_;
   list_ = SharedPointer<const font::WebFontList>();
   if (css_faces_.count() + script_faces_.count() == 0) return true;
   SharedPointer<font::WebFontList> list = SharedPointer<font::WebFontList>::make(allocator_, allocator_);

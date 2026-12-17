@@ -326,13 +326,15 @@ void PageObjects::sync_svg(dom::Document& doc, dom::Node* n, ISvgStyles* styles)
     slot->serial = n->serial;
   }
   slot->seen = true;
-  if (slot->version == doc.version() && slot->bitmap) return;
+  const uint64_t fonts = fonts_ ? fonts_->fonts_version() : 0;
+  if (slot->version == doc.version() && slot->fonts == fonts && slot->bitmap) return;
   uint32_t w, h;
   svg_natural_size(n, &w, &h);
   if (uint64_t{w} * h > 4u << 20) return;
   auto bitmap = UniquePointer<CanvasBitmap>::make(allocator_, allocator_, w, h);
   if (!bitmap || !bitmap->valid()) return;
-  draw_svg(n, bitmap.get(), styles, fonts_ ? fonts_->canvas_fonts() : nullptr);
+  draw_svg(n, bitmap.get(), styles, fonts_);
+  slot->fonts = fonts;
   slot->bitmap = util::move(bitmap);
   slot->width = w;
   slot->height = h;

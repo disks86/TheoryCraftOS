@@ -58,7 +58,8 @@ class PageFonts {
   [[nodiscard]] bool load(ArrayView<const uint32_t> wanted, IFontSource& source, bool* changed);
   // What the font sets use; null while the page has none. The faces of the rules come first, then the ones of scripts.
   const SharedPointer<const font::WebFontList>& list() const { return list_; }
-  bool has_css_faces() const { return css_faces_.count() != 0; }
+  // Another number for every list().
+  uint64_t version() const { return version_; }
 
   // The next of some sources, one on each line; `at` starts as 0. False after the last.
   static bool next_source(StringView sources, uint64_t* at, StringView* source);
@@ -99,7 +100,7 @@ class PageFonts {
   List<Face> css_faces_, script_faces_;
   List<File> files_;
   List<uint32_t> asked_;
-  uint64_t loaded_bytes_ = 0;
+  uint64_t loaded_bytes_ = 0, version_ = 0;
   SharedPointer<const font::WebFontList> list_;
 };
 

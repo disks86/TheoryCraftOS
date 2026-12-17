@@ -614,6 +614,7 @@ add_executable(BOOTX64
   src/Browser/Objects.cpp
   src/Browser/MseClip.cpp
   src/Browser/Svg.cpp
+  src/Browser/SvgFilter.cpp
   src/Dom/Dom.cpp
   src/Dom/LiveRanges.cpp
   src/Dom/Selector.cpp

@@ -24,6 +24,21 @@
 
 namespace browser {
 
+// The fonts of the page, for text on canvases and in drawings.
+class ICanvasFonts {
+ public:
+  // Null: there are none (the text is drawn in the screen font).
+  virtual font::FontSet* canvas_fonts() = 0;
+  // `text` is drawn with `font`: what that needs and is not loaded is to be loaded. (A canvas drawn before that has the text in another font, as in other browsers.)
+  virtual void want_glyphs(font::FontHandle font, StringView text) = 0;
+  // Changes when a drawing with text in it would look different with the fonts there are now.
+  virtual uint64_t fonts_version() { return 0; }
+
+ protected:
+  constexpr ICanvasFonts() = default;
+  ~ICanvasFonts() = default;
+};
+
 constexpr double kMostFontSize = 4096;   // pixels
 constexpr font::Fixed canvas_font_size(double px) { return static_cast<font::Fixed>((px < kMostFontSize ? px : kMostFontSize) * font::kFixedOne + 0.5); }
 

@@ -927,6 +927,7 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
       ok = paint::build_display_list(out->tree, paint_options, &out->list);
     }
     if (!ok || !load_wanted_fonts(out->list, fonts)) break;
+    objects_.sync(doc_, object_environment(), address_.view(), media_, this);   // (the text in drawings takes up the fonts too)
   }
   out->fonts = web_fonts_.list();
   out->scroll_areas.clear();
