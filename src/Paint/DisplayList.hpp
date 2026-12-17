@@ -27,6 +27,7 @@
 #include "Font/FontSet.hpp"
 #include "Graphics/Graphics2D/IRenderer2D.hpp"
 #include "ObjectContainer/List.hpp"
+#include "Utility/SharedPointer.hpp"
 #include "Utility/String.hpp"
 
 namespace paint {
@@ -136,7 +137,24 @@ struct FilterStep {
   uint32_t color = 0;                    // DropShadow: 0xAARRGGBB
 };
 constexpr uint32_t kMaxFilterSteps = 8;
+
+// What the <filter>, <clipPath> and <mask> elements that the style of a box names do to the box. It has all it needs in itself: a list is painted while the page goes on.
+class IGroupEffect {
+ public:
+  IGroupEffect() = default;
+  IGroupEffect(const IGroupEffect&) = delete;
+  IGroupEffect& operator=(const IGroupEffect&) = delete;
+  // Where something can show, in page coordinates, when the box draws in `content`.
+  virtual IRect bounds(const IRect& content) const = 0;
+  // Works on the picture of the box: the pixels (straight alpha, row after row) of `area` of the page. False if memory ran out.
+  [[nodiscard]] virtual bool run(allocators::IAllocator& allocator, ArrayView<uint32_t> pixels, const IRect& area) const = 0;
+
+ protected:
+  ~IGroupEffect() = default;   // (not virtual: the kernel has no operator delete; a SharedPointer destroys what it was made with)
+};
+
 struct FilterData {
+  SharedPointer<const IGroupEffect> effect;   // instead of the steps
   uint32_t count = 0;
   FilterStep steps[kMaxFilterSteps];
 };
@@ -324,6 +342,7 @@ class DisplayList {
   // The matrix of a PushTransform. `window_y`: how far the page is scrolled (in the pixels of the list), which is where kWindowTransform puts its content.
   Affine transform(uint32_t index, int32_t window_y) const { return index == kWindowTransform ? Affine::translation(0, window_y) : transforms_[index]; }
   const FilterData& filter(uint32_t index) const { return filters_[index]; }
+  FilterData& mutable_filter(uint32_t index) { return filters_[index]; }
   const ShadowData& shadow(uint32_t index) const { return shadows_[index]; }
   const ClipShape& shape(uint32_t index) const { return shapes_[index]; }
   const ImageLayerData& image(uint32_t index) const { return images_[index]; }

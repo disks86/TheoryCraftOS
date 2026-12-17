@@ -994,6 +994,7 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
     if (ok) {
       paint::PaintOptions paint_options;
       paint_options.frames = this;
+      paint_options.effects = this;
       paint_options.measurer = &measurer;
       paint_options.sheet = &style_cache_;
       paint_options.doc = &doc_;
@@ -2015,6 +2016,12 @@ bool Page::font_source_store(StringView source, ConstByteView bytes) {
   const bool usable = web_fonts_.store(address.view(), bytes);
   if (web_fonts_.list().get() != before.get()) fonts_dirty_ = geometry_fonts_ = true;
   return usable;
+}
+
+SharedPointer<const paint::IGroupEffect> Page::group_effect(uint32_t node, const Style& style, const paint::IRect& box, const paint::IRect& content) {
+  const dom::Node* element = doc_.by_serial(node);
+  if (!element) return {};
+  return objects_.group_effect(element, style, style_cache_, box, content, this, object_environment(), address_.view());
 }
 
 // Of a page nobody looks at, a worker's: no picture is made that would load the fonts its canvases drew text with.

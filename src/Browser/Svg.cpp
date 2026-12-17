@@ -23,6 +23,7 @@
 #include "Browser/SvgFilter.hpp"
 #include "Dom/HtmlBuilder.hpp"
 #include "Dom/Form.hpp"
+#include "Font/Utf8Decode.hpp"
 #include "Math/FloatMath.hpp"
 #include "Media/ImageCodecs.hpp"
 
@@ -84,16 +85,68 @@ bool read_length(StringView s, double percent_of, double* out) {
   return true;
 }
 
+// The id in url(#id), with or without quotes; empty if it is something else. `*rest`: what follows.
+StringView reference_id(StringView v, StringView* rest = nullptr) {
+  v = v.trimmed();
+  if (v.size() < 5 || !v.first(4).equals_ignore_case("url(")) return StringView();
+  const uint64_t close = v.find(')');
+  if (close == StringView::npos) return StringView();
+  StringView inner = v.substr(4, close - 4).trimmed();
+  if (inner.size() >= 2 && (inner[0] == '\'' || inner[0] == '"')) inner = inner.substr(1, inner.size() - 2).trimmed();
+  if (rest) *rest = v.substr(close + 1).trimmed();
+  return inner.starts_with('#') ? inner.substr(1) : StringView();
+}
+
+StringView href_of(const dom::Node* n) {
+  const StringView href = attr(n, "href").trimmed();
+  return href.empty() ? attr(n, "xlink:href").trimmed() : href;
+}
+
+bool is_structure(StringView tag) { return tag.equals("g") || tag.equals("svg") || tag.equals("a") || tag.equals("switch"); }
+// The elements that clip what goes out of them.
+bool is_viewport(const dom::Node* n) { return n->is_tag("svg") || n->is_tag("symbol") || n->is_tag("marker") || n->is_tag("pattern"); }
+
+bool read_view_box(const dom::Node* n, double (&v)[4]) {
+  const StringView text = attr(n, "viewbox");
+  uint64_t i = 0;
+  for (double& part : v)
+    if (!read_number(text, &i, &part)) return false;
+  return v[2] > 0 && v[3] > 0;
+}
+
+// Where a viewBox goes in a viewport of w by h.
+struct ViewMap {
+  double sx = 1, sy = 1, tx = 0, ty = 0;
+};
+ViewMap fit_view(const double (&vb)[4], StringView aspect, double w, double h) {
+  ViewMap m;
+  m.sx = w / vb[2], m.sy = h / vb[3];
+  if (aspect.starts_with("defer")) aspect = aspect.substr(5).trimmed();
+  if (aspect.starts_with("none")) {
+    m.tx = -vb[0] * m.sx, m.ty = -vb[1] * m.sy;
+    return m;
+  }
+  m.sx = m.sy = aspect.contains("slice") ? (m.sx > m.sy ? m.sx : m.sy) : (m.sx < m.sy ? m.sx : m.sy);
+  const double room_x = w - vb[2] * m.sx, room_y = h - vb[3] * m.sx;
+  m.tx = -vb[0] * m.sx + (aspect.contains("xMin") ? 0 : aspect.contains("xMax") ? room_x : room_x / 2);
+  m.ty = -vb[1] * m.sx + (aspect.contains("YMin") ? 0 : aspect.contains("YMax") ? room_y : room_y / 2);
+  return m;
+}
+
 struct Paint {
   enum class Kind : uint8_t { None, Color, Url, Current };
   Kind kind = Kind::Color;
-  uint32_t color = 0xFF000000u;
+  uint32_t color = 0xFF000000u;   // (of Url: what is used where the address leads nowhere; 0: nothing is)
   String url;
   explicit Paint(allocators::IAllocator& a) : url(a) {}
+  [[nodiscard]] bool assign(const Paint& p) {
+    kind = p.kind, color = p.color;
+    return url.assign(p.url.view());
+  }
 };
 
 struct Look {
-  explicit Look(allocators::IAllocator& a) : fill(a), stroke(a), families(a), features(a), variations(a), filter(a) { stroke.kind = Paint::Kind::None; }
+  explicit Look(allocators::IAllocator& a) : fill(a), stroke(a), families(a), features(a), variations(a), filter(a), clip_path(a), mask(a), marker_start(a), marker_mid(a), marker_end(a) { stroke.kind = Paint::Kind::None; }
   Paint fill, stroke;
   uint32_t color = 0xFF000000u;
   uint32_t stop_color = 0xFF000000u;   // (of a gradient's <stop>; not inherited)
@@ -112,6 +165,11 @@ struct Look {
   uint32_t flood_color = 0xFF000000u, lighting_color = 0xFFFFFFFFu;
   double flood_opacity = 1;
   bool linear_filters = true;          // color-interpolation-filters
+  // Of clips, masks and markers. (clip-path, mask, mask-type and overflow are not inherited.)
+  String clip_path, mask;              // "": none
+  String marker_start, marker_mid, marker_end;   // ids
+  bool clip_even_odd = false, linear_mask = false, alpha_mask = false, overflow_shows = false, pixelated = false;
+  uint8_t paint_order[3] = {0, 1, 2};  // 0 the fill, 1 the stroke, 2 the markers
   // Of text.
   enum class Baseline : uint8_t { Alphabetic, Top, Hanging, Middle, Central, Bottom };
   Baseline baseline = Baseline::Alphabetic;
@@ -124,10 +182,17 @@ struct Look {
   uint32_t dash_count = 0;
 };
 
+class BoxEffect;
+
 class SvgDrawer final : private ISvgFilterHost {
  public:
+  // Fills `out` with what these values of an HTML element's style do. False if memory ran out.
+  [[nodiscard]] bool box_effect(StringView filter, StringView clip_path, StringView mask, const Style& style, const paint::IRect& box, const paint::IRect& content, BoxEffect* out);
+
   SvgDrawer(CanvasBitmap& bitmap, const dom::Node* root, ISvgStyles* styles, ICanvasFonts* fonts)
-      : bitmap_(&bitmap), root_(root), styles_(styles), glyphs_(fonts), fonts_(fonts ? fonts->canvas_fonts() : nullptr), a_(root->owner->allocator()) {}
+      : bitmap_(&bitmap), root_(root), styles_(styles), glyphs_(fonts), fonts_(fonts ? fonts->canvas_fonts() : nullptr), a_(root->owner->allocator()), pattern_cache_(a_) {}
+
+  void set_pictures(ISvgPictures* pictures) { pictures_ = pictures; }
 
   bool draw(const dom::Node* svg) {
     Look outside(a_);
@@ -149,6 +214,8 @@ class SvgDrawer final : private ISvgFilterHost {
     }
     bool empty() const { return x1 < x0; }
   };
+
+  [[nodiscard]] bool copy_filter(const dom::Node* filter, const FilterBox& region, BoxEffect* out, const dom::Node** copied);
 
   // --- Look
   // A length in text, where em is the size of its font.
@@ -172,14 +239,20 @@ class SvgDrawer final : private ISvgFilterHost {
       p->color = base.color;
       return true;
     }
-    if (v.starts_with("url(")) {
-      uint64_t close = v.find(')');
-      StringView inner = v.substr(4, (close == StringView::npos ? v.size() : close) - 4).trimmed();
-      if (inner.size() >= 2 && (inner[0] == '\'' || inner[0] == '"')) inner = inner.substr(1, inner.size() - 2);
-      if (inner.starts_with('#')) inner = inner.substr(1);
+    if (v.equals_ignore_case("context-fill") || v.equals_ignore_case("context-stroke")) {   // (in a marker: how the shape it is on is painted)
+      p->kind = Paint::Kind::None;
+      if (context_) ok_ &= p->assign(v.equals_ignore_case("context-fill") ? context_->fill : context_->stroke);
+      return true;
+    }
+    if (v.size() >= 4 && v.first(4).equals_ignore_case("url(")) {
+      StringView rest;
+      const StringView id = reference_id(v, &rest);
+      uint32_t fallback = 0;
+      if (rest.equals_ignore_case("currentcolor")) fallback = base.color;
+      else if (!rest.empty() && !parse_css_color_alpha(rest, &fallback)) fallback = 0;
       p->kind = Paint::Kind::Url;
-      p->url.assign(inner);
-      // (a colour after the address is what is used if the address is not there)
+      p->color = fallback;
+      ok_ &= p->url.assign(id);
       return true;
     }
     uint32_t c;
@@ -217,6 +290,44 @@ class SvgDrawer final : private ISvgFilterHost {
     } else if (name.equals("filter")) {
       if (v.equals_ignore_case("none")) s->filter.clear();
       else (void)s->filter.assign(v);
+    } else if (name.equals("clip-path") || name.equals("mask")) {
+      String& to = name.equals("mask") ? s->mask : s->clip_path;
+      if (v.equals_ignore_case("none")) to.clear();
+      else (void)to.assign(v);
+    } else if (name.equals("clip-rule")) {
+      s->clip_even_odd = v.equals("evenodd");
+    } else if (name.equals("mask-type")) {
+      s->alpha_mask = v.equals("alpha");
+    } else if (name.equals("color-interpolation")) {
+      s->linear_mask = v.equals_ignore_case("linearrgb");
+    } else if (name.equals("overflow")) {
+      s->overflow_shows = v.equals("visible") || v.equals("auto");
+    } else if (name.equals("image-rendering")) {
+      s->pixelated = v.equals("pixelated") || v.equals("crisp-edges") || v.equals("optimizeSpeed");
+    } else if (name.equals("marker") || name.equals("marker-start") || name.equals("marker-mid") || name.equals("marker-end")) {
+      const StringView id = reference_id(v);   // (none, or anything else: no marker)
+      if (!name.equals("marker-mid") && !name.equals("marker-end")) (void)s->marker_start.assign(id);
+      if (!name.equals("marker-start") && !name.equals("marker-end")) (void)s->marker_mid.assign(id);
+      if (!name.equals("marker-start") && !name.equals("marker-mid")) (void)s->marker_end.assign(id);
+    } else if (name.equals("paint-order")) {
+      // the ones it names, then the others as they always come
+      uint8_t order[6];
+      uint32_t count = 0;
+      static constexpr StringView kOrder[] = {"fill", "stroke", "markers"};
+      for (uint64_t i = 0; i < v.size() && count < 3;) {
+        while (i < v.size() && is_sep(v[i])) ++i;
+        const uint64_t start = i;
+        while (i < v.size() && !is_sep(v[i])) ++i;
+        for (uint8_t k = 0; k < 3; ++k)
+          if (v.substr(start, i - start).equals(kOrder[k])) order[count++] = k;
+      }
+      for (uint8_t k = 0; k < 3; ++k) order[count++] = k;
+      uint32_t kept = 0;
+      for (uint32_t i = 0; i < count && kept < 3; ++i) {
+        bool had = false;
+        for (uint32_t k = 0; k < kept; ++k) had = had || s->paint_order[k] == order[i];
+        if (!had) s->paint_order[kept++] = order[i];
+      }
     } else if (name.equals("flood-color") || name.equals("lighting-color")) {
       uint32_t c = s->color;
       if (v.equals_ignore_case("currentcolor") || parse_css_color_alpha(v, &c)) (name.equals("flood-color") ? s->flood_color : s->lighting_color) = c;
@@ -332,7 +443,7 @@ class SvgDrawer final : private ISvgFilterHost {
   };
 
   static void copy_property(Look* s, StringView name, const Look& from) {
-    const auto paint = [](Paint* to, const Paint& p) { to->kind = p.kind, to->color = p.color, to->url.assign(p.url.view()); };
+    const auto paint = [](Paint* to, const Paint& p) { (void)to->assign(p); };
     if (name.equals("fill")) paint(&s->fill, from.fill);
     else if (name.equals("stroke")) paint(&s->stroke, from.stroke);
     else if (name.equals("color")) s->color = from.color;
@@ -352,6 +463,18 @@ class SvgDrawer final : private ISvgFilterHost {
     else if (name.equals("font")) s->font_size = from.font_size, s->weight = from.weight, s->italic = from.italic, (void)s->families.assign(from.families);
     else if (name.equals("visibility")) s->hidden = from.hidden;
     else if (name.equals("filter")) (void)s->filter.assign(from.filter);
+    else if (name.equals("clip-path")) (void)s->clip_path.assign(from.clip_path);
+    else if (name.equals("mask")) (void)s->mask.assign(from.mask);
+    else if (name.equals("mask-type")) s->alpha_mask = from.alpha_mask;
+    else if (name.equals("clip-rule")) s->clip_even_odd = from.clip_even_odd;
+    else if (name.equals("color-interpolation")) s->linear_mask = from.linear_mask;
+    else if (name.equals("overflow")) s->overflow_shows = from.overflow_shows;
+    else if (name.equals("image-rendering")) s->pixelated = from.pixelated;
+    else if (name.equals("paint-order")) for (uint32_t i = 0; i < 3; ++i) s->paint_order[i] = from.paint_order[i];
+    else if (name.equals("marker")) (void)s->marker_start.assign(from.marker_start), (void)s->marker_mid.assign(from.marker_mid), (void)s->marker_end.assign(from.marker_end);
+    else if (name.equals("marker-start")) (void)s->marker_start.assign(from.marker_start);
+    else if (name.equals("marker-mid")) (void)s->marker_mid.assign(from.marker_mid);
+    else if (name.equals("marker-end")) (void)s->marker_end.assign(from.marker_end);
     else if (name.equals("flood-color")) s->flood_color = from.flood_color;
     else if (name.equals("flood-opacity")) s->flood_opacity = from.flood_opacity;
     else if (name.equals("lighting-color")) s->lighting_color = from.lighting_color;
@@ -402,7 +525,8 @@ class SvgDrawer final : private ISvgFilterHost {
     static const char* const kNames[] = {"fill", "stroke", "color", "stroke-width", "opacity", "fill-opacity", "stroke-opacity", "stroke-miterlimit", "stroke-dashoffset",
                                          "stroke-linecap", "stroke-linejoin", "fill-rule", "stroke-dasharray", "font-size", "font-weight", "font-style", "font-family", "text-anchor", "visibility", "stop-color", "stop-opacity",
                                          "filter", "flood-color", "flood-opacity", "lighting-color", "color-interpolation-filters", "dominant-baseline", "alignment-baseline", "baseline-shift",
-                                         "letter-spacing", "word-spacing", "xml:space"};
+                                         "letter-spacing", "word-spacing", "xml:space", "clip-path", "clip-rule", "mask", "mask-type", "color-interpolation", "overflow", "image-rendering", "marker-start", "marker-mid",
+                                         "marker-end", "paint-order", "font-kerning", "font-variant", "font-stretch", "font-feature-settings", "font-variation-settings"};
     // (color first: currentColor is read through it)
     StringView v;
     if (dom::get_attribute(n, "color", &v)) property(&s, "color", v);
@@ -446,12 +570,7 @@ class SvgDrawer final : private ISvgFilterHost {
 
   Look copy(const Look& p) {
     Look s(a_);
-    s.fill.kind = p.fill.kind;
-    s.fill.color = p.fill.color;
-    s.fill.url.assign(p.fill.url.view());
-    s.stroke.kind = p.stroke.kind;
-    s.stroke.color = p.stroke.color;
-    s.stroke.url.assign(p.stroke.url.view());
+    ok_ &= s.fill.assign(p.fill) && s.stroke.assign(p.stroke);
     s.color = p.color;
     s.stroke_width = p.stroke_width;
     s.opacity = p.opacity;
@@ -474,6 +593,13 @@ class SvgDrawer final : private ISvgFilterHost {
     s.kerning = p.kerning;
     s.hidden = p.hidden;
     s.linear_filters = p.linear_filters;
+    (void)s.marker_start.assign(p.marker_start);
+    (void)s.marker_mid.assign(p.marker_mid);
+    (void)s.marker_end.assign(p.marker_end);
+    s.clip_even_odd = p.clip_even_odd;
+    s.linear_mask = p.linear_mask;
+    s.pixelated = p.pixelated;
+    for (uint32_t i = 0; i < 3; ++i) s.paint_order[i] = p.paint_order[i];
     s.baseline = p.baseline;
     s.keep_space = p.keep_space;
     s.letter_spacing = p.letter_spacing;
@@ -492,115 +618,452 @@ class SvgDrawer final : private ISvgFilterHost {
     return (static_cast<uint32_t>(a + 0.5) << 24) | (color & 0x00FFFFFFu);
   }
 
-  // Fills `out` for a gradient element, in the space of `box` (objectBoundingBox) or the user space. False if the address is not a gradient.
-  bool gradient(const dom::Node* g, const Box& box, CanvasPaint* out, double opacity, const Look& style, int depth = 0) {
-    const bool linear = g->is_tag("lineargradient"), radial = g->is_tag("radialgradient");
-    if (!linear && !radial) return false;
-    const bool user = attr(g, "gradientunits").trimmed().equals("userSpaceOnUse");
-    const double bw = box.empty() ? 1 : box.x1 - box.x0, bh = box.empty() ? 1 : box.y1 - box.y0;
-    auto coordinate = [&](const char* name, double fallback_fraction, bool horizontal) {
-      StringView v = attr(g, name).trimmed();
-      double d;
-      if (v.empty() || !number_value(v, &d)) return user ? fallback_fraction * (horizontal ? view_w_ : view_h_) : fallback_fraction;
-      if (!user) {
-        if (!v.ends_with('%') && false) d /= 1;
-        return d;   // (a fraction of the box: percentages were turned into fractions)
-      }
-      return v.ends_with('%') ? d * (horizontal ? view_w_ : view_h_) : d;
-    };
-    auto place_x = [&](double f) { return user ? f : box.x0 + f * bw; };
-    auto place_y = [&](double f) { return user ? f : box.y0 + f * bh; };
-    if (linear) {
-      out->kind = CanvasPaint::Kind::Linear;
-      out->x0 = place_x(coordinate("x1", 0, true));
-      out->y0 = place_y(coordinate("y1", 0, false));
-      out->x1 = place_x(coordinate("x2", 1, true));
-      out->y1 = place_y(coordinate("y2", 0, false));
-    } else {
-      out->kind = CanvasPaint::Kind::Radial;
-      const double cx = coordinate("cx", 0.5, true), cy = coordinate("cy", 0.5, false), r = coordinate("r", 0.5, true);
-      out->x0 = out->x1 = place_x(cx);
-      out->y0 = out->y1 = place_y(cy);
-      out->r0 = 0;
-      out->r1 = user ? r : r * (bw < bh ? bw : bh);
-      StringView fx = attr(g, "fx");
-      if (!fx.empty() && false) out->x0 = place_x(coordinate("fx", cx, true));
+  // The attribute of a gradient or pattern, its own or that of the one its address leads to.
+  StringView inherited_attr(const dom::Node* n, const char* name) const {
+    const bool pattern = n->is_tag("pattern");
+    for (int hops = 0; hops < 8 && n; ++hops) {
+      StringView v;
+      if (dom::get_attribute(n, name, &v)) return v.trimmed();
+      n = next_template(n, pattern);
     }
+    return StringView();
+  }
+  const dom::Node* next_template(const dom::Node* n, bool pattern) const {
+    const StringView href = href_of(n);
+    const dom::Node* next = href.starts_with('#') ? by_id(href.substr(1)) : nullptr;
+    return next && (pattern ? next->is_tag("pattern") : next->is_tag("lineargradient") || next->is_tag("radialgradient")) ? next : nullptr;
+  }
+  // `m` and what comes after it: from the space of a paint to the user space. The paint then is in a space of its own. False if that is squashed flat.
+  [[nodiscard]] static bool place_paint(const Transform& m, CanvasPaint* out) {
+    out->placed = true;
+    return transform_invert(m, &out->to_own);
+  }
+
+  // Fills `out` for a gradient element, for a shape with that `box`. False if nothing is to be drawn.
+  bool gradient(const dom::Node* g, const Box& box, CanvasPaint* out, double opacity, const Look& style) {
+    const bool user = inherited_attr(g, "gradientunits").equals("userSpaceOnUse");
+    const double bw = box.empty() ? 0 : box.x1 - box.x0, bh = box.empty() ? 0 : box.y1 - box.y0;
+    if (!user && (!(bw > 0) || !(bh > 0))) return false;
+    const double diagonal = fmath::sqrt((view_w_ * view_w_ + view_h_ * view_h_) / 2);
+    // a place or length: of the view (its units, or a percentage of it), or a fraction of the box
+    const auto number = [&](const char* name, double fallback, double whole) {
+      const StringView v = inherited_attr(g, name);
+      double d;
+      if (user) return read_length(v, whole, &d) ? d : fallback * whole;
+      return number_value(v, &d) ? d : fallback;
+    };
+    const Transform own = read_transform(inherited_attr(g, "gradienttransform"));
+    if (!place_paint(user ? own : transform_times(make_transform(bw, 0, 0, bh, box.x0, box.y0), own), out)) return false;
+    const StringView spread = inherited_attr(g, "spreadmethod");
+    out->spread = spread.equals("reflect") ? CanvasPaint::Spread::Reflect : spread.equals("repeat") ? CanvasPaint::Spread::Repeat : CanvasPaint::Spread::Pad;
     // the stops: its own, else those of the gradient it points to
     const dom::Node* source = g;
-    for (int hops = 0; hops < 4 && source; ++hops) {
+    for (int hops = 0; hops < 8 && source; ++hops) {
       bool any = false;
       for (const dom::Node* c = source->first_child; c; c = c->next) any = any || c->is_tag("stop");
       if (any) break;
-      StringView href = attr(source, "href");
-      if (href.empty()) href = attr(source, "xlink:href");
-      source = href.starts_with('#') ? by_id(href.substr(1)) : nullptr;
+      source = next_template(source, false);
     }
+    if (!source) return false;
     double last = 0;
-    if (source) {
-      for (const dom::Node* c = source->first_child; c; c = c->next) {
-        if (!c->is_tag("stop")) continue;
-        bool none;
-        Look ss = style_of(c, style, &none);
-        double offset = 0;
-        number_value(attr(c, "offset"), &offset);
-        if (offset < last) offset = last;
-        if (offset > 1) offset = 1;
-        last = offset;
-        const uint32_t color = ss.stop_color;
-        const double stop_opacity = ss.stop_opacity;
-        out->add_stop(offset, with_alpha(color, stop_opacity * opacity));
-      }
+    uint32_t last_color = 0;
+    for (const dom::Node* c = source->first_child; c; c = c->next) {
+      if (!c->is_tag("stop")) continue;
+      bool none;
+      const Look ss = style_of(c, style, &none);
+      double offset = 0;
+      number_value(attr(c, "offset"), &offset);
+      offset = offset < last ? last : offset > 1 ? 1 : offset;
+      last = offset;
+      last_color = with_alpha(ss.stop_color, ss.stop_opacity * opacity);
+      out->add_stop(offset, last_color);
     }
     if (out->stop_count == 0) return false;
+    bool flat;   // (no way from the first stop to the last: the last colour is everywhere)
+    if (g->is_tag("lineargradient")) {
+      out->kind = CanvasPaint::Kind::Linear;
+      out->x0 = number("x1", 0, view_w_), out->y0 = number("y1", 0, view_h_);
+      out->x1 = number("x2", 1, view_w_), out->y1 = number("y2", 0, view_h_);
+      flat = out->x0 == out->x1 && out->y0 == out->y1;
+    } else {
+      out->kind = CanvasPaint::Kind::Radial;
+      out->x1 = number("cx", 0.5, view_w_), out->y1 = number("cy", 0.5, view_h_), out->r1 = number("r", 0.5, diagonal);
+      const double r0 = number("fr", 0, diagonal);
+      out->x0 = inherited_attr(g, "fx").empty() ? out->x1 : number("fx", 0.5, view_w_);
+      out->y0 = inherited_attr(g, "fy").empty() ? out->y1 : number("fy", 0.5, view_h_);
+      out->r0 = r0 > 0 ? r0 : 0;
+      flat = !(out->r1 > 0);
+      // a focus outside of the circle is moved to its edge
+      const double dx = out->x0 - out->x1, dy = out->y0 - out->y1, away = fmath::sqrt(dx * dx + dy * dy), most = out->r1 * 0.999;
+      if (!flat && away > most) out->x0 = out->x1 + dx / away * most, out->y0 = out->y1 + dy / away * most;
+    }
+    if (flat) {
+      out->kind = CanvasPaint::Kind::Solid;
+      out->color = last_color;
+      return (last_color >> 24) != 0;
+    }
     return true;
+  }
+
+  // A pattern: one tile is drawn as large as it shows, and repeated.
+  struct PatternTile {
+    const dom::Node* element = nullptr;
+    uint32_t layer = 0, width = 0, height = 0, id = 0;   // (of the bitmap with that number)
+    double opacity = 1;
+    Box box;
+  };
+  bool pattern(const dom::Node* p, const Box& box, CanvasPaint* out, double opacity) {
+    const bool user = inherited_attr(p, "patternunits").equals("userSpaceOnUse"), by_box = inherited_attr(p, "patterncontentunits").equals("objectBoundingBox");
+    const double bw = box.empty() ? 0 : box.x1 - box.x0, bh = box.empty() ? 0 : box.y1 - box.y0;
+    if (!user && (!(bw > 0) || !(bh > 0))) return false;
+    const auto number = [&](const char* name, double view, double size) {
+      double d;
+      const StringView v = inherited_attr(p, name);
+      if (user) return read_length(v, view, &d) ? d : 0;
+      return number_value(v, &d) ? d * size : 0;
+    };
+    const double x = number("x", view_w_, bw) + (user ? 0 : box.x0), y = number("y", view_h_, bh) + (user ? 0 : box.y0), w = number("width", view_w_, bw), h = number("height", view_h_, bh);
+    if (!(w > 0) || !(h > 0)) return false;
+    const dom::Node* source = p;   // (its content: its own, else that of the pattern it points to)
+    for (int hops = 0; hops < 8 && source; ++hops) {
+      bool any = false;
+      for (const dom::Node* c = source->first_child; c; c = c->next) any = any || c->is_element();
+      if (any) break;
+      source = next_template(source, true);
+    }
+    if (!source) return false;
+    const Transform placed = transform_times(read_transform(inherited_attr(p, "patterntransform")), make_transform(1, 0, 0, 1, x, y)), seen = transform_times(bitmap_->state().ctm, placed);
+    // as many pixels as it covers on the picture
+    constexpr double kMost = 2048;
+    const auto pixels = [](double length) {
+      const double whole = static_cast<double>(static_cast<int64_t>(length + 0.5)), up = static_cast<double>(static_cast<int64_t>(length)) + 1;
+      const double count = length - whole < 0.02 && whole - length < 0.02 ? whole : up;
+      return static_cast<uint32_t>(count < 1 ? 1 : count > kMost ? kMost : count);
+    };
+    const double across = w * fmath::sqrt(tr_a(seen) * tr_a(seen) + tr_b(seen) * tr_b(seen)), down = h * fmath::sqrt(tr_c(seen) * tr_c(seen) + tr_d(seen) * tr_d(seen));
+    if (!(across < 1e6) || !(down < 1e6)) return false;
+    const uint32_t width = pixels(across), height = pixels(down);
+    if (!place_paint(transform_times(placed, make_transform(w / width, 0, 0, h / height, 0, 0)), out)) return false;
+    out->kind = CanvasPaint::Kind::Pattern;
+    out->smooth = !(transform_axis_aligned(seen) && tr_a(seen) > 0 && tr_d(seen) > 0 && width == across && height == down && tr_e(seen) == static_cast<int64_t>(tr_e(seen)) &&
+                    tr_f(seen) == static_cast<int64_t>(tr_f(seen)));
+    for (const PatternTile& t : pattern_cache_)
+      if (t.element == p && t.layer == layer_ && t.width == width && t.height == height && t.opacity == opacity && t.box.x0 == box.x0 && t.box.y0 == box.y0 && t.box.x1 == box.x1 &&
+          t.box.y1 == box.y1) {
+        out->pattern = t.id;
+        return true;
+      }
+    if (!enter(p)) return false;
+    bool good = false;
+    {
+      CanvasBitmap tile(a_, width, height);
+      const Look look = resolved_style(source);
+      if (tile.valid()) {
+        double vb[4];
+        Transform content = make_transform(width / w, 0, 0, height / h, 0, 0);
+        const double before_w = view_w_, before_h = view_h_;
+        StringView view;
+        const dom::Node* boxed = p;
+        for (int hops = 0; hops < 8 && boxed && !dom::get_attribute(boxed, "viewbox", &view); ++hops) boxed = next_template(boxed, true);
+        if (boxed && read_view_box(boxed, vb)) {
+          const ViewMap m = fit_view(vb, inherited_attr(p, "preserveaspectratio"), w, h);
+          content = transform_times(content, make_transform(m.sx, 0, 0, m.sy, m.tx, m.ty));
+          view_w_ = vb[2], view_h_ = vb[3];
+        } else if (by_box) {
+          content = transform_times(content, make_transform(bw, 0, 0, bh, 0, 0));
+        }
+        {
+          const OnLayer on(*this, tile);
+          // (overflow: visible shows what goes out of a tile in the ones around it)
+          const int32_t round = look.overflow_shows ? 1 : 0;
+          for (int32_t row = -round; row <= round; ++row)
+            for (int32_t column = -round; column <= round; ++column) {
+              tile.set_transform(transform_times(make_transform(1, 0, 0, 1, column * static_cast<double>(width), row * static_cast<double>(height)), content));
+              children(source, look, 0);
+            }
+        }
+        view_w_ = before_w, view_h_ = before_h;
+        const ImageSource drawn = tile.snapshot();
+        good = ok_ && drawn.valid() && add_tile(drawn, opacity, &out->pattern);
+      } else {
+        ok_ = false;
+      }
+    }
+    leave();
+    if (good) (void)pattern_cache_.push_back({p, layer_, width, height, out->pattern, opacity, box});   // (without memory for it, it is only drawn again)
+    return good;
+  }
+  // Hands a tile to the bitmap, with the opacity in it.
+  bool add_tile(const ImageSource& drawn, double opacity, uint32_t* id) {
+    if (opacity >= 1) return (*id = bitmap_->add_pattern(drawn)) != 0;
+    ArrayView<uint32_t> faded = allocate_view<uint32_t>(a_, uint64_t{drawn.width} * drawn.height);
+    if (faded.empty()) [[unlikely]] return ok_ = false;
+    for (uint32_t y = 0; y < drawn.height; ++y) {
+      const ArrayView<const uint32_t> from = drawn.pixels.subview(uint64_t{y} * drawn.pitch, drawn.width);
+      const ArrayView<uint32_t> to = faded.subview(uint64_t{y} * drawn.width, drawn.width);
+      for (uint32_t x = 0; x < drawn.width; ++x) to[x] = with_alpha(from[x], opacity);
+    }
+    ImageSource source = drawn;
+    source.pixels = faded;
+    source.pitch = drawn.width;
+    *id = bitmap_->add_pattern(source);
+    release_view(a_, faded);
+    return *id != 0;
   }
 
   // The CanvasPaint for a fill or stroke; false if nothing is to be drawn.
   bool make_paint(const Paint& p, const Look& style, const Box& box, double opacity, CanvasPaint* out) {
+    if (clipping_) {   // (only the shape counts in a clip path)
+      out->kind = CanvasPaint::Kind::Solid;
+      out->color = 0xFF000000u;
+      return &p == &style.fill;
+    }
     if (p.kind == Paint::Kind::None) return false;
     if (p.kind == Paint::Kind::Url) {
       const dom::Node* g = by_id(p.url.view());
-      if (g && gradient(g, box, out, opacity, style)) return true;
-      return false;
+      if (g && (g->is_tag("lineargradient") || g->is_tag("radialgradient"))) return gradient(g, box, out, opacity, style);
+      if (g && g->is_tag("pattern")) return pattern(g, box, out, opacity);
     }
     out->kind = CanvasPaint::Kind::Solid;
     out->color = with_alpha(p.color, opacity);
     return (out->color >> 24) != 0;
   }
 
+  // --- References
+  // Elements that are being drawn because something refers to them: one that leads back to itself is not drawn again, and what is inside each other has an end.
+  bool enter(const dom::Node* n) {
+    if (active_count_ >= kMostActive) return false;
+    for (uint32_t i = 0; i < active_count_; ++i)
+      if (active_[i] == n) return false;
+    active_[active_count_++] = n;
+    return true;
+  }
+  void leave() { --active_count_; }
+
+  // Drawing goes to another bitmap while this is there.
+  class OnLayer {
+   public:
+    OnLayer(SvgDrawer& drawer, CanvasBitmap& to) : drawer_(drawer), before_(drawer.bitmap_), layer_(drawer.layer_) {
+      drawer.bitmap_ = &to;
+      drawer.layer_ = ++drawer.layers_;
+    }
+    ~OnLayer() { drawer_.bitmap_ = before_, drawer_.layer_ = layer_; }
+    OnLayer(const OnLayer&) = delete;
+    OnLayer& operator=(const OnLayer&) = delete;
+
+   private:
+    SvgDrawer& drawer_;
+    CanvasBitmap* before_;
+    uint32_t layer_;
+  };
+
+  // The style of an element where it stands in the document, whatever refers to it.
+  Look resolved_style(const dom::Node* element) {
+    constexpr uint32_t kDeepest = 32;
+    const dom::Node* chain[kDeepest];
+    uint32_t count = 0;
+    const dom::Node* top = nullptr;   // (the outermost <svg> around it: the one that is drawn, or another of the page)
+    for (const dom::Node* n = element; n && n->is_element(); n = n->parent)
+      if (n->is_tag("svg")) top = n;
+    for (const dom::Node* n = element; n && n->is_element() && n != top && count < kDeepest; n = n->parent) chain[count++] = n;
+    Look s(a_);
+    bool none;
+    if (top) {
+      if (styles_) inherit(top, &s);
+      s = style_of(top, s, &none);
+    }
+    while (count > 0) s = style_of(chain[--count], s, &none);
+    return s;
+  }
+
+  // Makes the w by h at (x, y) the viewport: what goes out of it is cut off, and the viewBox of the element (`aspect`: how) is fitted in it.
+  // The caller saves the state before, and puts view_w_ and view_h_ back.
+  void enter_view(const dom::Node* n, const Look& s, double x, double y, double w, double h) {
+    bitmap_->transform_by(make_transform(1, 0, 0, 1, x, y));
+    if (!s.overflow_shows && !measuring_) {
+      Path& edge = bitmap_->path();
+      edge.clear();
+      edge.rect(0, 0, w, h);
+      ok_ &= bitmap_->clip_path(nullptr, false);
+      edge.clear();
+    }
+    view_w_ = w, view_h_ = h;
+    double vb[4];
+    if (!read_view_box(n, vb)) return;
+    const ViewMap m = fit_view(vb, attr(n, "preserveaspectratio").trimmed(), w, h);
+    bitmap_->transform_by(make_transform(m.sx, 0, 0, m.sy, m.tx, m.ty));
+    view_w_ = vb[2], view_h_ = vb[3];
+  }
+
   // --- Shapes
-  void paint_path(Path& path, const Look& s, const Box& box) {
-    if (measuring_) {
-      measure_path(path, s);
-      return;
+  // The places where the parts of a shape meet, for its markers, with the directions it comes and goes in.
+  struct Knot {
+    double x = 0, y = 0, in_x = 0, in_y = 0, out_x = 0, out_y = 0;
+  };
+  struct Knots {
+    explicit Knots(allocators::IAllocator& a) : list(a) {}
+    List<Knot> list;
+    uint64_t start = 0;   // (the first of this part of the path)
+    bool ok = true;
+    void move(double x, double y) {
+      start = list.count();
+      add({x, y, 0, 0, 0, 0});
     }
-    CanvasState& st = bitmap_->state();
-    CanvasPaint paint;
-    if (make_paint(s.fill, s, box, s.fill_opacity * s.opacity, &paint)) {
-      st.fill = paint;
-      (void)path;
-      ok_ &= bitmap_->fill_path(nullptr, s.even_odd);   // (the current path: its points went through the transform when they were added)
+    // A line or curve to (x, y) that starts in one direction and ends in another.
+    void segment(double x, double y, double out_x, double out_y, double in_x, double in_y) {
+      if (!list.count()) return;
+      Knot& from = list[list.count() - 1];
+      from.out_x = out_x, from.out_y = out_y;
+      add({x, y, in_x, in_y, 0, 0});
     }
-    CanvasPaint line;
-    if (s.stroke_width > 0 && make_paint(s.stroke, s, box, s.stroke_opacity * s.opacity, &line)) {
-      st.stroke = line;
-      st.line_width = s.stroke_width;
-      st.line_cap = s.cap;
-      st.line_join = s.join;
-      st.miter_limit = s.miter;
-      st.dash_count = s.dash_count;
-      for (uint32_t i = 0; i < s.dash_count; ++i) st.dash[i] = s.dash[i];
-      st.dash_offset = s.dash_offset;
-      ok_ &= bitmap_->stroke_path(nullptr);
-      st.dash_count = 0;
+    void line(double x, double y) {
+      if (!list.count()) return;
+      const Knot& from = list[list.count() - 1];
+      segment(x, y, x - from.x, y - from.y, x - from.x, y - from.y);
+    }
+    void curve(double c1x, double c1y, double c2x, double c2y, double x, double y) {
+      if (!list.count()) return;
+      const Knot from = list[list.count() - 1];
+      // (a control point that lies on the end says nothing: the next one does)
+      const double points[4][2] = {{from.x, from.y}, {c1x, c1y}, {c2x, c2y}, {x, y}};
+      const auto direction = [&](int at, int step, double* dx, double* dy) {
+        *dx = *dy = 0;
+        for (int i = at + step; i >= 0 && i < 4 && *dx == 0 && *dy == 0; i += step) *dx = (points[i][0] - points[at][0]) * step, *dy = (points[i][1] - points[at][1]) * step;
+      };
+      double ox, oy, ix, iy;
+      direction(0, 1, &ox, &oy);
+      direction(3, -1, &ix, &iy);
+      segment(x, y, ox, oy, ix, iy);
+    }
+    void close() {
+      if (!list.count()) return;
+      const Knot first = list[start], from = list[list.count() - 1];
+      if (from.x != first.x || from.y != first.y) line(first.x, first.y);
+      else segment(first.x, first.y, from.in_x, from.in_y, from.in_x, from.in_y);
+      Knot& end = list[list.count() - 1];
+      end.out_x = list[start].out_x, end.out_y = list[start].out_y;
+      list[start].in_x = end.in_x, list[start].in_y = end.in_y;
+      start = list.count() - 1;
+    }
+
+   private:
+    void add(const Knot& k) { ok = list.push_back(k) && ok; }
+  };
+
+  static bool has_markers(const Look& s) { return !s.marker_start.empty() || !s.marker_mid.empty() || !s.marker_end.empty(); }
+
+  // Draws (or measures) the markers of a shape.
+  void markers(const Knots& knots, const Look& s) {
+    const uint64_t count = knots.list.count();
+    if (!count || clipping_ || in_marker_) return;
+    const struct {
+      StringView id;
+      uint64_t first, end;
+    } kinds[3] = {{s.marker_start, 0, 1}, {s.marker_mid, 1, count - 1}, {s.marker_end, count - 1, count}};
+    for (const auto& kind : kinds) {
+      const dom::Node* m = kind.id.empty() || kind.first >= kind.end ? nullptr : by_id(kind.id);
+      if (!m || !m->is_tag("marker") || !enter(m)) continue;
+      double w = 3, h = 3, vb[4];
+      (void)read_length(attr(m, "markerwidth"), view_w_, &w);
+      (void)read_length(attr(m, "markerheight"), view_h_, &h);
+      const bool boxed = read_view_box(m, vb), scaled = !attr(m, "markerunits").trimmed().equals("userSpaceOnUse");
+      const ViewMap map = boxed ? fit_view(vb, attr(m, "preserveaspectratio").trimmed(), w, h) : ViewMap();
+      const auto reference = [&](const char* name, double from, double size, StringView low, StringView high) {
+        const StringView v = attr(m, name).trimmed();
+        double d;
+        if (v.equals(low)) return from;
+        if (v.equals("center")) return from + size / 2;
+        if (v.equals(high)) return from + size;
+        return read_length(v, size, &d) ? d : 0;
+      };
+      const double ref_x = reference("refx", boxed ? vb[0] : 0, boxed ? vb[2] : w, "left", "right") * map.sx + map.tx;
+      const double ref_y = reference("refy", boxed ? vb[1] : 0, boxed ? vb[3] : h, "top", "bottom") * map.sy + map.ty;
+      const StringView orient = attr(m, "orient").trimmed();
+      const bool automatic = orient.starts_with("auto"), reversed = orient.equals("auto-start-reverse") && &kind == &kinds[0];
+      double fixed = 0;
+      uint64_t at = 0;
+      if (!automatic && read_number(orient, &at, &fixed)) {
+        const StringView unit = orient.substr(at).trimmed();
+        fixed *= unit.equals("rad") ? 180 / kPi : unit.equals("grad") ? 0.9 : unit.equals("turn") ? 360 : 1;
+      }
+      const double by = scaled ? s.stroke_width : 1, before_w = view_w_, before_h = view_h_;
+      if (w > 0 && h > 0 && by > 0) {
+        in_marker_ = true;   // (a marker's shapes have no markers)
+        const Look* const around = context_;
+        context_ = &s;
+        const Look look = resolved_style(m);
+        for (uint64_t i = kind.first; i < kind.end && ok_; ++i) {
+          const Knot& k = knots.list[i];
+          double angle = fixed * kPi / 180;
+          if (automatic) {
+            const auto unit = [](double x, double y, double* ux, double* uy) {
+              const double length = fmath::sqrt(x * x + y * y);
+              *ux = length > 0 ? x / length : 0, *uy = length > 0 ? y / length : 0;
+            };
+            double ix, iy, ox, oy;
+            unit(k.in_x, k.in_y, &ix, &iy);
+            unit(k.out_x, k.out_y, &ox, &oy);
+            double dx = ix + ox, dy = iy + oy;
+            if (dx * dx + dy * dy < 1e-12) dx = ix, dy = iy;   // (it turns right round)
+            angle = dx == 0 && dy == 0 ? 0 : canvas_atan2(dy, dx);
+            if (reversed) angle += kPi;
+          }
+          const double c = fmath::cos(angle), d = fmath::sin(angle);
+          bitmap_->save();
+          bitmap_->transform_by(make_transform(c * by, d * by, -d * by, c * by, k.x, k.y));
+          enter_view(m, look, -ref_x, -ref_y, w, h);
+          children(m, look, 0);
+          view_w_ = before_w, view_h_ = before_h;
+          bitmap_->restore();
+        }
+        context_ = around;
+        in_marker_ = false;
+      }
+      leave();
     }
   }
 
-  static void quad_to_cubic_box(Box* box, double x, double y) { box->add(x, y); }
+  void paint_path(Path& path, const Look& s, const Box& box, const Knots& knots) {
+    if (measuring_) {
+      if (!s.hidden) measure_path(path, s);
+      if (!s.hidden && has_markers(s)) {   // (they are drawn, but do not count for the box of the shape)
+        const Box kept = measuring_->box;
+        markers(knots, s);
+        measuring_->box = kept;
+      }
+      return;
+    }
+    if (s.hidden) return;
+    CanvasState& st = bitmap_->state();
+    for (const uint8_t part : s.paint_order) {
+      CanvasPaint paint;
+      if (part == 0 && make_paint(s.fill, s, box, s.fill_opacity * s.opacity, &paint)) {
+        st.fill = paint;
+        ok_ &= bitmap_->fill_path(nullptr, clipping_ ? s.clip_even_odd : s.even_odd);   // (its points went through the transform when they were added)
+      } else if (part == 1 && s.stroke_width > 0 && make_paint(s.stroke, s, box, s.stroke_opacity * s.opacity, &paint)) {
+        st.stroke = paint;
+        st.line_width = s.stroke_width;
+        st.line_cap = s.cap;
+        st.line_join = s.join;
+        st.miter_limit = s.miter;
+        st.dash_count = s.dash_count;
+        for (uint32_t i = 0; i < s.dash_count; ++i) st.dash[i] = s.dash[i];
+        st.dash_offset = s.dash_offset;
+        ok_ &= bitmap_->stroke_path(nullptr);
+        st.dash_count = 0;
+      } else if (part == 2 && has_markers(s)) {
+        Path kept(a_);   // (the shapes of the markers are made in the path of the bitmap too)
+        kept.add_path(path, Transform::Identity());
+        markers(knots, s);
+        path.clear();
+        path.add_path(kept, Transform::Identity());
+        ok_ &= !kept.failed() && !path.failed();
+      }
+    }
+  }
 
   // Path data: the commands of the d attribute.
-  void path_data(StringView d, Path* path, Box* box) {
+  void path_data(StringView d, Path* path, Box* box, Knots* knots) {
     uint64_t i = 0;
     char cmd = 0;
     double cx = 0, cy = 0, sx = 0, sy = 0, last_cx = 0, last_cy = 0;   // current point, subpath start, last control point
@@ -615,6 +1078,7 @@ class SvgDrawer final : private ISvgFilterHost {
         ++i;
         if (cmd == 'z' || cmd == 'Z') {
           path->close();
+          if (knots) knots->close();
           cx = sx;
           cy = sy;
           prev = 'z';
@@ -639,12 +1103,13 @@ class SvgDrawer final : private ISvgFilterHost {
         }
       }
       if (!good) break;
-      const double ox = rel ? cx : 0, oy = rel ? cy : 0;
+      const double ox = rel ? cx : 0, oy = rel ? cy : 0, from_x = cx, from_y = cy;
       switch (up) {
         case 'M':
           cx = v[0] + ox;
           cy = v[1] + oy;
           path->move_to(cx, cy);
+          if (knots) knots->move(cx, cy);
           sx = cx;
           sy = cy;
           box->add(cx, cy);
@@ -654,16 +1119,19 @@ class SvgDrawer final : private ISvgFilterHost {
           cx = v[0] + ox;
           cy = v[1] + oy;
           path->line_to(cx, cy);
+          if (knots) knots->line(cx, cy);
           box->add(cx, cy);
           break;
         case 'H':
           cx = v[0] + ox;
           path->line_to(cx, cy);
+          if (knots) knots->line(cx, cy);
           box->add(cx, cy);
           break;
         case 'V':
           cy = v[0] + oy;
           path->line_to(cx, cy);
+          if (knots) knots->line(cx, cy);
           box->add(cx, cy);
           break;
         case 'C': {
@@ -674,6 +1142,7 @@ class SvgDrawer final : private ISvgFilterHost {
           last_cy = v[3] + oy;
           cx = v[4] + ox;
           cy = v[5] + oy;
+          if (knots) knots->curve(v[0] + ox, v[1] + oy, last_cx, last_cy, cx, cy);
           box->add(cx, cy);
           break;
         }
@@ -687,6 +1156,7 @@ class SvgDrawer final : private ISvgFilterHost {
           last_cy = v[1] + oy;
           cx = v[2] + ox;
           cy = v[3] + oy;
+          if (knots) knots->curve(c1x, c1y, last_cx, last_cy, cx, cy);
           box->add(cx, cy);
           break;
         }
@@ -697,6 +1167,7 @@ class SvgDrawer final : private ISvgFilterHost {
           last_cy = v[1] + oy;
           cx = v[2] + ox;
           cy = v[3] + oy;
+          if (knots) knots->curve(last_cx, last_cy, last_cx, last_cy, cx, cy);
           box->add(cx, cy);
           break;
         }
@@ -709,11 +1180,12 @@ class SvgDrawer final : private ISvgFilterHost {
           last_cy = qy;
           cx = v[0] + ox;
           cy = v[1] + oy;
+          if (knots) knots->curve(qx, qy, qx, qy, cx, cy);
           box->add(cx, cy);
           break;
         }
         case 'A': {
-          arc(path, box, cx, cy, v[0], v[1], v[2], v[3] != 0, v[4] != 0, v[5] + ox, v[6] + oy);
+          arc(path, box, knots, from_x, from_y, v[0], v[1], v[2], v[3] != 0, v[4] != 0, v[5] + ox, v[6] + oy);
           cx = v[5] + ox;
           cy = v[6] + oy;
           break;
@@ -730,13 +1202,14 @@ class SvgDrawer final : private ISvgFilterHost {
   }
 
   // An elliptical arc from (x1, y1) to (x2, y2) as the path data says it (the endpoint form; SVG 1.1 appendix F.6).
-  void arc(Path* path, Box* box, double x1, double y1, double rx, double ry, double rotation, bool large, bool sweep, double x2, double y2) {
+  void arc(Path* path, Box* box, Knots* knots, double x1, double y1, double rx, double ry, double rotation, bool large, bool sweep, double x2, double y2) {
     if (rx < 0) rx = -rx;
     if (ry < 0) ry = -ry;
     box->add(x2, y2);
     if ((x1 == x2 && y1 == y2)) return;
     if (rx == 0 || ry == 0) {
       path->line_to(x2, y2);
+      if (knots) knots->line(x2, y2);
       return;
     }
     const double phi = rotation * kPi / 180, cp = fmath::cos(phi), sp = fmath::sin(phi);
@@ -759,12 +1232,24 @@ class SvgDrawer final : private ISvgFilterHost {
     if (!sweep && delta > 0) delta -= 2 * kPi;
     if (sweep && delta < 0) delta += 2 * kPi;
     path->ellipse(ccx, ccy, rx, ry, phi, theta1, theta1 + delta, delta < 0);
+    if (knots) {
+      const auto along = [&](double angle, double* dx, double* dy) {   // (the way the arc goes there)
+        const double turn = delta < 0 ? -1 : 1, ex = -rx * fmath::sin(angle) * turn, ey = ry * fmath::cos(angle) * turn;
+        *dx = cp * ex - sp * ey, *dy = sp * ex + cp * ey;
+      };
+      double out_x, out_y, in_x, in_y;
+      along(theta1, &out_x, &out_y);
+      along(theta1 + delta, &in_x, &in_y);
+      knots->segment(x2, y2, out_x, out_y, in_x, in_y);
+    }
     box->add(ccx - rx, ccy - ry);
     box->add(ccx + rx, ccy + ry);
   }
 
-  // transform="rotate(30 10 10) translate(5)": applied to the bitmap's transform.
-  void apply_transform(StringView t) {
+  // transform="rotate(30 10 10) translate(5)"
+  static Transform read_transform(StringView t) {
+    Transform out = Transform::Identity();
+    const auto then = [&](const Transform& m) { out = transform_times(out, m); };
     uint64_t i = 0;
     while (i < t.size()) {
       while (i < t.size() && (is_sep(t[i]))) ++i;
@@ -782,17 +1267,18 @@ class SvgDrawer final : private ISvgFilterHost {
       while (n < 6 && read_number(t, &i, &d)) v[n++] = d;
       while (i < t.size() && t[i] != ')') ++i;
       ++i;
-      if (name.equals("matrix") && n == 6) bitmap_->transform_by(make_transform(v[0], v[1], v[2], v[3], v[4], v[5]));
-      else if (name.equals("translate")) bitmap_->transform_by(make_transform(1, 0, 0, 1, v[0], n > 1 ? v[1] : 0));
-      else if (name.equals("scale")) bitmap_->transform_by(make_transform(v[0], 0, 0, n > 1 ? v[1] : v[0], 0, 0));
+      if (name.equals("matrix") && n == 6) then(make_transform(v[0], v[1], v[2], v[3], v[4], v[5]));
+      else if (name.equals("translate")) then(make_transform(1, 0, 0, 1, v[0], n > 1 ? v[1] : 0));
+      else if (name.equals("scale")) then(make_transform(v[0], 0, 0, n > 1 ? v[1] : v[0], 0, 0));
       else if (name.equals("rotate")) {
         const double r = v[0] * kPi / 180, c = fmath::cos(r), s = fmath::sin(r);
-        if (n >= 3) bitmap_->transform_by(make_transform(1, 0, 0, 1, v[1], v[2]));
-        bitmap_->transform_by(make_transform(c, s, -s, c, 0, 0));
-        if (n >= 3) bitmap_->transform_by(make_transform(1, 0, 0, 1, -v[1], -v[2]));
-      } else if (name.equals("skewX")) bitmap_->transform_by(make_transform(1, 0, fmath::tan(v[0] * kPi / 180), 1, 0, 0));
-      else if (name.equals("skewY")) bitmap_->transform_by(make_transform(1, fmath::tan(v[0] * kPi / 180), 0, 1, 0, 0));
+        if (n >= 3) then(make_transform(1, 0, 0, 1, v[1], v[2]));
+        then(make_transform(c, s, -s, c, 0, 0));
+        if (n >= 3) then(make_transform(1, 0, 0, 1, -v[1], -v[2]));
+      } else if (name.equals("skewX")) then(make_transform(1, 0, fmath::tan(v[0] * kPi / 180), 1, 0, 0));
+      else if (name.equals("skewY")) then(make_transform(1, fmath::tan(v[0] * kPi / 180), 0, 1, 0, 0));
     }
+    return out;
   }
 
   double length_attr(const dom::Node* n, const char* name, double percent_of, double fallback = 0) {
@@ -823,14 +1309,39 @@ class SvgDrawer final : private ISvgFilterHost {
     bool has_x = false, has_y = false;
     double x = 0, y = 0, dx = 0, dy = 0, rotate = 0;   // what the attributes say, and then where it is
     double width = 0, stretch = 1;
+    uint32_t path = 0;                // the line it runs along (TextLayout::paths), from 1; 0: a straight one
+    bool off = false;                 // (its line is too short for it: it does not show)
+  };
+  // The line of a <textPath>.
+  struct TextLine {
+    explicit TextLine(allocators::IAllocator& a) : points(a), lengths(a) {}
+    List<CanvasPoint> points;
+    List<double> lengths;             // of the line up to each point
+    double start = 0;                 // where the text begins
+    double length() const { return lengths.count() ? lengths[lengths.count() - 1] : 0; }
+    // The place at a distance from its start, and the direction there.
+    void at(double distance, CanvasPoint* place, double* angle) const {
+      uint64_t low = 1, high = points.count() - 1;
+      while (low < high) {
+        const uint64_t middle = (low + high) / 2;
+        if (lengths[middle] < distance) low = middle + 1;
+        else high = middle;
+      }
+      const CanvasPoint &a = points[low - 1], &b = points[low];
+      const double part = lengths[low] - lengths[low - 1], f = part > 0 ? (distance - lengths[low - 1]) / part : 0;
+      *place = {a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f};
+      *angle = canvas_atan2(b.y - a.y, b.x - a.x);
+    }
   };
   struct TextLayout {
-    explicit TextLayout(allocators::IAllocator& a) : text(a), runs(a), looks(a) {}
+    explicit TextLayout(allocators::IAllocator& a) : text(a), runs(a), looks(a), paths(a) {}
     String text;
     List<TextRun> runs;
     List<UniquePointer<Look>> looks;
     bool space = true;        // the last character was white space (or there is none yet)
-    bool every = false;       // each character is a run of its own (textLength)
+    List<UniquePointer<TextLine>> paths;
+    uint32_t path = 0;        // of the characters that are added
+    bool every = false;       // each character is a run of its own (textLength, or a line that bends)
   };
   // An element whose x, y, dx, dy and rotate attributes give places to its characters, the ones of the elements in it included.
   struct TextPlaces {
@@ -873,7 +1384,15 @@ class SvgDrawer final : private ISvgFilterHost {
       }
     for (TextPlaces* p = &places; p; p = p->around) ++p->index;
     const Look& s = *t->looks[look];
-    const bool own = t->every || t->runs.count() == 0 || t->runs[t->runs.count() - 1].look != look || run.has_x || run.has_y || run.dx != 0 || run.dy != 0 || run.rotate != 0 ||
+    run.path = t->path;
+    uint64_t at = 0;
+    const uint32_t codepoint = font::decode_utf8(c, &at);
+    const bool joined = t->runs.count() && t->runs[t->runs.count() - 1].look == look && (font::combining_class(codepoint) != 0 || codepoint == 0x200D || (codepoint >= 0xFE00 && codepoint <= 0xFE0F));
+    if (joined) {   // (a mark stays on its letter)
+      t->runs[t->runs.count() - 1].length += static_cast<uint32_t>(c.size());
+      return t->text.append(c);
+    }
+    const bool own = t->every || t->runs.count() == 0 || t->runs[t->runs.count() - 1].path != run.path || t->runs.count() == 0 || t->runs[t->runs.count() - 1].look != look || run.has_x || run.has_y || run.dx != 0 || run.dy != 0 || run.rotate != 0 ||
                      t->runs[t->runs.count() - 1].rotate != 0 || s.letter_spacing != 0 || (s.word_spacing != 0 && (c.equals(" ") || t->space));
     if (own) {
       run.start = static_cast<uint32_t>(t->text.size());
@@ -914,8 +1433,83 @@ class SvgDrawer final : private ISvgFilterHost {
       bool none;
       Look inner = style_of(c, s, &none);
       inner.opacity *= s.opacity;
-      if (!none && !gather_text(c, inner, &places, t, depth + 1)) [[unlikely]] return false;
+      if (none) continue;
+      if (c->is_tag("textpath")) {
+        if (t->path) continue;   // (one does not go in another)
+        const bool every = t->every;
+        if (!text_line(c, t)) {
+          if (!ok_) return false;
+          continue;   // (no line: its text is not there)
+        }
+        t->path = static_cast<uint32_t>(t->paths.count()), t->every = true;
+        const bool good = gather_text(c, inner, nullptr, t, depth + 1);
+        t->path = 0, t->every = every;
+        if (!good) [[unlikely]] return false;
+        continue;
+      }
+      if (!gather_text(c, inner, &places, t, depth + 1)) [[unlikely]] return false;
     }
+    return true;
+  }
+
+  // Reads the line of a <textPath> into the layout. False if there is none.
+  bool text_line(const dom::Node* n, TextLayout* t) {
+    UniquePointer<TextLine> line = UniquePointer<TextLine>::make(a_, a_);
+    Path path(a_);
+    Box box;
+    // (made in pixels, so that its bends are as fine as they show, and taken back)
+    const Transform m = bitmap_->state().ctm;
+    const double scale = fmath::sqrt((tr_a(m) * tr_a(m) + tr_b(m) * tr_b(m) + tr_c(m) * tr_c(m) + tr_d(m) * tr_d(m)) / 2);
+    if (!line) [[unlikely]] return ok_ = false;
+    if (!(scale > 0) || !(scale < 1e6)) return false;
+    const Transform fine = make_transform(scale, 0, 0, scale, 0, 0);
+    path.set_transform(fine);
+    const StringView data = attr(n, "path"), href = href_of(n);
+    double declared = 0;
+    if (!data.trimmed().empty()) {
+      path_data(data, &path, &box, nullptr);
+    } else {
+      const dom::Node* target = href.starts_with('#') ? by_id(href.substr(1)) : nullptr;
+      if (!target) return false;
+      path.set_transform(transform_times(fine, read_transform(attr(target, "transform"))));
+      if (!shape_path(target, target->name.view(), &path, &box, nullptr)) return false;
+      (void)read_length(attr(target, "pathlength"), 1, &declared);
+    }
+    List<CanvasPoint> points(a_);
+    List<Path::Sub> subs(a_);
+    if (!path.flatten(Transform::Identity(), &points, &subs)) [[unlikely]] return ok_ = false;
+    double length = 0;
+    const auto add = [&](const CanvasPoint& p, bool jump) {
+      const CanvasPoint here{p.x / scale, p.y / scale};
+      if (line->points.count() && !jump) {
+        const CanvasPoint& before = line->points[line->points.count() - 1];
+        const double dx = here.x - before.x, dy = here.y - before.y, part = fmath::sqrt(dx * dx + dy * dy);
+        if (part == 0) return true;
+        length += part;
+      }
+      return line->points.push_back(here) && line->lengths.push_back(length);
+    };
+    bool good = true;
+    for (const Path::Sub& sub : subs) {
+      for (uint32_t i = 0; i < sub.count; ++i) good = good && add(points[sub.first + i], i == 0);
+      if (sub.closed && sub.count) good = good && add(points[sub.first], false);
+    }
+    if (!good) [[unlikely]] return ok_ = false;
+    if (line->points.count() < 2 || !(length > 0)) return false;
+    if (attr(n, "side").trimmed().equals("right")) {   // (the other side: the line the other way round)
+      const uint64_t count = line->points.count();
+      for (uint64_t i = 0; i < count / 2; ++i) {
+        const CanvasPoint p = line->points[i];
+        line->points[i] = line->points[count - 1 - i], line->points[count - 1 - i] = p;
+        const double d = line->lengths[i];
+        line->lengths[i] = line->lengths[count - 1 - i], line->lengths[count - 1 - i] = d;
+      }
+      for (double& d : line->lengths) d = length - d;
+    }
+    double start = 0;
+    const StringView offset = attr(n, "startoffset");
+    if (read_length(offset, length, &start)) line->start = declared > 0 && !offset.trimmed().ends_with('%') ? start * length / declared : start;
+    if (!t->paths.push_back(util::move(line))) [[unlikely]] return ok_ = false;
     return true;
   }
 
@@ -967,7 +1561,23 @@ class SvgDrawer final : private ISvgFilterHost {
     if (t.runs.count() == 0) return;
     // where each run is: after the one before it, but for what the attributes say
     double x = 0, y = 0;
+    uint32_t on = 0;   // (the line the last run was on)
     for (TextRun& run : t.runs) {
+      if (run.path != on) {   // along a line: x is how far, and y how far beside it. What comes after goes on from the end of the line.
+        if (run.path) {
+          run.x = t.paths[run.path - 1]->start + (run.has_x ? run.x : 0), run.y = 0;
+          run.has_x = run.has_y = true;
+        } else {
+          const TextLine& line = *t.paths[on - 1];
+          const CanvasPoint end = line.points[line.points.count() - 1];
+          if (!run.has_x) run.x = end.x;
+          if (!run.has_y) run.y = end.y;
+          run.has_x = run.has_y = true;
+        }
+        on = run.path;
+      } else if (run.path) {
+        run.has_y = false;
+      }
       x = (run.has_x ? run.x : x) + run.dx;
       y = (run.has_y ? run.y : y) + run.dy;
       run.x = x, run.y = y;
@@ -996,9 +1606,26 @@ class SvgDrawer final : private ISvgFilterHost {
     Box box;
     for (TextRun& run : t.runs) {
       double ascent, descent;
-      run.y += baseline_of(*t.looks[run.look], &ascent, &descent);
-      box.add(run.x, run.y - ascent);
-      box.add(run.x + run.width, run.y + descent);
+      const double below = baseline_of(*t.looks[run.look], &ascent, &descent);
+      if (run.path) {   // (the middle of the character is on the line, and it stands upright there)
+        const TextLine& line = *t.paths[run.path - 1];
+        const double middle = run.x + run.width / 2, beside = run.y + below;
+        run.off = !(middle >= 0) || middle > line.length();
+        if (run.off) continue;
+        CanvasPoint place;
+        double angle;
+        line.at(middle, &place, &angle);
+        const double c = fmath::cos(angle), d = fmath::sin(angle);
+        run.x = place.x - c * run.width / 2 - d * beside;
+        run.y = place.y - d * run.width / 2 + c * beside;
+        run.rotate += angle * 180 / kPi;
+        for (const double across : {0.0, run.width})
+          for (const double up : {-ascent, descent}) box.add(run.x + c * across - d * up, run.y + d * across + c * up);
+      } else {
+        run.y += below;
+        box.add(run.x, run.y - ascent);
+        box.add(run.x + run.width, run.y + descent);
+      }
       if (measuring_) measure_run(run, *t.looks[run.look], ascent, descent);
     }
     if (measuring_) return;
@@ -1006,7 +1633,7 @@ class SvgDrawer final : private ISvgFilterHost {
   }
 
   void draw_run(const TextRun& run, const Look& s, StringView text, const Box& box) {
-    if (s.hidden) return;
+    if (s.hidden || run.off) return;
     CanvasState& st = bitmap_->state();
     st.font_size = s.font_size;
     st.font_bold = s.weight >= 600;
@@ -1015,6 +1642,7 @@ class SvgDrawer final : private ISvgFilterHost {
     st.text_baseline = 0;
     if (fonts_ && glyphs_) glyphs_->want_glyphs(font_of(s), text);
     double x = run.x, y = run.y;
+    const Transform before = bitmap_->state().ctm;
     const bool moved = run.rotate != 0 || run.stretch != 1;
     if (moved) {
       const double angle = run.rotate * kPi / 180, c = fmath::cos(angle), d = fmath::sin(angle);
@@ -1027,16 +1655,31 @@ class SvgDrawer final : private ISvgFilterHost {
       if (!fonts_) return stroke ? bitmap_->stroke_text(text, x, y, kMost) : bitmap_->fill_text(text, x, y, kMost);
       return draw_canvas_text(*bitmap_, a_, canvas_font_of(s), text, x, y, kMost, stroke);
     };
-    CanvasPaint paint;
-    if (make_paint(s.fill, s, box, s.fill_opacity * s.opacity, &paint)) {
-      bitmap_->state().fill = paint;
-      ok_ &= draw(false);
-    }
-    CanvasPaint outline;
-    if (s.stroke.kind != Paint::Kind::None && s.stroke_width > 0 && make_paint(s.stroke, s, box, s.stroke_opacity * s.opacity, &outline)) {
-      bitmap_->state().stroke = outline;
-      bitmap_->state().line_width = s.stroke_width;
-      ok_ &= draw(true);
+    // (patterns and gradients are where they are for the text as a whole)
+    const auto painted = [&](const Paint& with, double opacity, CanvasPaint* paint) {
+      if (!moved) return make_paint(with, s, box, opacity, paint);
+      const Transform turned = bitmap_->state().ctm;
+      bitmap_->state().ctm = before;
+      const bool shows = make_paint(with, s, box, opacity, paint);
+      bitmap_->state().ctm = turned;
+      if (!shows || paint->kind == CanvasPaint::Kind::Solid) return shows;
+      Transform back;
+      if (!transform_invert(before, &back)) return false;
+      const Transform local = transform_times(back, turned);   // (from the space of the run to the one of the text)
+      paint->to_own = paint->placed ? transform_times(paint->to_own, local) : local;
+      paint->placed = true;
+      return true;
+    };
+    for (const uint8_t part : s.paint_order) {
+      CanvasPaint paint;
+      if (part == 0 && painted(s.fill, s.fill_opacity * s.opacity, &paint)) {
+        bitmap_->state().fill = paint;
+        ok_ &= draw(false);
+      } else if (part == 1 && s.stroke.kind != Paint::Kind::None && s.stroke_width > 0 && painted(s.stroke, s.stroke_opacity * s.opacity, &paint)) {
+        bitmap_->state().stroke = paint;
+        bitmap_->state().line_width = s.stroke_width;
+        ok_ &= draw(true);
+      }
     }
     if (moved) bitmap_->restore();
   }
@@ -1144,7 +1787,7 @@ class SvgDrawer final : private ISvgFilterHost {
     measuring_ = nullptr;
     List<FilterStep> steps(a_);
     bool nothing = false;
-    if (!filter_steps(s, measure.box, &steps, &nothing)) steps.clear(), nothing = false;
+    if (!clipping_ && !filter_steps(s, measure.box, &steps, &nothing)) steps.clear(), nothing = false;
     if (nothing || !ok_) return;
     // the part of the user space that the layer is for: the ink, the regions of the filters, and what blurs and shadows add
     Box cover, reach = measure.ink;
@@ -1216,16 +1859,18 @@ class SvgDrawer final : private ISvgFilterHost {
       frame.width = size((cover.x1 - frame.origin_x) * frame.scale_x);
       frame.height = size((cover.y1 - frame.origin_y) * frame.scale_y);
     }
+    // (a clip or mask that shows nothing: the element is not drawn)
+    const Reference clip = clip_of(s), mask = clipping_ ? Reference() : mask_of(s);
     UniquePointer<CanvasBitmap> layer = UniquePointer<CanvasBitmap>::make(a_, a_, frame.width, frame.height);
     if (!layer || !layer->valid()) [[unlikely]] {
       ok_ = false;
       return;
     }
     layer->set_transform(make_transform(frame.scale_x, 0, 0, frame.scale_y, -frame.origin_x * frame.scale_x, -frame.origin_y * frame.scale_y));
-    CanvasBitmap* const picture = bitmap_;
-    bitmap_ = layer.get();
-    shape(n, tag, inner, depth);
-    bitmap_ = picture;
+    {
+      const OnLayer on(*this, *layer);
+      shape(n, tag, inner, depth);
+    }
     ImageSource drawn = layer->snapshot();
     ArrayView<uint32_t> filtered;
     if (steps.count() && ok_) {
@@ -1238,6 +1883,18 @@ class SvgDrawer final : private ISvgFilterHost {
       drawn.pixels = filtered;
       drawn.width = drawn.pitch = frame.width;
       drawn.height = frame.height;
+    }
+    if ((clip || mask) && ok_ && drawn.valid()) {
+      if (filtered.empty()) {
+        filtered = allocate_view<uint32_t>(a_, uint64_t{frame.width} * frame.height);
+        if (!filtered.empty())
+          for (uint32_t y = 0; y < frame.height; ++y)
+            (void)filtered.subview(uint64_t{y} * frame.width, frame.width).copy_from(drawn.pixels.subview(uint64_t{y} * drawn.pitch, frame.width));
+        drawn.pixels = filtered;
+        drawn.pitch = frame.width;
+      }
+      if (filtered.empty()) [[unlikely]] ok_ = false;
+      else if (!cut_out(clip, mask, measure.box, frame, filtered)) filtered.fill(0);
     }
     if (ok_ && drawn.valid()) {
       bitmap_->state().global_alpha = s.opacity < 0 ? 0 : s.opacity > 1 ? 1 : s.opacity;
@@ -1252,42 +1909,239 @@ class SvgDrawer final : private ISvgFilterHost {
     release_view(a_, filtered);
   }
 
+  // --- Clips and masks
+  // What clip-path or mask says: an element, or (clip-path) a shape of the style sheets.
+  struct Reference {
+    const dom::Node* element = nullptr;
+    StringView shape;
+    explicit operator bool() const { return element || !shape.empty(); }
+  };
+  Reference clip_of(const Look& s) const {
+    Reference out;
+    const StringView v = s.clip_path.view();
+    if (v.empty()) return out;
+    const StringView id = reference_id(v);
+    if (!id.empty()) {
+      out.element = by_id(id);
+      if (out.element && !out.element->is_tag("clippath")) out.element = nullptr;   // (an address that leads nowhere: not clipped)
+    } else {
+      ClipPath parsed;
+      if (StyleSheet::parse_clip_path(v, s.font_size, &parsed) && parsed.kind != ClipPath::None && parsed.kind != ClipPath::Url && parsed.kind != ClipPath::Box) out.shape = v;
+    }
+    return out;
+  }
+  Reference mask_of(const Look& s) const {
+    Reference out;
+    const StringView id = reference_id(s.mask.view());
+    out.element = id.empty() ? nullptr : by_id(id);
+    if (out.element && !out.element->is_tag("mask")) out.element = nullptr;
+    return out;
+  }
+
+  // Takes what the clip and the mask leave of the pixels of a layer. False if that is nothing at all.
+  bool cut_out(const Reference& clip, const Reference& mask, const Box& box, const SvgFilterFrame& frame, ArrayView<uint32_t> pixels) {
+    if (clip && !clip_pixels(clip, box, frame, pixels)) return false;
+    return !mask || mask_pixels(mask.element, box, frame, pixels);
+  }
+  static Transform frame_transform(const SvgFilterFrame& f) { return make_transform(f.scale_x, 0, 0, f.scale_y, -f.origin_x * f.scale_x, -f.origin_y * f.scale_y); }
+
+  // Multiplies the alpha of the pixels with a number of 0 to 255 for each pixel of the layer.
+  template <typename Coverage>
+  static void fade(ArrayView<uint32_t> pixels, const ImageSource& by, const Coverage& coverage) {
+    for (uint32_t y = 0; y < by.height; ++y) {
+      const ArrayView<const uint32_t> from = by.pixels.subview(uint64_t{y} * by.pitch, by.width);
+      const ArrayView<uint32_t> to = pixels.subview(uint64_t{y} * by.width, by.width);
+      for (uint32_t x = 0; x < by.width; ++x) to[x] = (((to[x] >> 24) * coverage(from[x]) + 127) / 255) << 24 | (to[x] & 0x00FFFFFFu);
+    }
+  }
+
+  bool clip_pixels(const Reference& clip, const Box& box, const SvgFilterFrame& frame, ArrayView<uint32_t> pixels) {
+    CanvasBitmap layer(a_, frame.width, frame.height);
+    if (!layer.valid()) [[unlikely]] return ok_ = false;
+    layer.set_transform(frame_transform(frame));
+    if (!clip.element) {
+      const OnLayer on(*this, layer);
+      if (!css_shape(clip.shape, box)) return false;
+    } else {
+      const dom::Node* n = clip.element;
+      if (!enter(n)) return false;
+      const bool by_box = attr(n, "clippathunits").trimmed().equals("objectBoundingBox"), before = clipping_;
+      const bool flat = by_box && (box.empty() || box.x1 == box.x0 || box.y1 == box.y0);
+      const Look look = resolved_style(n);
+      if (!flat) {
+        const OnLayer on(*this, layer);
+        layer.transform_by(read_transform(attr(n, "transform")));
+        if (by_box) layer.transform_by(make_transform(box.x1 - box.x0, 0, 0, box.y1 - box.y0, box.x0, box.y0));
+        clipping_ = true;
+        for (const dom::Node* c = n->first_child; c && ok_; c = c->next)
+          if (c->is_element() && !is_structure(c->name.view())) node(c, look, 0);   // (groups do not count here)
+        clipping_ = before;
+      }
+      // the clip path may be clipped itself
+      const Reference outer = clip_of(look);
+      bool shows = !flat;
+      if (shows && outer) shows = clip_pixels(outer, box, frame, pixels);
+      leave();
+      if (!shows) return false;
+    }
+    const ImageSource drawn = layer.snapshot();
+    if (!drawn.valid()) return false;
+    fade(pixels, drawn, [](uint32_t c) { return c >> 24; });
+    return true;
+  }
+
+  // Fills a shape of the style sheets, for an element with that box.
+  bool css_shape(StringView text, const Box& box) {
+    ClipPath shape;
+    if (!StyleSheet::parse_clip_path(text, 16, &shape) || box.empty()) return false;
+    Box area = box;
+    if (text.contains("view-box")) area.x0 = area.y0 = 0, area.x1 = view_w_, area.y1 = view_h_;
+    const double w = area.x1 - area.x0, h = area.y1 - area.y0;
+    const auto place = [](const Dimension& d, double whole) { return d.kind == Dimension::Percent ? whole * d.x100 / 10000.0 : d.kind == Dimension::Px ? d.x100 / 100.0 : 0.0; };
+    Path& path = bitmap_->path();
+    path.clear();
+    switch (shape.kind) {
+      case ClipPath::Inset: {
+        const double top = place(shape.inset[0], h), right = place(shape.inset[1], w), bottom = place(shape.inset[2], h), left = place(shape.inset[3], w);
+        if (!(left + right < w) || !(top + bottom < h)) return false;
+        double rx[4], ry[4], by = 1;
+        const double iw = w - left - right, ih = h - top - bottom;
+        for (int i = 0; i < 4; ++i) rx[i] = place(shape.round[i].h, w), ry[i] = place(shape.round[i].v, h);
+        const auto fit = [&by](double sum, double room) { by = sum > 0 && room / sum < by ? room / sum : by; };   // (corners that would meet are made smaller together)
+        fit(rx[0] + rx[1], iw), fit(rx[3] + rx[2], iw), fit(ry[0] + ry[3], ih), fit(ry[1] + ry[2], ih);
+        for (int i = 0; i < 4; ++i) rx[i] *= by, ry[i] *= by;
+        rounded(&path, area.x0 + left, area.y0 + top, iw, ih, rx, ry);
+        break;
+      }
+      case ClipPath::Circle:
+      case ClipPath::Ellipse: {
+        const double cx = area.x0 + shape.center_x.percent_x100 / 10000.0 * w + shape.center_x.px100 / 100.0, cy = area.y0 + shape.center_y.percent_x100 / 10000.0 * h + shape.center_y.px100 / 100.0;
+        const auto side = [&](double near, double far) {
+          near = near < 0 ? -near : near, far = far < 0 ? -far : far;
+          return shape.radius_far ? (near > far ? near : far) : (near < far ? near : far);
+        };
+        const double across = side(cx - area.x0, area.x1 - cx), down = side(cy - area.y0, area.y1 - cy);
+        double rx, ry;
+        if (shape.kind == ClipPath::Circle) {
+          rx = ry = shape.radius_x.is_auto() ? (shape.radius_far ? (across > down ? across : down) : (across < down ? across : down)) : place(shape.radius_x, fmath::sqrt((w * w + h * h) / 2));
+        } else {
+          rx = shape.radius_x.is_auto() ? across : place(shape.radius_x, w);
+          ry = shape.radius_y.is_auto() ? down : place(shape.radius_y, h);
+        }
+        if (!(rx > 0) || !(ry > 0)) return false;
+        path.ellipse(cx, cy, rx, ry, 0, 0, 2 * kPi, false);
+        path.close();
+        break;
+      }
+      case ClipPath::Polygon:
+        for (uint32_t i = 0; i < shape.point_count; ++i) {
+          const double x = area.x0 + place(shape.points_x[i], w), y = area.y0 + place(shape.points_y[i], h);
+          if (i) path.line_to(x, y);
+          else path.move_to(x, y);
+        }
+        path.close();
+        break;
+      case ClipPath::Path: {
+        Box ignored;
+        bitmap_->transform_by(make_transform(1, 0, 0, 1, area.x0, area.y0));
+        path_data(shape.path_data, &bitmap_->path(), &ignored, nullptr);
+        break;
+      }
+      default: return false;
+    }
+    bitmap_->state().fill = CanvasPaint();
+    ok_ &= bitmap_->fill_path(nullptr, shape.evenodd);
+    return true;
+  }
+
+  // Draws a <mask> on a layer of its own, and leaves of the pixels what it lets through: by its brightness and alpha, or (mask-type: alpha) by its alpha.
+  bool mask_pixels(const dom::Node* n, const Box& box, const SvgFilterFrame& frame, ArrayView<uint32_t> pixels) {
+    if (!enter(n)) return false;
+    const Look look = resolved_style(n);
+    const bool user = attr(n, "maskunits").trimmed().equals("userSpaceOnUse"), by_box = attr(n, "maskcontentunits").trimmed().equals("objectBoundingBox");
+    const double bw = box.empty() ? 0 : box.x1 - box.x0, bh = box.empty() ? 0 : box.y1 - box.y0;
+    const bool flat = !(bw > 0) || !(bh > 0);
+    const auto part = [&](const char* name, double fallback, double view, double size) {
+      double d;
+      const StringView v = attr(n, name);
+      if (user) return read_length(v, view, &d) ? d : fallback * view;
+      return (number_value(v, &d) ? d : fallback) * size;
+    };
+    const double x = part("x", -0.1, view_w_, bw) + (user ? 0 : box.x0), y = part("y", -0.1, view_h_, bh) + (user ? 0 : box.y0);
+    const double w = part("width", 1.2, view_w_, bw), h = part("height", 1.2, view_h_, bh);
+    bool shows = w > 0 && h > 0 && !(flat && (by_box || !user));
+    if (shows) {
+      CanvasBitmap layer(a_, frame.width, frame.height);
+      if (!layer.valid()) [[unlikely]] ok_ = false;
+      else {
+        const bool before = clipping_;
+        clipping_ = false;
+        {
+          const OnLayer on(*this, layer);
+          layer.set_transform(frame_transform(frame));
+          Path& edge = layer.path();
+          edge.clear();
+          edge.rect(x, y, w, h);
+          ok_ &= layer.clip_path(nullptr, false);
+          edge.clear();
+          if (by_box) layer.transform_by(make_transform(bw, 0, 0, bh, box.x0, box.y0));
+          children(n, look, 0);
+        }
+        clipping_ = before;
+        const ImageSource drawn = layer.snapshot();
+        shows = ok_ && drawn.valid();
+        if (shows) {
+          uint8_t bright[256];   // (color-interpolation: linearRGB)
+          for (uint32_t i = 0; i < 256; ++i) {
+            const double v = i / 255.0, linear = v <= 0.04045 ? v / 12.92 : fmath::pow((v + 0.055) / 1.055, 2.4);
+            bright[i] = static_cast<uint8_t>((look.linear_mask ? linear : v) * 255 + 0.5);
+          }
+          if (look.alpha_mask) fade(pixels, drawn, [](uint32_t c) { return c >> 24; });
+          else
+            fade(pixels, drawn, [&bright](uint32_t c) {
+              const uint32_t luminance = 2126u * bright[(c >> 16) & 255] + 7152u * bright[(c >> 8) & 255] + 722u * bright[c & 255];
+              return ((luminance + 5000) / 10000 * (c >> 24) + 127) / 255;
+            });
+        }
+      }
+    }
+    // the mask may be clipped and masked itself
+    if (shows) shows = cut_out(clip_of(look), mask_of(look), box, frame, pixels);
+    leave();
+    return shows;
+  }
+
   // Does the opacity of the element have to be put on all of it at once (its parts may lie on each other)?
   static bool needs_layer(StringView tag, const Look& s) {
     if (s.opacity >= 1) return false;
-    const bool group = tag.equals("g") || tag.equals("svg") || tag.equals("a") || tag.equals("switch") || tag.equals("use") || tag.equals("text");
-    return group || (s.fill.kind != Paint::Kind::None && s.stroke.kind != Paint::Kind::None);
+    return is_structure(tag) || tag.equals("use") || tag.equals("text") || has_markers(s) || (s.fill.kind != Paint::Kind::None && s.stroke.kind != Paint::Kind::None);
   }
 
   // ISvgFilterHost
   SvgFilterLook filter_look(const dom::Node* primitive) override {
-    constexpr uint32_t kDeepest = 16;
-    const dom::Node* chain[kDeepest];
-    uint32_t count = 0;
-    for (const dom::Node* n = primitive; n && n->is_element() && n != root_ && count < kDeepest; n = n->parent) chain[count++] = n;
-    Look s(a_);
-    if (styles_) inherit(root_, &s);
-    bool none;
-    s = style_of(root_, s, &none);
-    while (count > 0) s = style_of(chain[--count], s, &none);
+    const Look s = resolved_style(primitive);
     return {with_alpha(s.flood_color, s.flood_opacity), s.lighting_color, s.linear_filters};
   }
   bool draw_referenced(StringView id, CanvasBitmap* onto) override {
     const dom::Node* target = by_id(id);
-    if (!target || use_depth_ > 6) return false;
-    CanvasBitmap* const picture = bitmap_;
-    bitmap_ = onto;
-    ++use_depth_;
-    node(target, Look(a_), 0);
-    --use_depth_;
-    bitmap_ = picture;
+    if (!target || !enter(target)) return false;
+    {
+      const OnLayer on(*this, *onto);
+      const Look around = target->parent && target->parent->is_element() ? resolved_style(target->parent) : Look(a_);
+      node(target, around, 0);
+    }
+    leave();
     return true;
   }
-  bool read_picture(StringView address, media::Image* out) override {
+  bool read_picture(const dom::Node* element, StringView address, media::Image* own, ImageSource* out) override {
+    if (pictures_) return pictures_->svg_picture(element, address, out);
     ByteBuffer bytes(a_);
     String type(a_);
-    if (!address.starts_with("data:") || !decode_data_url(a_, address, &bytes, &type)) return false;   // (a drawing does not load anything from elsewhere)
-    return media::decode_image(bytes.view(), out) || rasterize_svg(a_, StringView(bytes.view()), out);
+    if (!address.starts_with("data:") || !decode_data_url(a_, address, &bytes, &type)) return false;   // (a drawing in a file of its own does not load anything from elsewhere)
+    if (!media::decode_image(bytes.view(), own) && !rasterize_svg(a_, StringView(bytes.view()), own, fonts_)) return false;
+    if (own->width() == 0 || own->height() == 0) return false;
+    *out = {own->frame(0), own->width(), own->height(), own->width()};
+    return true;
   }
 
   void node(const dom::Node* n, const Look& parent, int depth) {
@@ -1302,9 +2156,11 @@ class SvgDrawer final : private ISvgFilterHost {
     if (none) return;
     bitmap_->save();
     StringView transform = attr(n, "transform");
-    if (!transform.empty()) apply_transform(transform);
-    if (!s.hidden || tag.equals("g") || tag.equals("svg") || tag.equals("a") || tag.equals("switch") || tag.equals("text")) {
-      if (!measuring_ && (!s.filter.empty() || needs_layer(tag, s))) layered(n, tag, s, depth);
+    if (!transform.empty()) bitmap_->transform_by(read_transform(transform));
+    // (what only may be hidden in part: the elements in it, and markers, say so themselves)
+    if (!s.hidden || is_structure(tag) || tag.equals("text") || tag.equals("use")) {
+      const bool cut = clip_of(s) || (!clipping_ && mask_of(s));
+      if (!measuring_ && (cut || (!clipping_ && (!s.filter.empty() || needs_layer(tag, s))))) layered(n, tag, s, depth);
       else shape(n, tag, s, depth);
     }
     bitmap_->restore();
@@ -1315,55 +2171,128 @@ class SvgDrawer final : private ISvgFilterHost {
   }
 
   void shape(const dom::Node* n, StringView tag, const Look& s, int depth) {
-    Path& path = bitmap_->path();
-    path.clear();
-    Box box;
+    const double before_w = view_w_, before_h = view_h_;
     if (tag.equals("g") || tag.equals("a") || tag.equals("switch")) {
       children(n, s, depth);
       return;
     }
-    if (tag.equals("svg")) {   // (nested: placed at x, y; its own viewBox is not applied)
-      bitmap_->transform_by(make_transform(1, 0, 0, 1, length_attr(n, "x", view_w_), length_attr(n, "y", view_h_)));
+    if (tag.equals("svg")) {   // (one in the drawing: a viewport of its own)
+      const double w = length_attr(n, "width", view_w_, view_w_), h = length_attr(n, "height", view_h_, view_h_);
+      if (w <= 0 || h <= 0) return;
+      enter_view(n, s, length_attr(n, "x", view_w_), length_attr(n, "y", view_h_), w, h);
       children(n, s, depth);
+      view_w_ = before_w, view_h_ = before_h;
       return;
     }
     if (tag.equals("use")) {
-      StringView href = attr(n, "href");
-      if (href.empty()) href = attr(n, "xlink:href");
-      if (!href.starts_with('#')) return;
-      const dom::Node* target = by_id(href.substr(1));
-      if (!target || target == n || use_depth_ > 6) return;
+      const StringView href = href_of(n);
+      const dom::Node* target = href.starts_with('#') ? by_id(href.substr(1)) : nullptr;
+      if (!target || !enter(target)) return;
       bitmap_->transform_by(make_transform(1, 0, 0, 1, length_attr(n, "x", view_w_), length_attr(n, "y", view_h_)));
-      ++use_depth_;
-      if (target->is_tag("symbol")) children(target, s, depth);
-      else node(target, s, depth + 1);
-      --use_depth_;
+      if (target->is_tag("symbol") || target->is_tag("svg")) {   // (as large as the <use> says)
+        bool none;
+        const Look own = style_of(target, s, &none);
+        const bool symbol = target->is_tag("symbol");
+        const auto size = [&](const char* name, double view) { return length_attr(n, name, view, symbol ? length_attr(target, name, view, view) : length_attr(target, name, view, view)); };
+        const double w = size("width", view_w_), h = size("height", view_h_);
+        if (!none && w > 0 && h > 0) {
+          enter_view(target, own, symbol ? 0 : length_attr(target, "x", before_w), symbol ? 0 : length_attr(target, "y", before_h), w, h);
+          children(target, own, depth);
+        }
+        view_w_ = before_w, view_h_ = before_h;
+      } else if (!clipping_ || !is_structure(target->name.view())) {
+        node(target, s, depth + 1);
+      }
+      leave();
+      return;
+    }
+    if (tag.equals("image")) {
+      image(n, s);
       return;
     }
     if (tag.equals("text")) {
       text_element(n, s);
       return;
     }
+    Path& path = bitmap_->path();
+    path.clear();
+    Box box;
+    Knots knots(a_);
+    if (shape_path(n, tag, &path, &box, has_markers(s) ? &knots : nullptr)) paint_path(path, s, box, knots);
+    ok_ &= knots.ok;
+  }
+
+  // A rectangle with a radius for each corner: from the top left one, clockwise.
+  static void rounded(Path* path, double x, double y, double w, double h, const double (&rx)[4], const double (&ry)[4]) {
+    path->move_to(x + rx[0], y);
+    const auto corner = [&](int i, double cx, double cy, double from) {
+      if (rx[i] > 0 && ry[i] > 0) path->ellipse(cx, cy, rx[i], ry[i], 0, from, from + kPi / 2, false);
+    };
+    path->line_to(x + w - rx[1], y);
+    corner(1, x + w - rx[1], y + ry[1], -kPi / 2);
+    path->line_to(x + w, y + h - ry[2]);
+    corner(2, x + w - rx[2], y + h - ry[2], 0);
+    path->line_to(x + rx[3], y + h);
+    corner(3, x + rx[3], y + h - ry[3], kPi / 2);
+    path->line_to(x, y + ry[0]);
+    corner(0, x + rx[0], y + ry[0], kPi);
+    path->close();
+  }
+
+  // <image>
+  void image(const dom::Node* n, const Look& s) {
+    if (clipping_ || s.hidden) return;   // (a picture is nothing to clip with)
+    const StringView address = href_of(n);
+    if (address.empty()) return;
+    media::Image own(a_);
+    ImageSource picture;
+    if (!read_picture(n, address, &own, &picture) || !picture.valid()) return;
+    double w = length_attr(n, "width", view_w_, -1), h = length_attr(n, "height", view_h_, -1);
+    const double x = length_attr(n, "x", view_w_), y = length_attr(n, "y", view_h_), nw = picture.width, nh = picture.height;
+    if (w < 0 && h < 0) w = nw, h = nh;   // (auto: its own size, or in proportion to the side that is given)
+    else if (w < 0) w = h * nw / nh;
+    else if (h < 0) h = w * nh / nw;
+    if (w == 0 || h == 0) return;
+    const double whole[4] = {0, 0, nw, nh};
+    const ViewMap m = fit_view(whole, attr(n, "preserveaspectratio").trimmed(), w, h);
+    // the part of the picture that is in the box, and where it goes
+    double left = m.tx, top = m.ty, right = m.tx + nw * m.sx, bottom = m.ty + nh * m.sy;
+    if (measuring_) {
+      const double reach = 0;
+      for (const double px : {x, x + w})
+        for (const double py : {y, y + h}) {
+          double dx, dy;
+          transform_point(bitmap_->state().ctm, px, py, &dx, &dy);
+          measure_point(dx, dy, reach);
+        }
+      return;
+    }
+    left = left < 0 ? 0 : left, top = top < 0 ? 0 : top, right = right > w ? w : right, bottom = bottom > h ? h : bottom;
+    if (!(right > left) || !(bottom > top)) return;
+    CanvasState& st = bitmap_->state();
+    const double alpha = st.global_alpha;
+    st.global_alpha = alpha * (s.opacity < 0 ? 0 : s.opacity > 1 ? 1 : s.opacity);
+    st.smoothing = !s.pixelated;
+    ok_ &= bitmap_->draw_image(picture, (left - m.tx) / m.sx, (top - m.ty) / m.sy, (right - left) / m.sx, (bottom - top) / m.sy, x + left, y + top, right - left, bottom - top);
+    st.global_alpha = alpha;
+    st.smoothing = true;
+  }
+
+  // Puts the outline of a basic shape or path in `path`, with its box. False if the element is none, or has nothing to draw.
+  bool shape_path(const dom::Node* n, StringView tag, Path* to, Box* around, Knots* knots) {
+    Path& path = *to;
+    Box& box = *around;
     if (tag.equals("rect")) {
       const double x = length_attr(n, "x", view_w_), y = length_attr(n, "y", view_h_), w = length_attr(n, "width", view_w_), h = length_attr(n, "height", view_h_);
-      if (w <= 0 || h <= 0) return;
+      if (w <= 0 || h <= 0) return false;
       double rx = length_attr(n, "rx", view_w_, -1), ry = length_attr(n, "ry", view_h_, -1);
       if (rx < 0 && ry < 0) rx = ry = 0;
       else if (rx < 0) rx = ry;
       else if (ry < 0) ry = rx;
       if (rx > w / 2) rx = w / 2;
       if (ry > h / 2) ry = h / 2;
-      if (rx > 0 && ry > 0) {   // (rounded corners: four elliptical arcs)
-        path.move_to(x + rx, y);
-        path.line_to(x + w - rx, y);
-        path.ellipse(x + w - rx, y + ry, rx, ry, 0, -kPi / 2, 0, false);
-        path.line_to(x + w, y + h - ry);
-        path.ellipse(x + w - rx, y + h - ry, rx, ry, 0, 0, kPi / 2, false);
-        path.line_to(x + rx, y + h);
-        path.ellipse(x + rx, y + h - ry, rx, ry, 0, kPi / 2, kPi, false);
-        path.line_to(x, y + ry);
-        path.ellipse(x + rx, y + ry, rx, ry, 0, kPi, 1.5 * kPi, false);
-        path.close();
+      if (rx > 0 && ry > 0) {
+        rounded(&path, x, y, w, h, {rx, rx, rx, rx}, {ry, ry, ry, ry});
       } else {
         path.rect(x, y, w, h);
       }
@@ -1379,7 +2308,7 @@ class SvgDrawer final : private ISvgFilterHost {
         if (rx < 0) rx = ry;
         if (ry < 0) ry = rx;
       }
-      if (rx <= 0 || ry <= 0) return;
+      if (rx <= 0 || ry <= 0) return false;
       path.ellipse(cx, cy, rx, ry, 0, 0, 2 * kPi, false);
       path.close();
       box.add(cx - rx, cy - ry);
@@ -1388,6 +2317,7 @@ class SvgDrawer final : private ISvgFilterHost {
       const double x1 = length_attr(n, "x1", view_w_), y1 = length_attr(n, "y1", view_h_), x2 = length_attr(n, "x2", view_w_), y2 = length_attr(n, "y2", view_h_);
       path.move_to(x1, y1);
       path.line_to(x2, y2);
+      if (knots) knots->move(x1, y1), knots->line(x2, y2);
       box.add(x1, y1);
       box.add(x2, y2);
     } else if (tag.equals("polyline") || tag.equals("polygon")) {
@@ -1398,18 +2328,22 @@ class SvgDrawer final : private ISvgFilterHost {
       while (read_number(pts, &i, &x) && read_number(pts, &i, &y)) {
         if (first) path.move_to(x, y);
         else path.line_to(x, y);
+        if (knots && first) knots->move(x, y);
+        else if (knots) knots->line(x, y);
         box.add(x, y);
         first = false;
       }
-      if (first) return;
-      if (tag.equals("polygon")) path.close();
+      if (first) return false;
+      if (tag.equals("polygon")) {
+        path.close();
+        if (knots) knots->close();
+      }
     } else if (tag.equals("path")) {
-      path_data(attr(n, "d"), &path, &box);
+      path_data(attr(n, "d"), &path, &box, knots);
     } else {
-      return;
+      return false;
     }
-    if (box.empty()) return;
-    paint_path(path, s, box);
+    return !box.empty() && !path.failed();
   }
 
  public:
@@ -1426,26 +2360,252 @@ class SvgDrawer final : private ISvgFilterHost {
   font::FontSet* fonts_;
   allocators::IAllocator& a_;
   double view_w_ = 300, view_h_ = 150;
-  int use_depth_ = 0;
+  ISvgPictures* pictures_ = nullptr;
   bool ok_ = true;
+  bool clipping_ = false;          // the shapes of a clip path are drawn: all of them black
+  bool in_marker_ = false;
+  const Look* context_ = nullptr;  // of the shape a marker is on
+  static constexpr uint32_t kMostActive = 12;
+  const dom::Node* active_[kMostActive];
+  uint32_t active_count_ = 0;
+  uint32_t layer_ = 0, layers_ = 0;   // the number of the bitmap that is drawn on, and the last number given
+  List<PatternTile> pattern_cache_;
   Measure* measuring_ = nullptr;   // an element is gone through for its size: nothing is drawn
 };
 
-bool parse_view_box(const dom::Node* svg, double* v) {
-  StringView s = attr(svg, "viewbox");
-  uint64_t i = 0;
-  for (int k = 0; k < 4; ++k)
-    if (!read_number(s, &i, &v[k])) return false;
-  return v[2] > 0 && v[3] > 0;
+using paint::IRect;
+
+// What an HTML element's filter: url(), clip-path: url() and mask: url(#...) do. The <filter> elements are copied, what <feImage> shows is drawn, and clips and
+// masks are turned into pixels when it is made, on the thread of the page; the painter then only reads it.
+class BoxEffect final : public paint::IGroupEffect {
+ public:
+  explicit BoxEffect(allocators::IAllocator& a) : allocator_(a), filters_(a), steps_(a), looks_(a), pictures_(a) {}
+  ~BoxEffect() { release_view(allocator_, cut_); }
+
+  struct Step {
+    const dom::Node* element = nullptr;   // (in filters_)
+    FilterBox region;                     // in user space
+    SvgFilterStep function;
+  };
+  struct PrimitiveLook {
+    const dom::Node* primitive = nullptr;
+    SvgFilterLook look;
+  };
+  struct Shown {   // what an <feImage> shows
+    explicit Shown(allocators::IAllocator& a) : image(a) {}
+    const dom::Node* primitive = nullptr;
+    media::Image image;
+    double x = 0, y = 0;                  // (of an element: where its picture is in its user space)
+  };
+
+  static IRect around(const FilterBox& b, const IRect& box) {
+    const auto floor_of = [](double v) { return static_cast<int32_t>(v) - (v < static_cast<int32_t>(v)); };
+    const double x0 = limited(box.x + b.x), y0 = limited(box.y + b.y), x1 = limited(box.x + b.x + b.width), y1 = limited(box.y + b.y + b.height);
+    const int32_t left = floor_of(x0), top = floor_of(y0);
+    return {left, top, -floor_of(-x1) - left, -floor_of(-y1) - top};
+  }
+  static IRect joined(const IRect& a, const IRect& b) {
+    if (a.empty()) return b;
+    if (b.empty()) return a;
+    const int32_t x = a.x < b.x ? a.x : b.x, y = a.y < b.y ? a.y : b.y, right = a.right() > b.right() ? a.right() : b.right(), bottom = a.bottom() > b.bottom() ? a.bottom() : b.bottom();
+    return {x, y, right - x, bottom - y};
+  }
+  // Where the filter puts something for an element that draws in `content`.
+  IRect filtered(const IRect& content) const {
+    IRect out = content;
+    for (const Step& step : steps_) {
+      if (step.element) {
+        out = around(step.region, box_);
+      } else if (step.function.kind == SvgFilterStep::Kind::Blur || step.function.kind == SvgFilterStep::Kind::DropShadow) {
+        const double soft = limited(3 * step.function.amount + 1), dx = limited(step.function.dx), dy = limited(step.function.dy);
+        const FilterBox moved{out.x - box_.x - soft + dx, out.y - box_.y - soft + dy, out.width + 2 * soft, out.height + 2 * soft};
+        out = joined(out, around(moved, box_));
+      }
+    }
+    return out;
+  }
+
+  bool does_something() const { return cuts_ || steps_.count() != 0; }
+  IRect bounds(const IRect& content) const override {
+    const IRect shown = filtered(content);
+    return cuts_ ? shown.intersection(cut_area_) : shown;
+  }
+
+  bool run(allocators::IAllocator& allocator, ArrayView<uint32_t> pixels, const IRect& area) const override {
+    if (area.empty() || pixels.size() < static_cast<uint64_t>(area.width) * static_cast<uint32_t>(area.height)) return true;
+    const uint32_t w = static_cast<uint32_t>(area.width), h = static_cast<uint32_t>(area.height);
+    if (steps_.count()) {
+      SvgFilterFrame frame;
+      frame.width = w, frame.height = h;
+      frame.origin_x = static_cast<double>(area.x) - box_.x, frame.origin_y = static_cast<double>(area.y) - box_.y;
+      frame.bounds = {0, 0, static_cast<double>(box_.width), static_cast<double>(box_.height)};
+      frame.view_width = box_.width, frame.view_height = box_.height;
+      Host host(*this);
+      SvgFilterRun filter(allocator, frame, host);
+      bool good = filter.begin({pixels, w, h, w});
+      for (const Step& step : steps_) good = good && (step.element ? filter.run_element(step.element, step.region) : filter.run_function(step.function));
+      if (!good || !filter.finish(pixels)) [[unlikely]] return false;
+    }
+    if (!cuts_) return true;
+    for (uint32_t y = 0; y < h; ++y) {
+      const ArrayView<uint32_t> row = pixels.subview(uint64_t{y} * w, w);
+      const int64_t cy = int64_t{area.y} + y - cut_area_.y;
+      for (uint32_t x = 0; x < w; ++x) {
+        const int64_t cx = int64_t{area.x} + x - cut_area_.x;
+        const bool inside = cx >= 0 && cy >= 0 && cx < cut_area_.width && cy < cut_area_.height;
+        const uint32_t by = inside ? cut_[static_cast<uint64_t>(cy) * static_cast<uint32_t>(cut_area_.width) + static_cast<uint64_t>(cx)] : 0;
+        row[x] = ((row[x] >> 24) * by + 127) / 255 << 24 | (row[x] & 0x00FFFFFFu);
+      }
+    }
+    return true;
+  }
+
+ private:
+  friend class SvgDrawer;
+  static double limited(double v) { return v > 1e6 ? 1e6 : v > -1e6 ? v : -1e6; }
+
+  class Host final : public ISvgFilterHost {
+   public:
+    explicit Host(const BoxEffect& effect) : effect_(effect) {}
+    SvgFilterLook filter_look(const dom::Node* primitive) override {
+      primitive_ = primitive;
+      for (const PrimitiveLook& l : effect_.looks_)
+        if (l.primitive == primitive) return l.look;
+      return SvgFilterLook();
+    }
+    bool draw_referenced(StringView, CanvasBitmap* onto) override {
+      const Shown* s = shown(primitive_);
+      if (!s) return false;
+      const ImageSource from = source(*s);
+      return onto->draw_image(from, 0, 0, from.width, from.height, s->x, s->y, from.width, from.height);
+    }
+    bool read_picture(const dom::Node* element, StringView, media::Image*, ImageSource* out) override {
+      const Shown* s = shown(element);
+      if (s) *out = source(*s);
+      return s != nullptr;
+    }
+
+   private:
+    static ImageSource source(const Shown& s) { return {s.image.frame(0), s.image.width(), s.image.height(), s.image.width()}; }
+    const Shown* shown(const dom::Node* primitive) const {
+      for (const auto& s : effect_.pictures_)
+        if (s->primitive == primitive) return s->image.empty() ? nullptr : s.get();
+      return nullptr;
+    }
+    const BoxEffect& effect_;
+    const dom::Node* primitive_ = nullptr;   // the one that runs
+  };
+
+  allocators::IAllocator& allocator_;
+  dom::Document filters_;
+  List<Step> steps_;
+  List<PrimitiveLook> looks_;
+  List<UniquePointer<Shown>> pictures_;
+  IRect box_;
+  bool cuts_ = false;             // there is a clip or mask ...
+  IRect cut_area_;                // ... that leaves nothing outside of this, and inside of it
+  ArrayView<uint8_t> cut_;        // ... so much of 255
+};
+
+bool SvgDrawer::box_effect(StringView filter, StringView clip_path, StringView mask, const Style& style, const IRect& box, const IRect& content, BoxEffect* out) {
+  out->box_ = box;
+  Box bounds;
+  bounds.add(0, 0);
+  bounds.add(box.width, box.height);
+  view_w_ = box.width, view_h_ = box.height;
+  Look s(a_);
+  s.color = style.color ? style.color : 0xFF000000u;
+  if (style.font_px > 0) s.font_size = style.font_px;
+  if (!s.filter.assign(filter) || !s.clip_path.assign(clip_path) || !s.mask.assign(mask)) [[unlikely]] return false;
+  List<FilterStep> steps(a_);
+  bool nothing = false;
+  if (!filter.empty() && !filter_steps(s, bounds, &steps, &nothing)) steps.clear(), nothing = false;
+  for (const FilterStep& step : steps) {
+    BoxEffect::Step kept;
+    kept.region = step.region;
+    kept.function = step.function;
+    if (step.element && !copy_filter(step.element, step.region, out, &kept.element)) [[unlikely]] return false;
+    if (!out->steps_.push_back(kept)) [[unlikely]] return false;
+  }
+  const Reference clip = clip_path.find("url(") != StringView::npos || clip_path.find("path(") != StringView::npos ? clip_of(s) : Reference(), masked = mask_of(s);
+  out->cuts_ = clip || masked || nothing;
+  if (nothing || !(clip || masked)) return ok_;
+  const IRect area = out->filtered(content);
+  if (area.empty() || uint64_t{static_cast<uint32_t>(area.width)} * static_cast<uint32_t>(area.height) > CanvasBitmap::kMaxPixels) return ok_;   // (it is not shown)
+  SvgFilterFrame frame;
+  frame.width = static_cast<uint32_t>(area.width), frame.height = static_cast<uint32_t>(area.height);
+  frame.origin_x = static_cast<double>(area.x) - box.x, frame.origin_y = static_cast<double>(area.y) - box.y;
+  const uint64_t count = uint64_t{frame.width} * frame.height;
+  ArrayView<uint32_t> full = allocate_view<uint32_t>(a_, count);
+  out->cut_ = allocate_view<uint8_t>(out->allocator_, count);
+  if (!full.empty() && !out->cut_.empty()) {
+    full.fill(0xFF000000u);
+    if (!cut_out(clip, masked, bounds, frame, full)) full.fill(0);
+    for (uint64_t i = 0; i < count; ++i) out->cut_[i] = static_cast<uint8_t>(full[i] >> 24);
+    out->cut_area_ = area;
+  } else {
+    ok_ = false;
+  }
+  release_view(a_, full);
+  return ok_;
+}
+
+// Copies a <filter>, with what its primitives take from the page: their style, and the pictures of <feImage>.
+bool SvgDrawer::copy_filter(const dom::Node* filter, const FilterBox& region, BoxEffect* out, const dom::Node** copied) {
+  dom::Node* own = filter->owner->by_serial(filter->serial);   // (the same, as a node that can be copied)
+  dom::Node* copy = own ? dom::clone_into(out->filters_, own, true) : nullptr;
+  if (!copy) [[unlikely]] return false;
+  *copied = copy;
+  const dom::Node* to = copy->first_child;
+  for (const dom::Node* from = filter->first_child; from && to; from = from->next, to = to->next) {
+    if (!from->is_element()) continue;
+    if (!out->looks_.push_back({to, filter_look(from)})) [[unlikely]] return false;
+    if (!from->is_tag("feimage")) continue;
+    const StringView address = href_of(from);
+    UniquePointer<BoxEffect::Shown> shown = UniquePointer<BoxEffect::Shown>::make(out->allocator_, out->allocator_);
+    if (!shown) [[unlikely]] return false;
+    shown->primitive = to;
+    ImageSource source;
+    media::Image own_picture(a_);
+    UniquePointer<CanvasBitmap> drawn;
+    if (address.starts_with('#')) {
+      const double w = region.width < 2048 ? region.width : 2048, h = region.height < 2048 ? region.height : 2048;
+      if (!(w >= 1) || !(h >= 1)) continue;
+      drawn = UniquePointer<CanvasBitmap>::make(a_, a_, static_cast<uint32_t>(w) + 1, static_cast<uint32_t>(h) + 1);
+      if (!drawn || !drawn->valid()) [[unlikely]] return false;
+      if (!draw_referenced(address.substr(1), drawn.get())) continue;
+      source = drawn->snapshot();
+    } else if (address.empty() || !read_picture(from, address, &own_picture, &source)) {
+      continue;
+    }
+    if (!source.valid() || !shown->image.create(source.width, source.height)) continue;
+    const ArrayView<uint32_t> pixels = shown->image.frame(0);
+    for (uint32_t y = 0; y < source.height; ++y) (void)pixels.subview(uint64_t{y} * source.width, source.width).copy_from(source.pixels.subview(uint64_t{y} * source.pitch, source.width));
+    if (!out->pictures_.push_back(util::move(shown))) [[unlikely]] return false;
+  }
+  return ok_;
 }
 
 }  // namespace
+
+SharedPointer<const paint::IGroupEffect> make_group_effect(allocators::IAllocator& allocator, const dom::Node* element, const Style& style, const StyleSheet& sheet, const IRect& box,
+                                                           const IRect& content, ISvgStyles* styles, ICanvasFonts* fonts, ISvgPictures* pictures) {
+  SharedPointer<const paint::IGroupEffect> none;
+  const StringView filter = sheet.text(style.filter), clip = sheet.text(style.clip_path), mask = sheet.text(style.mask_image);
+  SharedPointer<BoxEffect> effect = SharedPointer<BoxEffect>::make(allocator, allocator);
+  CanvasBitmap nothing(allocator, 1, 1);   // (the drawer always has a picture)
+  if (!effect || !nothing.valid()) [[unlikely]] return none;
+  SvgDrawer drawer(nothing, element, styles, fonts);
+  drawer.set_pictures(pictures);
+  if (!drawer.box_effect(filter.find("url(") != StringView::npos ? filter : StringView(), clip, mask, style, box, content, effect.get()) || !effect->does_something()) return none;
+  return SharedPointer<const paint::IGroupEffect>(util::move(effect));
+}
 
 void svg_natural_size(const dom::Node* svg, uint32_t* width, uint32_t* height, bool* shape_only) {
   double w = 0, h = 0, vb[4];
   const bool has_w = read_length(attr(svg, "width"), 300, &w) && !attr(svg, "width").trimmed().ends_with('%') && w > 0;
   const bool has_h = read_length(attr(svg, "height"), 150, &h) && !attr(svg, "height").trimmed().ends_with('%') && h > 0;
-  const bool box = parse_view_box(svg, vb);
+  const bool box = read_view_box(svg, vb);
   if (shape_only) *shape_only = !has_w && !has_h && box && vb[2] > 0;
   if (!has_w && !has_h) {
     w = box ? vb[2] : 300;
@@ -1464,32 +2624,18 @@ void svg_natural_size(const dom::Node* svg, uint32_t* width, uint32_t* height, b
   *height = static_cast<uint32_t>(h < 1 ? 1 : h > 4096 ? 4096 : h);
 }
 
-bool draw_svg(const dom::Node* svg, CanvasBitmap* bitmap, ISvgStyles* styles, ICanvasFonts* fonts) {
+bool draw_svg(const dom::Node* svg, CanvasBitmap* bitmap, ISvgStyles* styles, ICanvasFonts* fonts, ISvgPictures* pictures) {
   const double W = bitmap->width(), H = bitmap->height();
-  double vb[4];
-  double minx = 0, miny = 0, vw = W, vh = H;
-  if (parse_view_box(svg, vb)) {
-    minx = vb[0];
-    miny = vb[1];
-    vw = vb[2];
-    vh = vb[3];
+  double vb[4], vw = W, vh = H;
+  ViewMap m;
+  if (read_view_box(svg, vb)) {
+    m = fit_view(vb, attr(svg, "preserveaspectratio").trimmed(), W, H);
+    vw = vb[2], vh = vb[3];
   }
-  double sx = W / vw, sy = H / vh, tx, ty;
-  const StringView aspect = attr(svg, "preserveaspectratio").trimmed();
-  if (aspect.starts_with("none")) {
-    tx = -minx * sx;
-    ty = -miny * sy;
-  } else {
-    const bool slice = aspect.contains("slice");
-    const double s = slice ? (sx > sy ? sx : sy) : (sx < sy ? sx : sy);
-    sx = sy = s;
-    const double room_x = W - vw * s, room_y = H - vh * s;
-    tx = -minx * s + (aspect.contains("xMin") ? 0 : aspect.contains("xMax") ? room_x : room_x / 2);
-    ty = -miny * s + (aspect.contains("YMin") ? 0 : aspect.contains("YMax") ? room_y : room_y / 2);
-  }
-  bitmap->set_transform(make_transform(sx, 0, 0, sy, tx, ty));
+  bitmap->set_transform(make_transform(m.sx, 0, 0, m.sy, m.tx, m.ty));
   SvgDrawer drawer(*bitmap, svg, styles, fonts);
   drawer.set_view(vw, vh);
+  drawer.set_pictures(pictures);
   return drawer.draw(svg);
 }
 

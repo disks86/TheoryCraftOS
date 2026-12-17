@@ -730,6 +730,8 @@ class StyleSheet {
   bool animations(const Style& style, List<Animation>* out) const;
   bool filters(TextRef list, const Style& style, List<FilterFunction>* out) const;          // style.filter or style.backdrop_filter
   bool clip_path(const Style& style, ClipPath* out) const;
+  // The same for a value as written, with `em` pixels to an em.
+  static bool parse_clip_path(StringView value, double em, ClipPath* out);
 
   // --- at-rules
   // The rules read from now on belong to this cascade layer (an @import ... layer(name)); empty: none.

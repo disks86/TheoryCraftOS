@@ -3955,6 +3955,175 @@ static void test_svg() {
   CHECK(a.live == 0);
 }
 
+static void settle_page(Page& page, FakeEnvironment& env, int rounds = 600);
+
+// A page as it is painted: the top left `w` by `h` pixels of it.
+struct PaintedPage {
+  PaintedPage(TestAllocator& a, Page& page, uint32_t w, uint32_t h) : target(a, w, h) {
+    font::FontSet fonts(a);
+    fonts.add_bundled_fonts();
+    PagePicture picture(a);
+    ok = page.render_picture(&picture, fonts);
+    graphics::SoftwareRenderer2D renderer(target.surface, nullptr, &a);
+    const graphics::Rect2D all{0, 0, w, h};
+    renderer.fill_rect(all, 0xFFFFFFFFu);
+    paint::DisplayPainter painter(a, fonts, &page.objects());
+    painter.paint(renderer, picture.list, 0, 0, all);
+  }
+  uint32_t at(int32_t x, int32_t y) { return target.at(x, y) | 0xFF000000u; }
+  Surface32 target;
+  bool ok = false;
+};
+
+constexpr uint32_t kWhitePixel = 0xFFFFFFFFu, kRedPixel = 0xFFFF0000u, kLimePixel = 0xFF00FF00u, kBluePixel = 0xFF0000FFu, kBlackPixel = 0xFF000000u;
+static bool near_pixel(uint32_t a, uint32_t b, int by) {
+  for (int shift = 0; shift < 24; shift += 8) {
+    const int d = static_cast<int>((a >> shift) & 255) - static_cast<int>((b >> shift) & 255);
+    if (d > by || d < -by) return false;
+  }
+  return true;
+}
+
+static void test_svg_references() {
+  TestAllocator a;
+  MediaEnvironment media;
+  const auto drawing = [&](const char* inside, auto&& check) {   // one drawing of 40 by 40
+    FakeEnvironment env(a);
+    env.blobs["http://example.com/wide.svg"] = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='10'><rect width='20' height='10' fill='#0000ff'/></svg>";
+    Page page(a, env, "http://example.com/", media, true);
+    page.load(("<html><body><svg id=top width=40 height=40>" + std::string(inside) + "</svg></body></html>").c_str());
+    check([&](int32_t x, int32_t y) { return svg_pixel(a, page, 40, 40, x, y); });
+  };
+  // clip-path: the union of the shapes, in either unit, cut by a clip of its own; the rule; a basic shape; a reference to nothing
+  drawing("<clipPath id=c><rect width=10 height=40 /><rect x=30 width=10 height=40 /></clipPath><rect width=40 height=40 fill=red clip-path='url(#c)' />", [](auto at) {
+    CHECK(at(5, 20) == kRedPixel && at(35, 20) == kRedPixel && at(20, 20) == kWhitePixel);
+  });
+  drawing("<clipPath id=c clipPathUnits=objectBoundingBox><rect width=.5 height=.5 /></clipPath><rect x=10 y=10 width=20 height=20 fill=red clip-path='url(#c)' />", [](auto at) {
+    CHECK(at(12, 12) == kRedPixel && at(22, 12) == kWhitePixel && at(12, 22) == kWhitePixel);
+  });
+  drawing("<clipPath id=d><rect width=40 height=20 /></clipPath><clipPath id=c clip-path='url(#d)'><rect width=20 height=40 /></clipPath><g clip-path='url(#c)'><rect width=40 height=40 fill=red /></g>", [](auto at) {
+    CHECK(at(10, 10) == kRedPixel && at(30, 10) == kWhitePixel && at(10, 30) == kWhitePixel);
+  });
+  drawing("<clipPath id=c><path clip-rule=evenodd d='M0 0H40V40H0ZM10 10H30V30H10Z' /></clipPath><rect width=40 height=40 fill=red clip-path='url(#c)' />", [](auto at) { CHECK(at(5, 5) == kRedPixel && at(20, 20) == kWhitePixel); });
+  drawing("<rect width=40 height=40 fill=red style='clip-path:inset(10px 20px 0 0)' />", [](auto at) { CHECK(at(10, 20) == kRedPixel && at(10, 5) == kWhitePixel && at(30, 20) == kWhitePixel); });
+  drawing("<rect width=40 height=40 fill=red clip-path='url(#nothing)' /><clipPath id=e /><rect width=10 height=10 fill=blue clip-path='url(#e)' />", [](auto at) { CHECK(at(20, 20) == kRedPixel && at(5, 5) == kRedPixel); });
+  // mask: by luminance, by alpha, and outside of its region nothing is left
+  drawing("<mask id=m x=0 y=0 width=1 height=1><rect width=20 height=40 fill=white /><rect x=20 width=10 height=40 fill=black /></mask><rect width=40 height=40 fill=red mask='url(#m)' />", [](auto at) {
+    CHECK(at(10, 20) == kRedPixel && at(25, 20) == kWhitePixel && at(35, 20) == kWhitePixel);
+  });
+  drawing("<mask id=m maskUnits=userSpaceOnUse x=0 y=0 width=30 height=40 style='mask-type:alpha'><rect width=40 height=40 fill=black fill-opacity=.5 /></mask><rect width=40 height=40 fill=red mask='url(#m)' />", [](auto at) {
+    CHECK(near_pixel(at(10, 20), 0xFFFF8080u, 3) && at(35, 20) == kWhitePixel);
+  });
+  // patterns: in both units, with a view box, a transform, and what is inherited from another
+  drawing("<pattern id=p width=10 height=10 patternUnits=userSpaceOnUse><rect width=5 height=10 fill=red /></pattern><rect width=40 height=20 fill='url(#p)' />"
+          "<pattern id=q href='#p' patternTransform='translate(5 0)' /><rect y=20 width=40 height=20 fill='url(#q)' />", [](auto at) {
+    CHECK(at(2, 5) == kRedPixel && at(7, 5) == kWhitePixel && at(32, 5) == kRedPixel && at(2, 25) == kWhitePixel && at(7, 25) == kRedPixel);
+  });
+  drawing("<pattern id=p width=.5 height=.5 viewBox='0 0 2 2'><rect width=1 height=2 fill=blue /></pattern><rect width=40 height=40 fill='url(#p)' />", [](auto at) {
+    CHECK(at(5, 10) == kBluePixel && at(15, 10) == kWhitePixel && at(25, 30) == kBluePixel);
+  });
+  // markers: at the ends and between, turned as the line goes, as large as the stroke is wide
+  drawing("<marker id=m markerWidth=4 markerHeight=4 refX=2 refY=2><rect width=4 height=4 fill=red /></marker><path d='M10 10H30V30' fill=none stroke=black stroke-width=2 marker-start='url(#m)' marker-end='url(#m)' />", [](auto at) {
+    CHECK(at(7, 7) == kRedPixel && at(13, 13) == kRedPixel && at(27, 27) == kRedPixel && at(27, 13) == kWhitePixel && at(20, 10) == kBlackPixel);
+  });
+  drawing("<marker id=m markerUnits=userSpaceOnUse markerWidth=10 markerHeight=4 refY=2 orient=auto><rect width=10 height=4 fill=red /></marker><path d='M10 5V20' stroke=black marker-end='url(#m)' />", [](auto at) {
+    CHECK(at(10, 26) == kRedPixel && at(16, 20) == kWhitePixel);
+  });
+  // drawings inside drawings, and symbols
+  drawing("<svg x=10 y=10 width=20 height=20 viewBox='0 0 2 2'><rect width=1 height=1 fill=red /><rect x=1 y=1 width=5 height=5 fill=blue /></svg>"
+          "<symbol id=s viewBox='0 0 1 1'><rect width=1 height=1 fill=lime /></symbol><use href='#s' x=30 width=10 height=10 />", [](auto at) {
+    CHECK(at(15, 15) == kRedPixel && at(25, 25) == kBluePixel && at(35, 35) == kWhitePixel && at(35, 5) == kLimePixel && at(5, 5) == kWhitePixel);
+  });
+  // pictures keep their shape (or not), and tell the page when they are there
+  drawing("<image href=wide.svg width=40 height=40 />", [](auto at) { CHECK(at(20, 20) == kBluePixel && at(20, 5) == kWhitePixel && at(20, 35) == kWhitePixel); });
+  drawing("<image href=wide.svg width=40 height=40 preserveAspectRatio=none />", [](auto at) { CHECK(at(20, 2) == kBluePixel && at(20, 38) == kBluePixel); });
+  {
+    FakeEnvironment env(a);
+    env.blobs["http://example.com/wide.svg"] = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='10'/>";
+    Page page(a, env, "http://example.com/", media, true);
+    page.load("<html><body><p id=out></p><svg width=40 height=40><image id=i href=wide.svg width=40 height=40 /><image id=n href=none.svg width=40 height=40 /></svg>"
+              "<script>const o = document.getElementById('out'), say = e => o.textContent += e.target.id + e.type + ' ';"
+              "for (const e of ['i', 'n']) for (const t of ['load', 'error']) document.getElementById(e).addEventListener(t, say)</script></body></html>");
+    HtmlDocument doc(a);
+    page.render(&doc);
+    settle_page(page, env, 100);
+    const std::string text = page_text(page, 60);
+    CHECK(text.find("iload") != std::string::npos && text.find("nerror") != std::string::npos && text.find("ierror") == std::string::npos);
+  }
+  // gradients: the transform, the spread, and stops that another has
+  drawing("<linearGradient id=g gradientUnits=userSpaceOnUse x2=10 spreadMethod=repeat><stop stop-color=red /><stop offset=.5 stop-color=red /><stop offset=.5 stop-color=blue /><stop offset=1 stop-color=blue /></linearGradient>"
+          "<linearGradient id=h href='#g' gradientTransform='rotate(90)' /><rect width=40 height=20 fill='url(#g)' /><rect y=20 width=40 height=20 fill='url(#h)' />", [](auto at) {
+    CHECK(at(2, 5) == kRedPixel && at(7, 5) == kBluePixel && at(32, 5) == kRedPixel && at(37, 5) == kBluePixel && at(2, 22) == kRedPixel && at(30, 27) == kBluePixel);
+  });
+  // text on a path runs where the path does: down the right side
+  drawing("<path id=w d='M30 2V38' /><text font-size=12 fill=black><textPath href='#w'>HHHH</textPath></text>", [](auto at) {
+    int left = 0, right = 0;
+    for (int32_t y = 0; y < 40; ++y)
+      for (int32_t x = 0; x < 40; ++x) (x < 29 ? left : right) += (at(x, y) & 255) < 128;
+    CHECK(left == 0 && right > 40);
+  });
+  // the stroke first, then the fill
+  drawing("<rect x=10 y=10 width=20 height=20 fill=red stroke=blue stroke-width=10 paint-order=stroke />", [](auto at) { CHECK(at(12, 20) == kRedPixel && at(7, 20) == kBluePixel); });
+  // kernelUnitLength: one step of the kernel is so many user units
+  drawing("<filter id=f x=0 y=0 width=1 height=1 color-interpolation-filters=sRGB><feConvolveMatrix order='3 1' kernelMatrix='1 0 0' divisor=1 targetX=1 edgeMode=none kernelUnitLength=10 /></filter>"
+          "<g filter='url(#f)'><rect width=40 height=40 fill=none stroke=none /><rect x=10 width=10 height=40 fill=red /><rect x=39 width=1 height=40 fill=blue /><rect width=1 height=40 fill=blue /></g>", [](auto at) {
+    CHECK((near_pixel(at(5, 20), kRedPixel, 40) || near_pixel(at(25, 20), kRedPixel, 40)) && !near_pixel(at(15, 20), kRedPixel, 100));
+  });
+  // what refers to itself ends
+  drawing("<pattern id=p width=10 height=10 patternUnits=userSpaceOnUse><rect width=10 height=10 fill='url(#p)' /></pattern><rect width=40 height=40 fill='url(#p)' />"
+          "<mask id=m><rect width=40 height=40 fill=white mask='url(#m)' /></mask><rect width=40 height=40 mask='url(#m)' /><clipPath id=c clip-path='url(#c)'><rect width=5 height=5 /></clipPath><rect width=9 height=9 clip-path='url(#c)' />"
+          "<marker id=k markerWidth=4 markerHeight=4><path d='M0 0L3 3' stroke=red marker-end='url(#k)' /></marker><path d='M0 0L9 9' marker-end='url(#k)' /><g id=u><use href='#u' /></g>"
+          "<linearGradient id=g href='#h' /><linearGradient id=h href='#g' /><rect width=4 height=4 fill='url(#g)' /><filter id=f><feImage href='#z' /></filter><rect id=z width=9 height=9 filter='url(#f)' />", [](auto at) { (void)at(1, 1); });
+
+  // elements of the page: filters, clips and masks from a drawing
+  const auto page_with = [&](const char* defs, const char* style, auto&& check) {
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, true);
+    page.load(("<!doctype html><style>body{margin:0}#t{position:absolute;left:10px;top:10px;width:40px;height:40px;background:#f00;" + std::string(style) + "}</style><svg width=0 height=0 style='position:absolute'>" + defs +
+               "</svg><div id=t></div>").c_str());
+    PaintedPage painted(a, page, 70, 70);
+    CHECK(painted.ok);
+    check([&](int32_t x, int32_t y) { return painted.at(x, y); });
+  };
+  page_with("<filter id=f x=0 y=0 width=2 height=2><feOffset dx=15 dy=5 /></filter>", "filter:url(#f)", [](auto at) { CHECK(at(12, 30) == kWhitePixel && at(60, 30) == kRedPixel && at(30, 12) == kWhitePixel && at(30, 52) == kRedPixel); });
+  page_with("<filter id=f x=0 y=0 width=2 height=2><feOffset dx=15 /></filter>", "filter:invert(1) url(#f)", [](auto at) { CHECK(near_pixel(at(60, 30), 0xFF00FFFFu, 2) && at(12, 30) == kWhitePixel); });
+  page_with("", "filter:url(#none)", [](auto at) { CHECK(at(30, 30) == kRedPixel); });
+  page_with("<filter id=f />", "filter:url(#f)", [](auto at) { CHECK(at(30, 30) == kWhitePixel); });
+  page_with("<rect id=r x=10 y=10 width=10 height=10 fill=blue /><filter id=f x=0 y=0 width=1 height=1><feImage href='#r' result=i /><feMerge><feMergeNode in=SourceGraphic /><feMergeNode in=i /></feMerge></filter>", "filter:url(#f)",
+            [](auto at) { CHECK(at(12, 12) == kRedPixel && at(25, 25) == kBluePixel && at(35, 35) == kRedPixel); });
+  page_with("<clipPath id=c><rect width=20 height=40 /></clipPath>", "clip-path:url(#c)", [](auto at) { CHECK(at(15, 30) == kRedPixel && at(40, 30) == kWhitePixel); });
+  page_with("", "clip-path:path('M0 0H20V40H0Z')", [](auto at) { CHECK(at(15, 30) == kRedPixel && at(40, 30) == kWhitePixel); });
+  page_with("<mask id=m maskContentUnits=objectBoundingBox><rect width=.5 height=1 fill=white /></mask>", "mask:url(#m)", [](auto at) { CHECK(at(15, 30) == kRedPixel && at(40, 30) == kWhitePixel); });
+
+  // markup that is cut off or damaged: something is drawn, or nothing; it never goes wrong
+  const std::string whole = "<svg width=40 height=40 viewBox='0 0 40 40'><defs><clipPath id=c clipPathUnits=objectBoundingBox><circle cx=.5 cy=.5 r=.5 /></clipPath><mask id=m><rect width=40 height=40 fill='url(#g)' /></mask>"
+      "<linearGradient id=g gradientTransform='rotate(45) scale(2)' spreadMethod=reflect x2=.3><stop stop-color=red /><stop offset=1 stop-color=yellow /></linearGradient><pattern id=p width=9 height=9 patternUnits=userSpaceOnUse viewBox='0 0 3 3'>"
+      "<path d='M0 0L3 3' stroke=red /></pattern><marker id=k viewBox='0 0 9 9' markerWidth=4 markerHeight=4 orient=auto-start-reverse><path d='M0 0L9 5L0 9z' /></marker>"
+      "<filter id=f><feConvolveMatrix order=3 kernelMatrix='1 1 1 1 1 1 1 1 1' kernelUnitLength='2 1' /></filter></defs><g clip-path='url(#c)' mask='url(#m)'><rect width=40 height=40 fill='url(#p)' filter='url(#f)' /></g>"
+      "<path id=w d='M2 20C9 0 20 40 38 9A5 6 30 0 1 30 30' marker-mid='url(#k)' marker-end='url(#k)' stroke=black /><text font-size=8><textPath href='#w' startOffset='10%'>abc <tspan dy=2>de</tspan></textPath></text>"
+      "<svg x=5 y=5 width=9 height=9 viewBox='0 0 4 4' preserveAspectRatio='xMinYMax slice'><circle r=3 style='clip-path:polygon(0 0,100% 0,50% 100%)' /></svg></svg>";
+  const auto draw_it = [&](const std::string& markup) {
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, true);
+    page.load(("<html><body>" + markup).c_str());
+    HtmlDocument doc(a);
+    page.render(&doc);
+  };
+  for (size_t n = 0; n <= whole.size(); n += 7) draw_it(whole.substr(0, n));
+  uint32_t seed = 1;
+  for (int i = 0; i < 400; ++i) {
+    std::string hurt = whole;
+    for (int k = 0; k < 3; ++k) {
+      seed = seed * 1103515245u + 12345u;
+      hurt[(seed >> 8) % hurt.size()] ^= static_cast<char>(1 << ((seed >> 4) % 7));
+    }
+    for (char& c : hurt)
+      if (c == 0) c = ' ';
+    draw_it(hurt);
+  }
+  CHECK(a.live == 0);
+}
+
 static std::string value_of(Page& page, const char* id) {
   String v(page.document().allocator());
   dom::get_value(page.document().element_by_id(id), &v);
@@ -8043,7 +8212,7 @@ static void serve(FakeEnvironment& env, const char* path, const char* type, cons
 }
 
 // Lets the timers of a page run (the network and the workers with them) until none is waiting.
-static void settle_page(Page& page, FakeEnvironment& env, int rounds = 600) {
+static void settle_page(Page& page, FakeEnvironment& env, int rounds) {
   for (int i = 0; i < rounds; ++i) {
     double due;
     if (!page.next_timer(&due)) {
@@ -9701,6 +9870,7 @@ int main(int argc, char** argv) {
   RUN(test_interface_surface);
   RUN(test_reference_surface);
   RUN(test_svg);
+  RUN(test_svg_references);
   RUN(test_input_more);
   RUN(test_wpt);
   if (g_failed) {

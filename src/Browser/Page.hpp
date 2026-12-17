@@ -164,7 +164,7 @@ class IPageEnvironment : public IObjectEnvironment {
   ~IPageEnvironment() = default;
 };
 
-class Page final : public script::IHost, public IDomHost, public dom::IScriptRunner, public IStyleSource, public IFrameSource, public IContainerSizes, private ISvgStyles, private ICanvasFonts, private paint::IFramePictures {
+class Page final : public script::IHost, public IDomHost, public dom::IScriptRunner, public IStyleSource, public IFrameSource, public IContainerSizes, private ISvgStyles, private ICanvasFonts, private paint::IFramePictures, private paint::IGroupEffects {
  public:
   static constexpr uint32_t kMaxExternalScripts = 96, kMaxStyleSheets = 32;
   static constexpr uint64_t kMaxScriptBytes = 16u << 20, kMaxStyleSheetBytes = 8u << 20;   // (a big site's script bundle is 10 MB, its style sheet 4: what a fetch may return is capped at 16 MiB by the loader)
@@ -473,6 +473,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   };
 
   bool start_engine();
+  // (paint::IGroupEffects)
+  SharedPointer<const paint::IGroupEffect> group_effect(uint32_t node, const Style& style, const paint::IRect& box, const paint::IRect& content) override;
   // (ISvgStyles)
   const StyleSheet& svg_sheet() override { return style_sheet(); }
   bool font_face_set(uint32_t index, StringView family, StringView descriptors, StringView sources) override;

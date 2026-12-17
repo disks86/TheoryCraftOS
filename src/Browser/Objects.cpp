@@ -284,7 +284,7 @@ bool decode_data_url(allocators::IAllocator& allocator, StringView url, ByteBuff
 }
 
 PageObjects::PageObjects(allocators::IAllocator& allocator)
-    : allocator_(allocator), cache_(allocator), images_(allocator), videos_(allocator), canvases_(allocator), svgs_(allocator), css_images_(allocator), events_(allocator), mse_(allocator), eme_(allocator), blobs_(allocator) {}
+    : allocator_(allocator), cache_(allocator), images_(allocator), videos_(allocator), canvases_(allocator), svgs_(allocator), css_images_(allocator), svg_pictures_(allocator), events_(allocator), mse_(allocator), eme_(allocator), blobs_(allocator) {}
 
 PageObjects::~PageObjects() {
   for (uint64_t i = 0; i < images_.count(); ++i) release_scaled(&images_[i]->scaled);
@@ -313,8 +313,50 @@ PageObjects::SvgSlot* PageObjects::find_svg(uint32_t serial) {
   return nullptr;
 }
 
+class PageObjects::SvgPictures final : public ISvgPictures {
+ public:
+  SvgPictures(PageObjects& objects, IObjectEnvironment& env, StringView base) : objects_(objects), env_(env), base_(base) {}
+  bool svg_picture(const dom::Node* element, StringView address, ImageSource* out) override { return objects_.svg_picture(element, address, env_, base_, out); }
+
+ private:
+  PageObjects& objects_;
+  IObjectEnvironment& env_;
+  StringView base_;
+};
+
+bool PageObjects::svg_picture(const dom::Node* element, StringView address, IObjectEnvironment& env, StringView base, ImageSource* out) {
+  String absolute(allocator_);
+  bool failed = false;
+  int32_t at = -1;
+  if (address.starts_with("data:") || address.starts_with("blob:") ? absolute.assign(address) : resolve_reference(allocator_, base, address, &absolute)) at = load_image_url(env, absolute.view(), &failed);
+  else failed = absolute.assign(address);
+  if (element->is_tag("image") && (at >= 0 || failed)) {   // (each address is told of once)
+    SvgPicture* known = nullptr;
+    for (SvgPicture& p : svg_pictures_) known = p.serial == element->serial ? &p : known;
+    if (!known || !known->url.view().equals(absolute.view())) {
+      if (!known) {
+        SvgPicture fresh(allocator_);
+        fresh.serial = element->serial;
+        if (svg_pictures_.push_back(util::move(fresh))) known = &svg_pictures_[svg_pictures_.count() - 1];
+      }
+      if (known && known->url.assign(absolute.view())) queue(element->serial, at >= 0 ? "load" : "error");
+    }
+  }
+  if (at < 0) return false;
+  const media::Image& image = cache_[static_cast<uint64_t>(at)]->image;
+  *out = {image.frame(0), image.width(), image.height(), image.width()};
+  return out->valid();
+}
+
+SharedPointer<const paint::IGroupEffect> PageObjects::group_effect(const dom::Node* element, const Style& style, const StyleSheet& sheet, const paint::IRect& box, const paint::IRect& content,
+                                                                    ISvgStyles* styles, IObjectEnvironment& env, StringView base) {
+  Lock lock(*this);
+  SvgPictures pictures(*this, env, base);
+  return make_group_effect(allocator_, element, style, sheet, box, content, styles, fonts_, &pictures);
+}
+
 // An <svg> of the page: drawn again whenever the document has changed.
-void PageObjects::sync_svg(dom::Document& doc, dom::Node* n, ISvgStyles* styles) {
+void PageObjects::sync_svg(dom::Document& doc, dom::Node* n, ISvgStyles* styles, IObjectEnvironment& env, StringView base) {
   for (const dom::Node* p = n->parent; p; p = p->parent)
     if (p->is_tag("svg")) return;   // (inside another svg: that one draws it)
   if (!dom::is_connected(n)) return;
@@ -333,7 +375,8 @@ void PageObjects::sync_svg(dom::Document& doc, dom::Node* n, ISvgStyles* styles)
   if (uint64_t{w} * h > 4u << 20) return;
   auto bitmap = UniquePointer<CanvasBitmap>::make(allocator_, allocator_, w, h);
   if (!bitmap || !bitmap->valid()) return;
-  draw_svg(n, bitmap.get(), styles, fonts_);
+  SvgPictures pictures(*this, env, base);
+  draw_svg(n, bitmap.get(), styles, fonts_, &pictures);
   slot->fonts = fonts;
   slot->bitmap = util::move(bitmap);
   slot->width = w;
@@ -1011,10 +1054,14 @@ void PageObjects::sync(dom::Document& doc, IObjectEnvironment& env, StringView b
     if (!n || !n->is_element()) continue;
     if (n->is_tag("img")) sync_image(n, env, base, media, nullptr);
     else if (n->is_tag("video") || n->is_tag("audio")) sync_video(n, env, base, media, &video_fetches);
-    else if (n->is_tag("svg")) sync_svg(doc, n, styles);
+    else if (n->is_tag("svg")) sync_svg(doc, n, styles, env, base);
   }
   for (uint64_t i = svgs_.count(); i > 0; --i)
     if (!svgs_[i - 1]->seen) svgs_.remove_at(i - 1);
+  for (uint64_t i = svg_pictures_.count(); i > 0; --i) {
+    const dom::Node* n = doc.by_serial(svg_pictures_[i - 1].serial);
+    if (!n || !dom::is_connected(n)) svg_pictures_.remove_at(i - 1);
+  }
   for (uint64_t i = images_.count(); i > 0; --i) {
     if (images_[i - 1]->seen) continue;
     release_scaled(&images_[i - 1]->scaled);

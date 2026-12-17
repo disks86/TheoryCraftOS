@@ -450,6 +450,11 @@ namespace {
 
 uint32_t gradient_color(const CanvasPaint& p, double t) {
   if (p.stop_count == 0) return 0;
+  if (p.spread != CanvasPaint::Spread::Pad && t - t == 0) {
+    const bool reflect = p.spread == CanvasPaint::Spread::Reflect;
+    t = dmod(t, reflect ? 2.0 : 1.0);
+    if (reflect && t > 1) t = 2 - t;
+  }
   if (t <= p.stops[0].offset) return p.stops[0].color;
   if (t >= p.stops[p.stop_count - 1].offset) return p.stops[p.stop_count - 1].color;
   for (uint32_t i = 1; i < p.stop_count; ++i) {
@@ -1016,6 +1021,7 @@ void CanvasBitmap::reset() {
   masks_.clear();
   mask_bytes_ = 0;
   release_blocks(patterns_);
+  pattern_bytes_ = 0;
   state_ = CanvasState();
   state_.clip_x1 = static_cast<int32_t>(width_);
   state_.clip_y1 = static_cast<int32_t>(height_);
@@ -1180,6 +1186,7 @@ uint32_t CanvasBitmap::paint_color(const CanvasPaint& p, const Transform& invers
   if (p.kind == CanvasPaint::Kind::Solid) return p.color;
   double ux, uy;
   transform_point(inverse, px, py, &ux, &uy);
+  if (p.placed) transform_point(p.to_own, ux, uy, &ux, &uy);
   switch (p.kind) {
     case CanvasPaint::Kind::Linear: {
       const double dx = p.x1 - p.x0, dy = p.y1 - p.y0, len2 = dx * dx + dy * dy;
@@ -1219,20 +1226,36 @@ uint32_t CanvasBitmap::paint_color(const CanvasPaint& p, const Transform& invers
     case CanvasPaint::Kind::Pattern: {
       if (p.pattern == 0 || p.pattern > patterns_.count()) return 0;
       const Block& b = patterns_[p.pattern - 1];
-      int64_t ix = static_cast<int64_t>(dfloor(ux)), iy = static_cast<int64_t>(dfloor(uy));
-      if (p.repeat_x) {
-        ix %= static_cast<int64_t>(b.width);
-        if (ix < 0) ix += b.width;
-      } else if (ix < 0 || ix >= static_cast<int64_t>(b.width)) {
-        return 0;
+      const auto pixel = [&](int64_t ix, int64_t iy) -> uint32_t {
+        if (p.repeat_x) {
+          ix %= static_cast<int64_t>(b.width);
+          if (ix < 0) ix += b.width;
+        } else if (ix < 0 || ix >= static_cast<int64_t>(b.width)) {
+          return 0;
+        }
+        if (p.repeat_y) {
+          iy %= static_cast<int64_t>(b.height);
+          if (iy < 0) iy += b.height;
+        } else if (iy < 0 || iy >= static_cast<int64_t>(b.height)) {
+          return 0;
+        }
+        return b.pixels[static_cast<uint64_t>(iy) * b.width + static_cast<uint64_t>(ix)];
+      };
+      if (!p.smooth) return pixel(static_cast<int64_t>(dfloor(ux)), static_cast<int64_t>(dfloor(uy)));
+      // the four pixels around the place, by how near they are (and by their alpha: a transparent one has no colour)
+      const double left = dfloor(ux - 0.5), top = dfloor(uy - 0.5), fx = ux - 0.5 - left, fy = uy - 0.5 - top;
+      double sum[4] = {0, 0, 0, 0};   // blue, green, red, alpha
+      for (int i = 0; i < 4; ++i) {
+        const double weight = (i & 1 ? fx : 1 - fx) * (i & 2 ? fy : 1 - fy);
+        const uint32_t c = pixel(static_cast<int64_t>(left) + (i & 1), static_cast<int64_t>(top) + (i >> 1));
+        const double alpha = weight * (c >> 24);
+        for (int k = 0; k < 3; ++k) sum[k] += alpha * ((c >> (8 * k)) & 0xFF);
+        sum[3] += alpha;
       }
-      if (p.repeat_y) {
-        iy %= static_cast<int64_t>(b.height);
-        if (iy < 0) iy += b.height;
-      } else if (iy < 0 || iy >= static_cast<int64_t>(b.height)) {
-        return 0;
-      }
-      return b.pixels[static_cast<uint64_t>(iy) * b.width + static_cast<uint64_t>(ix)];
+      if (sum[3] < 0.5) return 0;
+      uint32_t out = static_cast<uint32_t>(sum[3] + 0.5) << 24;
+      for (int k = 0; k < 3; ++k) out |= static_cast<uint32_t>(sum[k] / sum[3] + 0.5) << (8 * k);
+      return out;
     }
     default: return p.color;
   }
@@ -2022,7 +2045,7 @@ bool CanvasBitmap::put_image_data(const ImageSource& source, int32_t dx, int32_t
 }
 
 uint32_t CanvasBitmap::add_pattern(const ImageSource& source) {
-  if (!source.valid() || patterns_.count() >= 64) return 0;
+  if (!source.valid() || patterns_.count() >= kMaxPatterns || uint64_t{source.width} * source.height * 4 > kMaxPatternBytes - pattern_bytes_) return 0;
   Block b;
   if (!make_block(source.width, source.height, &b)) return 0;
   for (uint32_t j = 0; j < source.height; ++j)
@@ -2031,6 +2054,7 @@ uint32_t CanvasBitmap::add_pattern(const ImageSource& source) {
     release_block(&b);
     return 0;
   }
+  pattern_bytes_ += uint64_t{source.width} * source.height * 4;
   return static_cast<uint32_t>(patterns_.count());
 }
 

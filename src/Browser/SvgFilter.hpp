@@ -25,7 +25,8 @@
 //               color-interpolation-filters
 //
 // The work is done on premultiplied floating point pixels in the scale the drawing is shown at, so that blurs and noise are as fine as the screen. What a primitive
-// says in user units (a blur's deviation, an offset, a light's place) is turned into pixels; kernelUnitLength is not looked at, as in other browsers.
+// says in user units (a blur's deviation, an offset, a light's place) is turned into pixels. A primitive with a kernelUnitLength works on a picture whose pixels are that
+// large, made of the other one and turned back into it.
 #pragma once
 #include "Allocators/IAllocator.hpp"
 #include "Browser/Canvas.hpp"
@@ -64,7 +65,8 @@ class ISvgFilterHost {
   virtual SvgFilterLook filter_look(const dom::Node* primitive) = 0;
   // feImage: draws the element with that id as <use> would, in the user space `onto` is set to; and reads the picture behind an address. False: there is none.
   virtual bool draw_referenced(StringView id, CanvasBitmap* onto) = 0;
-  virtual bool read_picture(StringView address, media::Image* out) = 0;
+  // (`own`: for the pixels, if they are not kept elsewhere)
+  virtual bool read_picture(const dom::Node* element, StringView address, media::Image* own, ImageSource* out) = 0;
 
  protected:
   ISvgFilterHost() = default;
@@ -168,6 +170,10 @@ class SvgFilterRun {
   Shared lighting(const dom::Node* n, const Picture& in, const Area& from, const SvgFilterLook& look, bool specular) const;
   Pixel premultiplied(uint32_t color, bool linear) const;
   float converted(float v, bool to_linear) const;
+  // The picture as one whose pixels are `across` by `down` pixels of it, for a filter whose frame is `to`.
+  Shared resampled(const Picture& in, const SvgFilterRun& to, double across, double down) const;
+  // Runs a primitive on pixels as large as its kernelUnitLength says. Null if it says nothing (or memory ran out: `*failed`).
+  Shared in_kernel_units(const dom::Node* n, const SvgFilterLook& look, const Input& in, const Area& area, bool* failed) const;
 
   allocators::IAllocator& allocator_;
   SvgFilterFrame frame_;

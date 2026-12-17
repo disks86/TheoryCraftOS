@@ -336,6 +336,10 @@ static void test_floats() {
   Laid i(page("<div id=c style='width:200px'>ab<span id=f style='float:left;width:30px;height:16px'></span> cd ef gh ij kl</div>").c_str());
   CHECK(i.abs_y("f") == 16);   // the line "ab cd ef gh ij kl" fits on one line: the float goes under it
 
+  // a box out of the flow in front of floats: each is placed once, side by side from the top
+  Laid k(page("<div id=c style='width:200px'><p style='position:absolute;margin:0'>x</p><div id=f style='float:left;width:30px;height:16px'></div> <div id=g style='float:left;width:30px;height:16px'></div></div>").c_str());
+  CHECK(k.abs_x("f") == 0 && k.abs_y("f") == 0 && k.abs_x("g") == 30 && k.abs_y("g") == 0);
+
   // floats are margin boxes: margins push neighbours away
   Laid j(page("<div style='width:200px'><div id=a style='float:left;width:20px;height:10px;margin:5px'></div><div id=b style='float:left;width:20px;height:10px'></div></div>").c_str());
   CHECK(j.abs_x("a") == 5 && j.abs_y("a") == 5 && j.abs_x("b") == 30);

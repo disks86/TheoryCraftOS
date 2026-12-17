@@ -438,6 +438,10 @@ LayoutUnit LayoutContext::layout_inline_content(BoxId id, LayoutUnit content_wid
         // a float at the start of a chunk is placed now (at the top of this line, if nothing is on it yet) or after the line
         if (tokens[chunk_pos].type == Token::Type::Float) {
           Token& ft = tokens[chunk_pos];
+          if (ft.hidden) {   // (it has its place already: the line was begun again after it, and a positioned box is in front of it)
+            end = ++chunk_pos;
+            continue;
+          }
           if (!has_content && floats_) {
             place_float(ft.box, id, content_top + cursor_y);
             ft.hidden = true;

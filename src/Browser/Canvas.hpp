@@ -153,6 +153,11 @@ struct CanvasPaint {
   GradientStop stops[kMaxStops];
   uint32_t pattern = 0;                          // Pattern: which picture (CanvasBitmap::add_pattern())
   bool repeat_x = true, repeat_y = true;
+  bool smooth = false;                           // Pattern: mixed from the pixels around a place, where its pixels are not those of the canvas
+  enum class Spread : uint8_t { Pad, Reflect, Repeat };
+  Spread spread = Spread::Pad;                   // a gradient before its first and after its last stop
+  bool placed = false;                           // the numbers above are in a space of the paint's own ...
+  Transform to_own = Transform::Identity();      // ... and this leads from the user space into it
 
   void add_stop(double offset, uint32_t color);
 };
@@ -192,6 +197,8 @@ class CanvasBitmap {
   static constexpr uint64_t kMaxPixels = 1u << 24;
   static constexpr uint32_t kMaxPendingOps = 24000;
   static constexpr uint32_t kMaxStates = 128;
+  static constexpr uint32_t kMaxPatterns = 1024;
+  static constexpr uint64_t kMaxPatternBytes = 64u << 20;
 
   CanvasBitmap(allocators::IAllocator& allocator, uint32_t width, uint32_t height);
   ~CanvasBitmap();
@@ -314,6 +321,7 @@ class CanvasBitmap {
   List<Op> ops_;
   List<Block> op_images_;
   List<Block> patterns_;
+  uint64_t pattern_bytes_ = 0;
   List<Mask> masks_;
   uint64_t mask_bytes_ = 0;
   CanvasState state_;

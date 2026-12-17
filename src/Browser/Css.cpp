@@ -1628,7 +1628,7 @@ const PropertyName kProperties[] = {
     {"animation-direction", pAnimationDirection}, {"animation-fill-mode", pAnimationFillMode}, {"animation-play-state", pAnimationPlayState},
     {"filter", pFilter}, {"-webkit-filter", pFilter}, {"backdrop-filter", pBackdropFilter}, {"-webkit-backdrop-filter", pBackdropFilter}, {"clip-path", pClipPath},
     {"fill", pSvg}, {"stroke", pSvg}, {"stroke-width", pSvg}, {"fill-opacity", pSvg}, {"stroke-opacity", pSvg}, {"stroke-miterlimit", pSvg}, {"stroke-dashoffset", pSvg},
-    {"stroke-linecap", pSvg}, {"stroke-linejoin", pSvg}, {"fill-rule", pSvg}, {"stroke-dasharray", pSvg}, {"text-anchor", pSvg}, {"stop-color", pSvg}, {"stop-opacity", pSvg},
+    {"stroke-linecap", pSvg}, {"stroke-linejoin", pSvg}, {"fill-rule", pSvg}, {"stroke-dasharray", pSvg}, {"clip-rule", pSvg}, {"marker", pSvg}, {"marker-start", pSvg}, {"marker-mid", pSvg}, {"marker-end", pSvg}, {"mask-type", pSvg}, {"paint-order", pSvg}, {"color-interpolation", pSvg}, {"image-rendering", pSvg}, {"text-anchor", pSvg}, {"stop-color", pSvg}, {"stop-opacity", pSvg},
     {"flood-color", pSvg}, {"flood-opacity", pSvg}, {"lighting-color", pSvg}, {"color-interpolation-filters", pSvg}, {"dominant-baseline", pSvg}, {"alignment-baseline", pSvg},
     {"baseline-shift", pSvg},
     {"-webkit-clip-path", pClipPath}, {"writing-mode", pWritingMode}, {"direction", pDirection}, {"unicode-bidi", pUnicodeBidi}, {"color-scheme", pColorScheme}, {"scroll-snap-type", pScrollSnapType},
@@ -5674,6 +5674,14 @@ bool StyleSheet::clip_path(const Style& style, ClipPath* out) const {
   return false;
 }
 
+bool StyleSheet::parse_clip_path(StringView value, double em, ClipPath* out) {
+  EvalContext c;
+  c.font_px = em;
+  if (parse_clip_path_text(value, c, out)) return true;
+  *out = ClipPath();
+  return false;
+}
+
 bool StyleSheet::parse(StringView css, const MediaEnvironment& env) {
   env_ = &env;
   viewport_w_ = env.width > 0 ? env.width : 640;
@@ -7004,6 +7012,11 @@ void StyleSheet::each_svg_declaration(const dom::Node* element, StringView inlin
       case pFontVariationSettings: name = "font-variation-settings"; break;
       case pFontVariant: name = "font-variant"; break;
       case pFilter: name = "filter"; break;
+      case pClipPath: name = "clip-path"; break;
+      case pMask: name = "mask"; break;
+      case pMaskImage: name = "mask"; break;
+      case pOverflow: name = "overflow"; break;
+      case pOverflowX: name = "overflow"; break;
       case pLetterSpacing: name = "letter-spacing"; break;
       case pWordSpacing: name = "word-spacing"; break;
       case pWhiteSpace: name = "white-space"; break;
