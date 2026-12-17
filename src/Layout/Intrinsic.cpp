@@ -38,6 +38,16 @@ void LayoutContext::intrinsic_widths(BoxId id, LayoutUnit* min_content, LayoutUn
     LayoutUnit w, h;
     size_replaced(b, &w, &h);
     lo = hi = w;
+  } else if (b.look == ControlLook::Menu) {
+    StringView rest = b.text.view(), line;
+    for (uint64_t end = 0; end != StringView::npos && !rest.empty(); rest = end == StringView::npos ? StringView() : rest.substr(end + 1)) {
+      end = rest.find('\n');
+      line = end == StringView::npos ? rest : rest.first(end);
+      if (!line.empty()) hi = max(hi, options_.measurer->width(b.style, line));
+    }
+    lo = hi = LayoutUnit::from_px(hi.ceil());
+  } else if (b.has_natural_width) {
+    lo = hi = b.natural_width;
   } else if (b.inline_content) {
     const bool wraps = style_wraps(b.style);
     List<Token> wide(tree_.allocator()), narrow(tree_.allocator());

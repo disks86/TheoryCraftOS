@@ -161,8 +161,9 @@ static void test_styled_field() {
   Shot plain(page("<input style='width:100px'>"), 200, 60);
   Shot styled(page("<input style='width:100px;border:none;background:transparent'>"), 200, 60);
   Shot only_border(page("<input style='width:100px;border:0'>"), 200, 60);
-  Shot only_background(page("<input style='width:100px;background:#fff'>"), 200, 60);   // (the default border stays)
-  CHECK(plain.ink(0, 0, 200, 60) > 0 && styled.ink(0, 0, 200, 60) == 0 && only_border.ink(0, 0, 200, 60) == 0 && only_background.ink(0, 0, 200, 60) == plain.ink(0, 0, 200, 60));
+  Shot only_background(page("<input style='width:100px;background:#fff'>"), 200, 60);   // (the default border stays, as a plain one: 2px inset)
+  CHECK(plain.ink(0, 0, 200, 60) > 0 && styled.ink(0, 0, 200, 60) == 0 && only_border.ink(0, 0, 200, 60) == 0 && only_background.ink(0, 0, 200, 60) > plain.ink(0, 0, 200, 60) &&
+        only_background.rgb(50, 1) != 0xFFFFFFu && plain.rgb(50, 1) == 0xFFFFFFu);
 }
 
 static void test_boxes() {

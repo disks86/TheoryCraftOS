@@ -556,6 +556,7 @@ DomError set_attribute(Node* e, StringView name, StringView value) {
     } else {
       lowercase_into(name, &a.name);
     }
+    e->owner->has_wheel_handler = e->owner->has_wheel_handler || a.name.view().equals("onwheel");
     if (!a.value.assign(value) || !e->attrs.push_back(util::move(a))) [[unlikely]] return DomError::OutOfMemory;
     record_attribute(e, name, nullptr);
   }

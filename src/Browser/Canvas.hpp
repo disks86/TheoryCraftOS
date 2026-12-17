@@ -180,6 +180,7 @@ struct CanvasState {
   uint8_t font_text_length = 0;                   // the font as the script wrote it ("bold 20px Arial"); 0: the default, "10px sans-serif"
   char font_text[200];
   uint8_t text_align = 0, text_baseline = 0;     // align: 0 start, 1 end, 2 left, 3 right, 4 center; baseline: 0 alphabetic, 1 top, 2 hanging, 3 middle, 4 ideographic, 5 bottom
+  uint8_t direction = 0;                          // 0 inherit (as the style of the canvas says), 1 ltr, 2 rtl
   bool smoothing = true;
   uint32_t shadow_color = 0;
   double shadow_blur = 0, shadow_x = 0, shadow_y = 0;

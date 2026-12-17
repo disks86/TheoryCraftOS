@@ -309,6 +309,9 @@ class IDomHost {
   ~IDomHost() = default;
 };
 
+// What the listeners for `wheel` of a page mean for scrolling with it: none, they hear of it, or they may prevent it.
+enum class WheelInterest : uint8_t { None, Told, Asked };
+
 struct EventInit {
   bool bubbles = true, cancelable = true;
   double detail = 0, client_x = 0, client_y = 0;
@@ -321,6 +324,7 @@ struct EventInit {
   double offset_x = 0, offset_y = 0;   // offsetX / offsetY: where in the target's box, when has_offset (else: as clientX / clientY)
   bool has_offset = false;
   bool composed = true;
+  double wheel_x = 0, wheel_y = 0;   // a wheel event: deltaX and deltaY, in CSS pixels
   // Keyboard events: key ("a", "Enter", "Backspace" ...; empty for other events), keyCode, and the modifiers held.
   char key[16] = {0};
   double key_code = 0;
@@ -383,6 +387,7 @@ class DomBindings {
   bool custom_validity(const dom::Node* control, String* message);
   // Does the page listen for keys wherever the focus is (on its window, document, root element or body)?
   bool hears_keys();
+  WheelInterest wheel_interest();
   // The window's listeners for keydown so far are the browser's own, which do not count for hears_keys(). After the library of the page has run.
   void own_key_listeners();
   // The element whose script is running now (document.currentScript).

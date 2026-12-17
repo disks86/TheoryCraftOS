@@ -19,6 +19,7 @@
 #include "Paint/PaintBuilder.hpp"
 #include "Dom/Form.hpp"
 #include "Font/BidiClass.hpp"
+#include "Paint/ControlText.hpp"
 #include "Paint/Raster.hpp"
 #include "Paint/Tiling.hpp"
 
@@ -84,8 +85,9 @@ class Builder {
     if (root == kNoBox) return false;
     find_page_background(root);
     paint_context(root, LayoutUnit(), LayoutUnit());
+    paint_popup();
     const Box& r = tree_.box(root);
-    out_.set_extent(r.width.ceil(), r.height.ceil());
+    out_.set_extent(r.width.ceil(), r.height.ceil() > popup_bottom_ ? r.height.ceil() : popup_bottom_);
     return !failed_;
   }
 
@@ -249,6 +251,7 @@ class Builder {
     for (uint64_t i = 0; i < contexts.count(); ++i)
       if (contexts[i].z >= 0) paint_entry(contexts[i]);
 
+    if (b.look == layout::ControlLook::Field || b.look == layout::ControlLook::Area) paint_caret(id, ax, ay);
     if (clipped && whole) paint_scroll_bars(id);   // (the context around a box that only is positioned paints them: add_bars)
     if (clipped) pop_clip();
     paint_outline(id, ax, ay);
@@ -593,6 +596,12 @@ class Builder {
     r.br_x = less(r.br_x, br); r.br_y = less(r.br_y, bb);
     r.bl_x = less(r.bl_x, bl); r.bl_y = less(r.bl_y, bb);
     op.radii = r;
+    if (b.look == layout::ControlLook::Menu || b.look == layout::ControlLook::Field) {   // (the text in it stays off the arrow, and off the edge)
+      const IRect inner = snap(ax + b.content_left(), ay, b.content_width(), b.height);
+      op.rect.x = inner.x;
+      op.rect.width = inner.width;
+      op.radii = graphics::CornerRadii();
+    }
     add(op);
     return true;
   }
@@ -647,8 +656,9 @@ class Builder {
     if (rect.empty() && b.kind != BoxKind::Replaced) return;
     add_hit(b, rect);
     if (!s.box_shadow.empty() && options_.sheet) paint_shadows(b, ax, ay, rect, radii, false);
-    const bool skip_bg = id == skip_background_of_;
-    if (!skip_bg) {
+    const bool skip_bg = id == skip_background_of_, native = has_native_frame(b);
+    if (native) paint_control_frame(b, rect);
+    if (!skip_bg && !native) {
       if (s.own_background && (s.background_argb >> 24) != 0) {
         Op op;
         op.kind = OpKind::FillRect;
@@ -660,7 +670,8 @@ class Builder {
       if (!s.background_image.empty() && options_.sheet) paint_background_layers(b, ax, ay, rect, radii);
     }
     if (!s.box_shadow.empty() && options_.sheet) paint_shadows(b, ax, ay, rect, radii, true);
-    paint_border(b, rect, radii);
+    if (!native && !(b.look == layout::ControlLook::Fieldset && paint_fieldset_border(b, rect, radii))) paint_border(b, rect, radii);
+    if (b.look == layout::ControlLook::Menu) paint_menu(id, ax, ay);
     if (b.kind == BoxKind::Replaced) paint_replaced(id, ax, ay);
   }
 
@@ -1191,141 +1202,282 @@ class Builder {
     if (options_.doc) paint_control(b, content);
   }
 
-  // The default look of form controls the page did not style (and of frames, as a box).
-  void paint_control(const Box& b, const IRect& content) {
-    const dom::Node* n = options_.doc->by_serial(b.node);
-    if (!n) return;
-    const Style& s = b.style;
-    StringView type;
-    dom::get_attribute(n, "type", &type);
-    const bool is_input = n->is_tag("input");
-    const bool button = is_input && (type.equals_ignore_case("submit") || type.equals_ignore_case("button") || type.equals_ignore_case("reset") || type.equals_ignore_case("image"));
-    const bool check = is_input && (type.equals_ignore_case("checkbox") || type.equals_ignore_case("radio"));
-    if (n->is_tag("iframe")) {
-      Op op;
-      op.kind = OpKind::FillRect;
-      op.rect = content;
-      op.color = 0xFFFFFFFFu;
-      add(op);
-      return;
+  // --- form controls
+  static constexpr uint32_t kControlLine = 0xFF767676u, kAccent = 0xFF0075FFu, kTrack = 0xFFEFEFEFu, kTrackLine = 0xFFB2B2B2u;
+  // The same colour for a control that is disabled: most of it gone.
+  static uint32_t faded(uint32_t color, bool disabled) { return disabled ? (color & 0x00FFFFFFu) | 0x4C000000u : color; }
+  const dom::Node* control_of(const Box& b) const { return options_.doc && b.node ? options_.doc->by_serial(b.node) : nullptr; }
+
+  void fill(const IRect& rect, uint32_t color, float radius = 0) {
+    if (rect.empty()) return;
+    Op op;
+    op.kind = OpKind::FillRect;
+    op.rect = rect;
+    op.color = color;
+    op.radii = graphics::CornerRadii::uniform(radius);
+    add(op);
+  }
+  void frame(const IRect& rect, uint32_t color, float radius, uint16_t width = 1) {
+    if (rect.empty()) return;
+    Op op;
+    op.kind = OpKind::Border;
+    op.rect = rect;
+    op.radii = graphics::CornerRadii::uniform(radius);
+    for (int i = 0; i < 4; ++i) {
+      op.border_widths[i] = width;
+      op.border_styles[i] = LineStyle::Solid;
+      op.border_colors[i] = color;
     }
-    // A field or button keeps only the parts of its default look the page did not set: the box already drew the page's background and border.
-    const bool own_fill = !check && s.own_background, own_line = !check && s.own_border;
-    Op fill;
-    fill.kind = OpKind::FillRect;
-    fill.rect = content;
-    if (check) {
-      const bool radio = type.equals_ignore_case("radio");
-      fill.color = 0xFFFFFFFFu;
-      fill.radii = graphics::CornerRadii::uniform(radio ? static_cast<float>(content.width) / 2.0f : 2.0f);
-      add(fill);
-      Op line;
-      line.kind = OpKind::Border;
-      line.rect = content;
-      line.radii = fill.radii;
-      for (int i = 0; i < 4; ++i) {
-        line.border_widths[i] = 1;
-        line.border_styles[i] = LineStyle::Solid;
-        line.border_colors[i] = 0xFF767676u;
-      }
-      add(line);
-      if (dom::is_checked(n)) {
-        Op mark;
-        mark.kind = OpKind::FillRect;
-        mark.rect.x = content.x + content.width / 4;
-        mark.rect.y = content.y + content.height / 4;
-        mark.rect.width = content.width - content.width / 2;
-        mark.rect.height = content.height - content.height / 2;
-        mark.color = 0xFF1A73E8u;
-        mark.radii = radio ? graphics::CornerRadii::uniform(static_cast<float>(mark.rect.width) / 2.0f) : graphics::CornerRadii();
-        add(mark);
-      }
-      return;
-    }
-    fill.color = button ? 0xFFEFEFEFu : 0xFFFFFFFFu;
-    fill.radii = graphics::CornerRadii::uniform(button ? 3.0f : 2.0f);
-    if (!own_fill) add(fill);
-    if (!own_line) {
-      Op line;
-      line.kind = OpKind::Border;
-      line.rect = content;
-      line.radii = fill.radii;
-      for (int i = 0; i < 4; ++i) {
-        line.border_widths[i] = 1;
-        line.border_styles[i] = LineStyle::Solid;
-        line.border_colors[i] = 0xFF767676u;
-      }
-      add(line);
-    }
-    const int32_t inset = own_line ? 0 : 4;   // (the default border keeps the text off it; a field with the page's border has the page's padding instead)
-    // the text in it: a field's value (or its hint, grey), a button's label
-    String current(allocator());
-    bool hint = false;
-    if (is_input || n->is_tag("textarea")) dom::get_value(n, &current);
-    StringView value = current.view();
-    if (value.empty()) {
-      if (is_input && !button && dom::get_attribute(n, "placeholder", &value)) hint = true;
-      else value = button && type.equals_ignore_case("submit") ? StringView("Submit") : StringView();
-    }
-    if (is_input && type.equals_ignore_case("password") && !hint) value = StringView();
-    if (!value.empty()) {
-      const layout::TextMetrics m = measurer_.metrics(s);
-      const LayoutUnit width = measurer_.width(s, value);
-      LayoutUnit x = LayoutUnit::from_px(content.x + inset);
-      if (control_runs_left(s, value)) x = LayoutUnit::from_px(content.right() - inset) - width;
-      if (button) x = LayoutUnit::from_px(content.x) + (LayoutUnit::from_px(content.width) - width) / 2;
-      const LayoutUnit y = LayoutUnit::from_px(content.y) + (LayoutUnit::from_px(content.height) - m.height()) / 2;
-      Op clip;
-      clip.kind = OpKind::PushClip;
-      clip.rect = content;
-      add(clip);
-      emit_text(b, value, x, y, width, m.height(), b.node, hint ? 0xFF757575u : ink_of(s), TextJoint::Break, layout::FontMeasurer::line_order(s));
-      pop_clip();
-    }
-    paint_caret(b, n, content, current.view(), hint || value.empty(), type, inset);
+    add(op);
+  }
+  // A line from one point to the other, `width` thick (tick marks and arrows).
+  void stroke(int32_t x0, int32_t y0, int32_t x1, int32_t y1, int32_t width, uint32_t color) {
+    const int32_t dx = x1 - x0, dy = y1 - y0, across = dx < 0 ? -dx : dx, down = dy < 0 ? -dy : dy, steps = across > down ? across : down;
+    for (int32_t i = 0; i <= steps; ++i) fill({steps ? x0 + dx * i / steps : x0, steps ? y0 + dy * i / steps : y0, 1, width}, color);
   }
 
-  // Does the text of a control begin at its right edge?
-  static bool control_runs_left(const Style& s, StringView text) {
-    if (s.unicode_bidi == browser::UnicodeBidi::Plaintext) return font::bidi::first_strong_direction(text) == 1;
-    return s.direction == browser::Direction::Rtl;
+  // Is the box one that draws its own frame, in place of the background and border of its style?
+  static bool has_native_frame(const Box& b) {
+    using layout::ControlLook;
+    return b.native && (b.look == ControlLook::Button || b.look == ControlLook::Field || b.look == ControlLook::Area || b.look == ControlLook::Menu || b.look == ControlLook::Options ||
+                        b.look == ControlLook::Color);
+  }
+  void paint_control_frame(const Box& b, const IRect& rect) {
+    const dom::Node* n = control_of(b);
+    const bool disabled = n && dom::is_disabled(n), button = b.look == layout::ControlLook::Button || b.look == layout::ControlLook::Color;
+    const float radius = button ? 3.0f : 2.0f;
+    fill(rect, b.style.background_argb ? b.style.background_argb : 0xFFFFFFFFu, radius);
+    frame(rect, faded(kControlLine, disabled), radius);
+  }
+
+  // The controls that are drawn as a whole (and frames, as a box).
+  void paint_control(const Box& b, const IRect& content) {
+    using layout::ControlLook;
+    const dom::Node* n = control_of(b);
+    if (!n) return;
+    if (n->is_tag("iframe")) return fill(content, 0xFFFFFFFFu);
+    const bool disabled = dom::is_disabled(n);
+    const uint32_t accent = faded(b.style.accent_color_argb ? b.style.accent_color_argb : kAccent, disabled);
+    const uint32_t line = faded(kControlLine, disabled);
+    const bool rtl = b.style.direction == browser::Direction::Rtl;
+    switch (b.look) {
+      case ControlLook::Check: {
+        if (!b.native) return;
+        const bool mixed = n->form_state & dom::kFormIndeterminate, on = mixed || dom::is_checked(n);
+        const float radius = static_cast<float>(content.width) * 2.5f / 13.0f;
+        fill(content, on ? accent : 0xFFFFFFFFu, radius);
+        if (!on) return frame(content, line, radius);
+        const int32_t w = content.width, h = content.height, thick = h / 6 > 2 ? h / 6 : 2;
+        if (mixed) return fill({content.x + w / 5, content.y + (h - thick) / 2, w - 2 * (w / 5), thick}, 0xFFFFFFFFu);
+        const int32_t bend_x = content.x + w * 5 / 13, bend_y = content.y + h * 8 / 13;
+        stroke(content.x + w * 3 / 13, content.y + h * 6 / 13, bend_x, bend_y, thick, 0xFFFFFFFFu);
+        return stroke(bend_x, bend_y, content.x + w * 9 / 13, content.y + h * 3 / 13 + h / 13, thick, 0xFFFFFFFFu);
+      }
+      case ControlLook::Radio: {
+        if (!b.native) return;
+        const bool on = dom::is_checked(n);
+        const float radius = static_cast<float>(content.width) / 2.0f;
+        fill(content, 0xFFFFFFFFu, radius);
+        frame(content, on ? accent : line, radius);
+        const int32_t inset = content.width * 3 / 13;
+        if (on) fill({content.x + inset, content.y + inset, content.width - 2 * inset, content.height - 2 * inset}, accent, radius - static_cast<float>(inset));
+        return;
+      }
+      case ControlLook::Range: {
+        if (!b.native) return;
+        double lo = 0, hi = 100, value = 0;
+        String text(allocator());
+        dom::get_value(n, &text);
+        StringView v;
+        if (dom::get_attribute(n, "min", &v)) (void)dom::parse_number(v.trimmed(), &lo);
+        if (dom::get_attribute(n, "max", &v)) (void)dom::parse_number(v.trimmed(), &hi);
+        (void)dom::parse_number(text.view(), &value);
+        const int32_t knob = content.height < 16 ? content.height : 16, way = content.width - knob, middle = content.y + content.height / 2;
+        double part = hi > lo ? (value - lo) / (hi - lo) : 0;
+        part = part < 0 ? 0 : part > 1 ? 1 : part;
+        const int32_t along = way > 0 ? static_cast<int32_t>(static_cast<double>(way) * part + 0.5) : 0, knob_x = content.x + (rtl ? way - along : along);
+        const IRect track{content.x, middle - 4, content.width, 8};
+        fill(track, kTrack, 4);
+        frame(track, faded(kTrackLine, disabled), 4);
+        fill({rtl ? knob_x : content.x, track.y, along + knob / 2, 8}, accent, 4);
+        return fill({knob_x, middle - knob / 2, knob, knob}, disabled ? 0xFFCCCCCCu : accent, static_cast<float>(knob) / 2.0f);
+      }
+      case ControlLook::Color: {
+        String text(allocator());
+        dom::get_value(n, &text);
+        uint32_t color = 0;
+        (void)browser::parse_css_color(text.view(), &color);
+        IRect inner = content;
+        if (b.native) inner.x += 2, inner.y += 2, inner.width -= 4, inner.height -= 4;
+        fill(inner, color | 0xFF000000u);
+        return frame(inner, line, 0);
+      }
+      case ControlLook::Progress:
+      case ControlLook::Meter: {
+        if (!b.native) return;
+        const auto number = [&](const char* name, double fallback) {
+          StringView v;
+          double d;
+          return dom::get_attribute(n, name, &v) && dom::parse_number(v.trimmed(), &d) ? d : fallback;
+        };
+        const bool meter = b.look == ControlLook::Meter;
+        const double lo = meter ? number("min", 0) : 0, most = number("max", 1), hi = most > lo ? most : lo + 1, value = number("value", 0);
+        double part = (value - lo) / (hi - lo);
+        part = part < 0 ? 0 : part > 1 ? 1 : part;
+        uint32_t color = b.style.accent_color_argb ? b.style.accent_color_argb : kAccent;
+        int32_t from = 0;
+        if (meter) {   // green in the good part, yellow beside it, red on the far side
+          const double low = number("low", lo), high = number("high", hi), best = number("optimum", lo + (hi - lo) / 2);
+          const int at = value < low ? 0 : value > high ? 2 : 1, good = best < low ? 0 : best > high ? 2 : 1, away = at > good ? at - good : good - at;
+          color = away == 0 ? 0xFF107C10u : away == 1 ? 0xFFFFB900u : 0xFFD83B01u;
+        } else if (!dom::has_attribute(n, "value")) {   // (it is not known how far it is)
+          part = 0.25;
+          from = content.width * 3 / 8;
+        }
+        const int32_t high_px = content.height > 8 ? content.height / 2 : content.height;
+        const float radius = static_cast<float>(high_px) / 2.0f;
+        const IRect track{content.x, content.y + (content.height - high_px) / 2, content.width, high_px};
+        fill(track, kTrack, radius);
+        Op clip;
+        clip.kind = OpKind::PushClip;
+        clip.rect = track;
+        clip.radii = graphics::CornerRadii::uniform(radius);
+        add(clip);
+        const int32_t length = static_cast<int32_t>(static_cast<double>(content.width) * part + 0.5);
+        fill({rtl ? track.right() - length - from : track.x + from, track.y, length, high_px}, color);
+        pop_clip();
+        return frame(track, kTrackLine, radius);
+      }
+      default: return;
+    }
+  }
+
+  // The arrow of a list that opens, and the place of the list itself.
+  void paint_menu(BoxId id, LayoutUnit ax, LayoutUnit ay) {
+    const Box& b = tree_.box(id);
+    if (b.node == options_.open_select) popup_of_ = id, popup_x_ = ax, popup_y_ = ay;
+    if (options_.sheet && options_.sheet->text(b.style.appearance).equals_ignore_case("none")) return;
+    const IRect rect = snap(ax, ay, b.width, b.height);
+    const bool rtl = b.style.direction == browser::Direction::Rtl;
+    const int32_t size = 4, x = rtl ? rect.x + b.border.left.round() + 5 : rect.right() - b.border.right.round() - 5 - 2 * size, y = rect.y + (rect.height - size) / 2;
+    const uint32_t ink = ink_of(b.style);
+    stroke(x, y, x + size, y + size, 2, ink);
+    stroke(x + size, y + size, x + 2 * size, y, 2, ink);
+  }
+
+  // The list of an open select, over everything else on the page: below it, as wide as it is at least. The page gets longer if it has to.
+  void paint_popup() {
+    if (popup_of_ == kNoBox) return;
+    const Box& b = tree_.box(popup_of_);
+    const dom::Node* select = control_of(b);
+    if (!select) return;
+    Style text = b.style;
+    text.color_argb = 0xFF000000u;
+    text.color_argb_set = true;
+    const layout::TextMetrics m = measurer_.metrics(text);
+    const int32_t row = m.height().ceil() + 4, pad = 4, indent = 16;
+    const IRect anchor = snap(popup_x_, popup_y_, b.width, b.height);
+    List<dom::Node*> options(allocator());
+    dom::select_options(select, &options);
+    int32_t width = anchor.width, rows = 0;
+    String label(allocator());
+    const dom::Node* group = nullptr;
+    const auto group_of = [&](const dom::Node* o) { return o->parent && o->parent->is_tag("optgroup") ? o->parent : nullptr; };
+    for (const dom::Node* o : options.view()) {
+      label.clear();
+      dom::option_text(o, &label);
+      const dom::Node* in = group_of(o);
+      const int32_t wide = measurer_.width(text, label.view()).ceil() + 2 * pad + 2 + (in ? indent : 0);
+      width = wide > width ? wide : width;
+      rows += in != group && in ? 2 : 1;
+      group = in;
+    }
+    if (rows == 0) rows = 1;
+    const int32_t page_width = tree_.box(tree_.root()).width.ceil();
+    IRect list{anchor.x, anchor.bottom(), width, rows * row + 2};
+    if (list.right() > page_width) list.x = page_width > width ? page_width - width : 0;
+    fill({list.x + 2, list.y + 2, list.width, list.height}, 0x30000000u, 2);
+    Op hit;
+    hit.kind = OpKind::Hit;
+    hit.node = select->serial;
+    hit.rect = list;
+    hit.cursor = static_cast<uint8_t>(browser::Cursor::Default);
+    add(hit);
+    fill(list, 0xFFFFFFFFu);
+    frame(list, kControlLine, 0);
+    const int32_t chosen = dom::selected_index(select);
+    int32_t y = list.y + 1;
+    group = nullptr;
+    const auto write = [&](StringView words, bool bold, int32_t x, uint32_t color, uint32_t node) {
+      text.bold = bold;
+      text.font_weight = bold ? 700 : b.style.font_weight;
+      const LayoutUnit wide = measurer_.width(text, words);
+      Box line(allocator());
+      line.style = text;
+      emit_text(line, words, LayoutUnit::from_px(x), LayoutUnit::from_px(y + 2), wide, m.height(), node, color, TextJoint::Break, layout::FontMeasurer::line_order(text));
+    };
+    for (uint64_t i = 0; i < options.count(); ++i) {
+      const dom::Node* o = options[i];
+      const dom::Node* in = group_of(o);
+      if (in && in != group) {
+        StringView name;
+        if (dom::get_attribute(in, "label", &name)) write(name, true, list.x + 1 + pad, 0xFF000000u, select->serial);
+        y += row;
+      }
+      group = in;
+      const bool current = chosen >= 0 && i == static_cast<uint64_t>(chosen);
+      const IRect place{list.x + 1, y, list.width - 2, row};
+      hit.node = o->serial;
+      hit.rect = place;
+      add(hit);
+      if (current) fill(place, 0xFF1967D2u);
+      label.clear();
+      dom::option_text(o, &label);
+      write(label.view(), false, place.x + pad + (in ? indent : 0), dom::is_disabled(o) ? 0xFF8A8A8Au : current ? 0xFFFFFFFFu : 0xFF000000u, o->serial);
+      y += row;
+    }
+    popup_bottom_ = list.bottom() + 4;
   }
 
   // The caret of the focused text field: a one pixel bar between two characters (none while text is selected or in the hidden half of its blink).
-  void paint_caret(const Box& b, const dom::Node* n, const IRect& content, StringView text, bool nothing_drawn, StringView type, int32_t inset) {
-    const bool textarea = n->is_tag("textarea");
-    if (b.node != options_.focus || options_.caret_hidden || (!n->is_tag("input") && !textarea)) return;
-    if (n->is_tag("input") && !dom::is_text_field(dom::input_type(n))) return;
-    if (dom::is_disabled(n)) return;
-    uint32_t sel_start = 0, sel_end = 0, caret = 0;
-    dom::get_selection(n, &sel_start, &sel_end, &caret);
-    if (sel_start != sel_end) return;
-    const Style& s = b.style;
-    const layout::TextMetrics m = measurer_.metrics(s);
-    const bool password = n->is_tag("input") && type.equals_ignore_case("password");
-    const bool rtl = control_runs_left(s, text);
-    LayoutUnit before;
-    const bool drawn = !password && !nothing_drawn && caret <= text.size();   // (a password is not drawn, so the caret stays at the start)
-    if (drawn && (rtl || font::bidi::may_run_right_to_left(text))) {   // where the character is seen, not how wide what is before it is
-      font::GlyphRun run(allocator());
-      if (!measurer_.shape_line(s, text, &run)) [[unlikely]] {
-        failed_ = true;
-        return;
-      }
-      before = LayoutUnit::from_raw(font::caret_position(run, caret) - (rtl ? run.width : 0));
-    } else if (drawn) {
-      before = measurer_.width(s, text.first(caret));
-    }
-    Op bar;
-    bar.kind = OpKind::FillRect;
-    bar.rect.x = rtl ? content.right() - inset - 1 + before.round() : content.x + inset + before.round();
-    bar.rect.y = content.y + (content.height - m.height().round()) / 2;
-    bar.rect.width = 1;
-    bar.rect.height = m.height().round();
-    bar.color = ink_of(s);
-    if (bar.rect.x >= content.right() || bar.rect.x < content.x) return;
-    add(bar);
+  void paint_caret(BoxId id, LayoutUnit ax, LayoutUnit ay) {
+    const Box& b = tree_.box(id);
+    if (b.node != options_.focus || options_.caret_hidden) return;
+    const dom::Node* n = control_of(b);
+    if (!n || dom::is_disabled(n)) return;
+    uint32_t start = 0, end = 0, caret = 0;
+    dom::get_selection(n, &start, &end, &caret);
+    CaretPlace place;
+    if (start != end || !caret_place(tree_, id, n, measurer_, &place)) return;
+    fill({(ax + place.x).round(), (ay + place.y).round(), 1, place.height.round()}, ink_of(b.style));
   }
+
+  // The border of a <fieldset> runs through the middle of its <legend>, and is left out behind it.
+  bool paint_fieldset_border(const Box& b, const IRect& rect, const graphics::CornerRadii& radii) {
+    if (b.children.count() == 0) return false;
+    const Box& legend = tree_.box(b.children[0]);
+    if (legend.look != layout::ControlLook::Legend) return false;
+    const IRect gap = snap(LayoutUnit::from_px(rect.x) + legend.x, LayoutUnit::from_px(rect.y) + legend.y, legend.width, legend.height);
+    const int32_t down = (gap.height - b.border.top.round()) / 2;
+    IRect line = rect;
+    if (down > 0) line.y += down, line.height -= down;
+    const int32_t below = gap.bottom();
+    const IRect parts[] = {{rect.x, rect.y, gap.x - rect.x, rect.height}, {gap.right(), rect.y, rect.right() - gap.right(), rect.height}, {gap.x, below, gap.width, rect.bottom() - below}};
+    for (const IRect& part : parts) {
+      if (part.empty()) continue;
+      Op clip;
+      clip.kind = OpKind::PushClip;
+      clip.rect = part;
+      add(clip);
+      paint_border(b, line, radii);
+      pop_clip();
+    }
+    return true;
+  }
+
+  BoxId popup_of_ = kNoBox;
+  LayoutUnit popup_x_, popup_y_;
+  int32_t popup_bottom_ = 0;
 
   const BoxTree& tree_;
   const PaintOptions& options_;

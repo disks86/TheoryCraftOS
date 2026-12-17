@@ -24,6 +24,7 @@
 #include "Layout/FontMeasurer.hpp"
 #include "Layout/Layout.hpp"
 #include "Layout/Table.hpp"
+#include "Paint/ControlText.hpp"
 #include "Paint/PaintBuilder.hpp"
 #include "Browser/ResourceScan.hpp"
 #include "Browser/Url.hpp"
@@ -916,7 +917,7 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
       layout_options.viewport_height = layout::LayoutUnit::from_px(media_.height);
       layout_options.measurer = &measurer;
       layout_options.sheet = &style_cache_;
-      ok = layout::layout_tree(out->tree, layout_options) && settle_scrolling(out->tree);
+      ok = layout::layout_tree(out->tree, layout_options) && settle_scrolling(out->tree, measurer);
     }
     lap(&phase_.layout);
     if (ok) {
@@ -925,6 +926,7 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
       paint_options.sheet = &style_cache_;
       paint_options.doc = &doc_;
       paint_options.focus = focus_;
+      paint_options.open_select = open_select_;
       paint_options.caret_hidden = !caret_visible_;
       paint_options.scroll_areas = scroll_areas_.view();
       ok = paint::build_display_list(out->tree, paint_options, &out->list);
@@ -1142,7 +1144,7 @@ bool Page::pointer(const PointerInput& input) {
   init.ctrl = input.ctrl;
   init.shift = input.shift;
   init.alt = input.alt;
-  if (pointer_seen_) {
+  if (pointer_seen_ && input.kind != Kind::Wheel) {
     init.movement_x = input.x - pointer_x_;
     init.movement_y = input.y - pointer_y_;
   }
@@ -1228,6 +1230,14 @@ bool Page::pointer(const PointerInput& input) {
         bindings_->clear_pointer_capture();
         follow_capture();
       }
+      break;
+    }
+    case Kind::Wheel: {
+      init.wheel_x = input.wheel_x;
+      init.wheel_y = input.wheel_y;
+      init.cancelable = input.waits;
+      dom::Node* n = under ? doc_.by_serial(under->serial) : nullptr;   // (a captured pointer does not capture the wheel)
+      wanted = !n || fire_pointer(n, "wheel", init);
       break;
     }
     case Kind::Leave: break;
@@ -1561,7 +1571,7 @@ void Page::refresh_geometry(bool force) {
     layout_options.viewport_height = layout::LayoutUnit::from_px(media_.height);
     layout_options.measurer = &measurer;
     layout_options.sheet = &style_cache_;
-    ok = layout::layout_tree(tree, layout_options) && settle_scrolling(tree);
+    ok = layout::layout_tree(tree, layout_options) && settle_scrolling(tree, measurer);
   }
   if (ok) record_geometry(tree);
   geometry_done_us_ = env_.monotonic_us();
@@ -1598,13 +1608,26 @@ void Page::record_inline_boxes(const layout::BoxTree& tree, const layout::Box& c
 
 // --- Boxes that scroll ----------------------------------------------------------------------------------------------------------------
 
-bool Page::settle_scrolling(layout::BoxTree& tree) {
+bool Page::settle_scrolling(layout::BoxTree& tree, layout::FontMeasurer& measurer) {
   const dom::Node* html = doc_.document_element();
   const dom::Node* body = doc_.body();
   bool ok = true;
   if (scroll_target_ != 0) ok = paint::scroll_into_view(tree, scroll_target_, true, &scroll_offsets_);
   if (ok && reveal_node_ != 0) ok = paint::scroll_into_view(tree, reveal_node_, false, &scroll_offsets_);
-  return ok && paint::apply_scrolling(tree, html ? html->serial : 0, body ? body->serial : 0, &scroll_offsets_, &scroll_areas_);
+  // the text control that has the focus shows its caret, when that moved (else it stays where the wheel brought it); one that lost it shows its start again
+  const dom::Node* control = focused();
+  uint32_t start = 0, end = 0, caret = 0;
+  if (control && (control->is_tag("textarea") || (control->is_tag("input") && dom::is_text_field(dom::input_type(control))))) dom::get_selection(control, &start, &end, &caret);
+  else control = nullptr;
+  const uint32_t serial = control ? control->serial : 0;
+  if (caret_shown_in_ != 0 && caret_shown_in_ != serial) {
+    const dom::Node* left = doc_.by_serial(caret_shown_in_);
+    if (left && left->is_tag("input")) scroll_offsets_.remove(caret_shown_in_);
+  }
+  if (ok && control && (caret_shown_in_ != serial || caret_shown_at_ != caret)) ok = paint::scroll_to_caret(tree, control, measurer, &scroll_offsets_);
+  caret_shown_in_ = serial;
+  caret_shown_at_ = caret;
+  return ok && paint::apply_scrolling(tree, html ? html->serial : 0, body ? body->serial : 0, &scroll_offsets_, &scroll_areas_, {0, scroll_y_, media_.width, media_.height}, &page_sticks_);
 }
 
 bool Page::scroll_box(dom::Node* node, ScrollBox* out) {
@@ -1719,6 +1742,7 @@ void Page::set_scroll(int32_t y) {
   if (y < 0) y = 0;
   if (y == scroll_y_) return;
   scroll_y_ = y;
+  if (page_sticks_) scroll_dirty_ = geometry_scrolled_ = true;   // (the boxes that stick to the window are elsewhere on the page now)
   if (!bindings_) return;
   bindings_->set_scroll(y);
   EventInit bubbling;
@@ -2977,6 +3001,15 @@ bool Page::hears_keys() {
   for (uint64_t i = 0; i < frames_.count(); ++i)
     if (frames_[i]->page && frames_[i]->page->hears_keys()) return true;
   return false;
+}
+
+WheelInterest Page::wheel_interest() {
+  WheelInterest most = bindings_ ? bindings_->wheel_interest() : WheelInterest::None;
+  for (uint64_t i = 0; i < frames_.count(); ++i) {
+    const WheelInterest one = frames_[i]->page ? frames_[i]->page->wheel_interest() : WheelInterest::None;
+    most = one > most ? one : most;
+  }
+  return most;
 }
 
 bool Page::caret_blinks() const {

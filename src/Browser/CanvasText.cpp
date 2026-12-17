@@ -36,11 +36,11 @@ bool spaces_only(StringView text, String* out) {
   return out->size() == text.size();
 }
 
-bool shape(const CanvasFont& font, allocators::IAllocator& allocator, StringView text, font::GlyphRun* run) {
+bool shape(const CanvasFont& font, allocators::IAllocator& allocator, StringView text, bool rtl, font::GlyphRun* run) {
   String plain(allocator);
   if (!spaces_only(text.first(text.size() < kMaxTextBytes ? text.size() : kMaxTextBytes), &plain)) [[unlikely]] return false;
   font::ShapeOptions options;
-  options.order = font::TextOrder::LineLeftToRight;
+  options.order = rtl ? font::TextOrder::LineRightToLeft : font::TextOrder::LineLeftToRight;
   return font.set->shape(font.handle, plain.view(), options, run);
 }
 
@@ -56,7 +56,10 @@ double baseline_shift(uint8_t baseline, double ascent, double descent) {
 }
 
 // How far left of the given x the text starts.
-double align_shift(uint8_t align, double width) { return align == 1 || align == 3 ? width : align == 4 ? width / 2 : 0; }
+double align_shift(uint8_t align, double width, bool rtl) {
+  const bool to_the_right = align == 3 || (align < 2 && (align == 1) != rtl);   // (the start of a right-to-left text is its right end)
+  return to_the_right ? width : align == 4 ? width / 2 : 0;
+}
 
 // Receives the points of glyphs: adds them to a path, or takes the box around them.
 struct Pen {
@@ -241,9 +244,9 @@ bool parse_canvas_font(StringView text, double em, CanvasFontSpec* out) {
   return false;
 }
 
-bool measure_canvas_text(allocators::IAllocator& allocator, const CanvasFont& font, StringView text, uint8_t align, uint8_t baseline, CanvasTextMetrics* out) {
+bool measure_canvas_text(allocators::IAllocator& allocator, const CanvasFont& font, StringView text, uint8_t align, uint8_t baseline, CanvasTextMetrics* out, bool rtl) {
   font::GlyphRun run(allocator);
-  if (!shape(font, allocator, text, &run)) [[unlikely]] return false;
+  if (!shape(font, allocator, text, rtl, &run)) [[unlikely]] return false;
   *out = CanvasTextMetrics();
   const font::ScaledMetrics m = font.set->metrics(font.handle);
   const double ascent = px(m.ascent), descent = px(m.descent), shift = baseline_shift(baseline, ascent, descent);
@@ -251,7 +254,7 @@ bool measure_canvas_text(allocators::IAllocator& allocator, const CanvasFont& fo
   out->font_ascent = ascent - shift;
   out->font_descent = descent + shift;
   Pen pen;
-  pen.x = -align_shift(align, out->width);
+  pen.x = -align_shift(align, out->width, rtl);
   pen.y = shift;
   walk(font, allocator, run, 1, pen);
   if (pen.right < pen.left) return true;   // (nothing but spaces)
@@ -262,10 +265,10 @@ bool measure_canvas_text(allocators::IAllocator& allocator, const CanvasFont& fo
   return true;
 }
 
-bool draw_canvas_text(CanvasBitmap& bitmap, allocators::IAllocator& allocator, const CanvasFont& font, StringView text, double x, double y, double max_width, bool stroke) {
+bool draw_canvas_text(CanvasBitmap& bitmap, allocators::IAllocator& allocator, const CanvasFont& font, StringView text, double x, double y, double max_width, bool stroke, bool rtl) {
   if (!bitmap.valid() || !(max_width > 0) || x - x != 0 || y - y != 0 || !(font.size > 0)) return true;
   font::GlyphRun run(allocator);
-  if (!shape(font, allocator, text, &run)) [[unlikely]] return false;
+  if (!shape(font, allocator, text, rtl, &run)) [[unlikely]] return false;
   const CanvasState& state = bitmap.state();
   const font::ScaledMetrics m = font.set->metrics(font.handle);
   double width = width_of(run);
@@ -274,7 +277,7 @@ bool draw_canvas_text(CanvasBitmap& bitmap, allocators::IAllocator& allocator, c
   Path path(allocator);
   Pen pen;
   pen.path = &path;
-  pen.x = x - align_shift(state.text_align, width);
+  pen.x = x - align_shift(state.text_align, width, rtl);
   pen.y = y + baseline_shift(state.text_baseline, px(m.ascent), px(m.descent));
   walk(font, allocator, run, squeeze, pen);
   if (path.failed()) [[unlikely]] return false;

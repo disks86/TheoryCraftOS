@@ -45,6 +45,10 @@
 #include "Script/Engine.hpp"
 #include "Utility/UniquePointer.hpp"
 
+namespace layout {
+class FontMeasurer;
+}
+
 namespace browser {
 
 // What a page asks of the browser it is shown in.
@@ -205,13 +209,15 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   // 2 right), `buttons` the DOM's bits of those still held. False: the page did not want what a press does (preventDefault() of mousedown): no text is
   // selected and the focus stays where it is. The click itself is click(), told after the Up.
   struct PointerInput {
-    enum class Kind : uint8_t { Move, Down, Up, Leave };      // (Leave: the pointer went off the page)
+    enum class Kind : uint8_t { Move, Down, Up, Leave, Wheel };      // (Leave: the pointer went off the page)
     Kind kind = Kind::Move;
     uint8_t button = 0, buttons = 0;
     bool ctrl = false, shift = false, alt = false;
     uint8_t clicks = 1;      // a Down or Up: the how manieth press in a row it is
     uint32_t node = 0;       // the serial of the node under the pointer (0: the page itself)
     int32_t x = 0, y = 0;
+    int32_t wheel_x = 0, wheel_y = 0;   // a Wheel: how far it wants to scroll, in CSS pixels (down and right are positive)
+    bool waits = false;      // ... and whether the scrolling waits for what pointer() answers (else a listener cannot prevent it)
   };
   bool pointer(const PointerInput& input);
   // Moves pictures and videos along (animated pictures, playing videos) and fires the events that follow (load, error, timeupdate, ended ...); true if
@@ -263,6 +269,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool has_controls();
   // Does the page, or one in a frame of it, listen for keys although nothing has the focus (a game, a player)?
   bool hears_keys();
+  // Must the wheel wait for what a listener of the page says before it scrolls, is the page only to be told, or does it not listen at all? (Frames count too.)
+  WheelInterest wheel_interest();
   // Is a modal <dialog> open (the rest of the page does not take clicks or keys)?
   bool has_modal() { return modal_dialog() != nullptr; }
   // Runs the timers that are due at `now_ms` (the host clock); true if any ran.
@@ -474,7 +482,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   void resolve_scroll_target();
   // Moves what is inside the boxes of `tree` (just laid out) that are scrolled (and scrolls the ones a target is in to it). Keeps where they are. False if memory
   // ran out.
-  bool settle_scrolling(layout::BoxTree& tree);
+  bool settle_scrolling(layout::BoxTree& tree, layout::FontMeasurer& measurer);
+  uint32_t caret_shown_in_ = 0, caret_shown_at_ = 0;   // the text control whose caret was last made to show, and where it was
   void fire_scroll_events();
   // The url() pictures the display list draws (background and mask layers) are fetched before it is painted.
   void fetch_css_images(const paint::DisplayList& list);
@@ -612,6 +621,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool objects_early_ = false;       // ... and the pictures fetched, before that, because a script measured
   uint64_t early_layout_us_ = 0;     // the time layouts took before the first picture
   int32_t scroll_y_ = 0;
+  bool page_sticks_ = false;   // a box of the page sticks to the window: where it is depends on scroll_y_
   void record_geometry(const layout::BoxTree& tree);
   void record_inline_boxes(const layout::BoxTree& tree, const layout::Box& container, int64_t x100, int64_t y100);
   void mark_target(dom::Node* target);

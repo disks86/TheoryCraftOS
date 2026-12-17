@@ -231,6 +231,7 @@ struct Style {
   uint16_t font_weight = 400;       // 1..1000; `bold` follows it (>= 600) when it is given
   uint16_t font_stretch_x10 = 1000; // font-stretch as a percentage x10 (500..2000; normal is 1000, condensed 750, expanded 1250)
   uint16_t font_variant = 0;        // kVariant* bits
+  bool control_font = false;        // in a form control: without a font-family of the page's the font is the one of controls (sans-serif)
   TextRef font_family;              // the list as written (read it with StyleSheet::font_families()); empty: the default
   int32_t letter_spacing_px100 = 0, word_spacing_px100 = 0;   // normal is 0
   TextRef text_shadow;              // the list as written (StyleSheet::shadows())

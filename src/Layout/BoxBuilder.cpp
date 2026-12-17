@@ -17,16 +17,19 @@
  */
 
 #include "Layout/BoxBuilder.hpp"
+#include "Dom/Form.hpp"
 #include "Layout/Table.hpp"
 #include <initializer_list>
 
 namespace browser {
 // The style of an element given its parent's (Renderer.cpp: the defaults of its kind, then the cascade and the style attribute).
 Style derive_style(const Style& parent, const dom::Node* n, const StyleSheet& sheet);
+void button_defaults(Style* s, bool disabled);
 }  // namespace browser
 
 namespace layout {
 
+using browser::BoxSizing;
 using browser::Display;
 using browser::Float;
 using browser::Layout;
@@ -50,6 +53,11 @@ bool tag_in(const dom::Node* n, std::initializer_list<const char*> tags) {
 // Elements that make nothing of their own: they are not content (script is run elsewhere, noscript is for browsers that run none).
 bool makes_no_box(const dom::Node* n) { return tag_in(n, {"head", "script", "style", "template", "title", "meta", "link", "base", "noscript", "datalist"}); }
 
+StringView attribute(const dom::Node* n, const char* name) {
+  StringView v;
+  return dom::get_attribute(n, name, &v) ? v : StringView();
+}
+
 // The text of a whole-number attribute (plain digits, as width="120" is written): false for anything else, including percentages.
 bool pixel_attribute(const dom::Node* n, const char* name, int64_t* out) {
   StringView v;
@@ -65,27 +73,36 @@ bool pixel_attribute(const dom::Node* n, const char* name, int64_t* out) {
   return true;
 }
 
-// The size a form control has before anything else says: the typical size browsers give it.
-bool control_size(const dom::Node* n, int64_t* w, int64_t* h) {
-  if (n->is_tag("input")) {
-    StringView type;
-    dom::get_attribute(n, "type", &type);
-    if (type.equals_ignore_case("checkbox") || type.equals_ignore_case("radio")) { *w = 13; *h = 13; return true; }
-    if (type.equals_ignore_case("range")) { *w = 129; *h = 16; return true; }
-    if (type.equals_ignore_case("color")) { *w = 50; *h = 27; return true; }
-    if (type.equals_ignore_case("file")) { *w = 250; *h = 21; return true; }
-    if (type.equals_ignore_case("image")) { *w = 0; *h = 0; return true; }
-    int64_t size = 20;
-    if (pixel_attribute(n, "size", &size) && size < 1) size = 20;
-    *w = size * 7 + 3 + 4;
-    *h = 21;
+// The size of the controls that are drawn as a whole, before anything else says.
+bool control_size(const dom::Node* n, int64_t* w, int64_t* h, ControlLook* look) {
+  const auto is = [&](ControlLook l, int64_t width, int64_t height) {
+    *look = l;
+    *w = width;
+    *h = height;
     return true;
+  };
+  if (n->is_tag("progress")) return is(ControlLook::Progress, 160, 16);
+  if (n->is_tag("meter")) return is(ControlLook::Meter, 80, 16);
+  if (!n->is_tag("input")) return false;
+  switch (dom::input_type(n)) {
+    case dom::InputType::Checkbox: return is(ControlLook::Check, 13, 13);
+    case dom::InputType::Radio: return is(ControlLook::Radio, 13, 13);
+    case dom::InputType::Range: return is(ControlLook::Range, 129, 16);
+    case dom::InputType::Color: return is(ControlLook::Color, 44, 23);   // (the edges come on top)
+    default: return false;
   }
-  if (n->is_tag("textarea")) { *w = 182; *h = 36; return true; }
-  if (n->is_tag("select")) { *w = 100; *h = 21; return true; }
-  if (n->is_tag("progress")) { *w = 160; *h = 16; return true; }
-  if (n->is_tag("meter")) { *w = 80; *h = 16; return true; }
-  return false;
+}
+
+// What a field shows while it is empty: what a date or a time looks like when it is typed.
+StringView date_pattern(dom::InputType type) {
+  switch (type) {
+    case dom::InputType::Date: return "yyyy-mm-dd";
+    case dom::InputType::Time: return "hh:mm";
+    case dom::InputType::DateTimeLocal: return "yyyy-mm-ddThh:mm";
+    case dom::InputType::Month: return "yyyy-mm";
+    case dom::InputType::Week: return "yyyy-Www";
+    default: return StringView();
+  }
 }
 
 void format_roman(uint32_t v, bool upper, String* out) {
@@ -272,24 +289,27 @@ class Builder final : public browser::IContainerSizes {
       failed_ |= !tree_.append(parent, id);
       return;
     }
-    if (n->is_tag("input")) {
-      StringView type;
-      if (dom::get_attribute(n, "type", &type) && type.equals_ignore_case("hidden")) return;
-    }
-    if (build_replaced(n, s, parent)) return;
+    if (n->is_tag("input") && dom::input_type(n) == dom::InputType::Hidden) return;
+    if (build_control(n, s, parent) || build_replaced(n, s, parent)) return;
 
     const bool out_of_flow = s.position == Position::Absolute || s.position == Position::Fixed;
     const bool floated = s.float_side != Float::None && !out_of_flow;   // (a positioned box is not floated)
     BoxKind kind = BoxKind::Block;
     if (out_of_flow || floated) kind = BoxKind::Block;                      // (blockified)
-    else if (s.inline_box || tag_in(n, {"button", "select", "textarea"})) kind = BoxKind::InlineBlock;
+    else if (s.inline_box || (n->is_tag("button") && s.display != Display::Block)) kind = BoxKind::InlineBlock;
     else if (s.display == Display::Inline) kind = BoxKind::Inline;
     const BoxId id = tree_.create(kind, n->serial, s);
     if (id == kNoBox) { failed_ = true; return; }
     Box& b = tree_.box(id);
     b.out_of_flow = out_of_flow;
     b.floated = floated;
-    b.center_content = n->is_tag("button");
+    if (n->is_tag("button")) {
+      b.center_content = true;
+      give_look(&b, ControlLook::Button);
+      if (kind == BoxKind::Block && b.style.width.is_auto() && !out_of_flow && !floated) b.style.width = Length::of(Length::FitContent);   // (a button does not fill its line)
+    } else if (n->is_tag("fieldset")) {
+      give_look(&b, ControlLook::Fieldset);
+    }
     b.establishes_bfc = out_of_flow || floated || kind == BoxKind::InlineBlock || s.overflow_x != Overflow::Visible || s.overflow_y != Overflow::Visible ||
                         s.layout == Layout::Flex || s.layout == Layout::Grid || s.layout == Layout::Table || s.column_count > 0 || s.flow_root;
     failed_ |= !tree_.append(parent, id);
@@ -310,11 +330,284 @@ class Builder final : public browser::IContainerSizes {
     add_pseudo(n, s, id, PseudoElement::Before);
     build_children(n, s, id, depth + 1);
     add_pseudo(n, s, id, PseudoElement::After);
+    if (n->is_tag("fieldset")) place_legend(id);
     finalize(id);
     failed_ |= !finish_table(tree_, id);
   }
 
-  // A picture, video, canvas, svg, iframe or form control: a box with a size of its own and nothing inside it. False for anything else.
+  // --- form controls
+  // A control looks like one until the page gives it a background or a border of its own, or takes the look away (appearance: none). What browsers' own style sheets
+  // say (renderer: control_defaults) then counts as any other style.
+  void give_look(Box* b, ControlLook look) {
+    Style& s = b->style;
+    b->look = look;
+    bool round = false;
+    for (const browser::CornerRadius& r : s.radius) round = round || r.h.resolve(10000) != 0;
+    const bool plain = look == ControlLook::Check || look == ControlLook::Radio || look == ControlLook::Range || (!s.own_background && !s.own_border && !round);
+    const bool framed = look == ControlLook::Button || look == ControlLook::Field || look == ControlLook::Area || look == ControlLook::Menu || look == ControlLook::Options;
+    const bool bare = framed && s.background_argb == 0 && s.border_style[0] == browser::BorderStyle::None;   // (all: unset)
+    b->native = plain && !bare && !sheet_.text(s.appearance).equals_ignore_case("none");
+    if (!b->native && !s.own_background && s.background_argb != 0) s.own_background = true;
+  }
+
+  // The height of one line of text in a control, in pixels x100.
+  static int32_t control_line(const Style& s) { return s.line_height_px100 >= 0 ? s.line_height_px100 : (static_cast<int32_t>(s.font_px) * 115 + 99) / 100 * 100; }
+
+  BoxId control_text(BoxId parent, uint32_t node, StringView text) {
+    const BoxId id = tree_.create(BoxKind::Text, node, tree_.box(parent).style.inherit());
+    if (id == kNoBox || !tree_.box(id).text.assign(text.empty() ? StringView("\xE2\x80\x8B") : text) || !tree_.append(parent, id)) [[unlikely]] failed_ = true;   // (an empty one still has a line)
+    return id;
+  }
+
+  // The box of a control that has text in it.
+  BoxId control_box(const dom::Node* n, const Style& s, BoxId parent, ControlLook look) {
+    const bool out_of_flow = s.position == Position::Absolute || s.position == Position::Fixed;
+    const bool floated = s.float_side != Float::None && !out_of_flow;
+    const bool block = s.display == Display::Block && !s.inline_box && !out_of_flow && !floated;
+    const BoxId id = tree_.create(out_of_flow || floated || block ? BoxKind::Block : BoxKind::InlineBlock, n->serial, s);
+    if (id == kNoBox || !tree_.append(parent, id)) [[unlikely]] {
+      failed_ = true;
+      return kNoBox;
+    }
+    Box& b = tree_.box(id);
+    b.out_of_flow = out_of_flow;
+    b.floated = floated;
+    b.establishes_bfc = true;
+    b.center_content = true;
+    b.style.layout = Layout::Flow;
+    give_look(&b, look);
+    if (block && b.style.width.is_auto()) b.style.width = Length::of(Length::FitContent);
+    return id;
+  }
+
+  // Makes the content of the control `lines` lines high if the page does not say how high it is.
+  static void control_height(Style* s, int32_t content_px100) {
+    if (!s->height.is_auto() || s->height.has_percent()) return;
+    const int32_t edges = s->sizing == BoxSizing::BorderBox ? s->border_px100[0] + s->border_px100[2] + s->padding[0].px100 + s->padding[2].px100 : 0;
+    s->height = Length::px(content_px100 + edges);
+  }
+
+  static constexpr uint32_t kHintInk = 0xFF757575u;
+
+  // A field, button, list or text area. False for anything else (<button> is a box like others, with what is in it).
+  bool build_control(const dom::Node* n, const Style& s, BoxId parent) {
+    if (n->is_tag("select")) {
+      build_select(n, s, parent);
+      return true;
+    }
+    const bool area = n->is_tag("textarea");
+    if (!area && !n->is_tag("input")) return false;
+    const dom::InputType type = area ? dom::InputType::Text : dom::input_type(n);
+    String value(allocator());
+    if (dom::is_button(n)) {
+      StringView label = dom::has_attribute(n, "value") ? attribute(n, "value") : type == dom::InputType::Submit ? StringView("Submit") : type == dom::InputType::Reset ? StringView("Reset") : StringView();
+      if (type == dom::InputType::Image) label = dom::has_attribute(n, "alt") ? attribute(n, "alt") : StringView("Submit");
+      const BoxId id = control_box(n, s, parent, type == dom::InputType::Image ? ControlLook::None : ControlLook::Button);
+      if (id == kNoBox) [[unlikely]] return true;
+      control_text(id, n->serial, label);
+      finalize(id);
+      return true;
+    }
+    if (type == dom::InputType::File) {
+      build_file_field(n, s, parent);
+      return true;
+    }
+    if (!area && !dom::is_text_field(type)) return false;
+    const BoxId id = control_box(n, s, parent, area ? ControlLook::Area : ControlLook::Field);
+    if (id == kNoBox) [[unlikely]] return true;
+    Box& b = tree_.box(id);
+    const int32_t em = s.font_px;
+    int64_t columns = 20, rows = 2;
+    if (pixel_attribute(n, area ? "cols" : "size", &columns) && columns < 1) columns = 20;
+    if (area && pixel_attribute(n, "rows", &rows) && rows < 1) rows = 2;
+    columns = columns > 10000 ? 10000 : columns;
+    rows = rows > 10000 ? 10000 : rows;
+    const StringView pattern = area ? StringView() : date_pattern(type);
+    const int32_t wide = (em * 60 + 50) / 100, usual = (em * 58 + 50) / 100;   // (a character of a font whose characters are all as wide, and one of another)
+    const int32_t character = s.code ? wide : usual;
+    b.has_natural_width = true;
+    if (!pattern.empty()) b.natural_width = LayoutUnit::from_px(static_cast<int32_t>(pattern.size() + 3) * wide);
+    else if (area) b.natural_width = LayoutUnit::from_px(static_cast<int32_t>(columns) * character + 16);
+    else b.natural_width = LayoutUnit::from_px(static_cast<int32_t>(columns) * usual + em * 4 / 3);
+    const auto held_in = [](browser::Overflow* way, browser::Overflow by) { *way = *way == browser::Overflow::Visible ? by : *way; };
+    if (area) {
+      b.center_content = false;
+      held_in(&b.style.overflow_x, browser::Overflow::Auto);
+      held_in(&b.style.overflow_y, browser::Overflow::Auto);
+      control_height(&b.style, static_cast<int32_t>(rows) * control_line(s));
+    } else {
+      b.style.overflow_x = b.style.overflow_y = browser::Overflow::Hidden;
+    }
+    dom::get_value(n, &value);
+    String shown(allocator());
+    const bool empty = value.empty();
+    bool ok = true;
+    if (empty) ok = shown.assign(pattern.empty() ? attribute(n, "placeholder") : pattern);
+    else if (type == dom::InputType::Password) for (const char c : value.view()) ok = ((static_cast<uint8_t>(c) & 0xC0) == 0x80 || shown.append("\xE2\x80\xA2")) && ok;
+    else ok = shown.assign(value.view());
+    if (shown.size() && shown[shown.size() - 1] == '\n') ok = shown.append("\xE2\x80\x8B") && ok;   // (the line the caret is on after the last line end)
+    failed_ |= !ok;
+    const BoxId text = control_text(id, n->serial, shown.view());
+    if (text != kNoBox && empty && pattern.empty()) {
+      Style& hint = tree_.box(text).style;
+      hint.color_argb = kHintInk;
+      hint.color_argb_set = true;
+    }
+    finalize(id);
+    return true;
+  }
+
+  // A file field: its button, and the names of the files.
+  void build_file_field(const dom::Node* n, const Style& s, BoxId parent) {
+    const BoxId id = control_box(n, s, parent, ControlLook::File);
+    if (id == kNoBox) [[unlikely]] return;
+    {
+      Box& b = tree_.box(id);
+      b.has_natural_width = true;
+      b.natural_width = LayoutUnit::from_px(static_cast<int32_t>(s.font_px) * 1946 / 100);
+      b.style.overflow_x = b.style.overflow_y = browser::Overflow::Hidden;
+    }
+    Style face = tree_.box(id).style.inherit();
+    browser::button_defaults(&face, dom::is_disabled(n));
+    face.inline_box = true;
+    const BoxId button = tree_.create(BoxKind::InlineBlock, n->serial, face);
+    if (button == kNoBox || !tree_.append(id, button)) [[unlikely]] {
+      failed_ = true;
+      return;
+    }
+    give_look(&tree_.box(button), ControlLook::Button);
+    tree_.box(button).establishes_bfc = true;
+    const bool several = dom::has_attribute(n, "multiple");
+    control_text(button, n->serial, several ? "Choose Files" : "Choose File");
+    finalize(button);
+    const uint32_t count = dom::file_count(n);
+    String names(allocator());
+    bool ok = names.push_back(' ');
+    StringView name, type, bytes;
+    if (count == 0) {
+      ok = names.append(several ? "No files chosen" : "No file chosen") && ok;
+    } else if (count == 1 && dom::file_at(n, 0, &name, &type, &bytes)) {
+      ok = names.append(name) && ok;
+    } else {
+      names.append_uint(count);
+      ok = names.append(" files") && ok;
+    }
+    failed_ |= !ok;
+    control_text(id, n->serial, names.view());
+    finalize(id);
+  }
+
+  void build_select(const dom::Node* n, const Style& s, BoxId parent) {
+    const bool list = dom::select_is_list(n);
+    const BoxId id = control_box(n, s, parent, list ? ControlLook::Options : ControlLook::Menu);
+    if (id == kNoBox) [[unlikely]] return;
+    List<dom::Node*> options(allocator());
+    dom::select_options(n, &options);
+    if (!list) {
+      const int32_t chosen = dom::selected_index(n);
+      String widest(allocator()), label(allocator()), shown(allocator());
+      bool ok = true;
+      for (uint64_t i = 0; i < options.count(); ++i) {
+        label.clear();
+        dom::option_text(options[i], &label);
+        if (chosen >= 0 && i == static_cast<uint64_t>(chosen)) ok = shown.assign(label.view()) && ok;
+        ok = widest.append(label.view()) && widest.push_back('\n') && ok;
+      }
+      Box& b = tree_.box(id);
+      b.text = util::move(widest);
+      b.style.overflow_x = b.style.overflow_y = browser::Overflow::Hidden;
+      const bool arrow = !sheet_.text(s.appearance).equals_ignore_case("none");
+      static constexpr int32_t kRoom[4] = {100, 2000, 100, 400};   // (around the text, beside the padding; the arrow is on the right)
+      for (int i = 0; i < 4; ++i)
+        if (b.style.padding[i].is_px() && !b.style.padding[i].has_percent()) b.style.padding[i].px100 += i == 1 && !arrow ? 0 : kRoom[i];
+      failed_ |= !ok;
+      control_text(id, n->serial, shown.view());
+      finalize(id);
+      return;
+    }
+    int64_t rows = 4;
+    if (pixel_attribute(n, "size", &rows) && rows < 1) rows = 4;
+    Box& b = tree_.box(id);
+    b.center_content = false;
+    b.style.overflow_x = browser::Overflow::Hidden;
+    if (b.style.overflow_y == browser::Overflow::Visible) b.style.overflow_y = browser::Overflow::Auto;
+    control_height(&b.style, static_cast<int32_t>(rows > 10000 ? 10000 : rows) * (control_line(s) + 200));
+    OpenScope open(*this, n, &s);
+    for (const dom::Node* c = n->first_child; c && !failed_; c = c->next) {
+      if (c->is_tag("option")) {
+        build_option(n, c, s, id, false);
+      } else if (c->is_tag("optgroup")) {
+        Style group = derive(s, c);
+        if (group.display == Display::None) continue;
+        OpenScope inside(*this, c, &group);
+        const BoxId label = tree_.create(BoxKind::Block, 0, group);
+        if (label == kNoBox || !tree_.append(id, label)) [[unlikely]] {
+          failed_ = true;
+          return;
+        }
+        control_text(label, 0, attribute(c, "label"));
+        finalize(label);
+        for (const dom::Node* o = c->first_child; o && !failed_; o = o->next)
+          if (o->is_tag("option")) build_option(n, o, group, id, true);
+      }
+    }
+    finalize(id);
+  }
+
+  void build_option(const dom::Node* select, const dom::Node* option, const Style& around, BoxId list, bool grouped) {
+    Style s = derive(around, option);
+    if (s.display == Display::None || tree_.count() >= options_.max_boxes) return;
+    s.display = Display::Block;
+    s.layout = Layout::Flow;
+    if (grouped) {
+      s.padding[3].px100 += 1600;
+      s.bold = false;
+      s.font_weight = 400;
+    }
+    s.padding[1].px100 += 1200;   // (room for the scroll bar)
+    if (dom::is_checked(option)) {
+      const bool focused = select->form_state & dom::kFormFocused;
+      s.own_background = true;
+      s.background_argb = focused ? 0xFF1967D2u : 0xFFCECECEu;
+      if (focused) s.color_argb = 0xFFFFFFFFu, s.color_argb_set = true;
+    }
+    const BoxId id = tree_.create(BoxKind::Block, option->serial, s);
+    if (id == kNoBox || !tree_.append(list, id)) [[unlikely]] {
+      failed_ = true;
+      return;
+    }
+    String label(allocator());
+    dom::option_text(option, &label);
+    control_text(id, option->serial, label.view());
+    finalize(id);
+  }
+
+  // The first <legend> of a <fieldset> stands in its top border, as wide as what is in it; the rest comes below it. (The painter leaves the border out behind it.)
+  void place_legend(BoxId fieldset) {
+    Box& f = tree_.box(fieldset);
+    for (const BoxId child : f.children.view()) {
+      Box& c = tree_.box(child);
+      const dom::Node* n = c.node ? doc_.by_serial(c.node) : nullptr;
+      if (!n || !n->is_tag("legend") || n->parent->serial != f.node || c.out_of_flow || c.floated || c.kind != BoxKind::Block || f.style.layout != Layout::Flow) continue;
+      const bool line = f.style.border_style[0] != browser::BorderStyle::None && f.style.border_style[0] != browser::BorderStyle::Hidden;
+      const int32_t border = line ? f.style.border_px100[0] : 0, padding = f.style.padding[0].has_percent() ? 0 : f.style.padding[0].px100;
+      f.establishes_bfc = true;
+      c.look = ControlLook::Legend;
+      if (c.style.width.is_auto()) c.style.width = Length::of(Length::FitContent);
+      if (c.style.margin[0].is_px()) c.style.margin[0].px100 -= border + padding;
+      if (c.style.margin[2].is_px()) c.style.margin[2].px100 += padding;
+      move_first(&f, child);
+      return;
+    }
+  }
+  static void move_first(Box* parent, BoxId child) {
+    uint64_t at = 0;
+    while (at < parent->children.count() && parent->children[at] != child) ++at;
+    for (; at > 0 && at < parent->children.count(); --at) parent->children[at] = parent->children[at - 1];
+    if (parent->children.count()) parent->children[0] = child;
+  }
+
+  // A picture, video, canvas, svg, iframe or form control that is drawn as a whole: a box with a size of its own and nothing inside it. False for anything else.
   bool build_replaced(const dom::Node* n, const Style& s, BoxId parent) {
     ObjectKind kind = ObjectKind::None;
     int64_t natural_w = 0, natural_h = 0;
@@ -350,7 +643,8 @@ class Builder final : public browser::IContainerSizes {
       has_w = has_h = true;
     }
     int64_t cw = 0, ch = 0;
-    if (control_size(n, &cw, &ch)) {
+    ControlLook look = ControlLook::None;
+    if (control_size(n, &cw, &ch, &look)) {
       is_replaced = true;
       natural_w = cw;
       natural_h = ch;
@@ -366,6 +660,7 @@ class Builder final : public browser::IContainerSizes {
     b.floated = floated;
     b.establishes_bfc = true;
     b.object_kind = static_cast<uint8_t>(kind);
+    if (look != ControlLook::None) give_look(&b, look);
     b.natural_width = LayoutUnit::from_px(natural_w);
     b.natural_height = LayoutUnit::from_px(natural_h);
     b.has_natural_width = has_w;

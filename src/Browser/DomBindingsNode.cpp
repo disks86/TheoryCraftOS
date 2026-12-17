@@ -1159,6 +1159,7 @@ HostClass::Set node_set(Vm& vm, JsObject* o, JsString* key, const Value& value) 
   DomBindings::Impl& c = impl(vm);
   const StringView k = key->view();
   if (k.size() < 2 || (k[0] == '_' && k[1] == '_')) return HostClass::Set::NotHandled;
+  if (k.equals("onwheel")) c.doc.has_wheel_handler = c.doc.has_wheel_handler || Vm::is_callable(value);
   const bool element = n->is_element(), document = n->type == dom::NodeType::Document;
   String text(vm.allocator());
   auto done = [&](dom::DomError e) {

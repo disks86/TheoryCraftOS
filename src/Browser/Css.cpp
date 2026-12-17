@@ -1698,7 +1698,7 @@ void copy_property(Prop p, const Style& from, Style* to) {
     case pBorderSpacing: to->border_spacing = from.border_spacing; break;
     case pTableLayout: to->table_fixed = from.table_fixed; break;
     case pCaptionSide: to->caption_bottom = from.caption_bottom; break;
-    case pFontFamily: to->font_family = from.font_family; break;
+    case pFontFamily: to->font_family = from.font_family; to->control_font = from.control_font; to->code = from.code; break;
     case pFontStretch: to->font_stretch_x10 = from.font_stretch_x10; break;
     case pFontVariantCaps: to->font_variant = static_cast<uint16_t>((to->font_variant & ~kVariantCapsMask) | (from.font_variant & kVariantCapsMask)); break;
     case pFontVariantNumeric: to->font_variant = static_cast<uint16_t>((to->font_variant & ~kVariantNumericMask) | (from.font_variant & kVariantNumericMask)); break;

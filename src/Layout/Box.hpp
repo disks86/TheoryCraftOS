@@ -75,6 +75,19 @@ struct LineInfo {
   bool broken = false;              // a line break of the page ends it (<br>, a line end in preformatted text), not the width
 };
 
+// What a box is drawn as when it belongs to a form control.
+enum class ControlLook : uint8_t {
+  None,
+  Button,     // <button>, <input type=submit, reset, button>, the button in a file field
+  Field,      // a line of text that is typed
+  Area,       // <textarea>
+  Menu,       // a <select> that opens
+  Options,    // a <select> that shows its options
+  File,       // a file field: the button and the names in it are boxes of their own
+  Check, Radio, Range, Color, Progress, Meter,   // (Replaced boxes: drawn as a whole)
+  Fieldset, Legend,
+};
+
 struct Box {
   explicit Box(allocators::IAllocator& allocator) : children(allocator), text(allocator), lines(allocator), fragments(allocator) {}
   Box(const Box&) = delete;
@@ -98,7 +111,11 @@ struct Box {
   bool has_natural_width = false, has_natural_height = false;
   bool fill_width = false;           // Replaced: with no width of its own (an svg that only has a shape) it is as wide as its containing block
   uint8_t object_kind = 0;           // Replaced: a browser::ObjectKind (0: not a picture, video or canvas: an iframe or a form control)
-  bool center_content = false;       // a <button>: flow content shorter than the box is centred in it vertically (as browsers do)
+  ControlLook look = ControlLook::None;
+  bool native = false;               // ... and the page did not give it a background or border of its own: it has the usual ones (Builder::paint_control_frame)
+  // Field, Menu, File: has_natural_width says that natural_width is the width of the content, whatever is in it. Menu: `text` has the options, one on each line:
+  // the box is as wide as the widest. Their baseline is the one of their text although they clip it.
+  bool center_content = false;       // a control: flow content shorter than the box is centred in it vertically (as browsers do)
 
   // --- tables (TableFixup.cpp sets them from the DOM; Table.cpp lays the table out)
   uint16_t colspan = 1, rowspan = 1;   // cells: the colspan and rowspan attributes (rowspan 0: down to the end of the row group)

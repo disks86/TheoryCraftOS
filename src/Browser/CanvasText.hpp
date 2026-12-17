@@ -65,11 +65,12 @@ struct CanvasTextMetrics {
   double left = 0, right = 0, ascent = 0, descent = 0;    // of its ink
   double font_ascent = 0, font_descent = 0;               // of the font
 };
-// `align` and `baseline` as in CanvasState. False if memory ran out.
-[[nodiscard]] bool measure_canvas_text(allocators::IAllocator& allocator, const CanvasFont& font, StringView text, uint8_t align, uint8_t baseline, CanvasTextMetrics* out);
+// `align` and `baseline` as in CanvasState; `rtl`: the text is a paragraph that runs from right to left (and starts at the right). False if memory ran out.
+[[nodiscard]] bool measure_canvas_text(allocators::IAllocator& allocator, const CanvasFont& font, StringView text, uint8_t align, uint8_t baseline, CanvasTextMetrics* out,
+                                       bool rtl = false);
 
 // Draws `text` at (x, y) with the context's state (alignment, baseline, styles, transform); wider than `max_width` it is squeezed. False if memory ran out.
 [[nodiscard]] bool draw_canvas_text(CanvasBitmap& bitmap, allocators::IAllocator& allocator, const CanvasFont& font, StringView text, double x, double y, double max_width,
-                                    bool stroke);
+                                    bool stroke, bool rtl = false);
 
 }  // namespace browser

@@ -39,7 +39,7 @@ font::FontQuery FontMeasurer::query_for(const browser::Style& style) const {
   const uint16_t stretch = static_cast<uint16_t>(style.font_stretch_x10 / 10);
   query.stretch = stretch ? stretch : 100;
   query.size = font::fixed_from_px(style.font_px ? style.font_px : 16);
-  query.default_generic = font::GenericFamily::Serif;
+  query.default_generic = style.control_font ? font::GenericFamily::SansSerif : font::GenericFamily::Serif;
   return query;
 }
 
@@ -47,10 +47,10 @@ font::FontHandle FontMeasurer::handle_for(const browser::Style& style) {
   const uint16_t stretch = static_cast<uint16_t>(style.font_stretch_x10 / 10);
   // a direct-mapped cache keyed by what picks a font: where the family text is, weight, stretch, size, italic, and the monospace default of <code>
   const uint32_t key = (style.font_family.offset * 31u + style.font_family.length * 17u + style.font_weight * 7u + style.font_px * 13u + (style.italic ? 5u : 0u) +
-                        (style.code ? 3u : 0u) + stretch) % kCacheSize;
+                        (style.code ? 3u : 0u) + (style.control_font ? 11u : 0u) + stretch) % kCacheSize;
   CacheEntry& e = cache_[key];
   if (e.used && e.family_offset == style.font_family.offset && e.family_length == style.font_family.length && e.weight == style.font_weight &&
-      e.stretch == stretch && e.size == style.font_px && e.italic == style.italic && e.code == style.code)
+      e.stretch == stretch && e.size == style.font_px && e.italic == style.italic && e.code == style.code && e.control == style.control_font)
     return e.handle;
   e.handle = fonts_.match(query_for(style));
   e.used = true;
@@ -61,6 +61,7 @@ font::FontHandle FontMeasurer::handle_for(const browser::Style& style) {
   e.size = style.font_px;
   e.italic = style.italic;
   e.code = style.code;
+  e.control = style.control_font;
   return e.handle;
 }
 
