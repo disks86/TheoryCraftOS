@@ -205,6 +205,19 @@ struct Op {
   uint8_t object_kind = 0;               // browser::ObjectKind
 
   TextJoint joint = TextJoint::Break;    // Text
+  font::TextOrder order = font::TextOrder::LeftToRight;   // Text: which way the run goes; its first and last letters are joined to the runs before and after it
+  bool join_before = false, join_after = false;
+
+  // How its text is shaped: whoever draws it or looks for a place in it has to do it the same way.
+  font::ShapeOptions shape_options() const {
+    font::ShapeOptions options;
+    options.letter_spacing = letter_spacing64;
+    options.word_spacing = word_spacing64;
+    options.order = order;
+    options.join_before = join_before;
+    options.join_after = join_after;
+    return options;
+  }
 };
 
 // A gradient fill ready to draw: a line (linear), an ellipse (radial) or a sweep around a point (conic) in page coordinates, and the stops. Stop offsets

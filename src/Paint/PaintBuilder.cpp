@@ -18,6 +18,7 @@
 
 #include "Paint/PaintBuilder.hpp"
 #include "Dom/Form.hpp"
+#include "Font/BidiClass.hpp"
 #include "Paint/Raster.hpp"
 #include "Paint/Tiling.hpp"
 
@@ -69,6 +70,7 @@ struct Entry {
   LayoutUnit ax, ay;
   int32_t z = 0;
   uint32_t order = 0;
+  bool bars = false;   // only the scroll bars of the box: what is in it is painted elsewhere
   ClipChain clips;
 };
 
@@ -139,6 +141,7 @@ class Builder {
     for (uint64_t i = 0; i < b.children.count(); ++i) {
       const BoxId cid = b.children[i];
       const Box& c = tree_.box(cid);
+      const uint64_t from = out->count();
       if (c.kind == BoxKind::Text || c.kind == BoxKind::LineBreak || c.kind == BoxKind::Marker) continue;
       if (c.kind == BoxKind::Inline) {
         gather(cid, ax, ay, out, chain);
@@ -173,18 +176,41 @@ class Builder {
           ClipChain below = e.clips;
           if (inside.count > chain.count && below.count < kMaxClipRefs) below.refs[below.count++] = inside.refs[inside.count - 1];
           gather(cid, cx, cy, out, below);
+          add_bars(cid, from, e.clips, out);
         }
         continue;
       }
       if (c.floated || c.kind == BoxKind::InlineBlock || (c.kind == BoxKind::Replaced && c.is_inline_level())) continue;   // (painted as units, with what is in them)
       gather(cid, cx, cy, out, inside);
+      add_bars(cid, from, chain, out);
     }
+  }
+
+  // The scroll bars of `id` come after the contexts from `from` on that are inside it, whatever their z-index, and so below what comes over those.
+  void add_bars(BoxId id, uint64_t from, const ClipChain& clips, List<Entry>* out) {
+    if (!area_of(id)) return;
+    Entry e;
+    e.id = id;
+    e.bars = true;
+    e.order = order_++;
+    e.clips = clips;
+    for (uint64_t i = from; i < out->count(); ++i) {
+      const Entry& other = (*out)[i];
+      for (uint32_t k = 0; k < other.clips.count; ++k) e.z = other.clips.refs[k].id == id && other.z > e.z ? other.z : e.z;
+    }
+    failed_ |= !out->push_back(e);
+  }
+  const ScrollArea* area_of(BoxId id) const {
+    for (const ScrollArea& a : options_.scroll_areas)
+      if (a.box == id) return &a;
+    return nullptr;
   }
 
   // A context found below `clips`: painted inside them.
   void paint_entry(const Entry& e) {
     for (uint32_t k = 0; k < e.clips.count; ++k) push_clip(tree_.box(e.clips.refs[k].id), e.clips.refs[k].ax, e.clips.refs[k].ay);
-    paint_context(e.id, e.ax, e.ay);
+    if (e.bars) paint_scroll_bars(e.id);
+    else paint_context(e.id, e.ax, e.ay);
     for (uint32_t k = 0; k < e.clips.count; ++k) pop_clip();
   }
 
@@ -205,7 +231,8 @@ class Builder {
     const bool clipped = b.kind != BoxKind::Root && push_clip(b, ax, ay);
 
     List<Entry> contexts(allocator());
-    if (b.kind == BoxKind::Root || makes_context(b) || (!is_context(b) && (b.floated || b.kind == BoxKind::InlineBlock || b.kind == BoxKind::Replaced))) gather(id, ax, ay, &contexts, ClipChain());   // (otherwise the context above paints them)
+    const bool whole = b.kind == BoxKind::Root || makes_context(b) || (!is_context(b) && (b.floated || b.kind == BoxKind::InlineBlock || b.kind == BoxKind::Replaced));
+    if (whole) gather(id, ax, ay, &contexts, ClipChain());   // (otherwise the context above paints them)
     // order: z-index (stable, so tree order among equals)
     for (uint64_t i = 1; i < contexts.count(); ++i) {
       for (uint64_t j = i; j > 0 && contexts[j - 1].z > contexts[j].z; --j) {
@@ -222,6 +249,7 @@ class Builder {
     for (uint64_t i = 0; i < contexts.count(); ++i)
       if (contexts[i].z >= 0) paint_entry(contexts[i]);
 
+    if (clipped && whole) paint_scroll_bars(id);   // (the context around a box that only is positioned paints them: add_bars)
     if (clipped) pop_clip();
     paint_outline(id, ax, ay);
     if (layer) {
@@ -569,6 +597,27 @@ class Builder {
     return true;
   }
 
+  // The scroll bars lie over the content at the right and the bottom: the strip, and the part that shows where the box is (grey on grey: seen on light and dark).
+  void paint_scroll_bars(BoxId id) {
+    const ScrollArea* area = area_of(id);
+    if (!area) return;
+    for (const bool vertical : kBothWays) {
+      if (vertical ? !area->has_bar_y() : !area->has_bar_x()) continue;
+      Op op;
+      op.kind = OpKind::FillRect;
+      op.rect = area->track(vertical, kScrollBarThickness);
+      op.color = 0x30808080u;
+      add(op);
+      op.rect = area->thumb(vertical, kScrollBarThickness);
+      op.rect.x += 2, op.rect.y += 2, op.rect.width -= 4, op.rect.height -= 4;
+      op.color = 0xE0707070u;
+      const float round = static_cast<float>(kScrollBarThickness - 4) / 2.0f;
+      op.radii.tl_x = op.radii.tl_y = op.radii.tr_x = op.radii.tr_y = op.radii.br_x = op.radii.br_y = op.radii.bl_x = op.radii.bl_y = round;
+      add(op);
+    }
+  }
+  static constexpr bool kBothWays[] = {true, false};
+
   void pop_clip() {
     Op op;
     op.kind = OpKind::PopClip;
@@ -587,7 +636,7 @@ class Builder {
   }
 
   // --- a box's own decoration: shadows, background, border
-  uint32_t ink_of(const Style& s) const { return s.color ? s.color : kDefaultInk; }
+  static uint32_t ink_of(const Style& s) { return s.color_argb_set ? s.color_argb : s.color ? s.color : kDefaultInk; }   // (with its alpha: transparent is a colour too)
 
   void paint_box(BoxId id, LayoutUnit ax, LayoutUnit ay) {
     const Box& b = tree_.box(id);
@@ -686,15 +735,19 @@ class Builder {
 
   void paint_outline(BoxId id, LayoutUnit ax, LayoutUnit ay) {
     const Box& b = tree_.box(id);
+    if (b.kind == BoxKind::Root) return;
+    outline_around(b, snap(ax, ay, b.width, b.height));
+  }
+
+  void outline_around(const Box& b, const IRect& base) {
     const Style& s = b.style;
-    if (b.kind == BoxKind::Root || s.outline_style == browser::BorderStyle::None || s.outline_style == browser::BorderStyle::Hidden) return;
+    if (s.outline_style == browser::BorderStyle::None || s.outline_style == browser::BorderStyle::Hidden) return;
     if (s.visibility != browser::Visibility::Visible) return;
     int32_t w = (s.outline_width_px100 + 50) / 100;
     if (w < 1) w = 1;
     const int32_t offset = (s.outline_offset_px100 + (s.outline_offset_px100 >= 0 ? 50 : -50)) / 100;
     Op op;
     op.kind = OpKind::Border;
-    const IRect base = snap(ax, ay, b.width, b.height);
     op.rect.x = base.x - offset - w;
     op.rect.y = base.y - offset - w;
     op.rect.width = base.width + 2 * (offset + w);
@@ -923,11 +976,12 @@ class Builder {
   }
 
   uint32_t text_color(const Box& text) const {
-    if (text.style.color) return text.style.color;
+    if (text.style.color || text.style.color_argb_set) return ink_of(text.style);
     return in_link(text) ? kLinkInk : kDefaultInk;
   }
 
-  void emit_text(const Box& text_box, StringView text, LayoutUnit x, LayoutUnit y, LayoutUnit width, LayoutUnit height, uint32_t node, uint32_t color, TextJoint joint = TextJoint::Break) {
+  void emit_text(const Box& text_box, StringView text, LayoutUnit x, LayoutUnit y, LayoutUnit width, LayoutUnit height, uint32_t node, uint32_t color, TextJoint joint, font::TextOrder order,
+                 bool join_before = false, bool join_after = false) {
     const Style& s = text_box.style;
     if (s.visibility != browser::Visibility::Visible || text.empty()) return;
     const layout::TextMetrics m = measurer_.metrics(s);
@@ -941,6 +995,9 @@ class Builder {
     op.color = color;
     op.node = node;
     op.joint = joint;
+    op.order = order;
+    op.join_before = join_before;
+    op.join_after = join_after;
     failed_ |= !out_.add_font(measurer_.query_for(s), &op.font);
     op.text_x64 = x.raw();
     op.baseline = (y + m.ascent).round();
@@ -1005,7 +1062,8 @@ class Builder {
       }
       if (fb.kind == BoxKind::Text) {
         const StringView words = fb.text.view().substr(f.text_offset, f.text_length);
-        emit_text(fb, words, ax + f.x, ay + f.y, f.width, f.height, fb.node, text_color(fb), joint);
+        emit_text(fb, words, ax + f.x, ay + f.y, f.width, f.height, fb.node, text_color(fb), joint, f.right_to_left ? font::TextOrder::RightToLeft : font::TextOrder::LeftToRight, f.join_before,
+                  f.join_after);
         if (!words.trimmed().empty()) joint = TextJoint::Same;
         else if (joint == TextJoint::Same) joint = TextJoint::Space;
         before = &f;
@@ -1015,6 +1073,8 @@ class Builder {
         paint_context(f.box, ax + f.x, ay + f.y);   // an atomic inline (its box already has its place in x, y: the fragment says the same)
       }
     }
+    for (const Fragment& f : c.fragments.view())   // (the outlines of inline boxes lie over all of it, each piece on its own)
+      if (tree_.box(f.box).kind == BoxKind::Inline) outline_around(tree_.box(f.box), snap(ax + f.x, ay + f.y, f.width, f.height));
   }
 
   void paint_inline_fragment(const Box& fb, const Fragment& f, LayoutUnit ax, LayoutUnit ay) {
@@ -1056,12 +1116,12 @@ class Builder {
     const layout::TextMetrics tm = measurer_.metrics(m.style);
     if (li.inline_content && li.lines.count() > 0) baseline_y = ay + li.lines[0].y + li.lines[0].baseline - tm.ascent;
     else baseline_y = ay + m.y;
-    if (options_.sheet && !m.style.list_style_image.empty()) {   // list-style-image: url(): the picture stands in the marker's box, at its right edge, centred on the line
+    if (options_.sheet && !m.style.list_style_image.empty()) {   // list-style-image: url(): the picture stands in the marker's box, at the edge beside the item, centred on the line
       const StringView url = url_in(options_.sheet->text(m.style.list_style_image));
       if (!url.empty()) {
         ImageLayerData d;
         d.origin = d.clip = snap(ax + m.x, baseline_y, m.width, tm.height());
-        d.pos_x_percent_x100 = 10000;
+        d.pos_x_percent_x100 = m.style.direction == browser::Direction::Rtl ? 0 : 10000;
         d.pos_y_percent_x100 = 5000;
         d.repeat_x = d.repeat_y = kNoRepeat;
         Op op;
@@ -1074,7 +1134,7 @@ class Builder {
         return;
       }
     }
-    emit_text(m, m.text.view(), ax + m.x, baseline_y, m.width, tm.height(), 0, m.style.color ? m.style.color : kDefaultInk);
+    emit_text(m, m.text.view(), ax + m.x, baseline_y, m.width, tm.height(), 0, ink_of(m.style), TextJoint::Break, layout::FontMeasurer::line_order(m.style));
   }
 
   // The address in `url(...)` (unquoted); empty if the text is not a url() (a gradient marker is not drawn).
@@ -1212,16 +1272,23 @@ class Builder {
       const layout::TextMetrics m = measurer_.metrics(s);
       const LayoutUnit width = measurer_.width(s, value);
       LayoutUnit x = LayoutUnit::from_px(content.x + inset);
+      if (control_runs_left(s, value)) x = LayoutUnit::from_px(content.right() - inset) - width;
       if (button) x = LayoutUnit::from_px(content.x) + (LayoutUnit::from_px(content.width) - width) / 2;
       const LayoutUnit y = LayoutUnit::from_px(content.y) + (LayoutUnit::from_px(content.height) - m.height()) / 2;
       Op clip;
       clip.kind = OpKind::PushClip;
       clip.rect = content;
       add(clip);
-      emit_text(b, value, x, y, width, m.height(), b.node, hint ? 0xFF757575u : (s.color ? s.color : kDefaultInk));
+      emit_text(b, value, x, y, width, m.height(), b.node, hint ? 0xFF757575u : ink_of(s), TextJoint::Break, layout::FontMeasurer::line_order(s));
       pop_clip();
     }
     paint_caret(b, n, content, current.view(), hint || value.empty(), type, inset);
+  }
+
+  // Does the text of a control begin at its right edge?
+  static bool control_runs_left(const Style& s, StringView text) {
+    if (s.unicode_bidi == browser::UnicodeBidi::Plaintext) return font::bidi::first_strong_direction(text) == 1;
+    return s.direction == browser::Direction::Rtl;
   }
 
   // The caret of the focused text field: a one pixel bar between two characters (none while text is selected or in the hidden half of its blink).
@@ -1236,16 +1303,27 @@ class Builder {
     const Style& s = b.style;
     const layout::TextMetrics m = measurer_.metrics(s);
     const bool password = n->is_tag("input") && type.equals_ignore_case("password");
+    const bool rtl = control_runs_left(s, text);
     LayoutUnit before;
-    if (!password && !nothing_drawn && caret <= text.size()) before = measurer_.width(s, text.first(caret));   // (a password is not drawn, so the caret stays at the start)
+    const bool drawn = !password && !nothing_drawn && caret <= text.size();   // (a password is not drawn, so the caret stays at the start)
+    if (drawn && (rtl || font::bidi::may_run_right_to_left(text))) {   // where the character is seen, not how wide what is before it is
+      font::GlyphRun run(allocator());
+      if (!measurer_.shape_line(s, text, &run)) [[unlikely]] {
+        failed_ = true;
+        return;
+      }
+      before = LayoutUnit::from_raw(font::caret_position(run, caret) - (rtl ? run.width : 0));
+    } else if (drawn) {
+      before = measurer_.width(s, text.first(caret));
+    }
     Op bar;
     bar.kind = OpKind::FillRect;
-    bar.rect.x = content.x + inset + before.round();
+    bar.rect.x = rtl ? content.right() - inset - 1 + before.round() : content.x + inset + before.round();
     bar.rect.y = content.y + (content.height - m.height().round()) / 2;
     bar.rect.width = 1;
     bar.rect.height = m.height().round();
-    bar.color = s.color ? s.color : kDefaultInk;
-    if (bar.rect.x >= content.x + static_cast<int32_t>(content.width)) return;
+    bar.color = ink_of(s);
+    if (bar.rect.x >= content.right() || bar.rect.x < content.x) return;
     add(bar);
   }
 

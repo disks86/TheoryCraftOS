@@ -18,6 +18,7 @@
 
 // Host-side tests for the canvas: what drawing operations put on the pixels, and that the operations a display can do are only recorded and played back
 // on whatever renderer shows the canvas.
+#include <vector>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -164,6 +165,15 @@ static void test_state_and_transforms() {
   CHECK(a.live == 0);
 }
 
+// The area that is covered, soft edges in part.
+static double weight(CanvasBitmap& c) {
+  std::vector<uint32_t> image(uint64_t{c.width()} * c.height());
+  CHECK(c.get_image_data(0, 0, c.width(), c.height(), ArrayView<uint32_t>(image.data(), image.size())));
+  double sum = 0;
+  for (const uint32_t p : image) sum += (p >> 24) / 255.0;
+  return sum;
+}
+
 static void test_paths() {
   TestAllocator a;
   {
@@ -171,9 +181,9 @@ static void test_paths() {
     c.state().fill.color = rgb(255, 0, 0);
     c.path().arc(50, 50, 30, 0, 6.283185307179586, false);
     c.fill_path(nullptr, false);
-    CHECK(px(c, 50, 50) == rgb(255, 0, 0) && px(c, 79, 50) == rgb(255, 0, 0) && px(c, 50, 21) == rgb(255, 0, 0) && px(c, 25, 25) == 0 && px(c, 82, 50) == 0);
-    const uint32_t area = count_opaque(c);
-    CHECK(area > 2750 && area < 2900);   // pi * 30^2 = 2827
+    CHECK(px(c, 50, 50) == rgb(255, 0, 0) && px(c, 78, 50) == rgb(255, 0, 0) && px(c, 50, 22) == rgb(255, 0, 0) && px(c, 25, 25) == 0 && px(c, 82, 50) == 0);
+    const double area = weight(c);
+    CHECK(area > 2815 && area < 2835);   // pi * 30^2 = 2827
     // a triangle, closed by fill
     c.reset();
     c.state().fill.color = rgb(0, 0, 255);
@@ -234,6 +244,74 @@ static void test_paths() {
     c.transform_by(make_transform(2, 0, 0, 2, 20, 20));
     c.fill_path(&two, false);
     CHECK(px(c, 25, 25) == rgb(7, 7, 7) && px(c, 39, 39) == rgb(7, 7, 7) && px(c, 41, 41) == 0 && px(c, 19, 25) == 0);
+  }
+  CHECK(a.live == 0);
+}
+
+// Edges between pixels are soft, whole pixels stay whole, and so do clips; a shadow is blurred and keeps its weight.
+static void test_soft_edges() {
+  TestAllocator a;
+  {
+    CanvasBitmap c(a, 60, 40);
+    std::vector<uint32_t> image(60 * 40);
+    const auto look = [&] { CHECK(c.get_image_data(0, 0, 60, 40, ArrayView<uint32_t>(image.data(), image.size()))); };
+    const auto alpha = [&](int x, int y) { return static_cast<int>(image[y * 60 + x] >> 24); };
+    c.state().fill.color = rgb(255, 0, 0);
+    c.fill_rect(2, 2, 3, 3);
+    c.fill_rect(10.5, 2, 3, 3);
+    c.fill_rect(20.25, 2.5, 0.5, 1);
+    look();
+    CHECK(alpha(1, 2) == 0 && alpha(2, 2) == 255 && alpha(4, 4) == 255 && alpha(5, 4) == 0);
+    CHECK(alpha(10, 3) == 127 && alpha(11, 3) == 255 && alpha(13, 3) == 127 && alpha(14, 3) == 0 && (image[3 * 60 + 10] & 0xFFFFFF) == 0xFF0000);
+    CHECK(alpha(20, 2) == 63 && alpha(20, 3) == 63);
+    // a disc: its weight is its area, and every step of it is there
+    c.clear_rect(0, 0, 60, 40);
+    c.begin_path();
+    c.path().arc(20.3, 20.6, 10, 0, 6.283185307179586, false);
+    c.fill_path(nullptr, false);
+    look();
+    double sum = 0;
+    int soft = 0;
+    for (const uint32_t p : image) sum += (p >> 24) / 255.0, soft += (p >> 24) != 0 && (p >> 24) != 255;
+    CHECK(sum > 311 && sum < 316 && soft > 30);
+    // the same as a clip, with another composition; masks that nobody uses any more make room for others
+    for (int i = 0; i < 200; ++i) {
+      c.save();
+      c.begin_path();
+      c.path().arc(20.3, 20.6, 10, 0, 6.283185307179586, false);
+      c.clip_path(nullptr, false);
+      if (i == 199) c.clear_rect(0, 0, 60, 40);
+      c.restore();
+    }
+    look();
+    sum = 0;
+    for (const uint32_t p : image) sum += (p >> 24) / 255.0;
+    CHECK(sum < 12);      // (twice in part: a thin rim stays)
+    c.clear_rect(0, 0, 60, 40);
+    c.save();
+    c.begin_path();
+    c.path().arc(20.3, 20.6, 10, 0, 6.283185307179586, false);
+    c.clip_path(nullptr, false);
+    c.fill_rect(0, 0, 60, 40);
+    c.restore();
+    look();
+    sum = 0;
+    for (const uint32_t p : image) sum += (p >> 24) / 255.0;
+    CHECK(sum > 311 && sum < 316);
+    // shadows: of a thing outside of the canvas, hard and blurred; a blurred one is as heavy as its shape
+    for (const double blur : {0.0, 1.0, 4.0, 7.0}) {
+      c.clear_rect(0, 0, 60, 40);
+      c.state().shadow_color = rgb(0, 0, 0);
+      c.state().shadow_x = 100, c.state().shadow_blur = blur;
+      c.fill_rect(-75, 15, 10, 10);
+      look();
+      sum = 0;
+      double middle = 0;
+      for (int y = 0; y < 40; ++y)
+        for (int x = 0; x < 60; ++x) sum += alpha(x, y) / 255.0, middle += alpha(x, y) / 255.0 * (x + 0.5);
+      CHECK(sum > 97 && sum < 103 && middle / sum > 29.9 && middle / sum < 30.1);
+      CHECK(alpha(30, 20) > 170 && (alpha(24, 20) != 0) == (blur > 1) && alpha(5, 20) == 0);
+    }
   }
   CHECK(a.live == 0);
 }
@@ -401,8 +479,8 @@ static void test_clip() {
     c.clip_path(nullptr, false);
     c.fill_rect(0, 0, 100, 100);
     CHECK(px(c, 50, 50) == rgb(0, 0, 255) && px(c, 25, 25) == 0 && px(c, 80, 80) == 0);
-    const uint32_t area = count_opaque(c);
-    CHECK(area > 2750 && area < 2900);
+    const double area = weight(c);
+    CHECK(area > 2815 && area < 2835);
     // restore brings the old clip back
     c.reset();
     c.save();
@@ -577,6 +655,7 @@ int main() {
   test_state_and_transforms();
   test_paths();
   test_strokes();
+  test_soft_edges();
   test_styles_and_composites();
   test_clip();
   test_images_and_pixels();

@@ -2095,7 +2095,7 @@ static void test_canvas_scripts() {
   CHECK(canvas_script("ctx.strokeStyle = 'black'; ctx.lineWidth = 4; ctx.beginPath(); ctx.moveTo(10, 30); ctx.lineTo(90, 30); ctx.stroke(); console.log(ctx.isPointInStroke(50, 31), ctx.isPointInStroke(50, 40))", nullptr, &shown) == "true false");
   CHECK(shown_pixel(shown, 50, 30) == 0xFF000000u && shown_pixel(shown, 50, 40) == 0xFFFFFFFFu);
   CHECK(canvas_script("ctx.beginPath(); ctx.rect(0, 0, 10, 10); ctx.rect(2, 2, 6, 6); ctx.fillStyle = 'red'; ctx.fill('evenodd'); ctx.fillStyle = 'blue'; ctx.beginPath(); ctx.moveTo(20, 0); ctx.quadraticCurveTo(30, 20, 40, 0); ctx.bezierCurveTo(40, 10, 20, 10, 20, 0); ctx.closePath(); ctx.fill(); ctx.beginPath(); ctx.moveTo(60, 5); ctx.arcTo(90, 5, 90, 30, 10); ctx.lineTo(90, 30); ctx.stroke(); ctx.ellipse(50, 45, 20, 8, 0, 0, 6.2831853, false); ctx.fill(); ctx.roundRect(0, 40, 30, 20, 8); ctx.fill()", nullptr, &shown) == "");
-  CHECK(shown_pixel(shown, 1, 1) == 0xFFFF0000u && shown_pixel(shown, 5, 5) == 0xFFFFFFFFu && shown_pixel(shown, 30, 9) == 0xFF0000FFu);
+  CHECK(shown_pixel(shown, 1, 1) == 0xFFFF0000u && shown_pixel(shown, 5, 5) == 0xFFFFFFFFu && shown_pixel(shown, 30, 8) == 0xFF0000FFu);
   CHECK(canvas_script("try { ctx.arc(0, 0, -5, 0, 1) } catch (e) { console.log(e.name) } try { ctx.addColorStop } catch (e) {} var g = ctx.createLinearGradient(0, 0, 10, 0); try { g.addColorStop(2, 'red') } catch (e) { console.log(e.name) } try { g.addColorStop(0.5, 'nonsense') } catch (e) { console.log(e.name) } try { ctx.fillRect(1) } catch (e) { console.log(e.name) } try { ctx.drawImage({}, 0, 0) } catch (e) { console.log(e.name) }") ==
         "IndexSizeError | IndexSizeError | SyntaxError | TypeError | TypeError");
   // gradients, patterns
@@ -2165,6 +2165,56 @@ static void test_streamed_video() {
     bool fetched_big = false, fetched_small = false;
     for (const std::string& f : env.fetched) fetched_big = fetched_big || f.find("big") != std::string::npos, fetched_small = fetched_small || f.find("small") != std::string::npos;
     CHECK(!fetched_big && fetched_small);
+  }
+  CHECK(a.live == 0);
+}
+
+// Text from right to left in a drawn page: it is kept in reading order, and places in it agree with where the letters are drawn.
+static void test_page_text_right_to_left() {
+  TestAllocator a;
+  {
+    FakeEnvironment env(a);
+    MediaEnvironment media;
+    media.width = 400, media.height = 300;
+    font::FontSet fonts(a);
+    fonts.add_bundled_fonts();
+    Page page(a, env, "http://example.com/", media, true);
+    const std::string salam = "\xD8\xB3\xD9\x84\xD8\xA7\xD9\x85", bayt = "\xD8\xA8\xD9\x8E\xD9\x8A\xD8\xAA", shalom = "\xD7\xA9\xD7\x9C\xD7\x95\xD7\x9D";   // (bayt has a fatha)
+    page.load(("<body dir=rtl style='margin:0;font:20px sans-serif'><p>" + salam + " <b>" + bayt + "</b> 123 abc " + shalom + "</p><table><tr><td>A1</td><td>B1</td></tr></table></body>").c_str());
+    PagePicture picture(a);
+    CHECK(page.render_picture(&picture, fonts));
+    gui::PageText text(a);
+    CHECK(text.build(picture.list));
+    const std::string line = salam + " " + bayt + " 123 abc " + shalom;
+    CHECK(text.text() == StringView((line + "\nA1\tB1").c_str()));   // (the cells, too: the first one is the rightmost)
+    const auto area = [&](size_t from, size_t to) {
+      paint::IRect r;
+      CHECK(text.area_of(picture.list, fonts, {static_cast<uint32_t>(from), static_cast<uint32_t>(to)}, &r));
+      return r;
+    };
+    // the first letter is at the right edge, each further one to its left; inside the number and the Latin word it is the other way
+    CHECK(area(0, 2).right() >= 399 && area(0, 2).x < 400 && area(2, 4).right() <= area(0, 2).x + 1 && area(4, 6).right() <= area(2, 4).x + 1);
+    const size_t digits = line.find("123"), latin = line.find("abc"), last = line.find(shalom);
+    CHECK(area(digits, digits + 1).right() <= area(digits + 1, digits + 2).x + 1 && area(latin, latin + 1).x < area(latin + 2, latin + 3).x);
+    CHECK(area(digits, digits + 3).right() < area(0, 2).x && area(latin, latin + 3).right() <= area(digits, digits + 1).x && area(last, last + 2).right() <= area(latin, latin + 1).x);
+    CHECK(area(0, salam.size()).width > area(0, 2).width && area(0, salam.size()).right() == area(0, 2).right());   // a selection grows to the left
+    // from a place to the page and back (a letter with its mark is one place; the two letters of a lam-alef are two)
+    for (size_t at = 0; at < line.size();) {
+      size_t next = text.step(static_cast<uint32_t>(at), true, false);
+      if (line.compare(at, 4, bayt.substr(0, 4)) == 0) next += 2;
+      if (line[at] != ' ') {
+        const paint::IRect r = area(at, next);
+        const bool rtl = static_cast<uint8_t>(line[at]) >= 0x80;
+        uint32_t back = 0;
+        CHECK(r.width > 1 && text.position_at(picture.list, fonts, rtl ? r.right() - 1 : r.x + 1, r.y + r.height / 2, &back) && back == at);
+        CHECK(text.runs_left(picture.list, static_cast<uint32_t>(at)) == rtl);
+      }
+      at = next;
+    }
+    uint32_t place = 0;
+    CHECK(text.position_at(picture.list, fonts, 1000, 5, &place) && place == 0);
+    List<gui::TextRange> found(a);
+    CHECK(text.find(StringView("\xD8\xA8\xD9\x8A\xD8\xAA"), &found) && found.count() == 1 && found[0].from == salam.size() + 1);   // (found without its mark)
   }
   CHECK(a.live == 0);
 }
@@ -3384,7 +3434,7 @@ static void test_details_and_dialog() {
     page.click(page.document().element_by_id("g2")->first_child->serial, 0, 0);   // (the group keeps one open)
     CHECK(!dom::has_attribute(page.document().element_by_id("g1"), "open") && dom::has_attribute(page.document().element_by_id("g2"), "open"));
     // keyboard: Tab to a summary, Enter opens it
-    page.key(Page::FormKey::Tab, 0, 0);   // (leaves the last one)
+    CHECK(!page.key(Page::FormKey::Tab, 0, 0));   // (leaves the last one: the window goes on from there)
     page.key(Page::FormKey::Tab, 0, 0);
     CHECK(page.focused() && page.focused()->serial == serial_of(page, "s"));
     page.key(Page::FormKey::Enter, 0, 0);
@@ -5629,6 +5679,321 @@ static void test_history_api() {
     }
     CHECK(a.live == 0);
   }
+}
+
+// The fonts a page brings with it: only what the text on show needs is fetched, from the first source that works, relative to the style sheet that names it;
+// scripts then measure with it, and a page without such rules has no list.
+static void test_page_fonts() {
+  TestAllocator a;
+  {
+    FakeEnvironment env(a);
+    const ConstByteView mono = font::bundled_mono_faces()[0].woff;
+    const std::string file(reinterpret_cast<const char*>(mono.data()), mono.size());
+    env.blobs["https://app.example/lib/fonts/mine.woff"] = file;
+    env.blobs["https://app.example/lib/fonts/bold.woff"] = file;
+    env.blobs["https://app.example/lib/fonts/broken.ttf"] = "not a font";
+    env.blobs["https://app.example/lib/pics/dot.png"] = make_picture(a, 4, 4, 0xFFFF0000u);
+    env.files["https://app.example/lib/css/sheet.css"] =
+        "/* url(not/this) */ @font-face { font-family: Mine; src: url(../fonts/mine.eot); src: url('../fonts/mine.eot?#iefix') format('embedded-opentype'), url(../fonts/mine.woff2) format('woff2'),"
+        " url(\"../fonts/broken.ttf\") format('truetype'), url( ../fonts/mine.woff ) format('woff') }"
+        "@font-face { font-family: Mine; font-weight: bold; src: url(../fonts/bold.woff) }"
+        "@font-face { font-family: Lost; src: url(../fonts/lost.woff) }"
+        "#pic { background: url(../pics/dot.png); width: 9px; height: 9px }";
+    MediaEnvironment media;
+    media.width = 400;
+    media.height = 300;
+    font::FontSet fonts(a);
+    fonts.add_bundled_fonts();
+    Page page(a, env, "https://app.example/course/page.html", media, true);
+    page.set_layout_fonts(&fonts);
+    page.load("<link rel=stylesheet href='/lib/css/sheet.css'><span id=m style='font-family:Mine'>iiii</span><br><span id=r style='font-family:monospace'>iiii</span><br>"
+              "<span id=s>iiii</span><br><span id=l style='font-family:Lost'>iiii</span><div id=pic></div><b id=b style='font-family:Mine;display:none'>iiii</b>"
+              "<script>var w = function (id) { return document.getElementById(id).getBoundingClientRect().width; };"
+              "addEventListener('scroll', function () { console.log(w('m') === w('r'), w('m') > w('s'), w('l') === w('s')); document.getElementById('b').style.display = ''; });</script>");
+    PagePicture picture(a);
+    auto count = [&](const char* part) {
+      int n = 0;
+      for (const std::string& f : env.fetched) n += f.find(part) != std::string::npos;
+      return n;
+    };
+    CHECK(page.render_picture(&picture, fonts));
+    CHECK(picture.fonts && picture.fonts->faces.count() == 3 && picture.fonts->faces[0]->file && !picture.fonts->faces[1]->file && picture.fonts->faces[2]->failed);
+    CHECK(count("lib/fonts/mine.woff") == 1 && count("broken.ttf") == 1 && count("lost.woff") == 1 && count("bold.woff") == 0 && count("eot") == 0 && count("woff2") == 0);
+    CHECK(count("lib/pics/dot.png") == 1 && count("not/this") == 0);
+    page.set_scroll(1);
+    page.run_due_timers(1e12);
+    CHECK(std::string(page.log().data(), page.log().size()) == "true true true\n");
+    PagePicture again(a);
+    CHECK(page.render_picture(&again, fonts));   // (the bold text shows now)
+    CHECK(count("bold.woff") == 1 && count("lib/fonts/mine.woff") == 1 && count("lost.woff") == 1 && again.fonts->faces[1]->file);
+    Page plain(a, env, "https://app.example/", media, false);
+    plain.load("<p>iiii");
+    PagePicture none(a);
+    CHECK(plain.render_picture(&none, fonts) && !none.fonts);
+  }
+  {
+    auto rebased = [&](const std::string& css) {
+      String out(a);
+      CHECK(rebase_css_urls(a, StringView(css.data(), css.size()), "https://h.example/a/b/s.css", &out));
+      return std::string(out.data(), out.size());
+    };
+    CHECK(rebased("a{b:url(x.png)}") == "a{b:url(\"https://h.example/a/b/x.png\")}");
+    CHECK(rebased("a{b:URL( '../x.png?q=1' ) c}") == "a{b:URL( \"https://h.example/a/x.png?q=1\" ) c}");
+    CHECK(rebased("url(/s.svg#i)") == "url(\"https://h.example/s.svg#i\")");
+    for (const char* same : {"", "a{b:url(data:image/png;base64,AA==)}", "url(https://o.example/x)", "url(#id)", "'url(x)'", "/* url(x) */", "curl(x)", "url(x\\)y)", "url()", "url(x", "url('x", "url('x'", "url(", "'\\", "/*", "\\"})
+      CHECK(rebased(same) == same);
+    const std::string whole = "@font-face{src:url('a.woff') format('woff'),url(b.ttf)} /* c */ d{e:'f\\'g' url(h i) url(j)}";
+    for (size_t cut = 0; cut <= whole.size(); ++cut) rebased(whole.substr(0, cut));
+    for (size_t i = 0; i < whole.size(); ++i)
+      for (int bit = 0; bit < 8; ++bit) {
+        std::string flipped = whole;
+        flipped[i] = static_cast<char>(flipped[i] ^ (1 << bit));
+        rebased(flipped);
+      }
+  }
+  CHECK(a.live == 0);
+}
+
+// What a page printed since the last time, and a way to run a script in it later: through an element with id=run (kRunner).
+struct PageTalk {
+  Page& page;
+  size_t told = 0;
+  std::string said() {
+    const std::string all(page.log().data(), page.log().size());
+    const std::string fresh = all.substr(told);
+    told = all.size();
+    return fresh;
+  }
+  std::string run(const char* code) {
+    said();
+    for (uint32_t serial = 1; dom::Node* n = page.document().by_serial(serial); ++serial) {
+      StringView id;
+      if (!n->is_element() || !dom::get_attribute(n, "id", &id) || !id.equals("run")) continue;
+      dom::set_attribute(n, "data-code", code);
+      page.click(serial, 0, 0);
+      break;
+    }
+    return said();
+  }
+};
+static const char kRunner[] = "<i id=run onclick=\"new Function(this.getAttribute('data-code'))()\"></i>";
+
+// Boxes on a page that scroll by themselves (overflow: auto and scroll), and what scripts and the painter see of them.
+static void test_inner_scrolling_with(TestAllocator& a) {
+  MediaEnvironment media;
+  media.width = 300;
+  media.height = 200;
+  font::FontSet fonts(a);
+  fonts.add_bundled_fonts();
+  auto fill_at = [](const PagePicture& picture, uint32_t argb) {
+    for (uint64_t i = 0; i < picture.list.count(); ++i)
+      if (picture.list.op(i).kind == paint::OpKind::FillRect && picture.list.op(i).color == argb) return picture.list.op(i).rect;
+    return paint::IRect{-1, -1, 0, 0};
+  };
+  {
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, true);
+    page.set_layout_fonts(&fonts);
+    PageTalk talk{page};
+    page.load((std::string(kRunner) + "<style>body{margin:0} #o{height:100px;width:120px;overflow:auto;position:relative} #o div{height:60px} #abs{position:absolute;top:10px;left:0;width:5px;height:5px!important;background:#010203}"
+              "#fix{position:fixed;top:7px;left:200px;width:5px;height:5px!important;background:#040506} #b{background:#0a0b0c} #st{position:sticky;top:0;height:20px!important;background:#070809}"
+              "#h{overflow:hidden;width:50px;height:20px} #h p{margin:0;width:90px;height:20px}</style>"
+              "<div id=o><div id=a></div><div id=st></div><div id=b></div><div id=c></div><div id=abs></div><div id=fix></div></div><div id=h><p></p></div><div id=n>x</div>"
+              "<script>var o = document.getElementById('o'), h = document.getElementById('h'), b = document.getElementById('b');"
+              "o.addEventListener('scroll', function (e) { console.log('scroll', o.scrollTop, e.bubbles); }); document.addEventListener('scroll', function () { console.log('never'); });"
+              "function say() { console.log(o.scrollTop, o.scrollHeight, o.clientHeight, b.getBoundingClientRect().top); }</script>").c_str());
+    PagePicture first(a);
+    CHECK(page.render_picture(&first, fonts));
+    CHECK(first.scroll_areas.count() == 2);
+    const paint::ScrollArea& area = first.scroll_areas[0];
+    CHECK(area.max_y == 100 && area.max_x == 0 && area.has_bar_y() && !area.has_bar_x() && area.view.height == 100 && first.scroll_areas[1].max_x == 40 && !first.scroll_areas[1].has_bar_x());
+    CHECK(fill_at(first, 0xFF0A0B0Cu).y == 80 && fill_at(first, 0xFF010203u).y == 10 && fill_at(first, 0xFF040506u).y == 7);
+    CHECK(talk.run("say(); o.scrollTop = 70; say()") == "0 200 100 80\n70 200 100 10\n");
+    CHECK(page.changed());
+    PagePicture moved(a);
+    CHECK(page.render_picture(&moved, fonts));
+    CHECK(talk.said() == "scroll 70 false\n");
+    CHECK(moved.scroll_areas[0].y == 70 && fill_at(moved, 0xFF0A0B0Cu).y == 10 && fill_at(moved, 0xFF010203u).y == -60 && fill_at(moved, 0xFF040506u).y == 7 && fill_at(moved, 0xFF070809u).y == 0);
+    CHECK(page.render_picture(&moved, fonts) && !page.changed());
+    // past the end, below the start, not a number, objects and pairs, by a step; a box that only hides scrolls for scripts; one that does neither stays
+    CHECK(talk.run("o.scrollTop = 1e9; say(); o.scrollTop = -5; say(); o.scrollTo({top: 30}); say(); o.scrollBy(0, 12); say(); o.scroll(0, 5); say(); o.scrollTop = NaN; say();"
+                          "h.scrollLeft = 25; console.log(h.scrollLeft, h.scrollWidth); document.getElementById('n').scrollTop = 9; console.log(document.getElementById('n').scrollTop)") == "100 200 100 -20\n0 200 100 80\n30 200 100 50\n42 200 100 38\n5 200 100 75\n0 200 100 80\n25 90\n0\n");
+    // the user's: kept in range too; a box whose content became shorter follows it
+    page.scroll_area_to(first.scroll_areas[0].node, 0, 5000);
+    CHECK(talk.run("say(); document.getElementById('c').remove()") == "100 200 100 -20\n");
+    CHECK(page.render_picture(&moved, fonts) && talk.run("say()") == "40 140 100 40\n");
+    talk.run("o.scrollTop = 0; b.scrollIntoView()");
+    CHECK(page.render_picture(&moved, fonts) && moved.scroll_areas[0].y == 40);
+    page.scroll_area_to(999999, 1, 1);
+  }
+  {   // one inside another, and html { overflow } is the window's
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/#deep", media, true);
+    page.set_layout_fonts(&fonts);
+    page.load("<style>html,body{margin:0;height:100%} html{overflow:auto} .o{height:80px;overflow:auto} .i{height:50px;overflow:scroll;margin-top:60px} p{margin:0;height:70px}</style>"
+              "<div style='height:300px'></div><div class=o><div class=i><p></p><p id=deep></p></div></div>");
+    PagePicture picture(a);
+    CHECK(page.render_picture(&picture, fonts));
+    CHECK(picture.scroll_areas.count() == 2 && picture.scroll_areas[0].y == 30 && picture.scroll_areas[1].y == 70 && picture.height() == 380);
+    CHECK(page.take_scroll_request() == 330);
+    picture.set_zoom(200);
+    CHECK(picture.scroll_areas[1].y == 140 && picture.scroll_areas[1].max_y == 180 && picture.scroll_areas[1].view.height == 100);
+    const paint::ScrollArea& inner = picture.scroll_areas[1];
+    const paint::IRect track = inner.track(true, 20), thumb = inner.thumb(true, 20);
+    CHECK(thumb.y > track.y && thumb.bottom() < track.bottom() && inner.offset_for_thumb(true, 20, track.y) == 0 && inner.offset_for_thumb(true, 20, track.bottom()) == inner.max_y);
+    const int32_t near = inner.offset_for_thumb(true, 20, thumb.y) - inner.y;
+    CHECK(near >= -8 && near <= 8);
+  }
+}
+static void test_inner_scrolling() {
+  TestAllocator a;
+  test_inner_scrolling_with(a);
+  CHECK(a.live == 0);
+}
+
+// The Tab key steps through links, controls and what has a tabindex; Enter follows a link; the ring is drawn for the keyboard only.
+static void test_keyboard_focus_with(TestAllocator& a) {
+  MediaEnvironment media;
+  media.width = 300;
+  media.height = 200;
+  font::FontSet fonts(a);
+  fonts.add_bundled_fonts();
+  FakeEnvironment env(a);
+  Page page(a, env, "http://example.com/", media, true);
+  page.set_layout_fonts(&fonts);
+  PageTalk talk{page};
+  page.load((std::string(kRunner) + "<style>.g{display:none} .v{visibility:hidden} #own:focus{outline:none}</style><a id=l1 href=#x>one</a><a id=no>no link</a><div class=g><a id=gone href=#g>g</a></div>"
+            "<span id=hid class=v tabindex=0>v</span><div id=first tabindex=2>2</div><div id=own role=button tabindex=0>b</div><div id=minus tabindex=-1>m</div><button id=dis tabindex=0 disabled>d</button>"
+            "<div id=odd tabindex=x>o</div><button id=last>l</button><div style='height:900px'></div><a id=far href=#f>far</a>"
+            "<script>addEventListener('focusin', function (e) { console.log(e.target.id); }); document.getElementById('l1').addEventListener('click', function (e) { console.log('click'); });"
+            "document.getElementById('own').addEventListener('keydown', function (e) { console.log('key ' + e.key); })</script>").c_str());
+  PagePicture picture(a);
+  CHECK(page.render_picture(&picture, fonts));
+  auto rings = [&] {
+    uint32_t n = 0;
+    for (uint64_t i = 0; i < picture.list.count(); ++i) n += picture.list.op(i).kind == paint::OpKind::Border;
+    return n;
+  };
+  CHECK(rings() == 0);
+  for (int i = 0; i < 2; ++i) CHECK(page.key(Page::FormKey::Tab, 0, 0));
+  CHECK(talk.said() == "first\nl1\n" && page.render_picture(&picture, fonts) && rings() == 1);
+  CHECK(page.key(Page::FormKey::Enter, 0, 0) && page.address().ends_with("#x"));
+  for (int i = 0; i < 3; ++i) {
+    CHECK(page.key(Page::FormKey::Tab, 0, 0));
+    CHECK(page.render_picture(&picture, fonts) && rings() == (i == 0 ? 0u : 1u));
+    if (i == 0) CHECK(!page.key(Page::FormKey::Enter, 0, 0));
+  }
+  CHECK(talk.said() == "click\nown\nkey Enter\nkey Tab\nlast\nfar\n");
+  CHECK(page.take_scroll_request() > 700);
+  CHECK(talk.run("document.getElementById('minus').focus(); console.log(document.activeElement.id, document.getElementById('odd').tabIndex)") == "minus\nminus -1\n");
+  for (uint32_t serial = 1; page.document().by_serial(serial); ++serial) {   // (a press of the pointer on it: the focus, no ring)
+    StringView id;
+    const dom::Node* n = page.document().by_serial(serial);
+    if (n->is_element() && dom::get_attribute(n, "id", &id) && id.equals("first")) page.click(serial, 1, 1);
+  }
+  CHECK(page.render_picture(&picture, fonts) && rings() == 0 && page.has_focus());
+}
+static void test_keyboard_focus() {
+  TestAllocator a;
+  test_keyboard_focus_with(a);
+  CHECK(a.live == 0);
+}
+
+// Style sheets apply to drawings: the page's to those in it, the file's own to a file. Text in a colour with alpha keeps it.
+// Text on a canvas and in a drawing comes from the page's fonts: the same widths as the page's own text, web fonts once they are here, and soft edges.
+static void test_canvas_fonts() {
+  TestAllocator a;
+  MediaEnvironment media;
+  media.width = 400;
+  media.height = 300;
+  {
+    FakeEnvironment env(a);
+    font::FontSet fonts(a);
+    fonts.add_bundled_fonts();
+    Page page(a, env, "http://example.com/", media, true);
+    page.set_layout_fonts(&fonts);
+    page.load("<span id=s style='font:bold 20px sans-serif'>Wide iii</span><canvas id=c width=200 height=60></canvas>"
+              "<svg width=100 height=30><text x=2 y=20 style='font: italic bold 20px monospace'>mmm</text></svg><script>"
+              "var x = document.getElementById('c').getContext('2d');"
+              "x.font = 'bold 20px sans-serif'; var b = x.measureText('Wide iii').width;"
+              "console.log(x.font); setTimeout(function () { console.log(Math.abs(b - document.getElementById('s').getBoundingClientRect().width) < 0.1); }, 5);"
+              "x.font = '20px sans-serif'; console.log(x.measureText('Wide iii').width < b);"
+              "x.font = '20px monospace'; var m = x.measureText('mi'); console.log(m.width === x.measureText('im').width, m.actualBoundingBoxAscent > 8 && m.actualBoundingBoxDescent < 2);"
+              "x.font = 'nonsense'; console.log(x.font);"
+              "x.fillText('Mi', 10, 30); var d = x.getImageData(0, 0, 200, 60).data, whole = 0, part = 0, out = 0;"
+              "for (var i = 3; i < d.length; i += 4) { if (d[i] === 255) ++whole; else if (d[i]) ++part; if (d[i] && ((i >> 2) % 200 < 9 || (i >> 2) % 200 > 36 || i > 200 * 4 * 32)) ++out; }"
+              "console.log(whole > 20, part > 20, out);"
+              "x.font = '2em serif'; x.textAlign = 'center'; console.log(x.measureText('').width, Math.round(x.measureText('abc').actualBoundingBoxLeft - x.measureText('abc').width / 2) <= 0);"
+              "</script>");
+    const std::string said = page_log(page);
+    CHECK(said == "bold 20px sans-serif | true | true true | 20px monospace | true true 0 | 0 true");
+    if (said != "bold 20px sans-serif | true | true true | 20px monospace | true true 0 | 0 true") printf("%s", said.c_str());
+    PagePicture picture(a);
+    CHECK(page.render_picture(&picture, fonts));
+    page.run_due_timers(1e18);
+    CHECK(page_log(page) == said + " | true");
+    uint32_t inked = 0, soft = 0, right = 0;
+    HtmlDocument doc(page.document().allocator());
+    page.render(&doc);
+    const Run* run = find_object(doc, ObjectKind::Svg, 0);
+    CHECK(run != nullptr);
+    Surface32 target(a, 100, 30);
+    graphics::SoftwareRenderer2D renderer(target.surface);
+    renderer.fill_rect({0, 0, 100, 30}, 0xFFFFFFFFu);
+    if (run) page.objects().paint_object(renderer, run->node, ObjectKind::Svg, 0, 0, 100, 30, Rect2D{0, 0, 100, 30});
+    for (int32_t y = 0; y < 30; ++y)
+      for (int32_t x = 0; x < 100; ++x) {
+        const uint32_t p = target.at(x, y) & 0xFF;
+        inked += p < 255, soft += p > 0 && p < 255, right += p < 255 && x > 46;
+      }
+    CHECK(inked > 60 && soft > 20 && right == 0);
+  }
+  CHECK(a.live == 0);
+}
+
+static void test_styled_svg() {
+  TestAllocator a;
+  MediaEnvironment media;
+  {
+    FakeEnvironment env(a);
+    env.blobs["http://example.com/dot.svg"] = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\"><style type=\"text/css\"><![CDATA[ .st0{fill:#0000ff;} g .st0{fill:#00ff00} ]]></style>"
+                                              "<g><rect class=\"st0\" width=\"20\" height=\"20\"/></g></svg>";
+    Page page(a, env, "http://example.com/", media, true);
+    page.load("<style>:root{--c:#123456} .w{fill:#0000ff;color:#00ffff} .a{fill:#ff0000!important} .v{fill:var(--c)} .n{display:none} .i{fill:inherit} .s{stop-color:#00ff00}</style>"
+              "<div class=w><svg width=40 height=20 style='opacity:.5'><rect width=10 height=20 /><rect class=a style='fill:#00ff00' x=10 width=10 height=20 /><rect class=v fill=red x=20 width=10 height=20 />"
+              "<rect fill=currentColor x=30 width=10 height=20 /><rect class=n width=40 height=20 fill=red /></svg></div>"
+              "<svg width=40 height=20 fill=#ff00ff><rect width=10 height=20 /><g fill=red><rect class=i fill=blue x=10 width=10 height=20 /></g><defs><linearGradient id=g><stop class=s /></linearGradient></defs>"
+              "<rect fill='url(#g)' x=20 width=10 height=20 /></svg><img src=dot.svg>");
+    CHECK(svg_pixel(a, page, 40, 20, 5, 5, 0) == 0xFF0000FFu && svg_pixel(a, page, 40, 20, 15, 5, 0) == 0xFFFF0000u);
+    CHECK(svg_pixel(a, page, 40, 20, 25, 5, 0) == 0xFF123456u && svg_pixel(a, page, 40, 20, 35, 5, 0) == 0xFF00FFFFu);
+    CHECK(svg_pixel(a, page, 40, 20, 5, 5, 1) == 0xFFFF00FFu && svg_pixel(a, page, 40, 20, 15, 5, 1) == 0xFFFF0000u && svg_pixel(a, page, 40, 20, 25, 5, 1) == 0xFF00FF00u);
+    HtmlDocument doc(a);
+    page.render(&doc);
+    const Run* img = find_object(doc, ObjectKind::Image, 0);
+    CHECK(img);
+    Surface32 target(a, 22, 22);
+    graphics::SoftwareRenderer2D renderer(target.surface);
+    page.objects().paint_object(renderer, img->node, ObjectKind::Image, 0, 0, 20, 20, Rect2D{0, 0, 22, 22});
+    CHECK((target.surface.pixels[10 * 22 + 10] & 0xFFFFFF) == 0x00FF00);
+  }
+  {
+    FakeEnvironment env(a);
+    font::FontSet fonts(a);
+    fonts.add_bundled_fonts();
+    Page page(a, env, "http://example.com/", media, false);
+    page.load("<div style='color:#ff0000'><p style='color:transparent'>a</p><p style='color:rgba(0,0,0,.4)'>b<i style='color:currentcolor'>c</i></p><font color=blue>d</font></div>");
+    PagePicture picture(a);
+    CHECK(page.render_picture(&picture, fonts));
+    std::string colors;
+    for (uint64_t i = 0; i < picture.list.count(); ++i) {
+      char text[16];
+      if (picture.list.op(i).kind != paint::OpKind::Text) continue;
+      snprintf(text, sizeof(text), "%08X ", picture.list.op(i).color);
+      colors += text;
+    }
+    CHECK(colors == "00000000 66000000 66000000 FF0000FF ");
+  }
+  CHECK(a.live == 0);
 }
 
 // A page drawn as pixels: a picture does not change the clip of what is drawn after it, and an svg that only has a shape is as wide as its container.
@@ -7903,6 +8268,11 @@ int main(int argc, char** argv) {
   test_modules();
   test_inserted_classic_scripts();
   test_images();
+  test_page_fonts();
+  test_inner_scrolling();
+  test_keyboard_focus();
+  test_styled_svg();
+  test_canvas_fonts();
   test_picture_paint();
   test_canvas_scripts();
   test_webgl();
@@ -7916,6 +8286,7 @@ int main(int argc, char** argv) {
   test_webgl_compressed();
   test_webgl_bptc_astc();
   test_page_text();
+  test_page_text_right_to_left();
   test_streamed_video();
   test_video();
   test_audio();

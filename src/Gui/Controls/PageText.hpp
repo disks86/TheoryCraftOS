@@ -57,9 +57,10 @@ class PageText {
       const uint32_t from = range.from > r.from ? range.from - r.from : 0, to = range.to - r.from < r.length ? range.to - r.from : r.length;
       if (from >= to || r.area.bottom() <= top || r.area.y >= bottom) continue;
       paint::IRect part = r.area;
-      const int32_t left = from ? offset_in(list, fonts, r, from) : 0, right = to < r.length ? offset_in(list, fonts, r, to) : r.area.width;
-      part.x += left;
-      part.width = right > left ? right - left : 0;
+      const bool rtl = right_to_left(list, r);   // (it begins at its right edge)
+      const int32_t first = from ? offset_in(list, fonts, r, from) : rtl ? r.area.width : 0, last = to < r.length ? offset_in(list, fonts, r, to) : rtl ? 0 : r.area.width;
+      part.x += first < last ? first : last;
+      part.width = first < last ? last - first : first - last;
       if (!part.empty()) fn(static_cast<const paint::IRect&>(part));
     }
   }
@@ -69,6 +70,8 @@ class PageText {
   bool position_at(const paint::DisplayList& list, font::FontSet& fonts, int32_t x, int32_t y, uint32_t* position);
   // The word at a place, with the space behind it.
   TextRange word_at(uint32_t position) const;
+  // Does the text at a place run from right to left? (What is further on in it is then to the left.)
+  bool runs_left(const paint::DisplayList& list, uint32_t position) const;
   // The place a character (or a word) further or back.
   uint32_t step(uint32_t position, bool forward, bool word) const;
 
@@ -77,6 +80,7 @@ class PageText {
     uint32_t op = 0, from = 0, length = 0;      // the operation, and where its characters are in the text
     paint::IRect area;                          // on the page
   };
+  static bool right_to_left(const paint::DisplayList& list, const Run& run) { return list.op(run.op).order == font::TextOrder::RightToLeft; }
   uint64_t run_at(uint32_t position) const;      // the first run that ends behind it
   [[nodiscard]] bool shape(const paint::DisplayList& list, font::FontSet& fonts, const paint::Op& op);
   int32_t offset_in(const paint::DisplayList& list, font::FontSet& fonts, const Run& run, uint32_t bytes);      // pixels from the left of its area

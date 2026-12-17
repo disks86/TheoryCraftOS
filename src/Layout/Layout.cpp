@@ -188,8 +188,10 @@ BlockOutcome LayoutContext::layout_block(BoxId id, LayoutUnit cb_width, const Wi
       b.margin.left = max(cb_width - used - b.margin.right, LayoutUnit());
     } else if (autos.right) {
       b.margin.right = max(cb_width - used - b.margin.left, LayoutUnit());
+    } else if (tree_.box(b.parent == kNoBox ? id : b.parent).style.direction == browser::Direction::Rtl) {
+      b.margin.left = cb_width - used - b.margin.right;   // (over-constrained: the margin at the line's end gives way, the left one in a right-to-left block)
     } else {
-      b.margin.right = cb_width - used - b.margin.left;   // (over-constrained: the right margin gives way)
+      b.margin.right = cb_width - used - b.margin.left;
     }
   } else {
     if (autos.left) b.margin.left = LayoutUnit();
@@ -291,6 +293,8 @@ BlockOutcome LayoutContext::layout_block(BoxId id, LayoutUnit cb_width, const Wi
     if (b.center_content && flow && content_height > laid_out_height) center_content(id, (content_height - laid_out_height) / 2);
   }
   b.height = content_height + bp_v;
+  if (in_flow_block && b.width > content_width + bp_h && b.parent != kNoBox && tree_.box(b.parent).style.direction == browser::Direction::Rtl)
+    b.margin.left -= b.width - (content_width + bp_h);   // (a table that became wider than its room: it grows towards the line's end)
 
   // --- its margins as its parent will collapse them (CSS 2.1 section 8.3.1)
   outcome.top.add(b.margin.top);
@@ -378,7 +382,8 @@ ChildrenResult LayoutContext::layout_block_children(BoxId id, LayoutUnit content
       continue;
     }
     if (child.out_of_flow) {   // it leaves the flow: placed against its containing block later; this is where it would have been
-      register_absolute(child_id, id, tree_.box(id).content_left(), tree_.box(id).content_top() + cursor + ((first && collapse_top) ? LayoutUnit() : pending.sum()));
+      const bool rtl = tree_.box(id).style.direction == browser::Direction::Rtl;
+      register_absolute(child_id, id, tree_.box(id).content_left() + (rtl ? content_width : LayoutUnit()), tree_.box(id).content_top() + cursor + ((first && collapse_top) ? LayoutUnit() : pending.sum()), rtl);
       continue;
     }
     // where the box will be, as far as can be told before it is laid out: its top edge after the margins that collapse into it
@@ -462,7 +467,7 @@ ChildrenResult LayoutContext::layout_block_children(BoxId id, LayoutUnit content
   return result;
 }
 
-// The marker of a list item sits outside its first line, to the left of the content (inside markers are ordinary text and not here).
+// The marker of a list item sits outside its first line, to the left of the content, or to its right in a right-to-left item (inside markers are ordinary text and not here).
 void LayoutContext::place_marker(BoxId item) {
   Box& li = tree_.box(item);
   for (uint64_t i = 0; i < li.children.count(); ++i) {
@@ -471,7 +476,7 @@ void LayoutContext::place_marker(BoxId item) {
     const TextMetrics metrics = measurer_.metrics(m.style);
     m.width = measurer_.width(m.style, m.text.view());
     m.height = line_height_of(m.style, metrics);
-    m.x = li.content_left() - m.width;
+    m.x = li.style.direction == browser::Direction::Rtl ? li.content_left() + li.content_width() : li.content_left() - m.width;
     m.y = li.content_top() + (li.lines.count() > 0 ? li.lines[0].y : LayoutUnit());
     return;
   }

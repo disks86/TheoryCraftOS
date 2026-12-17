@@ -31,6 +31,7 @@
 #include "Layout/Box.hpp"
 #include "Layout/FontMeasurer.hpp"
 #include "Paint/DisplayList.hpp"
+#include "Paint/Scrolling.hpp"
 
 namespace paint {
 
@@ -39,6 +40,7 @@ struct PaintOptions {
   const browser::StyleSheet* sheet = nullptr;     // gradients, shadows (without it only colours and borders are drawn)
   uint32_t focus = 0;                             // the node serial of the control that has the focus (0 none): a text field shows its caret
   bool caret_hidden = false;                      // the caret is in the hidden half of its blink: it is left out (nothing else moves)
+  ArrayView<const ScrollArea> scroll_areas;       // the boxes that scroll (apply_scrolling): they get scroll bars
   const dom::Document* doc = nullptr;             // finds the links (their text is blue when the page does not say) and form controls
 };
 

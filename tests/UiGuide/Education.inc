@@ -246,6 +246,101 @@ static void ui_guide_education() {
     layout_checked(w);
     CHECK(e.people().item_count() == 1 && e.learner_choice().item_count() == 1);
 
+    // A teacher makes a class, a lesson and a quiz, all from the keyboard where there is something to type.
+    e.show_page(E::kClasses);
+    layout_checked(w);
+    desktop::ClassesPanel& c = e.classes();
+    CHECK(c.class_choice().item_count() == 0 && !c.give_button().enabled() && c.about().contains("choose Add") && !bar.find_item("Class", "Save Report...")->enabled());
+    shot("education-classes-empty");
+    w.set_focus(&c.class_name());
+    type_text(w, "Class 3");
+    CHECK(c.add_class() && c.class_choice().selected_text() == "Class 3" && et::cell(a, c.members(), "Learner 1", 1) == "No");
+    w.set_focus(&c.members());
+    press(w, key::kEnter);
+    layout_checked(w);
+    CHECK(et::cell(a, c.members(), "Learner 1", 1) == "Yes" && c.member_button().text() == "Remove from Class");
+    CHECK(c.plan_name().set_text("Week 1") && c.new_lesson() && et::cell(a, c.plans(), "Week 1", 2) == "Draft" && !c.give_button().enabled());
+    e.show_page(E::kLearn);
+    (void)e.go_home();
+    e.contents().select_item(et::row(a, e.contents(), "School"));
+    CHECK(e.open_selected());
+    e.contents().select_item(et::row(a, e.contents(), "Maths"));
+    w.set_focus(&e.contents());
+    CHECK(bar.find_item("Class", "Add to \"Week 1\"") && bar.find_item("Class", "Add to \"Week 1\"")->enabled());
+    press(w, key::kA + 11, modifier::kLeftControl);      // Ctrl+L
+    CHECK(e.status() == "3 things were added to \"Week 1\".");
+    CHECK(c.plan_name().set_text("Quiz 1") && c.new_quiz() && e.add_to_plan() && e.status() == "Added to \"Quiz 1\"." && !e.add_to_plan());
+    e.show_page(E::kClasses);
+    layout_checked(w);
+    CHECK(c.report().item_count() == 1 && c.question_count().selected_text() == "10" && c.give_button().enabled());
+    shot("education-classes");
+    CHECK(c.give_or_close() && d.notice_dialog().showing() && c.give_button().text() == "Close");      // (only one question is there)
+    shot("education-few-questions");
+    press(w, key::kEnter);
+    c.plans().select_item(et::row(a, c.plans(), "Week 1"));
+    CHECK(c.report().item_count() == 3 && c.give_or_close() && et::cell(a, c.plans(), "Week 1", 2) == "Given" && et::cell(a, c.plans(), "Week 1", 3) == "0 of 1");
+    shot("education-class-lesson");
+
+    // The learner finds both first.
+    e.show_page(E::kLearn);
+    (void)e.go_home();
+    layout_checked(w);
+    CHECK(et::row(a, e.contents(), "Quiz 1") == 0 && et::cell(a, e.contents(), "Quiz 1", 1) == "New" && et::cell(a, e.contents(), "Week 1", 1) == "2 of 3 finished" && et::cell(a, e.contents(), "Week 1", 2) == "Lesson");
+    e.contents().select_item(et::row(a, e.contents(), "Week 1"));
+    CHECK(e.open_selected() && e.path() == "Week 1" && e.contents().item_count() == 3);
+    e.contents().select_item(0);
+    CHECK(e.open_selected());
+    press(w, key::kA + 13, modifier::kLeftControl);      // Ctrl+N stays in the lesson
+    CHECK(e.path() == "Week 1" && e.contents().selected_item() == 1);
+    shot("education-given-lesson");
+    CHECK(e.go_up() && e.path() == "All courses" && e.contents().selected_item() == et::row(a, e.contents(), "Week 1"));
+    e.contents().select_item(0);
+    w.set_focus(&e.contents());
+    press(w, key::kEnter);
+    settle();
+    CHECK(e.reader().page_title() == StringView("Quiz 1") && e.reader().script_errors() == 0);
+    if (e.reader().script_errors()) printf("%s\n", e.reader().script_log().data());
+    shot("education-quiz");
+    type_text(w, "7");
+    settle();
+    CHECK(et::cell(a, e.contents(), "Quiz 1", 1) == "1 of 1 answered");
+    press(w, key::kTab);      // Hand In (Back and Next are disabled: there is one question)
+    press(w, key::kEnter);
+    settle();
+    shot("education-quiz-sure");
+    CHECK(et::cell(a, e.contents(), "Quiz 1", 1) == "1 of 1 answered");
+    press(w, key::kEnter);
+    settle();
+    CHECK(et::cell(a, e.contents(), "Quiz 1", 1) == "1 of 1 right" && e.reader().script_errors() == 0);
+    shot("education-quiz-over");
+
+    // The report, by learner, saved as a table.
+    e.show_page(E::kClasses);
+    c.plans().select_item(et::row(a, c.plans(), "Quiz 1"));
+    c.report_choice().set_selected_index(1);
+    layout_checked(w);
+    CHECK(et::cell(a, c.report(), "Learner 1", 1) == "1 of 1, over" && et::cell(a, c.report(), "Learner 1", 2) == "1 of 1");
+    shot("education-report");
+    CHECK(c.save_report() && d.file_dialog().showing());
+    d.file_dialog().ok_button().click();
+    layout_checked(w);
+    {
+      UniquePointer<filesystem::IFile> table;
+      char text[400] = {};
+      uint64_t got = 0;
+      CHECK(fs.open_file("/Desktop/Documents/Quiz 1.csv", filesystem::OpenMode::Read, &table) == filesystem::Status::Ok && table->read(0, ByteView(reinterpret_cast<uint8_t*>(text), sizeof(text) - 1), &got) == filesystem::Status::Ok);
+      CHECK(std::string(text).find("\"Learner 1\",\"1 of 1, over\",\"1 of 1\"") != std::string::npos);
+    }
+    // Deleting asks first.
+    w.set_focus(&c.plans());
+    press(w, key::kDelete);
+    CHECK(e.question().showing() && e.question().default_choice() == MessageDialog::Choice::Decline);
+    press(w, key::kEnter);
+    CHECK(c.plans().item_count() == 2 && c.ask_delete_class());
+    e.question().accept_button().click();
+    layout_checked(w);
+    CHECK(c.class_choice().item_count() == 0 && c.plans().item_count() == 0);
+
     // A newer version of the course: what changed is fetched, and the progress stays.
     studio.channel(school.channel, school.index(a, 2, true));
     studio.file(school.film + "better", "mp4");

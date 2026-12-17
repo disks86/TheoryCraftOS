@@ -158,6 +158,7 @@ inline constexpr const char* kEducationChannels = "/AppStore/Education/channels.
 inline constexpr const char* kEducationFiles = "/AppStore/Education/files.list";
 inline constexpr const char* kEducationQueue = "/AppStore/Education/queue.json";
 inline constexpr const char* kEducationSettings = "/AppStore/Education/settings.json";
+inline constexpr const char* kEducationClasses = "/AppStore/Education/classes.json";      // classes, and the lessons and quizzes of their teachers
 inline constexpr const char* kEducationLearners = "/AppStore/Education/Learners";
 
 // The Bible program (src/Bible, desktop::BibleReader; the "Bible" application's folder): the e-Sword modules that were added to it, its settings, and

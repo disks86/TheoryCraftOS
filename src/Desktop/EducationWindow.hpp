@@ -17,17 +17,19 @@
  */
 
 // Education: courses from Kolibri's library - Khan Academy, PhET and others - with videos, exercises, interactive apps and books, for one or several learners. What
-// was downloaded works without a network (docs/Education.md). Three pages:
+// was downloaded works without a network (docs/Education.md). Four pages:
 //
-//   Learn      the courses on this computer as folders: the list at the left has what is in the one that is open, the lesson itself is at the right. A search finds
+//   Learn      what the learner was given by a teacher, and the courses on this computer, as folders: the list at the left has what is in the one that is open, the lesson itself is at the right. A search finds
 //              lessons by their titles in all courses.
 //   Library    the courses there are to get, by language. Adding one fetches its table of contents; then the whole, a topic or a single lesson can be downloaded.
 //              Drives made with Kolibri can be imported.
 //   Learners   who learns here, and how far each one is.
+//   Classes    for teachers: lessons and quizzes for groups of learners, and reports (ClassesPanel.hpp).
 //
 // Lessons are shown by a WebBrowser in its viewer mode, which gets them from the files of the courses and from nowhere else, and PDF documents by a PdfView. The
 // work is done by education::CourseService on threads of its own; this window shows its state. Every command is in the menu bar too.
 #pragma once
+#include "Desktop/ClassesPanel.hpp"
 #include "Desktop/FileDialog.hpp"
 #include "Desktop/HandlerThread.hpp"
 #include "Desktop/WebBrowser.hpp"
@@ -50,9 +52,9 @@
 
 namespace desktop {
 
-class EducationWindow : public gui::Frame {
+class EducationWindow : public gui::Frame, private IClassesHost {
  public:
-  enum Page : int32_t { kLearn, kLibrary, kLearners };
+  enum Page : int32_t { kLearn, kLibrary, kLearners, kClasses };
 
   explicit EducationWindow(allocators::IAllocator& allocator);
   ~EducationWindow();
@@ -76,6 +78,7 @@ class EducationWindow : public gui::Frame {
   bool go_up();
   bool open_selected();                  // a course, a topic, or a lesson
   bool open_lesson(const education::Lesson& lesson);
+  bool open_quiz(const education::Id& quiz);
   bool open_next();                      // the lesson behind the one that is shown, of those that are here
   bool search();                         // what is in the search box
   void clear_search();
@@ -92,6 +95,7 @@ class EducationWindow : public gui::Frame {
   bool resume_download();
   bool add_learner();                    // with the name in the box
   bool rename_learner();
+  bool add_to_plan();                    // what is selected on the Learn page goes into the lesson or quiz that is selected on the Classes page
   bool choose_learner();                 // the one selected in the list
   bool ask_delete_learner();
   void show_page(Page page) { tabs_.select_page(page); }
@@ -111,6 +115,7 @@ class EducationWindow : public gui::Frame {
   gui::ListView& contents() { return contents_; }
   gui::ListView& courses() { return courses_; }
   gui::ListView& people() { return people_; }
+  ClassesPanel& classes() { return classes_; }
   gui::TextBox& filter_box() { return filter_; }
   gui::TextBox& name_box() { return name_; }
   gui::Button& open_button() { return open_; }
@@ -157,7 +162,9 @@ class EducationWindow : public gui::Frame {
   // A row of the list on the Learn page.
   struct Row {
     explicit Row(allocators::IAllocator& a) : title(a), kind(a), state(a), about(a) {}
-    education::Lesson lesson;            // the course itself, a topic, or a thing
+    education::Id id;                    // of the node, or of the lesson or quiz
+    education::Lesson lesson;            // the course itself, a topic, or a thing; no channel: a lesson or quiz that was given
+    bool quiz = false;
     bool folder = false, here = false, busy = false;
     uint64_t missing = 0;                // bytes to download
     String title, kind, state, about;
@@ -172,7 +179,7 @@ class EducationWindow : public gui::Frame {
     String name, about, language, size, things, state;
   };
   using Courses = List<UniquePointer<Course>>;
-  enum class Question : uint8_t { None, Download, DeleteFiles, DeleteCourse, DeleteLearner, Web };
+  enum class Question : uint8_t { None, Download, DeleteFiles, DeleteCourse, DeleteLearner, DeleteInClass, Web };
 
   void arrange_learn(const gui::Rect2D& area);
   void arrange_library(const gui::Rect2D& area);
@@ -190,7 +197,12 @@ class EducationWindow : public gui::Frame {
   const Row* chosen() const;             // null: none
   const Course* chosen_course() const;
   bool chosen_learner(education::Id* id) const;
-  void go_to(const SharedPointer<education::Channel>& channel, uint32_t topic, const education::Id& select);
+  void go_to(const SharedPointer<education::Channel>& channel, uint32_t topic, const education::Id& select, const education::Id& plan = {});
+  [[nodiscard]] bool make_given_rows(Rows* rows);
+  void tell_about_classes(gui::NoticeKind kind, StringView text) override { tell(kind, text); }
+  void ask_to_delete(StringView line, StringView more) override { ask(Question::DeleteInClass, line, more, "Delete"); }
+  void ask_where_to_save(StringView name) override;
+  void classes_changed() override;
   bool start_download(const education::Lesson& what, uint64_t bytes);
   void leave_lesson();                   // the page and the document are closed
   void ask(Question question, StringView line, StringView more, StringView accept);
@@ -205,6 +217,11 @@ class EducationWindow : public gui::Frame {
   static void run_used(void* self, gui::Control&);
   static void on_answer(void* self, gui::Control&);
   static void on_import_chosen(void* self, gui::Control&);
+  static void on_report_chosen(void* self, gui::Control&);
+  void give_or_close() { (void)classes_.give_or_close(); }
+  void delete_plan() { (void)classes_.ask_delete_plan(); }
+  void save_report() { (void)classes_.save_report(); }
+  void show_classes() { tabs_.select_page(kClasses); }
   template <auto command>
   static void call(void* self, gui::Control&) { (void)(static_cast<EducationWindow*>(self)->*command)(); }
   void content_selected();
@@ -230,7 +247,7 @@ class EducationWindow : public gui::Frame {
   gui::MenuItem *import_item_ = nullptr, *zoom_in_item_ = nullptr, *zoom_out_item_ = nullptr, *teaching_item_ = nullptr, *home_item_ = nullptr, *up_item_ = nullptr, *open_item_ = nullptr, *next_item_ = nullptr,
                 *finish_item_ = nullptr, *download_item_ = nullptr, *delete_item_ = nullptr, *add_item_ = nullptr, *course_item_ = nullptr, *browse_item_ = nullptr, *drop_item_ = nullptr, *refresh_item_ = nullptr,
                 *stop_item_ = nullptr, *resume_item_ = nullptr, *small_item_ = nullptr, *list_open_item_ = nullptr, *list_download_item_ = nullptr, *list_delete_item_ = nullptr, *list_browse_item_ = nullptr,
-                *list_add_item_ = nullptr, *list_course_item_ = nullptr, *list_drop_item_ = nullptr;
+                *list_add_item_ = nullptr, *list_course_item_ = nullptr, *list_drop_item_ = nullptr, *plan_item_ = nullptr, *list_plan_item_ = nullptr, *give_item_ = nullptr, *plan_drop_item_ = nullptr, *report_item_ = nullptr;
   gui::TabControl tabs_;
   PagePanel learn_page_, library_page_, learners_page_;
   gui::Label status_;
@@ -261,6 +278,8 @@ class EducationWindow : public gui::Frame {
   EnterBox name_;
   gui::Button choose_, rename_, remove_;
   gui::Paragraph people_about_;
+  // Classes
+  ClassesPanel classes_;
 
   gui::MessageDialog ask_;
   Question question_ = Question::None;
@@ -276,6 +295,7 @@ class EducationWindow : public gui::Frame {
   education::EducationStatus shown_;
   SharedPointer<education::Channel> place_;      // the course whose topic is open; null: all courses
   uint32_t topic_ = 0;
+  education::Id plan_;                   // the lesson of a teacher's that is open in place of a topic
   String words_;                         // what was searched for; "": the topic is listed
   education::Id select_;                 // what is to be selected when the list is made
   uint32_t contents_serial_ = 0;         // goes up with every other place, so that a list that comes too late is not shown
@@ -286,6 +306,8 @@ class EducationWindow : public gui::Frame {
   List<education::Id> people_ids_;       // of people_
   education::Lesson lesson_;             // what is shown at the right; no channel: nothing
   education::Look look_ = education::Look::Nothing;
+  education::Id quiz_;                   // the quiz that is shown instead
+  String note_;                          // what the status line says until something else is selected
   uint32_t pages_seen_ = 0;              // of the document
   uint64_t tick_us_ = 0, used_us_ = 0;   // how long an app was used that was not told yet
   bool first_ = true, network_ = false, asked_list_ = false;

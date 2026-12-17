@@ -84,4 +84,18 @@ LayoutUnit FontMeasurer::width(const browser::Style& style, StringView text) {
   return LayoutUnit::from_raw(fonts_.measure(handle_for(style), text, shape_options(style)));
 }
 
+bool FontMeasurer::shape_line(const browser::Style& style, StringView text, font::GlyphRun* run) {
+  font::ShapeOptions options = shape_options(style);
+  options.order = line_order(style);
+  return fonts_.shape(handle_for(style), text, options, run);
+}
+
+LayoutUnit FontMeasurer::run_width(const browser::Style& style, StringView text, TextRun run) {
+  font::ShapeOptions options = shape_options(style);
+  options.order = run.right_to_left ? font::TextOrder::RightToLeft : font::TextOrder::LeftToRight;
+  options.join_before = run.join_before;
+  options.join_after = run.join_after;
+  return LayoutUnit::from_raw(fonts_.measure(handle_for(style), text, options));
+}
+
 }  // namespace layout

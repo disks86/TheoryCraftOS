@@ -93,6 +93,7 @@ enum class UserSelect : uint8_t { Auto, None, Text, All, Contain };
 enum class ObjectFit : uint8_t { Fill, Contain, Cover, None, ScaleDown };
 enum class WritingMode : uint8_t { HorizontalTb, VerticalRl, VerticalLr, SidewaysRl, SidewaysLr };
 enum class Direction : uint8_t { Ltr, Rtl };
+enum class UnicodeBidi : uint8_t { Normal, Embed, Isolate, Override, IsolateOverride, Plaintext };
 enum class ColorScheme : uint8_t { Normal, Light, Dark, LightDark };
 enum class OverscrollBehavior : uint8_t { Auto, Contain, None };
 
@@ -253,6 +254,7 @@ struct Style {
   uint8_t overflow_wrap_kind = 0;   // 0 normal, 1 anywhere, 2 break-word
 
   // --- not inherited
+  UnicodeBidi unicode_bidi = UnicodeBidi::Normal;
   Display display = Display::Inline;
   Layout layout = Layout::Flow;
   bool inline_box = false;    // inline-block, inline-flex, inline-grid, inline-table: a box that sits in a line
@@ -345,10 +347,17 @@ struct Style {
   bool caption_bottom = false;
 
   bool on_baseline() const { return vertical_align == 0 || vertical_align > 3; }   // (a table cell: sub, super and lengths mean baseline there)
+  // Where the lines of a block stand in their room when they run in the given direction: 0 at the left, 1 in the middle, 2 at the right. (`align` is the
+  // answer for text from left to right; justified text stands at its start.)
+  uint8_t line_side(bool right_to_left) const {
+    if (!right_to_left || align == 1) return align;
+    return text_align_kw == 2 || text_align_kw == 4 ? 0 : 2;
+  }
   // The style a child starts with.
   Style inherit() const {
     Style s = *this;
     s.display = Display::Inline;
+    s.unicode_bidi = UnicodeBidi::Normal;
     s.layout = Layout::Flow;
     s.inline_box = false;
     s.contents = false;
@@ -674,6 +683,10 @@ class StyleSheet {
   // `inline_style` (the style attribute) on top. `parent` is the parent's style: what the keyword `inherit` copies and the font size that em means. With a
   // pseudo-element the rules of that pseudo-element of the element are applied. Properties that are not understood are skipped.
   void apply(const dom::Node* element, StringView inline_style, const Style& parent, Style* style, PseudoElement pseudo = PseudoElement::None) const;
+  // What the sheet and then `inline_style` say about the properties a drawing (SVG) has: fill, stroke ... and color, opacity, visibility, display, font-size and
+  // font-weight, one declaration after the other in the order they win (the last one holds), with var() put in (`style` is the element's computed style).
+  using SvgDeclaration = void (*)(void* context, StringView name, StringView value);
+  void each_svg_declaration(const dom::Node* element, StringView inline_style, const Style& style, void* context, SvgDeclaration each) const;
   // Does some rule give the element this pseudo-element?
   bool has_pseudo(const dom::Node* element, PseudoElement pseudo) const;
   // The text of a TextRef (valid for as long as the sheet is), and a place to keep text so that a Style can point to it.
@@ -803,6 +816,9 @@ class StyleSheet {
     uint32_t name_offset, name_length, value_offset, value_length;
   };
 
+  struct Matches;
+  void match(const dom::Node* element, PseudoElement pseudo, Matches* out) const;
+  uint32_t rank_of(uint32_t selector) const;
   bool parse_block(StringView css, uint64_t* at, bool nested);
   bool parse_rule(StringView prelude, StringView body);
   bool parse_rule_nested(StringView prelude, StringView body, uint32_t depth);   // a rule whose block may hold rules of its own (CSS nesting)

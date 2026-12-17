@@ -36,11 +36,12 @@
 
 namespace dom {
 
-enum FormStateBit : uint8_t {
+enum FormStateBit : uint16_t {
   kFormValueDirty = 1,     // the value was changed (a text field's text is in Node::data)
   kFormCheckedDirty = 2,   // the checkedness / selectedness was changed (kFormChecked is it)
   kFormChecked = 4,
   kFormFocused = 8,
+  kFormFocusRing = 256,    // ... and it was reached with the keyboard: the focus is drawn around it
   kFormIndeterminate = 64, // a checkbox in neither state
   kFormModal = 32,         // a <dialog> opened with showModal()
   kFormFullscreen = 128,   // the element that is displayed fullscreen (the Fullscreen API)
@@ -66,7 +67,10 @@ Node* form_owner(const Node* control);
 void form_controls(const Node* form, List<Node*>* out);
 bool is_disabled(const Node* control);   // its own disabled attribute, or a disabled <fieldset> around it (outside its first <legend>)
 bool is_read_only(const Node* control);
-bool is_focusable(const Node* n);        // a control the user can step to: not disabled, hidden, or a file / color input
+// What can have the focus: a control that is not disabled or hidden, a link, and any element with a tabindex.
+bool is_focusable(const Node* n);
+// Where the Tab key goes: the positive tabindex values first, from the lowest (1 ...), then 0, the elements in the order of the document; -1: it passes by.
+int32_t tab_order(const Node* n);
 
 // --- Values
 void get_value(const Node* control, String* out);

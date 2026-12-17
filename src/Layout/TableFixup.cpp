@@ -163,7 +163,7 @@ void apply_table_presentation(const dom::Node* n, const Style& parent, const bro
       }
     }
     if (dom::get_attribute(n, "align", &align)) {
-      s->align = parent.align;   // (the attribute is about the table, not the text in it)
+      s->align = parent.align, s->text_align_kw = parent.text_align_kw;   // (the attribute is about the table, not the text in it)
       if (s->float_side == Float::None) {
         if (align.equals_ignore_case("left")) s->float_side = Float::Left;
         else if (align.equals_ignore_case("right")) s->float_side = Float::Right;
@@ -449,13 +449,14 @@ bool resolve_collapsed_borders(BoxTree& tree, BoxId table_id) {
     if (!v.push_back(Edge())) [[unlikely]] return false;
   Box& table = tree.box(table_id);
   const Style table_style = table.style;
+  const int start = table_style.direction == browser::Direction::Rtl ? 1 : 3, finish = 4 - start;   // the sides the first and the last column are at
   for (uint64_t c = 0; c < C; ++c) {
     offer(&h[c], table_style, 0, 1);
     offer(&h[R * C + c], table_style, 2, 1);
   }
   for (uint64_t r = 0; r < R; ++r) {
-    offer(&v[r * (C + 1)], table_style, 3, 1);
-    offer(&v[r * (C + 1) + C], table_style, 1, 1);
+    offer(&v[r * (C + 1)], table_style, start, 1);
+    offer(&v[r * (C + 1) + C], table_style, finish, 1);
   }
   for (uint64_t r = 0; r < R; ++r) {
     const Style& rs = tree.box(grid.rows[r]).style;
@@ -463,13 +464,13 @@ bool resolve_collapsed_borders(BoxTree& tree, BoxId table_id) {
       offer(&h[r * C + c], rs, 0, 3);
       offer(&h[(r + 1) * C + c], rs, 2, 3);
     }
-    offer(&v[r * (C + 1)], rs, 3, 3);
-    offer(&v[r * (C + 1) + C], rs, 1, 3);
+    offer(&v[r * (C + 1)], rs, start, 3);
+    offer(&v[r * (C + 1) + C], rs, finish, 3);
     const BoxId g = grid.row_groups[r];
     if (g == kNoBox) continue;
     const Style& gs = tree.box(g).style;
-    offer(&v[r * (C + 1)], gs, 3, 2);
-    offer(&v[r * (C + 1) + C], gs, 1, 2);
+    offer(&v[r * (C + 1)], gs, start, 2);
+    offer(&v[r * (C + 1) + C], gs, finish, 2);
     if (r == 0 || grid.row_groups[r - 1] != g)
       for (uint64_t c = 0; c < C; ++c) offer(&h[r * C + c], gs, 0, 2);
     if (r + 1 == R || grid.row_groups[r + 1] != g)
@@ -483,8 +484,8 @@ bool resolve_collapsed_borders(BoxTree& tree, BoxId table_id) {
       offer(&h[static_cast<uint64_t>(cell.row + cell.rowspan) * C + cell.column + c], cs, 2, 4);
     }
     for (uint32_t r = 0; r < cell.rowspan; ++r) {
-      offer(&v[static_cast<uint64_t>(cell.row + r) * (C + 1) + cell.column], cs, 3, 4);
-      offer(&v[static_cast<uint64_t>(cell.row + r) * (C + 1) + cell.column + cell.colspan], cs, 1, 4);
+      offer(&v[static_cast<uint64_t>(cell.row + r) * (C + 1) + cell.column], cs, start, 4);
+      offer(&v[static_cast<uint64_t>(cell.row + r) * (C + 1) + cell.column + cell.colspan], cs, finish, 4);
     }
   }
   // each cell takes its half of the edges around it
@@ -499,8 +500,8 @@ bool resolve_collapsed_borders(BoxTree& tree, BoxId table_id) {
     const Edge& er = widest(v, right, cell.rowspan, C + 1);
     give(&cs, 0, et, half_after(et.width));
     give(&cs, 2, eb, half_before(eb.width));
-    give(&cs, 3, el, half_after(el.width));
-    give(&cs, 1, er, half_before(er.width));
+    give(&cs, start, el, half_after(el.width));
+    give(&cs, finish, er, half_before(er.width));
   }
   // the table keeps the outer halves; rows and groups have no borders of their own any more
   Style& ts = table.style;
@@ -510,8 +511,8 @@ bool resolve_collapsed_borders(BoxTree& tree, BoxId table_id) {
   const Edge& tr = widest(v, C, R, C + 1);
   give(&ts, 0, tt, half_before(tt.width));
   give(&ts, 2, tb, half_after(tb.width));
-  give(&ts, 3, tl, half_before(tl.width));
-  give(&ts, 1, tr, half_after(tr.width));
+  give(&ts, start, tl, half_before(tl.width));
+  give(&ts, finish, tr, half_after(tr.width));
   for (int i = 0; i < 4; ++i) ts.padding[i] = Length::px(0);
   for (uint64_t r = 0; r < R; ++r) {
     Style& rs = tree.box(grid.rows[r]).style;

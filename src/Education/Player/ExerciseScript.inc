@@ -12,9 +12,10 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: th
   const random = () => { seed = (seed * 1664525 + 1013904223) >>> 0; seed ^= seed << 13; seed >>>= 0; seed ^= seed >>> 17; seed ^= seed << 5; seed >>>= 0; return seed / 4294967296; };
 
   // --- Pictures. The files of an exercise are under files/; a drawing of Khan Academy's is an SVG and a file with its labels.
+  let files = 'files/';
   function local(url) {
     const m = /images\/([^?#]+)$/.exec(String(url || '').replace(/\\/g, '/'));
-    return m ? 'files/images/' + m[1].split('/').map((p) => encodeURIComponent(decode(p))).join('/') : null;
+    return m ? files + 'images/' + m[1].split('/').map((p) => encodeURIComponent(decode(p))).join('/') : null;
   }
   const decode = (t) => { try { return decodeURIComponent(t); } catch (e) { return t; } };
   function picture(url, alt, sizes) {
@@ -42,10 +43,11 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: th
   }
 
   // --- A text with its widgets. Returns the widget that stands for them all: {score, lock, unsupported, reveal}.
-  function fill(host, part, changed) {
-    const source = part || {}, widgets = [], missing = [];
+  const packed = (url) => { const m = /^\$\{☣ LOCALPATH\}\/(.+)$/.exec(String(url || '')); return local(url) || (m ? files + m[1].split('/').map((p) => encodeURIComponent(decode(p))).join('/') : null); };
+  function fill(host, part, changed, around) {
+    const source = part || {}, widgets = [], missing = [], shared = around || { parts: {} };
     const marks = { image: (url, alt) => picture(url, alt, source.images), link: (url, html) => '<span class="link" title="' + Tex.escape(url) + '">' + html + '</span>' };      // (a link leads out of the library: its address can be read, not opened)
-    const ctx = { marks, image: (url, alt) => picture(url, alt, source.images), changed: changed || (() => answered()), random, fill: (h, p, c) => fill(h, p, c || changed) };
+    const ctx = { marks, image: (url, alt) => picture(url, alt, source.images), changed: changed || (() => answered()), file: packed, random, shared, fill: (h, p, c, more) => fill(h, p, c || changed, more ? Object.assign({}, shared, more) : shared) };
     host.innerHTML = window.Markdown.html(source.content, marks);
     host.querySelectorAll('.widget').forEach((slot) => {
       const name = slot.getAttribute('data-widget'), widget = (source.widgets || {})[name], kind = widget && (widget.type || name.split(' ')[0]);
@@ -54,20 +56,25 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: th
       const make = window.Widgets.kinds[kind];
       let box = slot;
       if (make && window.Widgets.inline.indexOf(kind) < 0) { box = element('div', 'widget block w-' + kind); slot.replaceWith(box); } else slot.classList.add('w-' + kind);
-      if (!make) { missing.push(kind); slot.innerHTML = '<span class="missing">[A part of this question that cannot be shown: ' + Tex.escape(kind) + ']</span>'; return; }
+      const counts = widget.graded !== false && !widget.static;
+      if (!make) { if (counts) missing.push(kind); slot.innerHTML = '<span class="missing">[A part of this question that cannot be shown: ' + Tex.escape(kind) + ']</span>'; return; }
       try {
-        const made = make(box, Object.assign({ static: widget.static }, widget.options), ctx);
-        if (made.unsupported) missing.push(kind);
-        widgets.push({ made, count: widget.graded !== false && !widget.static });
+        const made = make(box, Object.assign({}, widget.options, { static: Boolean(widget.static || (widget.options || {}).static) }), Object.assign({}, ctx, { counts }));
+        if (made.unsupported && counts) missing.push(kind);
+        shared.parts[name] = made;
+        widgets.push({ made, count: counts });
         if (widget.static) made.lock(true);
       } catch (error) {
-        missing.push(kind);
+        if (counts) missing.push(kind);
         box.innerHTML = '<span class="missing">[A part of this question that could not be read: ' + Tex.escape(kind) + ']</span>';
       }
     });
     host.querySelectorAll('.graphie[data-labels]').forEach(label);
     return {
       get unsupported() { return missing.length > 0; },
+      // Is there an answer that can be checked? One that cannot?
+      get checkable() { return widgets.some((w) => w.count && !w.made.unchecked && (w.made.checkable === undefined ? w.made.score().kind !== 'none' : w.made.checkable)); },
+      get unchecked() { return widgets.some((w) => w.count && w.made.unchecked); },
       lock: (yes) => widgets.forEach((w) => w.made.lock(yes)),
       reveal: () => widgets.forEach((w) => w.made.reveal && w.made.reveal()),
       score() {
@@ -77,6 +84,10 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: th
       },
     };
   }
+
+  // A quiz is another page with the same questions (QuizScript.inc).
+  window.Exercise = { fill, files: (path) => { files = path; } };
+  if (state.quiz) return;
 
   // --- The run through the questions
   let order = [], item = null, question = null, hints = [], shown = 0, sent = false, done = false, busy = false;
@@ -132,10 +143,10 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: th
       busy = false;
       hints = (data.hints || []).filter((h) => h && (h.content || '').trim());
       question = fill($('question'), data.question);
-      const gradable = question.score().kind !== 'none';
+      const gradable = question.checkable;
       if (question.unsupported || !gradable) {
         sent = true;
-        sayText('problem', question.unsupported ? 'This question has a part that cannot be shown here. It does not count: go on with the next one.' : 'This question has nothing to answer. Go on with the next one.');
+        sayText('problem', question.unsupported ? 'This question has a part that cannot be shown here. It does not count: go on with the next one.' : question.unchecked ? 'No program can check this answer, so it does not count. Write it for yourself, then go on with the next question.' : 'This question has nothing to answer. Go on with the next one.');
       }
       buttons();
       $('check').hidden = !gradable || question.unsupported;

@@ -36,6 +36,7 @@
 // across a sequence of calls through Lock).
 #pragma once
 #include "Browser/Canvas.hpp"
+#include "Browser/CanvasText.hpp"
 #include "Browser/Svg.hpp"
 #include "Browser/ObjectTypes.hpp"
 #include "Browser/Media.hpp"
@@ -131,6 +132,19 @@ class IObjectEnvironment {
 // Decodes a data: URL ("data:image/png;base64,....") into its bytes and media type. False if it is not one.
 bool decode_data_url(allocators::IAllocator& allocator, StringView url, ByteBuffer* out, String* media_type);
 
+// The fonts of the page, for text on canvases and in drawings.
+class ICanvasFonts {
+ public:
+  // Null: there are none (the text is drawn in the screen font).
+  virtual font::FontSet* canvas_fonts() = 0;
+  // `text` is drawn with `font`: what that needs and is not loaded is to be loaded. (A canvas drawn before that has the text in another font, as in other browsers.)
+  virtual void want_glyphs(font::FontHandle font, StringView text) = 0;
+
+ protected:
+  constexpr ICanvasFonts() = default;
+  ~ICanvasFonts() = default;
+};
+
 class PageObjects final : public IObjectSource, public IObjectPainter {
  public:
   static constexpr uint32_t kMaxImages = 64, kMaxVideos = 8;
@@ -138,6 +152,9 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
 
   explicit PageObjects(allocators::IAllocator& allocator);
   ~PageObjects();
+  void set_canvas_fonts(ICanvasFonts* fonts) { fonts_ = fonts; }
+  // The font of a context's state, to draw `text` with. False if there are no fonts.
+  [[nodiscard]] bool canvas_font(const CanvasState& state, StringView text, CanvasFont* out);
   PageObjects(const PageObjects&) = delete;
   PageObjects& operator=(const PageObjects&) = delete;
 
@@ -155,7 +172,7 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
 
   // --- The page's side
   // Looks through the document for pictures, videos and canvases: fetches what has not been fetched (relative to `base`), opens videos, forgets what is gone.
-  void sync(dom::Document& doc, IObjectEnvironment& env, StringView base, const MediaEnvironment& media);
+  void sync(dom::Document& doc, IObjectEnvironment& env, StringView base, const MediaEnvironment& media, ISvgStyles* styles = nullptr);
   struct Event {
     uint32_t serial = 0;
     const char* type = "";
@@ -366,7 +383,7 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   VideoSlot* ensure_video(uint32_t serial);   // (a script can set the volume or the rate of an element before the page has been drawn: the slot is made then)
   CanvasSlot* find_canvas(uint32_t serial);
   SvgSlot* find_svg(uint32_t serial);
-  void sync_svg(dom::Document& doc, dom::Node* n);
+  void sync_svg(dom::Document& doc, dom::Node* n, ISvgStyles* styles);
   CanvasSlot* find_canvas_slot(uint32_t serial);
   CssImage* find_css_image(StringView url);
   int32_t load_image_url(IObjectEnvironment& env, StringView url, bool* failed);
@@ -420,6 +437,7 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   uint64_t canvas_pixels_ = 0, now_ms_ = 0;
   uint32_t fetched_images_ = 0;
   uint64_t image_pixels_ = 0;   // the decoded pixels of the pictures kept (frames counted): a page of many photos stays under kMaxTotalImagePixels
+  ICanvasFonts* fonts_ = nullptr;
   bool dirty_ = false, accelerated_ = false;   // (dirty_: everything is to be drawn again)
   // The elements whose picture alone changed since take_changes() (a video frame): only where they are is drawn again. A full list is everything.
   static constexpr uint32_t kMaxChanged = 16;

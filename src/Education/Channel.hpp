@@ -50,10 +50,10 @@ struct IdHash {
 enum class Kind : uint8_t { Topic, Video, Audio, Document, Exercise, App, Slideshow, H5p, Other };
 // For a list: "Video", "Exercise", ...
 StringView kind_name(Kind kind);
-// Whether this system can show it. (H5P needs a library of its own that is not part of this one.)
-constexpr bool can_show(Kind kind) { return kind != Kind::Topic && kind != Kind::H5p && kind != Kind::Other; }
+// Whether this system can show it. (H5P needs a library of its own that not every build has.)
+bool can_show(Kind kind);
 
-enum class FileType : uint8_t { Mp4, Webm, Mp3, Pdf, Epub, Zip, Perseus, Vtt, Png, Jpg, Gif, Json };
+enum class FileType : uint8_t { Mp4, Webm, Mp3, Pdf, Epub, Zip, Perseus, H5p, Vtt, Png, Jpg, Gif, Json };
 StringView file_ending(FileType type);      // "mp4"
 StringView file_mime(FileType type);
 [[nodiscard]] bool parse_ending(StringView ending, FileType* out);

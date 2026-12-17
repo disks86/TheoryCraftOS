@@ -17,6 +17,7 @@
  */
 
 #include "Maps/MapText.hpp"
+#include "Font/BidiClass.hpp"
 #include "Math/FloatMath.hpp"
 #include "Utility/Move.hpp"
 
@@ -92,7 +93,10 @@ bool TextPainter::prepare(StringView text, const TextStyle& style, float scale, 
   q.size = static_cast<font::Fixed>(out->size_ * font::kFixedOne);
   q.default_generic = font::GenericFamily::SansSerif;
   const font::FontHandle handle = fonts_.match(q);
-  if (!fonts_.shape(handle, text, font::ShapeOptions(), &out->run_)) [[unlikely]] return false;
+  font::ShapeOptions options;
+  options.order = font::TextOrder::LineAuto;
+  if (!fonts_.shape(handle, text, options, &out->run_)) [[unlikely]] return false;
+  const bool rtl = font::bidi::first_strong_direction(text) == 1;
   const font::ScaledMetrics m = fonts_.metrics(handle);
   const float ascent = static_cast<float>(m.ascent) / font::kFixedOne, line_height = static_cast<float>(m.ascent + m.descent) / font::kFixedOne;
   const ArrayView<const font::ShapedGlyph> glyphs = static_cast<const List<font::ShapedGlyph>&>(out->run_.glyphs).view();
@@ -109,13 +113,16 @@ bool TextPainter::prepare(StringView text, const TextStyle& style, float scale, 
     const float y = one_line ? 0 : ascent + static_cast<float>(line) * line_height;
     for (const font::ShapedGlyph& g : glyphs.subview(begin, end - begin)) {
       const float advance = static_cast<float>(g.advance) / font::kFixedOne;
-      if (!out->glyphs_.push_back(MapText::Glyph{g.face, g.glyph, x, y, advance})) [[unlikely]] return false;
+      if (!out->glyphs_.push_back(MapText::Glyph{g.face, g.glyph, x, y, advance, static_cast<float>(g.x_offset) / font::kFixedOne, static_cast<float>(g.y_offset) / font::kFixedOne})) [[unlikely]] return false;
       x += advance;
     }
     out->width_ = width > out->width_ ? width : out->width_;
     out->height_ += line_height;
     begin = end < glyphs.size() ? end + 1 : end;
   }
+  // (the glyphs are in the order they are seen: of a name from right to left, the first words are the last of them)
+  if (rtl && !one_line)
+    for (MapText::Glyph& g : out->glyphs_) g.y = 2 * ascent + out->height_ - line_height - g.y;
   return out->width_ > 0;
 }
 
@@ -146,7 +153,10 @@ void TextPainter::print(const Box& area, float size, uint32_t color, const Canva
   for (uint64_t i = 0; i < text.glyphs_.count(); ++i) {
     const MapText::Glyph& g = text.glyphs_[i];
     const Outline* shape = outline(g.face, g.glyph);
-    if (shape) put(*shape, fitted ? fitted_[i] : Placed{{at.x + g.x, at.y + g.y}, {1, 0}}, size, shift);
+    if (!shape) continue;
+    Placed place = fitted ? fitted_[i] : Placed{{at.x + g.x, at.y + g.y}, {1, 0}};
+    place.origin = {place.origin.x + g.right * place.along.x + g.up * place.along.y, place.origin.y + g.right * place.along.y - g.up * place.along.x};
+    put(*shape, place, size, shift);
   }
   const uint64_t count = uint64_t{width} * height;
   if (!letters_.resize(count) || !rim_.resize(count)) [[unlikely]] return;

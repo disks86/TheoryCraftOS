@@ -74,29 +74,55 @@ bool this_string(Vm& vm, const Value& self, JsString** out) {
   return vm.to_string(self, out);
 }
 
-// What the Array.prototype methods work on: an array, or an array-like object (a NodeList, a typed array, {length: n, 0: ...}) as a copy of its elements. (The
-// methods that change the array change the copy then; they are meant for arrays.) A native runs without the collector, so the copy needs no root.
+// The length of an array-like object, or of anything that is seen as one: {length: n, 0: ...}, a NodeList, a string. Without a length it is empty.
+bool length_of(Vm& vm, const Value& v, double* out) {
+  Value length;
+  double n = 0;
+  *out = 0;
+  if (v.is_nullish()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Array.prototype method called on null or undefined");
+  if (!vm.get(v, vm.length_name(), &length) || !vm.to_number(length, &n)) return false;
+  constexpr double kMost = 9007199254740991.0;      // 2^53 - 1
+  *out = n >= 1 ? n < kMost ? __builtin_floor(n) : kMost : 0;
+  return true;
+}
+
+// What the Array.prototype methods work on: an array, or an array-like as a copy of its elements. Those that change it put the copy's elements back with
+// store_back(). A native runs without the collector, so the copy needs no root.
 bool this_array(Vm& vm, const Value& self, JsObject** out) {
   if (self.is_object() && self.as_object()->okind == ObjKind::Array) {
     *out = self.as_object();
     vm.refresh_arguments(*out);
     return true;
   }
-  Value length_value;
   double length = 0;
-  if (!self.is_object() || !vm.get_named(self, "length", &length_value) || !length_value.is_number() || !(length_value.u.number >= 0)) [[unlikely]]
-    return vm.throw_error(ErrorKind::TypeError, "Array.prototype method called on a value that is not an array");
-  length = length_value.u.number;
+  if (!length_of(vm, self, &length)) return false;
   if (length > 16777216.0) length = 16777216.0;
   const uint32_t count = static_cast<uint32_t>(length);
   JsObject* copy = vm.new_array(count);
   for (uint32_t i = 0; i < count; ++i) {
     Value item;
-    if (!vm.get(self, vm.index_key(i), &item)) return false;
+    JsString* key = vm.index_key(i);
+    if (!vm.get(self, key, &item)) return false;
+    if (item.is_undefined() && self.is_object() && !vm.has_property(self.as_object(), key)) item = Value::make_hole();
     vm.array_push(copy, item);
   }
   *out = copy;
   return true;
+}
+
+bool is_copy(const Value& self, const JsObject* a) { return !self.is_object() || self.as_object() != a; }
+
+bool store_length(Vm& vm, const Value& self, double length) { return !self.is_object() || vm.put_ex(self, vm.length_name(), Value::make_number(length), true); }
+
+// After a method changed `a`: if that was the copy of an array-like which had `old` elements, the object gets the elements and the length from it.
+bool store_back(Vm& vm, const Value& self, JsObject* a, uint32_t old, bool set_length) {
+  if (!is_copy(self, a) || !self.is_object()) return true;
+  for (uint32_t i = 0; i < a->length; ++i) {
+    if (a->items[i].is_hole()) (void)vm.delete_property(self.as_object(), vm.index_key(i));
+    else if (!vm.put_ex(self, vm.index_key(i), a->items[i], true)) return false;
+  }
+  for (uint32_t i = a->length; i < old; ++i) (void)vm.delete_property(self.as_object(), vm.index_key(i));
+  return !set_length || store_length(vm, self, a->length);
 }
 
 bool need_function(Vm& vm, const Value& v) {
@@ -981,6 +1007,16 @@ NATIVE(proxy_revocable) {
 }
 
 NATIVE(array_push_m) {
+  if (self.is_object() && self.as_object()->okind != ObjKind::Array) {      // (jQuery's objects grow this way: only what is new is written)
+    double length = 0;
+    if (!length_of(vm, self, &length)) return false;
+    for (uint32_t i = 0; i < argc; ++i, ++length) {
+      JsString* key = nullptr;
+      if (!vm.to_string(Value::make_number(length), &key) || !vm.put_ex(self, vm.intern(key->view()), args[i], true)) return false;
+    }
+    *result = Value::make_number(length);
+    return store_length(vm, self, length);
+  }
   JsObject* a;
   if (!this_array(vm, self, &a)) return false;
   for (uint32_t i = 0; i < argc; ++i) vm.array_push(a, args[i]);
@@ -993,10 +1029,12 @@ NATIVE(array_pop) {
   if (!this_array(vm, self, &a)) return false;
   if (a->length == 0) {
     *result = Value();
-    return true;
+    return !is_copy(self, a) || store_length(vm, self, 0);
   }
   *result = a->items[--a->length].unhole();
-  return true;
+  if (!is_copy(self, a) || !self.is_object()) return true;
+  (void)vm.delete_property(self.as_object(), vm.index_key(a->length));
+  return store_length(vm, self, a->length);
 }
 
 NATIVE(array_shift) {
@@ -1004,12 +1042,12 @@ NATIVE(array_shift) {
   if (!this_array(vm, self, &a)) return false;
   if (a->length == 0) {
     *result = Value();
-    return true;
+    return !is_copy(self, a) || store_length(vm, self, 0);
   }
   *result = a->items[0].unhole();
   for (uint32_t i = 1; i < a->length; ++i) a->items[i - 1] = a->items[i];
   --a->length;
-  return true;
+  return store_back(vm, self, a, a->length + 1, true);
 }
 
 NATIVE(array_unshift) {
@@ -1021,7 +1059,7 @@ NATIVE(array_unshift) {
   for (uint32_t i = old; i > 0; --i) a->items[i - 1 + argc] = a->items[i - 1];
   for (uint32_t i = 0; i < argc; ++i) a->items[i] = args[i];
   *result = num_value(a->length);
-  return true;
+  return store_back(vm, self, a, old, true);
 }
 
 // ArraySpeciesCreate for the natives that make a new array (map, filter, slice, concat): an instance of a subclass of Array makes its own kind
@@ -1094,7 +1132,7 @@ NATIVE(array_splice) {
   }
   for (uint32_t i = 0; i < inserted; ++i) a->items[static_cast<uint32_t>(start) + i] = args[2 + i];
   *result = Value::make_object(removed);
-  return true;
+  return store_back(vm, self, a, old, true);
 }
 
 NATIVE(array_concat) {
@@ -1196,7 +1234,7 @@ NATIVE(array_reverse) {
     a->items[j - 1] = t;
   }
   *result = self;
-  return true;
+  return store_back(vm, self, a, a->length, false);
 }
 
 NATIVE(array_fill) {
@@ -1209,7 +1247,7 @@ NATIVE(array_fill) {
   vm.barrier(a);
   for (int64_t i = from; i < to; ++i) a->items[i] = arg_at(args, argc, 0);
   *result = self;
-  return true;
+  return store_back(vm, self, a, a->length, false);
 }
 
 // Calls callback(item, index, array) for the elements; the mode decides what is done with the answers.
@@ -1370,13 +1408,19 @@ NATIVE(array_sort) {
     }
     vm.allocator().deallocate(copy);
     vm.allocator().deallocate(scratch);
-    if (!ok) return false;
+    if (!ok || !store_back(vm, self, a, a->length, false)) return false;
   }
   *result = self;
   return true;
 }
 
-NATIVE(array_to_string) { return array_join(vm, self, nullptr, 0, result); }
+NATIVE(array_to_string) {
+  Value join;      // (what has no join() is shown as any object is)
+  if (self.is_object() && self.as_object()->okind == ObjKind::Array) return array_join(vm, self, nullptr, 0, result);
+  if (self.is_nullish()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Array.prototype.toString called on null or undefined");
+  if (!vm.get_named(self, "join", &join)) return false;
+  return Vm::is_callable(join) ? vm.call(join, self, nullptr, 0, result) : object_to_string(vm, self, nullptr, 0, result);
+}
 
 bool flatten_into(Vm& vm, JsObject* out, JsObject* source, double depth, uint32_t nesting) {
   for (uint32_t i = 0; i < source->length; ++i) {

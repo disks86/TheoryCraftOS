@@ -1308,6 +1308,8 @@ Value build_computed_snapshot(DomBindings::Impl& c, dom::Node* element, PseudoEl
     static const char* const kWriting[] = {"horizontal-tb", "vertical-rl", "vertical-lr", "sideways-rl", "sideways-lr"};
     set("writingMode", kWriting[static_cast<int>(s.writing_mode) < 5 ? static_cast<int>(s.writing_mode) : 0]);
     set("direction", s.direction == Direction::Rtl ? "rtl" : "ltr");
+    static const char* const kBidi[] = {"normal", "embed", "isolate", "bidi-override", "isolate-override", "plaintext"};
+    set("unicodeBidi", kBidi[static_cast<uint32_t>(s.unicode_bidi) % 6]);
     set("colorScheme", s.color_scheme == ColorScheme::Dark ? "dark" : s.color_scheme == ColorScheme::Light ? "light" : s.color_scheme == ColorScheme::LightDark ? "light dark" : "normal");
   }
   set("scrollSnapType", text_of(s.scroll_snap_type, "none"));

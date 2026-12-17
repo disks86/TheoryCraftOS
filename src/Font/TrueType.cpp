@@ -431,6 +431,17 @@ bool TrueTypeFont::glyph_data(uint32_t glyph, ConstByteView* out) const {
   return glyf_.try_subview(start, end - start, out);
 }
 
+bool TrueTypeFont::glyph_box(uint32_t glyph, GlyphBox* out) const {
+  ConstByteView data;
+  if (!valid_ || !glyph_data(glyph, &data) || data.size() < 10) return false;
+  bool ok = true;
+  out->left = be16s_at(data, 2, &ok);
+  out->bottom = be16s_at(data, 4, &ok);
+  out->right = be16s_at(data, 6, &ok);
+  out->top = be16s_at(data, 8, &ok);
+  return ok;
+}
+
 bool TrueTypeFont::load_outline(uint32_t glyph, Outline* out) const {
   out->clear();
   if (!valid_) return false;
