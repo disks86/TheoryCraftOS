@@ -47,11 +47,6 @@ class ISvgStyles {
  public:
   virtual const StyleSheet& svg_sheet() = 0;
   virtual bool svg_style(const dom::Node* element, Style* out) = 0;
-  // Is this <img> to be loaded now (loading="lazy": not before it is nearly seen)?
-  virtual bool picture_due(const dom::Node* img) {
-    (void)img;
-    return true;
-  }
 
  protected:
   ISvgStyles() = default;
