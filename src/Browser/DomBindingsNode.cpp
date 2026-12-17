@@ -830,6 +830,7 @@ bool node_get(Vm& vm, JsObject* o, JsString* key, Value* out) {
     if (IS("location")) { *out = object_value(c.location); return true; }
     if (IS("activeElement")) {   // what has the focus, as seen from the page: an element inside a shadow tree shows up as the host
       dom::Node* focused = c.host.focused();
+      if (!focused) focused = c.host.entered_frame();
       for (;;) {
         dom::Node* top = focused;
         while (top && top->parent) top = top->parent;
@@ -1923,7 +1924,8 @@ NATIVE(range_rects) {
   return rect_list(vm, boxes.view(), result);
 }
 
-// __caret_at(x, y): the text node and the place in it (UTF-16) that are nearest to a point of the window, or null
+// __caret_at(x, y): the text node and the place in it (UTF-16) that are nearest to a point of the window, or null; over a form control it, the place in what is typed
+// in it (-1: it is not typed in) and the caret there (x, y, height)
 NATIVE(caret_at) {
   (void)self;
   double x = 0, y = 0;
@@ -1931,9 +1933,17 @@ NATIVE(caret_at) {
   dom::Node* text = nullptr;
   uint32_t at = 0;
   *result = Value::make_null();
-  if (!impl(vm).host.text_at_point(x, y, &text, &at)) return true;
+  IDomHost::ControlPlace place;
+  const bool control = impl(vm).host.control_at_point(x, y, &place);
+  if (!control && !impl(vm).host.text_at_point(x, y, &text, &at)) return true;
   JsObject* pair = vm.new_array();
   *result = Value::make_object(pair);
+  if (control) {
+    vm.array_push(pair, node_value(impl(vm), place.control));
+    const double numbers[] = {place.typed_in ? static_cast<double>(place.at) : -1.0, place.x, place.y, place.height};
+    for (const double v : numbers) vm.array_push(pair, num_value(v));
+    return true;
+  }
   vm.array_push(pair, node_value(impl(vm), text));
   vm.array_push(pair, num_value(static_cast<double>(byte_to_utf16(text->data.view(), at))));
   return true;

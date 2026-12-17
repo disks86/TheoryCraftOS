@@ -100,6 +100,11 @@ void reset_form(Node* form);
 // The selection and where the caret is, kept within the text. start <= end; the caret is one of them.
 void get_selection(const Node* control, uint32_t* start, uint32_t* end, uint32_t* caret);
 void set_selection(Node* control, uint32_t start, uint32_t end);   // the caret goes to the end of it
+void place_caret(Node* control, uint32_t anchor, uint32_t caret);  // what is between them is selected, whichever comes first
+// The word (or the spaces, or the signs) at a place of a text.
+void word_around(StringView text, uint32_t at, uint32_t* start, uint32_t* end);
+// Where the caret goes by a word to the left (-1) or right (+1): to the start of one.
+uint32_t word_step(StringView text, uint32_t at, int direction);
 // Replaces the selection with `text` (inserts it at the caret if nothing is selected); the caret goes after it. The user typed it (maxlength counts).
 bool replace_selection(Node* control, StringView text, bool user = true);
 // Backspace (direction -1) and Delete (+1): removes the selection, else the character before / after the caret.
@@ -130,8 +135,6 @@ bool encode_urlencoded(const List<Entry>& entries, String* out);
 bool encode_urlencoded(const List<Entry>& entries, Encoding encoding, String* out);   // the bytes in that encoding ("&#NNN;" for what it cannot hold)                              // name=value&name=value, as application/x-www-form-urlencoded
 bool encode_multipart(const List<Entry>& entries, StringView boundary, String* out);          // multipart/form-data
 bool encode_plain(const List<Entry>& entries, String* out);
-// The colors a color input steps through, and the one after (before) `current`.
-void next_color(StringView current, int direction, String* out);
 // Date and time fields. The value as a number: days since 1970-01-01 (date), months since January 1970 (month), weeks since the one 1970-01-01 is in (week),
 // milliseconds since midnight (time) or since 1970-01-01 (datetime-local). False if the text is not a valid value of the type, or the number out of the years 1 to 9999.
 bool is_date_type(InputType type);
@@ -139,6 +142,24 @@ bool date_number(InputType type, StringView text, int64_t* out);
 bool date_text(InputType type, int64_t number, String* out);
 int64_t date_step(const Node* input);   // the step attribute in the same unit (0: any)
 double date_scale(InputType type);      // what that number is multiplied with for valueAsNumber
+// What such a field shows: its value, with the letters of the pattern (yyyy-mm-dd) where nothing has been filled in yet. A value that is not complete is kept like that.
+StringView date_pattern(InputType type);   // empty for the other types
+bool date_shown(const Node* input, String* out);
+// The parts of that text that are filled in one at a time (the year, the month ...): where they are in it and the numbers that can be in them. Returns how many.
+struct DatePart {
+  uint32_t start = 0, end = 0;
+  int32_t low = 0, high = 0;
+  int32_t step = 1;          // what the arrow keys move it by
+  bool year = false;
+};
+constexpr uint32_t kMostDateParts = 7;
+uint32_t date_parts(const Node* input, StringView shown, DatePart out[kMostDateParts]);
+// The part the caret of the field is in.
+uint32_t date_part_at(const DatePart* parts, uint32_t count, uint32_t caret);
+// Fills in a part with a number (held within what can be in it), or empties it (-1). The text stays in the field while parts of it are empty, but is no value.
+// False if nothing changed or memory ran out.
+bool set_date_part(Node* input, uint32_t part, int32_t number);
+int32_t date_part_number(StringView shown, const DatePart& part);   // -1: it is empty
 // The value `steps` steps away, within min and max; false if the field is not one of those or the value is not valid.
 bool step_date(Node* input, int32_t steps);
 bool valid_date_text(InputType type, StringView text);

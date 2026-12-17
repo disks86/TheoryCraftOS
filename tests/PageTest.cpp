@@ -4262,8 +4262,9 @@ static void test_date_picker() {
     CHECK(f.value() == "2024-02-29");
     f.key(Key::Character, 1, 2, 'a');
     type_text(f.page, "2023-1");
-    CHECK(f.value() == "2023-1");
-    CHECK(f.log().find("i()") != std::string::npos);   // (a script gets no value while it is not one)
+    CHECK(f.value() == "2023-01-29");
+    f.key(Key::Backspace);
+    CHECK(f.value() == "2023-mm-29" && f.log().ends_with("i()c()"));   // (a script gets no value while it is not one)
   }
   {   // min, max and step
     Field f(a, media, "<input id=f type=date value=2024-03-10 min=2024-03-04 max=2024-03-20 step=2>");
@@ -4478,10 +4479,12 @@ static void test_input_more() {
     CHECK(page_text(page, 60).find("[-]") != std::string::npos);
     page.click(serial_of(page, "c"), 0, 0);
     CHECK(dom::is_checked(page.document().element_by_id("c")) && !(page.document().element_by_id("c")->form_state & dom::kFormIndeterminate));
-    page.click(serial_of(page, "col"), 0, 0);
-    CHECK(value_of(page, "col") == "#ffffff");
-    page.key(Page::FormKey::Down, 0, 0);
-    CHECK(value_of(page, "col") == "#ff0000");
+    page.click(serial_of(page, "col"), 0, 0);   // (the panel opens)
+    CHECK(value_of(page, "col") == "#000000");
+    page.key(Page::FormKey::End, 0, 0);
+    CHECK(value_of(page, "col") == "#5c3d1f");
+    page.key(Page::FormKey::Escape, 0, 0);
+    CHECK(value_of(page, "col") == "#000000");
     // a file input
     page.click(serial_of(page, "file"), 0, 0);
     CHECK(env.picks.size() == 1 && env.picks[0] == serial_of(page, "file"));
@@ -4506,31 +4509,30 @@ static void test_input_more() {
     page.load("<html><body><form id=f action=/d><input id=d type=date value=2024-02-28 max=2024-03-01><input id=m type=month value=2024-12><input id=w type=week value=2024-W52>"
               "<input id=t type=time value=23:59><input id=l type=datetime-local value=2024-12-31T23:59><button id=b>go</button></form></body></html>");
     page.click(serial_of(page, "d"), 0, 0);
+    page.key(Page::FormKey::End, 0, 0);
     page.key(Page::FormKey::Up, 0, 0);
     CHECK(value_of(page, "d") == "2024-02-29");
     page.key(Page::FormKey::Up, 0, 0);
-    CHECK(value_of(page, "d") == "2024-03-01");
-    page.key(Page::FormKey::Up, 0, 0);
-    CHECK(value_of(page, "d") == "2024-03-01");   // (not past max)
-    page.key(Page::FormKey::Backspace, 0, 0);
-    type_text(page, "2");
+    CHECK(value_of(page, "d") == "2024-02-30" && page.document().element_by_id("d")->form_state & dom::kFormEdited);   // (no such day: no value, but what was typed stays)
+    page.key(Page::FormKey::Left, 0, 0);
+    type_text(page, "3/2");
     page.click(serial_of(page, "b"), 0, 0);
     CHECK(env.navigations.empty() && page_text(page, 80).find("less than or equal to 2024-03-01") != std::string::npos);
     page.click(serial_of(page, "m"), 0, 0);
     page.key(Page::FormKey::Up, 0, 0);
+    page.key(Page::FormKey::Right, 0, 0);
+    page.key(Page::FormKey::Up, 0, 0);
     CHECK(value_of(page, "m") == "2025-01");
     page.click(serial_of(page, "w"), 0, 0);
-    page.key(Page::FormKey::Up, 0, 0);
-    CHECK(value_of(page, "w") == "2025-W01");
-    page.key(Page::FormKey::Down, 0, 0);
+    page.key(Page::FormKey::End, 0, 0);
     page.key(Page::FormKey::Down, 0, 0);
     CHECK(value_of(page, "w") == "2024-W51");
     page.click(serial_of(page, "t"), 0, 0);
     page.key(Page::FormKey::Up, 0, 0);
-    CHECK(value_of(page, "t") == "00:00");
+    CHECK(value_of(page, "t") == "00:59");
     page.click(serial_of(page, "l"), 0, 0);
-    page.key(Page::FormKey::Up, 0, 0);
-    CHECK(value_of(page, "l") == "2025-01-01T00:00");
+    type_text(page, "202512310705");
+    CHECK(value_of(page, "l") == "2025-12-31T07:05");
     // typing something that is not a date
     page.click(serial_of(page, "d"), 0, 0);
     for (int i = 0; i < 10; ++i) page.key(Page::FormKey::Backspace, 0, 0);
@@ -7346,6 +7348,431 @@ static void test_sideways_with(TestAllocator& a) {
 }
 
 // <iframe loading=lazy>: loads when it comes near the window, and not before.
+// Pages without a <script>: handlers in attributes and javascript: links work.
+static void test_inline_handlers() {
+  TestAllocator a;
+  MediaEnvironment media;
+  const auto load = [&](Page& page, const char* html) { page.load(html); };
+  {
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, true);
+    load(page, "<p id=p onclick=\"this.textContent = 'clicked'\">one</p>");
+    page.click(serial_of(page, "p"), 0, 0);
+    CHECK(page_text(page, 60).find("clicked") != std::string::npos);
+  }
+  {
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, true);
+    load(page, "<body onload=\"document.getElementById('p').textContent = 'loaded'\"><p id=p>one</p>");
+    CHECK(page_text(page, 60).find("loaded") != std::string::npos);
+  }
+  {
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, true);
+    load(page, "<a id=l href=\"javascript:void(document.getElementById('p').textContent = 'went')\">go</a><p id=p>one</p>");
+    page.click(serial_of(page, "l"), 0, 0);
+    CHECK(page_text(page, 60).find("went") != std::string::npos);
+  }
+  {   // scripts are off, and a page with nothing to run has no engine
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, false);
+    load(page, "<p id=p onclick=\"this.textContent = 'clicked'\">one</p>");
+    page.click(serial_of(page, "p"), 0, 0);
+    CHECK(page_text(page, 60).find("one") != std::string::npos);
+    Page still(a, env, "http://example.com/", media, true);
+    load(still, "<p id=p one onclick=' '>one</p><a href=x>two</a>");
+    still.click(serial_of(still, "p"), 0, 0);
+    CHECK(page_text(still, 60).find("one") != std::string::npos);
+  }
+  CHECK(a.live == 0);
+}
+
+// <img loading=lazy>: fetched when it is near what the window shows.
+static void test_lazy_pictures() {
+  TestAllocator a;
+  MediaEnvironment media;
+  media.width = 400;
+  media.height = 300;
+  {
+    font::FontSet fonts(a);
+    fonts.add_bundled_fonts();
+    const char* const kBody = "<!doctype html><body style='margin:0' onload=\"document.title = 'loaded'\"><img src=one loading=lazy width=10 height=10><img src=eager width=10 height=10>"
+                              "<div style='height:4000px'></div><img src=two loading=LAZY width=10 height=10><img id=three loading=lazy width=10 height=10 src='data:image/png;base64,iVBORw0KGgo='>";
+    const auto asked = [](const FakeEnvironment& env, const char* name) { return std::count(env.fetched.begin(), env.fetched.end(), std::string("http://example.com/") + name); };
+    for (const bool scripts : {true, false}) {
+      FakeEnvironment env(a);
+      Page page(a, env, "http://example.com/", media, scripts);
+      page.set_layout_fonts(&fonts);
+      page.load(kBody);
+      PagePicture picture(a);
+      for (int i = 0; i < 8 && (i == 0 || page.changed() || page.frames_due()); ++i) CHECK(page.render_picture(&picture, fonts));
+      CHECK(asked(env, "one") == 1 && asked(env, "eager") == 1 && asked(env, "two") == (scripts ? 0 : 1));
+      String title(a);
+      if (!scripts) continue;
+      page.set_scroll({0, 2000});
+      for (int i = 0; i < 4 && page.frames_due(); ++i) CHECK(page.render_picture(&picture, fonts));
+      CHECK(asked(env, "two") == 0);
+      page.set_scroll({0, 2800});                   // (1250 pixels before it is seen)
+      CHECK(page.frames_due());
+      CHECK(page.render_picture(&picture, fonts));
+      CHECK(asked(env, "two") == 1 && !page.frames_due());
+      page.set_scroll({0, 0});
+      CHECK(page.render_picture(&picture, fonts));
+      CHECK(asked(env, "two") == 1);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
+namespace {
+// A page that is laid out, pressed and typed on.
+struct TypingPage {
+  TypingPage(TestAllocator& a, const char* body, int width = 400, bool scripts = true) : a(a), media(make(width)), env(a), page(a, env, "http://example.com/", media, scripts), picture(a), fonts(a) {
+    fonts.add_bundled_fonts();
+    page.set_layout_fonts(&fonts);
+    page.load(("<!doctype html><style>body{margin:0} input,textarea{display:block;margin:0;border:0;padding:0;font:16px monospace}</style>" + std::string(body) +
+               "<script>function __run(c) { return String(new Function(c)()) } var log = ''; for (const type of ['input', 'change', 'select', 'focus']) addEventListener(type, e => log += type[0] + (type === 'select' ? 'l' : '') + ' ', true)</script>").c_str());
+    draw();
+  }
+  static MediaEnvironment make(int width) {
+    MediaEnvironment m;
+    m.width = width;
+    m.height = 300;
+    return m;
+  }
+  void draw() {
+    for (int i = 0; i < 8; ++i) {
+      CHECK(page.render_picture(&picture, fonts));
+      if (!page.changed()) return;
+    }
+  }
+  void mouse(Page::PointerInput::Kind kind, const char* id, int x, int y, int clicks = 1, bool shift = false) {
+    Page::PointerInput in;
+    in.kind = kind;
+    in.node = serial_of(page, id);
+    in.x = x, in.y = y;
+    in.clicks = static_cast<uint8_t>(clicks);
+    in.shift = shift;
+    in.buttons = kind == Page::PointerInput::Kind::Up ? 0 : 1;
+    (void)page.pointer(in);
+  }
+  void press(const char* id, int x, int y, int clicks = 1, bool shift = false) {
+    mouse(Page::PointerInput::Kind::Down, id, x, y, clicks, shift);
+    mouse(Page::PointerInput::Kind::Up, id, x, y, clicks, shift);
+    page.click(serial_of(page, id), x, y);
+  }
+  std::string run(const char* code) {
+    const DomBindings::HookArg arg = DomBindings::HookArg::of(StringView(code, std::strlen(code)));
+    String out(a);
+    CHECK(page.call_global("__run", &arg, 1, &out));
+    return std::string(out.data(), out.size());
+  }
+  // "start-end" of the selection of a field, and where its caret is.
+  std::string at(const char* id) {
+    uint32_t s, e, c;
+    dom::get_selection(page.document().element_by_id(id), &s, &e, &c);
+    return std::to_string(s) + "-" + std::to_string(e) + "@" + std::to_string(c);
+  }
+  void key(Page::FormKey k, uint8_t modifiers = 0, char c = 0) { (void)page.key(k, c, modifiers); }
+  TestAllocator& a;
+  MediaEnvironment media;
+  FakeEnvironment env;
+  Page page;
+  PagePicture picture;
+  font::FontSet fonts;
+};
+}  // namespace
+
+// The pointer in text fields: the caret where it is pressed, selecting by moving on, words, lines, Shift.
+static void test_caret_by_pointer() {
+  TestAllocator a;
+  using Kind = Page::PointerInput::Kind;
+  using Key = Page::FormKey;
+  {
+    TypingPage t(a, "<input id=f value='hello brave world' style='width:300px'><input id=g type=password value=secret style='width:300px'><input id=h placeholder=hint style='width:300px'><input id=i disabled value=no>");
+    const double wide = std::stod(t.run("const c = document.createElement('canvas').getContext('2d'); c.font = '16px monospace'; return c.measureText('m').width"));
+    t.press("f", static_cast<int>(wide * 5 + 2), 8);
+    CHECK(t.at("f") == "5-5@5" && t.page.has_focus());
+    t.press("f", static_cast<int>(wide * 5 + 8), 8);
+    CHECK(t.at("f") == "6-6@6");
+    t.press("f", 299, 8);
+    CHECK(t.at("f") == "17-17@17");
+    t.press("f", static_cast<int>(wide * 8), 8, 2);             // a word
+    CHECK(t.at("f") == "6-11@11");
+    t.press("f", static_cast<int>(wide * 8), 8, 3);             // all
+    CHECK(t.at("f") == "0-17@17");
+    t.press("f", static_cast<int>(wide * 3 + 1), 8, 4);         // and round again
+    CHECK(t.at("f") == "3-3@3");
+    t.press("f", static_cast<int>(wide * 9 + 1), 8, 1, true);   // Shift: on to there
+    CHECK(t.at("f") == "3-9@9");
+    t.press("f", static_cast<int>(wide * 1 + 1), 8, 1, true);
+    CHECK(t.at("f") == "1-3@1");
+    (void)t.run("log = ''");
+    t.mouse(Kind::Down, "f", static_cast<int>(wide * 8 + 1), 8);   // moving on selects, also past the ends, back over the start
+    t.mouse(Kind::Move, "f", static_cast<int>(wide * 10 + 1), 8);
+    CHECK(t.at("f") == "8-10@10");
+    t.mouse(Kind::Move, "f", -50, 100);
+    CHECK(t.at("f") == "0-8@0");
+    t.mouse(Kind::Up, "f", -50, 100);
+    CHECK(t.run("return log") == "sl ");
+    t.mouse(Kind::Move, "f", 200, 8);
+    CHECK(t.at("f") == "0-8@0");
+    t.mouse(Kind::Down, "f", static_cast<int>(wide * 8), 8, 2);    // by words
+    t.mouse(Kind::Move, "f", static_cast<int>(wide * 13), 8);
+    CHECK(t.at("f") == "6-17@17");
+    t.mouse(Kind::Move, "f", static_cast<int>(wide * 2), 8);
+    CHECK(t.at("f") == "0-11@0");
+    t.mouse(Kind::Up, "f", 0, 0);
+    t.press("g", 12, std::stoi(t.run("return document.getElementById('g').offsetTop")) + 8, 2);
+    CHECK(t.at("g") == "0-6@6");                                   // (a password does not show where its words end)
+    const int hint = std::stoi(t.run("return document.getElementById('h').offsetTop")) + 8, off = std::stoi(t.run("return document.getElementById('i').offsetTop")) + 8;
+    t.press("h", 30, hint);
+    CHECK(t.at("h") == "0-0@0" && t.run("return document.activeElement.id") == "h");
+    t.mouse(Kind::Down, "i", 5, off);
+    CHECK(t.run("return document.activeElement.id") == "h");
+    // a listener that prevents mousedown
+    (void)t.run("document.getElementById('f').onmousedown = e => e.preventDefault()");
+    t.press("f", 20, 8);
+    CHECK(t.run("return document.activeElement.id") == "h");
+    // words by the keys
+    (void)t.run("document.getElementById('f').onmousedown = null");
+    t.press("f", 299, 8);
+    t.key(Key::Left, 2);
+    CHECK(t.at("f") == "12-12@12");
+    t.key(Key::Left, 3);
+    CHECK(t.at("f") == "6-12@6");
+    t.key(Key::Right, 2), t.key(Key::Backspace, 2);
+    CHECK(value_of(t.page, "f") == "hello world" && t.at("f") == "6-6@6");
+    t.key(Key::Delete, 2);
+    CHECK(value_of(t.page, "f") == "hello ");
+  }
+  {   // characters of several bytes are one step; a paste keeps them
+    TypingPage t(a, "<input id=f value='a\xC3\xA9\xE2\x82\xAC z' style='width:300px'>");
+    t.press("f", 299, 8);
+    t.key(Key::Left), t.key(Key::Left);
+    CHECK(t.at("f") == "6-6@6");
+    t.key(Key::Backspace);
+    CHECK(value_of(t.page, "f") == "a\xC3\xA9 z");
+    t.key(Key::Left), t.key(Key::Delete);
+    CHECK(value_of(t.page, "f") == "a z");
+    t.env.clip = "\xC3\xBC";
+    t.key(Key::Character, 2, 'v');
+    CHECK(value_of(t.page, "f") == "a\xC3\xBC z");
+  }
+  {   // a text area: lines that are wrapped and lines that end; up and down by what is seen, keeping to the column
+    TypingPage t(a, "<textarea id=f style='width:100px;height:200px;resize:none;overflow:hidden'>aaaa bbbb cccc\nd\n\neeeeeee</textarea>");
+    const double wide = 9.6;
+    const int line = std::stoi(t.run("return Math.round(parseFloat(getComputedStyle(document.getElementById('f')).lineHeight) || 18)"));
+    t.press("f", static_cast<int>(wide * 2 + 1), line / 2);
+    CHECK(t.at("f") == "2-2@2");
+    t.press("f", 99, line / 2);
+    CHECK(t.at("f") == "9-9@9");                                   // (the end of the first line, not the start of the second)
+    t.press("f", static_cast<int>(wide * 3 + 1), line / 2);
+    t.key(Key::Down);
+    CHECK(t.at("f") == "13-13@13");
+    t.key(Key::Down);
+    CHECK(t.at("f") == "16-16@16");                                // (a short line)
+    t.key(Key::Down), t.key(Key::Down);
+    CHECK(t.at("f") == "21-21@21");                                // (the column again)
+    t.key(Key::Down);
+    CHECK(t.at("f") == "25-25@25");
+    t.key(Key::Home);
+    CHECK(t.at("f") == "18-18@18");
+    t.key(Key::Up), t.key(Key::Up), t.key(Key::Up);
+    CHECK(t.at("f") == "10-10@10");
+    t.key(Key::End, 1);
+    CHECK(t.at("f") == "10-14@14");
+    t.key(Key::Home, 2);
+    CHECK(t.at("f") == "0-0@0");
+    t.key(Key::End, 2);
+    CHECK(t.at("f") == "25-25@25");
+    t.press("f", 2, line + line / 2, 3);
+    CHECK(t.at("f") == "0-14@14");
+    t.press("f", 50, 199);
+    CHECK(t.at("f") == "25-25@25" || t.at("f") == "23-23@23");
+  }
+  {   // the places a script asks for
+    TypingPage t(a, "<input id=f value='h\xC3\xA9llo' style='width:300px'><input id=c type=checkbox><button id=b>press</button>");
+    CHECK(t.run("const p = document.caretPositionFromPoint(9.6 * 3 + 1, 8), r = p.getClientRect(); return p.offsetNode.id + p.offset + ' ' + Math.round(r.x) + ' ' + (r.height > 10)") == "f3 29 true");
+    CHECK(t.run("const r = document.caretRangeFromPoint(9.6 * 3 + 1, 8); return r.startContainer.nodeName + (r.startContainer.childNodes[r.startOffset] === document.getElementById('f')) + r.collapsed") == "BODYtruetrue");
+    CHECK(t.run("const c = document.getElementById('c').getBoundingClientRect(), p = document.caretPositionFromPoint(c.x + 5, c.y + 5); return p.offsetNode.nodeName + (p.offsetNode.childNodes[p.offset].id)") == "BODYc");
+    CHECK(t.run("const c = document.getElementById('b').getBoundingClientRect(), p = document.caretPositionFromPoint(c.x + c.width / 2, c.y + c.height / 2); return p.offsetNode.nodeName + p.offsetNode.data") == "#textpress");
+  }
+  {   // without scripts too; and from right to left
+    TypingPage t(a, "<input id=f value='hello' style='width:300px'><input id=r dir=rtl value='\xD7\x90\xD7\x91\xD7\x92' style='width:300px'>", 400, false);
+    t.mouse(Kind::Down, "f", 20, 8);
+    CHECK(t.at("f") == "2-2@2" && t.page.has_focus());
+    const std::string before = t.at("r");
+    t.mouse(Kind::Down, "r", 299, 28);
+    CHECK(t.at("r") == "0-0@0");
+    t.mouse(Kind::Down, "r", 5, 28);
+    CHECK(t.at("r") == "6-6@6");
+  }
+  {   // in a frame: the page around it gives the focus up
+    TypingPage t(a, "<input id=f value=one><iframe id=i srcdoc=\"<body style='margin:0'><input id=in value=hello style='font:16px monospace;border:0;padding:0;margin:0'><script>1</script>\" style='border:0;width:300px;height:50px'></iframe>");
+    t.draw();
+    t.press("f", 2, 8);
+    paint::HitResult under;
+    const int top = std::stoi(t.run("return document.getElementById('i').offsetTop"));
+    CHECK(paint::hit_test(t.picture.list, t.picture.document, 21, top + 8, &under));
+    Page::PointerInput in;
+    in.kind = Kind::Down;
+    in.node = under.node;
+    in.x = 21, in.y = top + 8, in.buttons = 1;
+    (void)t.page.pointer(in);
+    CHECK(t.run("return document.activeElement.id") == "i");
+    CHECK(t.run("const n = document.getElementById('i').contentDocument.getElementById('in'); return n.selectionStart + ' ' + n.selectionEnd") == "2 2");
+  }
+  CHECK(a.live == 0);
+}
+
+// Date and time fields are filled in part by part.
+static void test_date_parts() {
+  TestAllocator a;
+  using Key = Page::FormKey;
+  {
+    TypingPage t(a, "<input id=f type=date style='width:300px'><input id=g>");
+    t.key(Key::Tab);
+    (void)t.run("log = ''");
+    type_text(t.page, "2025");
+    CHECK(value_of(t.page, "f") == "2025-mm-dd" && t.run("const f = document.getElementById('f'); return '[' + f.value + ']' + f.validity.badInput + log") == "[]true");
+    type_text(t.page, "7");                                        // (no month starts with a 7: on to the day)
+    CHECK(value_of(t.page, "f") == "2025-07-dd" && t.at("f") == "8-10@8");
+    type_text(t.page, "04");
+    CHECK(value_of(t.page, "f") == "2025-07-04" && t.run("return log").find("i c ") != std::string::npos);
+    t.key(Key::Left), t.key(Key::Backspace);
+    CHECK(value_of(t.page, "f") == "2025-mm-04" && t.run("return document.getElementById('f').value").empty());
+    type_text(t.page, "19");                                       // (held to the last month)
+    CHECK(value_of(t.page, "f") == "2025-12-04");
+    t.key(Key::Home), t.key(Key::Delete), t.key(Key::Right), t.key(Key::Delete), t.key(Key::Right), t.key(Key::Delete);
+    CHECK(value_of(t.page, "f").empty() && t.run("return document.getElementById('f').validity.badInput") == "false");
+    t.env.clip = " 2024-02-29 ";
+    t.key(Key::Character, 2, 'v');
+    CHECK(value_of(t.page, "f") == "2024-02-29");
+    t.env.clip = "2023-02-29";
+    t.key(Key::Character, 2, 'v');
+    CHECK(value_of(t.page, "f") == "2024-02-29");
+    t.key(Key::Character, 2, 'x');
+    CHECK(value_of(t.page, "f").empty() && t.env.clip == "2024-02-29");
+    // Tab goes through the parts and on; back to the last one
+    t.key(Key::Home), t.key(Key::Tab), t.key(Key::Tab);
+    CHECK(t.at("f") == "8-10@8" && t.run("return document.activeElement.id") == "f");
+    t.key(Key::Tab);
+    CHECK(t.run("return document.activeElement.id") == "g");
+    t.key(Key::Tab, 1);
+    CHECK(t.at("f") == "8-10@8");
+    t.key(Key::Tab, 1), t.key(Key::Tab, 1);
+    CHECK(t.at("f") == "0-4@0" && t.run("return document.activeElement.id") == "f");
+    t.press("f", 9 * 6, 8);                                        // the pointer chooses a part
+    CHECK(t.at("f") == "5-7@5");
+    t.key(Key::Down);
+    CHECK(value_of(t.page, "f") == "yyyy-12-dd");
+    t.key(Key::Up);
+    CHECK(value_of(t.page, "f") == "yyyy-01-dd");
+  }
+  {   // clocks: seconds where the step asks for them, steps of a part
+    TypingPage t(a, "<input id=f type=time step=1 value=10:30 style='width:300px'><input id=g type=time step=900 value=10:20 style='width:300px'><input id=h type=datetime-local step=0.5 style='width:300px'><input id=r type=time readonly value=10:20>");
+    t.key(Key::Tab), t.key(Key::End);
+    type_text(t.page, "05");
+    CHECK(value_of(t.page, "f") == "10:30:05" && t.run("return document.getElementById('f').value") == "10:30:05");
+    type_text(t.page, "00");
+    CHECK(value_of(t.page, "f") == "10:30");
+    t.key(Key::Tab), t.key(Key::Right), t.key(Key::Up);
+    CHECK(value_of(t.page, "g") == "10:30");
+    t.key(Key::Down), t.key(Key::Down), t.key(Key::Down);
+    CHECK(value_of(t.page, "g") == "10:45");
+    t.key(Key::Tab);
+    type_text(t.page, "20251231235958");
+    CHECK(value_of(t.page, "h") == "2025-12-31T23:59:58");
+    t.key(Key::Tab), t.key(Key::Up);
+    CHECK(t.run("return document.activeElement.id") == "r" && value_of(t.page, "r") == "10:20");
+  }
+  {   // a text that is no value at all does not get in the way
+    TypingPage t(a, "<input id=f type=week style='width:300px'><input id=g type=month style='width:300px'>");
+    t.key(Key::Tab);
+    type_text(t.page, "2025w53");
+    CHECK(value_of(t.page, "f") == "2025-W53" && t.run("return '[' + document.getElementById('f').value + ']'") == "[]");   // (that year has 52)
+    type_text(t.page, "9");
+    CHECK(value_of(t.page, "f") == "2025-W09");
+    t.key(Key::Tab), t.key(Key::Up);
+    CHECK(value_of(t.page, "g").ends_with("-mm") && value_of(t.page, "g").size() == 7);
+  }
+  CHECK(a.live == 0);
+}
+
+// The panel of a colour field.
+static void test_color_panel() {
+  TestAllocator a;
+  using Key = Page::FormKey;
+  using Kind = Page::PointerInput::Kind;
+  {
+    TypingPage t(a, "<input id=f type=color value=#102030><input id=g>");
+    const uint64_t closed = t.picture.list.count();
+    const auto open = [&] {
+      t.draw();
+      return t.picture.list.count() > closed + 80;
+    };
+    (void)t.run("log = ''");
+    t.key(Key::Tab), t.key(Key::Character, 0, ' ');
+    CHECK(open() && value_of(t.page, "f") == "#102030");
+    t.key(Key::Tab), t.key(Key::Right), t.key(Key::PageUp);        // the bars
+    CHECK(value_of(t.page, "f") == "#212030");
+    t.key(Key::Tab), t.key(Key::End), t.key(Key::Tab), t.key(Key::Home);
+    CHECK(value_of(t.page, "f") == "#21ff00");
+    CHECK(t.run("return log.includes('c ')") == "false");          // (change comes at the end)
+    t.key(Key::Character, 0, '#');
+    type_text(t.page, "12aB");
+    CHECK(value_of(t.page, "f") == "#21ff00");
+    type_text(t.page, "cD");
+    CHECK(value_of(t.page, "f") == "#12abcd");
+    t.key(Key::Enter);
+    CHECK(!open() && t.run("return log.split('c ').length - 1") == "1");
+    t.key(Key::F4), t.key(Key::Home), t.key(Key::Right), t.key(Key::Down);
+    CHECK(open() && value_of(t.page, "f") != "#12abcd");
+    t.key(Key::Escape);
+    CHECK(!open() && value_of(t.page, "f") == "#12abcd" && t.page.has_focus());
+    // the pointer: a press on the field, a swatch, along a bar, Done
+    t.press("f", 5, 5);
+    CHECK(open());
+    browser::ColorPanel twin(a);
+    twin.open(t.page.document().element_by_id("f"));
+    paint::IRect panel;
+    for (uint64_t i = 0; i < t.picture.list.count(); ++i)
+      if (t.picture.list.op(i).kind == paint::OpKind::Hit && t.picture.list.op(i).rect.width == 236) panel = t.picture.list.op(i).rect;
+    CHECK(panel.width == 236);
+    const int row = (panel.height - 4 * 22 - 32) / 4, bars = panel.bottom() - 16 - 4 * row;
+    t.press("f", panel.x + 8 + 5, panel.y + 8 + 2 * 22 + 5);
+    CHECK(value_of(t.page, "f") == "#ff0000" && open());
+    t.mouse(Kind::Down, "f", panel.x + 8 + 18, bars + row + row / 2);
+    CHECK(value_of(t.page, "f") == "#ff0000");
+    t.mouse(Kind::Move, "f", panel.right() + 50, bars);
+    CHECK(value_of(t.page, "f") == "#ffff00");
+    t.mouse(Kind::Up, "f", panel.x + 12, panel.y + 12);            // (let go over a swatch: that is not chosen)
+    t.page.click(serial_of(t.page, "f"), panel.x + 12, panel.y + 12);
+    CHECK(value_of(t.page, "f") == "#ffff00" && open());
+    t.press("f", panel.right() - 20, panel.bottom() - 14);
+    CHECK(!open());
+    // beside it: it closes
+    t.press("f", 5, 5);
+    CHECK(open());
+    t.press("g", 390, std::stoi(t.run("return document.getElementById('g').offsetTop")) + 5);
+    CHECK(!open());
+  }
+  {   // the colours of a <datalist>; showPicker; a disabled one
+    TypingPage t(a, "<input id=f type=color list=l value=#ffffff><datalist id=l><option value=#010203><option value=nonsense><option value=#040506></datalist><input id=g type=color disabled>");
+    (void)t.run("try { document.getElementById('f').showPicker() } catch (e) {}");
+    if (t.run("return document.activeElement.id") != "f") t.press("f", 5, 5);
+    t.key(Key::Home);
+    CHECK(value_of(t.page, "f") == "#010203");
+    t.key(Key::End);
+    CHECK(value_of(t.page, "f") == "#040506");
+    t.key(Key::Enter);
+    t.press("g", 5, 40);
+    CHECK(value_of(t.page, "g") == "#000000");
+  }
+  CHECK(a.live == 0);
+}
+
 static void test_lazy_frames_with(TestAllocator& a) {
   MediaEnvironment media;
   media.width = 400;
@@ -10428,6 +10855,11 @@ int main(int argc, char** argv) {
   RUN(test_transformed_geometry);
   RUN(test_kept_layout);
   RUN(test_sideways_and_lazy_frames);
+  RUN(test_inline_handlers);
+  RUN(test_lazy_pictures);
+  RUN(test_caret_by_pointer);
+  RUN(test_date_parts);
+  RUN(test_color_panel);
   RUN(test_many_frames);
   RUN(test_styled_svg);
   RUN(test_svg_filters_and_text);

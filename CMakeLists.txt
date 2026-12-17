@@ -528,6 +528,7 @@ add_executable(BOOTX64
   src/Database/SqlScript.cpp
   src/Browser/HtmlDocument.cpp
   src/Browser/Css.cpp
+  src/Browser/ColorPanel.cpp
   src/Browser/DatePicker.cpp
   src/Browser/Media.cpp
   src/Browser/Renderer.cpp

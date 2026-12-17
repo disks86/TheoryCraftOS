@@ -63,8 +63,22 @@ not inherit font, size or colour from the page. `BoxBuilder` then builds boxes f
 - Text fields and text areas scroll so that the caret shows (`Paint/ControlText`).
 - The list of an open `<select>` is drawn over the page by the painter (`paint_popup`), and the options of a list with `size` or `multiple` are boxes of their own.
 
-Not there: calendars and clocks for date and time fields (they are typed), the handle that resizes a text area, and the picture of `<input type=image>` (its `alt` text
-shows).
+The window (or the frame) a field is in shows its pickers: lists (`paint_popup`), calendars and clocks (`Browser/DatePicker`), and the colour panel of `<input type=color>`
+(`Browser/ColorPanel`: the colours of its `list` or a set of them, bars for red, green and blue, and the code). Each opens with a click, Space, F4 or Alt with an arrow, and
+works from the keyboard alone; Escape closes it, and colours go back to what they were.
+
+The caret goes where the pointer is pressed. `Paint/ControlText` answers both questions, where a character is (`caret_place`) and what is at a place (`caret_at`), with the same measuring
+the text is painted with, so `caretPositionFromPoint()` tells the offset in a field too. Dragging selects, two presses select a word and three all of it or a line; Up, Down, Home
+and End in a text area go by the lines as they are seen. A date or time field is edited part by part (`dom::date_parts`): digits fill the part the caret is in and go on to the next when
+it is full, Up and Down count, Left, Right and Tab move between the parts.
+
+Not there: dates in other notations than year, month, day, whatever the language of the page.
+
+## Scripts and pictures that wait
+
+A page without a `<script>` gets a script engine all the same when an element has an `on...` attribute or a `javascript:` address (`Page::has_inline_scripts`). One without either
+has none, which saves its memory. `<img loading=lazy>` waits for its box to come near the window as a lazy frame does (see Frames): `ISvgStyles::picture_due` says when, and the
+prefetcher leaves such pictures alone.
 
 ## Scrolling
 
@@ -93,7 +107,7 @@ Not there: what a right-to-left page has beyond its left edge cannot be scrolled
 
 `Page::record_geometry` also keeps where each piece of a text is on its line. `Range.getClientRects()` and `caretPositionFromPoint()` measure inside of a piece when they are asked:
 `layout::collapse_text` makes the text of the box again from that of the node, and says where each character went. `elementFromPoint()` goes by a display list: that of the last
-picture, or, when the page changed since or was not drawn yet, one made for it. `caretPositionFromPoint()` is null over form controls.
+picture, or, when the page changed since or was not drawn yet, one made for it. Over a text field the answer is the field and the offset in its value.
 
 ## Addresses
 
@@ -124,9 +138,9 @@ box, cut to it and scrolled. A frame without a background shows the page behind 
 
 `loading="lazy"` on an `<iframe>` with a `src` or `srcdoc` leaves the frame empty (`about:blank`), or with the page it had, until its box is within 1250 pixels of what the
 window shows (`Page::near_window`). That distance also holds in boxes that scroll, and for the window around a frame; a box that cuts off without scrolling has none, and a frame
-that is not displayed is not loaded at all. `Page::look_for_lazy_frames` looks after each picture and each scroll, and `sync_frames` loads what it found, so the `load` of the
+that is not displayed is not loaded at all. `Page::look_for_lazy_parts` looks after each picture and each scroll, and `sync_frames` loads what it found, so the `load` of the
 window does not wait for them. A frame loads at once when `loading` changes to `eager`, when a link, a form or `location` points it somewhere, without scripts, and in the text engine.
-Lazy `<img>` is not told apart: pictures load with the page.
+Lazy `<img>` goes the same way (see Scripts and pictures that wait).
 
 A window has at most 1000 frames, those in frames included (as in Chromium), nested at most 16 deep: loading and drawing a frame runs inside of that of the page around
 it, on the same stack. Those beyond that stay empty. So does an `<iframe>` whose address is that of its own page or of one around it, as HTML asks.

@@ -28,6 +28,7 @@
 //   if (page.changed()) page.render(&document);
 #pragma once
 #include "Browser/CookieJar.hpp"
+#include "Browser/ColorPanel.hpp"
 #include "Browser/DatePicker.hpp"
 #include "Browser/DomBindings.hpp"
 #include "Browser/IRtcService.hpp"
@@ -42,6 +43,7 @@
 #include "Dom/Dom.hpp"
 #include "Dom/LegacyEncodings.hpp"
 #include "ObjectContainer/Dictionary.hpp"
+#include "Paint/ControlText.hpp"
 #include "Paint/HitTest.hpp"
 #include "Paint/PaintBuilder.hpp"
 #include "Font/FontSet.hpp"
@@ -192,7 +194,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   void set_layout_fonts(font::FontSet* fonts) { layout_fonts_ = fonts; }
   // Has the tree changed, or the display (set_media()), since the last render()?
   bool changed() const;
-  // True while frames with loading="lazy" have come near the window and are to be loaded when the page is drawn next.
+  // True while pictures and frames with loading="lazy" have come near the window and are to be loaded when the page is drawn next.
   bool frames_due() const;
   // How often the boxes of this page were laid out for a picture (a picture that only shows something new in its frames needs no layout).
   uint64_t layouts() const { return layouts_; }
@@ -363,6 +365,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool elements_at_point(double x, double y, List<dom::Node*>* out) override;
   bool text_boxes(dom::Node* text, uint32_t from, uint32_t to, List<NodeBox>* out) override;
   bool text_at_point(double x, double y, dom::Node** text, uint32_t* at) override;
+  bool control_at_point(double x, double y, ControlPlace* out) override;
   bool fetch_classic_script(StringView address, String* text) override { return fetch_text_via_sw(address, "script", kMaxScriptBytes, text); }
   bool layout_ready() override { return pictured_; }
   bool confirm(StringView text) override { return env_.confirm(text); }
@@ -443,6 +446,10 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
 
   // --- IDomHost: forms
   dom::Node* focused() override;
+  dom::Node* entered_frame() override {
+    dom::Node* n = active_frame_ ? doc_.by_serial(active_frame_) : nullptr;
+    return n && dom::is_connected(n) ? n : nullptr;
+  }
   void set_focus(dom::Node* control) override;
   bool activate_control(dom::Node* node) override;
   void show_picker(dom::Node* control) override;
@@ -518,9 +525,14 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   class FrameEnv;
   friend class FrameEnv;
   bool sync_frames();   // true when a frame was loaded
-  // loading="lazy": finds the frames, here and in the pages in frames, that wait and have come near what the window shows. They load at the next sync_frames().
-  void look_for_lazy_frames();
-  bool near_window(const Frame& frame);
+  // loading="lazy": finds the pictures and frames, here and in the pages in frames, that wait and have come near what the window shows. They load when the page is
+  // drawn next.
+  void look_for_lazy_parts();
+  bool near_window(uint32_t serial);
+  bool pictures_due_ = false;                                        // ... since then
+  bool picture_due(const dom::Node* img) override;
+  void sync_objects();      // fetches the pictures and videos of the page
+  bool has_inline_scripts() const;
   // What a page that is in a frame does when it was loaded or changed, whether it is drawn or not: its style sheets, frames and pictures are fetched.
   void settle();
   uint64_t settled_version_ = 0;   // the document's version at the last settle()
@@ -613,9 +625,47 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   void resize_element(dom::Node* element, const Style& style, double width, double height);
   bool in_picker(int32_t x, int32_t y) const;        // is that place of the page in the open panel?
   void picker_did(const DatePicker::Outcome& outcome);
+  // The same for the panel of a colour field (ColorPanel). The value changes with every step; `change` fires when it closes.
+  bool toggle_colors(dom::Node* field);
+  void colors_did(const ColorPanel::Outcome& outcome);
+  bool colors_pointer(const PointerInput& input);   // true: the panel took it
+  bool colors_pressed_ = false;                     // the press of the click that follows was made in it
+  // Typing with the pointer: a press in a text field gives it the focus and puts the caret there, moving on selects (by words after two presses, by lines after
+  // three).
+  void press_text(dom::Node* under, const PointerInput& input);
+  void drag_text(int32_t x, int32_t y);
+  void end_text_drag();
+  void text_unit(const dom::Node* field, uint32_t at, uint32_t* from, uint32_t* to);   // what one press more or less selects around a place
+  struct TextDrag {
+    uint32_t node = 0;
+    uint8_t unit = 1;                // 1 characters, 2 words, 3 lines
+    uint32_t from = 0, to = 0;       // what the press selected
+  };
+  TextDrag text_drag_;
+  static dom::Node* text_control_of(dom::Node* node);   // the text field or area it is (in), or nullptr
+  bool laid_out_control(const dom::Node* control, layout::BoxId* out);   // its box in kept_.tree, which is laid out for it if need be
+  bool text_place(const dom::Node* field, double x, double y, uint32_t* at);   // the place in its text nearest to a point of the page
+  // Moves the caret by lines as they are seen. False if the field was not laid out.
+  bool caret_line(dom::Node* field, paint::LineMove move, bool extend);
+  void caret_to(dom::Node* field, uint32_t to, bool extend);
+  struct CaretGoal {
+    uint32_t node = 0, caret = 0;
+    layout::LayoutUnit along;
+  };
+  CaretGoal caret_goal_;             // Up and Down keep to a column
+  // A date or time field is filled in part by part. False if the key does nothing there.
+  bool date_key(dom::Node* field, FormKey key, char character, uint8_t modifiers);
+  void go_to_date_part(dom::Node* field, uint32_t part);
+  void fill_date_part(dom::Node* field, uint32_t part, int32_t number);
+  struct DateTyping {
+    uint32_t node = 0, part = 0, digits = 0;
+    int32_t number = 0;
+  };
+  DateTyping date_typing_;           // the digits typed so far in a part
+  void hand_focus_to(uint32_t frame);   // the page in that frame (0: this page itself) is the one that may have the focus
   bool picker_key(FormKey key, char character, uint8_t modifiers);
   // Is the place of the click that is being worked off in the button at the end of the field?
-  bool on_picker_button(const dom::Node* field);
+  bool on_picker_button(const dom::Node* field, int32_t x, int32_t y);
   // Where a place of the page is in the border box of an element, transforms taken back. False if it has no box.
   bool place_in_box(uint32_t node, double x, double y, double* inside_x, double* inside_y) const;
   void choose_option(dom::Node* option);
@@ -763,6 +813,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
     explicit KeptLayout(allocators::IAllocator& a) : tree(a), measured(a) {}
     layout::BoxTree tree;
     bool valid = false;
+    bool placed = false;                // the tree is what the geometry was recorded from
     uint64_t version = 0, styles = 0;   // of the document, and style_generation_
     MediaEnvironment media;
     uint32_t focus = 0;
@@ -771,6 +822,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
     List<MeasuredObject> measured;
   };
   KeptLayout kept_;
+  bool kept_busy_ = false;            // a picture is being made from it
   bool kept_layout_holds(const font::FontSet& fonts);
   uint64_t style_generation_ = 0;     // the times the text the styles point to was let go
   uint64_t layouts_ = 0;
@@ -783,6 +835,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool shows(const dom::Node* n);
   uint32_t reveal_node_ = 0;          // the control the Tab key went to: shown, if it is not
   uint32_t scroll_node_ = 0;   // an element scrollIntoView() was called on: its place is worked out when the page is drawn
+  List<uint32_t> lazy_waiting_{allocator_}, lazy_due_{allocator_};   // the pictures that wait, as of the last sync_objects(), and those that came near
+  ColorPanel colors_{allocator_};
   DatePicker picker_;                                                 // forms: the open calendar or clock
   struct Resizing {                                                   // the element whose handle is held, and where it and the pointer were then
     uint32_t node = 0;

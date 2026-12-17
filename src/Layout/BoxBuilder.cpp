@@ -94,17 +94,6 @@ bool control_size(const dom::Node* n, int64_t* w, int64_t* h, ControlLook* look)
 }
 
 // What a field shows while it is empty: what a date or a time looks like when it is typed.
-StringView date_pattern(dom::InputType type) {
-  switch (type) {
-    case dom::InputType::Date: return "yyyy-mm-dd";
-    case dom::InputType::Time: return "hh:mm";
-    case dom::InputType::DateTimeLocal: return "yyyy-mm-ddThh:mm";
-    case dom::InputType::Month: return "yyyy-mm";
-    case dom::InputType::Week: return "yyyy-Www";
-    default: return StringView();
-  }
-}
-
 void format_roman(uint32_t v, bool upper, String* out) {
   static const struct { uint32_t v; const char* s; } kRoman[] = {{1000, "m"}, {900, "cm"}, {500, "d"}, {400, "cd"}, {100, "c"}, {90, "xc"}, {50, "l"},
                                                                   {40, "xl"}, {10, "x"}, {9, "ix"}, {5, "v"}, {4, "iv"}, {1, "i"}};
@@ -438,11 +427,13 @@ class Builder final : public browser::IContainerSizes {
     if (area && pixel_attribute(n, "rows", &rows) && rows < 1) rows = 2;
     columns = columns > 10000 ? 10000 : columns;
     rows = rows > 10000 ? 10000 : rows;
-    const StringView pattern = area ? StringView() : date_pattern(type);
+    String shown(allocator());
+    const bool date = !area && dom::is_date_type(type);
+    bool ok = !date || dom::date_shown(n, &shown);
     const int32_t wide = (em * 60 + 50) / 100, usual = (em * 58 + 50) / 100;   // (a character of a font whose characters are all as wide, and one of another)
     const int32_t character = s.code ? wide : usual;
     b.has_natural_width = true;
-    if (!pattern.empty()) b.natural_width = LayoutUnit::from_px(static_cast<int32_t>(pattern.size() + 3) * wide);
+    if (date) b.natural_width = LayoutUnit::from_px(static_cast<int32_t>(shown.size() + 3) * wide);
     else if (area) b.natural_width = LayoutUnit::from_px(static_cast<int32_t>(columns) * character + 16);
     else b.natural_width = LayoutUnit::from_px(static_cast<int32_t>(columns) * usual + em * 4 / 3);
     const auto held_in = [](browser::Overflow* way, browser::Overflow by) { *way = *way == browser::Overflow::Visible ? by : *way; };
@@ -455,16 +446,15 @@ class Builder final : public browser::IContainerSizes {
       b.style.overflow_x = b.style.overflow_y = browser::Overflow::Hidden;
     }
     dom::get_value(n, &value);
-    String shown(allocator());
-    const bool empty = value.empty();
-    bool ok = true;
-    if (empty) ok = shown.assign(pattern.empty() ? attribute(n, "placeholder") : pattern);
+    const bool empty = !date && value.empty();
+    if (date) ok = ok && !shown.empty();
+    else if (empty) ok = shown.assign(attribute(n, "placeholder"));
     else if (type == dom::InputType::Password) for (const char c : value.view()) ok = ((static_cast<uint8_t>(c) & 0xC0) == 0x80 || shown.append("\xE2\x80\xA2")) && ok;
     else ok = shown.assign(value.view());
     if (shown.size() && shown[shown.size() - 1] == '\n') ok = shown.append("\xE2\x80\x8B") && ok;   // (the line the caret is on after the last line end)
     failed_ |= !ok;
     const BoxId text = control_text(id, n->serial, shown.view());
-    if (text != kNoBox && empty && pattern.empty()) {
+    if (text != kNoBox && empty) {
       Style& hint = tree_.box(text).style;
       hint.color_argb = kHintInk;
       hint.color_argb_set = true;

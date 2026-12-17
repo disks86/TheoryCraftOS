@@ -566,6 +566,7 @@ bool Page::load_document(StringView html) {
       }
     }
   }
+  if (scripts_enabled_ && !engine_ && has_inline_scripts()) start_engine();
   if (engine_ && bindings_) {
     bindings_->set_current_script(nullptr);
     bindings_->set_ready_state("interactive");
@@ -605,6 +606,19 @@ bool Page::load_document(StringView html) {
     }
   }
   return true;
+}
+
+// Is there something for scripts to do in a page without a <script>: an onclick attribute (or another handler), a javascript: link?
+bool Page::has_inline_scripts() const {
+  for (const dom::Node* n = doc_.root(); n; n = dom::next_in_tree(n, doc_.root())) {
+    if (!n->is_element()) continue;
+    for (const dom::Attribute& a : n->attrs) {
+      const StringView name = a.name.view(), value = a.value.view();
+      if (name.size() > 4 && name.starts_with("on") && !value.trimmed().empty()) return true;
+      if (name.equals("href") && value.starts_with("javascript:")) return true;
+    }
+  }
+  return false;
 }
 
 StringView Page::external(uint32_t index, StringView src) {
@@ -911,7 +925,7 @@ bool Page::render(HtmlDocument* out) {
   sync_frames();
   for (UniquePointer<Frame>& f : frames_) f->shown = f->placed = false;   // (frame_document() says which are)
   objects_.set_now(env_.now_ms());
-  objects_.sync(doc_, object_environment(), base_address(), media_, this);
+  sync_objects();
   RenderOptions options;
   options.media = media_;
   options.styles = this;
@@ -977,6 +991,7 @@ void Page::paint_options(layout::FontMeasurer& measurer, paint::ScrollOffset win
   out->focus = focus_;
   out->open_select = open_select_;
   out->picker = picker_.open_for() ? &picker_ : nullptr;
+  out->colors = colors_.open_for() ? &colors_ : nullptr;
   out->window = window;
   out->window_width = media_.width;
   out->window_height = media_.height;
@@ -991,6 +1006,12 @@ void Page::keep_hits(const paint::DisplayList& list) {
 }
 
 bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
+  struct Busy {
+    bool& on;
+    const bool was;
+    explicit Busy(bool& flag) : on(flag), was(flag) { on = true; }
+    ~Busy() { on = was; }
+  } busy{kept_busy_};
   const uint64_t render_started = env_.monotonic_us();
   uint64_t mark = render_started;
   auto lap = [&](uint64_t* into) {
@@ -1003,7 +1024,7 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
   lap(&phase_.styles_fetch);
   sync_frames();
   objects_.set_now(env_.now_ms());
-  objects_.sync(doc_, object_environment(), base_address(), media_, this);
+  sync_objects();
   bool ok = false, laid_out = false;
   const bool retargeted = fragment_pending_;   // (:target may be another element now)
   find_scroll_target();
@@ -1022,7 +1043,7 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
     layout::FontMeasurer measurer(fonts, &style_cache_);
     ok = kept_layout_holds(fonts);
     if (!ok) {
-      kept_.valid = false;
+      kept_.valid = kept_.placed = false;
       kept_.version = doc_.version();
       kept_.styles = style_generation_;
       kept_.media = media_;
@@ -1053,10 +1074,13 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
       ok = paint::build_display_list(kept_.tree, options, &out->list);
     }
     if (!ok || !load_wanted_fonts(out->list, fonts)) break;
-    objects_.sync(doc_, object_environment(), base_address(), media_, this);   // (the text in drawings takes up the fonts too)
+    sync_objects();   // (the text in drawings takes up the fonts too)
   }
   out->scroll_areas.clear();
-  if (ok && laid_out) record_geometry(kept_.tree);
+  if (ok && laid_out) {
+    record_geometry(kept_.tree);
+    kept_.placed = true;
+  }
   for (paint::ScrollArea a : scroll_areas_) {
     if (const BoxRect* box = geometry_.find(a.node); box && box->place != 0) {   // (the pointer is over it where it is drawn)
       a.view = paint::transformed_bounds(places_[box->place], a.view);
@@ -1089,7 +1113,7 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
     flush_errors();
   }
   lap(&phase_.observers_end);
-  if (ok && !parent_) look_for_lazy_frames();   // (a page in a frame waits until it is known where that is)
+  if (ok && !parent_) look_for_lazy_parts();   // (a page in a frame waits until it is known where that is)
   phase_.render += env_.monotonic_us() - render_started;
   return ok;
 }
@@ -1285,16 +1309,27 @@ bool Page::pointer(const PointerInput& input) {
       (void)pointer(left);
     }
     pointer_frame_ = frame;
-    return tell(frame, input.kind, inside);
+    const bool went_on = tell(frame, input.kind, inside);
+    if (input.kind == Kind::Down)
+      if (Frame* f = frame_at(frame); f && f->page && f->page->has_focus()) hand_focus_to(frame);   // (the press was in a text field)
+    return went_on;
   }
   if (resizing_.node) {
     if (input.kind == Kind::Move) drag_handle(input.x, input.y);
     if (input.kind == Kind::Up || input.kind == Kind::Down || (input.kind == Kind::Move && input.buttons == 0)) resizing_.node = 0;
     if (input.kind != Kind::Leave) return true;
   }
+  if (colors_pointer(input)) return true;
+  if (text_drag_.node != 0) {
+    if (input.kind == Kind::Move && (input.buttons & 1)) drag_text(input.x, input.y);
+    else if (input.kind != Kind::Wheel && input.kind != Kind::Leave) end_text_drag();
+  }
   if (in_picker(input.x, input.y) && input.kind != Kind::Leave) return true;   // (the panel is not a part of the page: scripts do not hear of it)
   if (input.kind == Kind::Down && input.button == 0 && !modal_dialog() && press_handle(doc_.by_serial(node), input.x, input.y)) return false;   // (no text is selected, and no click follows)
-  if (!bindings_) return true;
+  if (!bindings_) {
+    if (input.kind == Kind::Down && input.button == 0) press_text(doc_.by_serial(node), input);
+    return true;
+  }
   EventInit init;
   init.client_x = input.x - scroll_.x;
   init.client_y = input.y - scroll_.y;
@@ -1376,6 +1411,7 @@ bool Page::pointer(const PointerInput& input) {
         press_prevented_ = true;
         wanted = false;
       }
+      if (wanted && input.button == 0 && !chorded) press_text(doc_.by_serial(node), input);
       break;
     }
     case Kind::Up: {
@@ -1407,6 +1443,13 @@ bool Page::pointer(const PointerInput& input) {
   return wanted;
 }
 
+void Page::hand_focus_to(uint32_t frame) {
+  if (frame != 0 && focus_) set_focus(nullptr);
+  for (uint64_t i = 0; i < frames_.count(); ++i)
+    if (frames_[i]->serial != frame && frames_[i]->page && frames_[i]->page->has_focus()) frames_[i]->page->blur();
+  active_frame_ = frame;
+}
+
 void Page::click(uint32_t node_serial, int32_t x, int32_t y, uint8_t object, int32_t lx, int32_t ly, uint32_t w, uint32_t h) {
   if (dom::frame_tag_of(node_serial)) {   // in a frame: its page takes it
     uint32_t inside = 0;
@@ -1415,10 +1458,7 @@ void Page::click(uint32_t node_serial, int32_t x, int32_t y, uint8_t object, int
     if (dom::Node* modal = modal_dialog())
       if (!dom::contains(modal, doc_.by_serial(in->serial))) return;   // (the page behind a modal dialog does not take clicks)
     const uint32_t frame = in->serial;
-    if (focus_) set_focus(nullptr);
-    for (uint64_t i = 0; i < frames_.count(); ++i)
-      if (frames_[i]->serial != frame && frames_[i]->page && frames_[i]->page->has_focus()) frames_[i]->page->blur();
-    active_frame_ = frame;
+    hand_focus_to(frame);
     if (Frame* f = frame_at(frame); f && f->page) {
       into_frame(*f, &x, &y);
       f->page->click(inside, x, y, object, lx, ly, w, h);
@@ -1429,13 +1469,20 @@ void Page::click(uint32_t node_serial, int32_t x, int32_t y, uint8_t object, int
   if (!n) return;
   if (dom::Node* modal = modal_dialog())
     if (!dom::contains(modal, n)) return;   // (the page behind a modal dialog does not take clicks)
-  active_frame_ = 0;
-  for (uint64_t i = 0; i < frames_.count(); ++i)
-    if (frames_[i]->page && frames_[i]->page->has_focus()) frames_[i]->page->blur();
+  hand_focus_to(0);
   struct PressEnds {      // (what the page said about the press holds until the click it made is over)
     bool& prevented;
     ~PressEnds() { prevented = false; }
   } press_ends{press_prevented_};
+  if (in_picker(x, y) && colors_.open_for()) {
+    if (colors_.in_window()) x -= scroll_.x, y -= scroll_.y;
+    ColorPanel::Outcome did;
+    if (colors_pressed_) did.close = paint::IRect{x, y, 1, 1}.intersection(colors_.done()).width > 0;
+    else did = colors_.press(x, y);   // (nobody said that the button went down)
+    colors_.release();
+    colors_pressed_ = false;
+    return colors_did(did);
+  }
   if (in_picker(x, y)) return picker_did(picker_.in_window() ? picker_.click(allocator_, x - scroll_.x, y - scroll_.y) : picker_.click(allocator_, x, y));
   click_x_ = x, click_y_ = y;
   struct Click {
@@ -1746,7 +1793,7 @@ bool Page::ensure_geometry(bool hits) {
   if (ready && !loaded && (hits ? hit_version_ : geometry_version_) == doc_.version()) return true;
   if (loaded) {   // (who waited for `load` finds the pictures of the page in place, at their sizes)
     objects_early_ = true;
-    objects_.sync(doc_, object_environment(), base_address(), media_, this);
+    sync_objects();
   }
   refresh_geometry(!ready, hits);
   return hits ? hits_ready_ : geometry_ready_;
@@ -1763,14 +1810,15 @@ void Page::refresh_geometry(bool force, bool hits) {
   geometry_done_us_ = started;
   if (!force && layout_credit_us_ <= 0) return;
   geometry_busy_ = true;
-  kept_.valid = false;   // (scroll_areas_ is of the tree made here from now on)
+  kept_.valid = kept_.placed = false;   // (scroll_areas_ is of the tree made here from now on)
   start_whole_styles();
   style_cache_.set_viewport(media_.width, media_.height);
   layout::BuildOptions build;
   build.objects = &objects_;
   if (!layout_fonts_->use_web_fonts(web_fonts_.list())) [[unlikely]] note_error("Out of memory taking up the page's fonts");
   layout::FontMeasurer measurer(*layout_fonts_, &style_cache_);
-  layout::BoxTree tree(allocator_);
+  layout::BoxTree own(allocator_);
+  layout::BoxTree& tree = kept_busy_ ? own : kept_.tree;   // (a picture is being made from the other one)
   bool ok = layout::build_box_tree(doc_, style_cache_, build, &tree);
   if (ok) {
     layout::LayoutOptions layout_options;
@@ -1781,6 +1829,12 @@ void Page::refresh_geometry(bool force, bool hits) {
     ok = layout::layout_tree(tree, layout_options) && settle_scrolling(tree, measurer, window_scroll());
   }
   if (ok) record_geometry(tree);
+  if (ok && !kept_busy_) {
+    kept_.placed = true;
+    kept_.version = doc_.version();
+    kept_.styles = style_generation_;
+    kept_.media = media_;
+  }
   if (ok && hits) {
     paint::PaintOptions options;
     paint_options(measurer, window_scroll(), &options);
@@ -2131,6 +2185,43 @@ bool Page::text_at_point(double x, double y, dom::Node** text, uint32_t* at) {
   return true;
 }
 
+bool Page::control_at_point(double x, double y, ControlPlace* out) {
+  if (!(x >= 0) || !(y >= 0) || x >= media_.width || y >= media_.height || !layout_fonts_ || !ensure_geometry(true)) return false;
+  List<uint32_t> serials(allocator_);
+  const paint::ScrollOffset window = window_scroll();
+  if (!hit_map_.nodes_at(static_cast<int32_t>(x) + window.x, static_cast<int32_t>(y) + window.y, &serials, window) || serials.empty() || dom::frame_tag_of(serials[0])) return false;
+  dom::Node* in = doc_.by_serial(serials[0]);
+  if (!in || !in->is_element() || !dom::is_listed_control(in) || !in->parent) return false;
+  out->control = in;
+  uint32_t at = 0;
+  layout::BoxId box;
+  if (text_control_of(in) != in || !text_place(in, x + window.x, y + window.y, &at) || !laid_out_control(in, &box)) return !in->is_tag("button") && !in->is_tag("fieldset") && !in->is_tag("output");
+  String text(allocator_);
+  if (in->is_tag("input") && dom::is_date_type(dom::input_type(in))) (void)dom::date_shown(in, &text);
+  else dom::get_value(in, &text);
+  out->typed_in = true;
+  out->at = 0;
+  for (uint32_t i = 0; i < at && i < text.size(); ++i) {
+    const uint8_t c = static_cast<uint8_t>(text[i]);
+    out->at += (c & 0xC0) != 0x80;
+    out->at += c >= 0xF0;   // (two units)
+  }
+  layout::FontMeasurer measurer(*layout_fonts_, &style_cache_);
+  paint::CaretPlace place;
+  const BoxRect* rect = geometry_.find(in->serial);
+  if (!rect || !paint::place_of(kept_.tree, box, in, measurer, at, &place)) return true;
+  double px = rect->x + static_cast<double>(place.x.to_px100()) / 100.0, py = rect->y + static_cast<double>(place.y.to_px100()) / 100.0;
+  if (rect->place != 0) {
+    const double there = places_[rect->place].x_of(px, py);
+    py = places_[rect->place].y_of(px, py);
+    px = there;
+  }
+  out->x = px - (rect->window ? 0 : window.x);
+  out->y = py - (rect->window ? 0 : window.y);
+  out->height = static_cast<double>(place.height.to_px100()) / 100.0;
+  return true;
+}
+
 bool Page::elements_at_point(double x, double y, List<dom::Node*>* out) {
   out->clear();
   if (!(x >= 0) || !(y >= 0) || x >= media_.width || y >= media_.height || !ensure_geometry(true)) return false;   // (NaN is outside too)
@@ -2163,7 +2254,7 @@ void Page::set_scroll(paint::ScrollOffset to) {
   }
   scroll_ = to;
   if (page_sticks_) scroll_dirty_ = geometry_scrolled_ = true;   // (the boxes that stick to the window are elsewhere on the page now)
-  if (!parent_) look_for_lazy_frames();
+  if (!parent_) look_for_lazy_parts();
   if (!bindings_) return;
   bindings_->set_scroll(to.x, to.y);
   EventInit bubbling;
@@ -2687,7 +2778,7 @@ void Page::paste_text(dom::Node* control, StringView text) {
     if (c == '\r') continue;
     if (c == '\n' && !control->is_tag("textarea")) c = ' ';
     if (static_cast<uint8_t>(c) < 32 && c != '\n') continue;
-    if (static_cast<uint8_t>(c) > 126) c = '?';
+    if (c == 127) continue;
     if (t == dom::InputType::Number && !((c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E')) continue;
     clean.push_back(c);
   }
@@ -2744,6 +2835,7 @@ void Page::set_focus(dom::Node* control) {
     old->form_state &= static_cast<uint16_t>(~(dom::kFormFocused | dom::kFormFocusRing));
     if (open_select_ == old->serial) open_select_ = 0;
     if (picker_.open_for() == old->serial) picker_.close();
+    if (colors_.open_for() == old->serial) colors_.close();
     String now(allocator_);
     dom::get_value(old, &now);
     const bool changed = !now.view().equals(focus_value_.view());
@@ -2800,12 +2892,299 @@ void Page::show_picker(dom::Node* control) {
   }
   if (!control->is_tag("input")) return;
   if (dom::input_type(control) == dom::InputType::File) return env_.pick_file(control->serial, dom::has_attribute(control, "multiple"));
+  if (dom::input_type(control) == dom::InputType::Color) {
+    if (colors_.open_for() != control->serial) (void)toggle_colors(control);
+    return;
+  }
   if (!dom::is_date_type(dom::input_type(control))) return;
   set_focus(control);
   if (picker_.open_for() != control->serial) (void)toggle_picker(control);
 }
 
+bool Page::toggle_colors(dom::Node* field) {
+  if (!field->is_tag("input") || dom::input_type(field) != dom::InputType::Color || dom::is_disabled(field)) return false;
+  if (colors_.open_for() == field->serial) {
+    ColorPanel::Outcome shut;
+    shut.close = true;
+    colors_did(shut);
+    return true;
+  }
+  set_focus(field);
+  if (focused() != field) return false;
+  colors_.open(field);
+  doc_.touch();
+  return true;
+}
+
+void Page::colors_did(const ColorPanel::Outcome& outcome) {
+  const uint32_t serial = colors_.open_for();
+  dom::Node* field = doc_.by_serial(serial);
+  if (field && outcome.changed && dom::set_value(field, colors_.value())) {
+    field->form_state |= dom::kFormEdited;
+    input_changed(field, false);
+    field = doc_.by_serial(serial);
+  }
+  if (outcome.close && colors_.open_for() == serial) {
+    colors_.close();
+    String now(allocator_);
+    if (field) dom::get_value(field, &now);
+    if (field && focus_ == serial && !now.view().equals(focus_value_.view())) {
+      focus_value_.assign(now.view());
+      fire(field, "change", true);
+    }
+  }
+  doc_.touch();
+  flush_errors();
+}
+
+bool Page::colors_pointer(const PointerInput& input) {
+  using Kind = PointerInput::Kind;
+  if (!colors_.open_for() || input.kind == Kind::Leave || input.kind == Kind::Wheel) return false;
+  if (input.kind == Kind::Down) colors_pressed_ = false;
+  const int32_t x = colors_.in_window() ? input.x - scroll_.x : input.x, y = colors_.in_window() ? input.y - scroll_.y : input.y;
+  if (colors_.dragging()) {
+    if (input.kind == Kind::Move && (input.buttons & 1)) {
+      const ColorPanel::Outcome did = colors_.drag(x);
+      if (did.changed) colors_did(did);
+      return true;
+    }
+    colors_.release();
+    if (input.kind != Kind::Down) return true;
+  }
+  if (!in_picker(input.x, input.y)) return false;
+  if (input.kind == Kind::Down && input.button == 0) {
+    ColorPanel::Outcome did = colors_.press(x, y);
+    did.close = false;   // (the click closes it: what is under the panel does not get that)
+    colors_pressed_ = true;
+    colors_did(did);
+  }
+  return true;
+}
+
+// --- The caret and the pointer
+
+dom::Node* Page::text_control_of(dom::Node* node) {
+  for (; node; node = node->parent) {
+    if (!node->is_element()) continue;
+    if (node->is_tag("textarea") || (node->is_tag("input") && dom::is_text_field(dom::input_type(node)))) return node;
+    if (dom::is_listed_control(node) || node->is_tag("a")) return nullptr;
+  }
+  return nullptr;
+}
+
+bool Page::laid_out_control(const dom::Node* control, layout::BoxId* out) {
+  if (!layout_fonts_ || kept_busy_ || !ensure_geometry()) return false;
+  const auto holds = [&] { return kept_.placed && kept_.version == doc_.version() && kept_.styles == style_generation_ && kept_.media == media_; };
+  if (!holds()) refresh_geometry(true, false);
+  if (!holds()) return false;
+  for (uint64_t i = 0; i < kept_.tree.count(); ++i) {
+    const layout::Box& b = kept_.tree.box(static_cast<layout::BoxId>(i));
+    if (b.node != control->serial || (b.look != layout::ControlLook::Field && b.look != layout::ControlLook::Area)) continue;
+    *out = static_cast<layout::BoxId>(i);
+    return true;
+  }
+  return false;
+}
+
+bool Page::text_place(const dom::Node* field, double x, double y, uint32_t* at) {
+  layout::BoxId box;
+  double inside_x, inside_y;
+  if (!laid_out_control(field, &box) || !place_in_box(field->serial, x, y, &inside_x, &inside_y)) return false;
+  const auto unit = [](double v) { return layout::LayoutUnit::from_px100(static_cast<int64_t>((v < -100000 ? -100000 : v > 100000 ? 100000 : v) * 100)); };
+  layout::FontMeasurer measurer(*layout_fonts_, &style_cache_);
+  return paint::caret_at(kept_.tree, box, field, measurer, unit(inside_x), unit(inside_y), at);
+}
+
+void Page::text_unit(const dom::Node* field, uint32_t at, uint32_t* from, uint32_t* to) {
+  *from = *to = at;
+  if (text_drag_.unit == 1) return;
+  String text(allocator_);
+  dom::get_value(field, &text);
+  if (text_drag_.unit == 2 && !(field->is_tag("input") && dom::input_type(field) == dom::InputType::Password)) return dom::word_around(text.view(), at, from, to);   // (a password does not tell where its words end)
+  while (*from > 0 && *from <= text.size() && text[*from - 1] != '\n') --*from;
+  while (*to < text.size() && text[*to] != '\n') ++*to;
+}
+
+void Page::press_text(dom::Node* under, const PointerInput& input) {
+  text_drag_.node = 0;
+  dom::Node* field = text_control_of(under);
+  if (!field || !dom::is_connected(field) || dom::is_disabled(field) || on_picker_button(field, input.x, input.y)) return;
+  if (const dom::Node* modal = modal_dialog())
+    if (!dom::contains(modal, field)) return;
+  const bool date = field->is_tag("input") && dom::is_date_type(dom::input_type(field)), had = focused() == field;
+  hand_focus_to(0);
+  keys_used_ = false;
+  set_focus(field);
+  uint32_t at = 0;
+  if (focused() != field || !text_place(field, input.x, input.y, &at)) return;   // (a listener of `focus` may have moved it on)
+  date_typing_ = DateTyping();
+  if (date) return dom::place_caret(field, at, at);
+  if (input.shift && had) {
+    caret_to(field, at, true);
+    uint32_t start, end, caret;
+    dom::get_selection(field, &start, &end, &caret);
+    text_drag_.unit = 1;
+    text_drag_.from = text_drag_.to = caret == start ? end : start;
+  } else {
+    text_drag_.unit = static_cast<uint8_t>((input.clicks + 2) % 3 + 1);
+    text_unit(field, at, &text_drag_.from, &text_drag_.to);
+    dom::place_caret(field, text_drag_.from, text_drag_.to);
+  }
+  text_drag_.node = field->serial;
+}
+
+void Page::drag_text(int32_t x, int32_t y) {
+  dom::Node* field = doc_.by_serial(text_drag_.node);
+  uint32_t at = 0, from = 0, to = 0;
+  if (!field || focused() != field || !text_place(field, x, y, &at)) return;
+  text_unit(field, at, &from, &to);
+  if (from < text_drag_.from) dom::place_caret(field, text_drag_.to, from);
+  else dom::place_caret(field, text_drag_.from, to > text_drag_.to ? to : text_drag_.to);
+}
+
+void Page::end_text_drag() {
+  dom::Node* field = doc_.by_serial(text_drag_.node);
+  text_drag_.node = 0;
+  uint32_t start = 0, end = 0, caret;
+  if (field) dom::get_selection(field, &start, &end, &caret);
+  if (start != end) fire(field, "select", true);
+}
+
+void Page::caret_to(dom::Node* field, uint32_t to, bool extend) {
+  uint32_t start, end, caret;
+  dom::get_selection(field, &start, &end, &caret);
+  dom::place_caret(field, !extend ? to : caret == start ? end : start, to);
+}
+
+bool Page::caret_line(dom::Node* field, paint::LineMove move, bool extend) {
+  layout::BoxId box;
+  uint32_t start, end, caret, at = 0;
+  dom::get_selection(field, &start, &end, &caret);
+  if (!laid_out_control(field, &box)) return false;
+  const bool vertical = move == paint::LineMove::Up || move == paint::LineMove::Down;
+  layout::LayoutUnit along = vertical && caret_goal_.node == field->serial && caret_goal_.caret == caret ? caret_goal_.along : layout::LayoutUnit::from_px(-1);
+  layout::FontMeasurer measurer(*layout_fonts_, &style_cache_);
+  if (!paint::caret_by_line(kept_.tree, box, field, measurer, move, &along, &at)) return false;
+  caret_to(field, at, extend);
+  caret_goal_ = {vertical ? field->serial : 0, at, along};
+  return true;
+}
+
+// --- Dates, part by part
+
+void Page::go_to_date_part(dom::Node* field, uint32_t part) {
+  String shown(allocator_);
+  dom::DatePart parts[dom::kMostDateParts];
+  const uint32_t count = dom::date_shown(field, &shown) ? dom::date_parts(field, shown.view(), parts) : 0;
+  date_typing_ = DateTyping();
+  if (part < count) dom::place_caret(field, parts[part].start, parts[part].start);
+}
+
+void Page::fill_date_part(dom::Node* field, uint32_t part, int32_t number) {
+  String had(allocator_), now(allocator_);
+  dom::get_settled_value(field, &had);
+  if (!dom::set_date_part(field, part, number)) return;
+  field->form_state |= dom::kFormEdited;
+  dom::get_settled_value(field, &now);
+  if (!had.view().equals(now.view())) return input_changed(field, true);
+  invalid_node_ = 0;
+  invalid_text_.clear();
+}
+
+bool Page::date_key(dom::Node* field, FormKey k, char ch, uint8_t modifiers) {
+  String shown(allocator_);
+  dom::DatePart parts[dom::kMostDateParts];
+  const uint32_t count = dom::date_shown(field, &shown) ? dom::date_parts(field, shown.view(), parts) : 0;
+  if (count == 0) return false;
+  const bool editable = !dom::is_read_only(field);
+  if (k == FormKey::Character && (modifiers & 2) && !(modifiers & 4)) {   // the clipboard has the whole date
+    String value(allocator_);
+    dom::get_settled_value(field, &value);
+    const char letter = ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch + 32) : ch;
+    const auto set = [&](StringView text) {
+      if (!dom::set_value(field, text)) return;
+      field->form_state |= dom::kFormEdited;
+      input_changed(field, true);
+    };
+    if (letter == 'c' || letter == 'x') {
+      if (fire_clipboard(field, letter == 'x' ? "cut" : "copy") || value.empty()) return true;
+      env_.clipboard_set(value.view());
+      if (letter == 'x' && editable) set(StringView());
+    } else if (letter == 'v') {
+      String clip(allocator_);
+      if (!fire_clipboard(field, "paste") && editable && env_.clipboard_get(&clip) && dom::valid_date_text(dom::input_type(field), clip.view().trimmed())) set(clip.view().trimmed());
+    }
+    return true;
+  }
+  if (modifiers & 6) return false;
+  const uint32_t at = dom::date_part_at(parts, count, field->caret);
+  const dom::DatePart& part = parts[at];
+  switch (k) {
+    case FormKey::Tab:
+    case FormKey::Left:
+    case FormKey::Right: {
+      const bool back = k == FormKey::Left || (k == FormKey::Tab && (modifiers & 1));
+      if (back ? at == 0 : at + 1 == count) return k != FormKey::Tab;   // (Tab goes on to the next control)
+      go_to_date_part(field, back ? at - 1 : at + 1);
+      return true;
+    }
+    case FormKey::Home: go_to_date_part(field, 0); return true;
+    case FormKey::End: go_to_date_part(field, count - 1); return true;
+    case FormKey::Backspace:
+    case FormKey::Delete:
+      date_typing_ = DateTyping();
+      if (editable) fill_date_part(field, at, -1);
+      return true;
+    case FormKey::Up:
+    case FormKey::Down: {
+      date_typing_ = DateTyping();
+      if (!editable) return true;
+      const int32_t now = dom::date_part_number(shown.view(), part), by = k == FormKey::Up ? 1 : -1;
+      int32_t next = by > 0 ? part.low : part.high / part.step * part.step;
+      if (now >= 0) {
+        const int32_t below = now - now % part.step;   // (one that is not a step goes to the next that is)
+        next = below == now || part.step == 1 ? now + by * part.step : by > 0 ? below + part.step : below;
+        if (part.year) next = next < part.low ? part.low : next > part.high ? part.high : next;
+        else if (next > part.high) next = part.low;
+        else if (next < part.low) next = part.high / part.step * part.step;
+      } else if (part.year) {   // (from this year on)
+        String today(allocator_);
+        uint64_t year = 0;
+        if (dom::date_text(dom::InputType::Date, static_cast<int64_t>(env_.now_ms() / 86400000.0), &today) && today.view().first(today.size() < 4 ? today.size() : 4).parse_uint(&year)) next = static_cast<int32_t>(year);
+      }
+      fill_date_part(field, at, next);
+      return true;
+    }
+    case FormKey::Character: {
+      if (ch == ' ') return false;   // (it opens the panel)
+      const bool typing = date_typing_.node == field->serial && date_typing_.part == at && date_typing_.digits > 0;
+      if (ch < '0' || ch > '9') {
+        const bool sign = ch == '-' || ch == '/' || ch == '.' || ch == ':' || ch == ',' || ch == 'T' || ch == 't';
+        if (sign && typing && at + 1 < count) go_to_date_part(field, at + 1);
+        return true;
+      }
+      if (!editable) return true;
+      const int32_t number = (typing ? date_typing_.number * 10 : 0) + (ch - '0');
+      const uint32_t digits = (typing ? date_typing_.digits : 0) + 1, width = part.year ? 4 : part.high == 999 ? 3 : 2;
+      fill_date_part(field, at, number < part.low ? -1 : number);
+      if (focused() != field) return true;
+      if (digits >= width || number * 10 > part.high) {
+        go_to_date_part(field, at + 1 < count ? at + 1 : at);
+      } else {
+        date_typing_ = {field->serial, at, digits, number};
+      }
+      return true;
+    }
+    default: return false;
+  }
+}
+
 bool Page::in_picker(int32_t x, int32_t y) const {
+  if (colors_.open_for()) {
+    const paint::IRect& panel = colors_.panel();
+    if (colors_.in_window()) x -= scroll_.x, y -= scroll_.y;
+    return x >= panel.x && x < panel.right() && y >= panel.y && y < panel.bottom();
+  }
   if (!picker_.open_for()) return false;
   const paint::IRect& panel = picker_.panel();
   if (picker_.in_window()) x -= scroll_.x, y -= scroll_.y;
@@ -2831,10 +3210,15 @@ bool Page::picker_key(FormKey k, char character, uint8_t modifiers) {
                                               DatePicker::Key::Home, DatePicker::Key::End, DatePicker::Key::PageUp, DatePicker::Key::PageDown, DatePicker::Key::Escape};
   static_assert(static_cast<int>(FormKey::F4) + 1 == sizeof(kKeys) / sizeof(kKeys[0]));
   DatePicker::Outcome outcome;
-  const bool alt = modifiers & 4;
+  const bool alt = modifiers & 4, colors = colors_.open_for() != 0;
   if (k == FormKey::F4 || (alt && (k == FormKey::Up || k == FormKey::Down))) outcome.close = true;   // (the keys that open it close it too, with what was chosen)
-  else if (!alt && !(modifiers & 2)) outcome = picker_.key(kKeys[static_cast<uint32_t>(k)], k == FormKey::Character ? character : '\0', modifiers & 1);
-  picker_did(outcome);
+  else if (!alt && !(modifiers & 2)) {
+    const DatePicker::Key key = kKeys[static_cast<uint32_t>(k)];
+    const char typed = k == FormKey::Character ? character : '\0';
+    outcome = colors ? colors_.key(key, typed, modifiers & 1) : picker_.key(key, typed, modifiers & 1);
+  }
+  if (colors) colors_did(outcome);
+  else picker_did(outcome);
   return true;
 }
 
@@ -2897,10 +3281,11 @@ bool Page::place_in_box(uint32_t node, double x, double y, double* inside_x, dou
   return true;
 }
 
-bool Page::on_picker_button(const dom::Node* field) {
+bool Page::on_picker_button(const dom::Node* field, int32_t at_x, int32_t at_y) {
+  if (!field->is_tag("input") || !dom::is_date_type(dom::input_type(field))) return false;
   double x, y;
   const BoxRect* box = geometry_ready_ ? geometry_.find(field->serial) : nullptr;
-  if (!clicking_ || !box || !place_in_box(field->serial, click_x_, click_y_, &x, &y)) return false;
+  if (!box || !place_in_box(field->serial, at_x, at_y, &x, &y)) return false;
   Style style;
   if (computed_style(field, &style) && style.direction == Direction::Rtl) return x >= 0 && x < DatePicker::kButton;
   return x < box->width && x >= box->width - DatePicker::kButton;
@@ -3006,7 +3391,7 @@ bool Page::activate_control(dom::Node* node) {
   if (c->is_tag("input")) {
     const dom::InputType t = dom::input_type(c);
     if (dom::is_date_type(t)) {
-      if (on_picker_button(c)) {
+      if (clicking_ && on_picker_button(c, click_x_, click_y_)) {
         (void)toggle_picker(c);
       } else if (picker_.open_for() == c->serial) {   // (a click beside the panel)
         picker_.close();
@@ -3019,11 +3404,7 @@ bool Page::activate_control(dom::Node* node) {
       return true;
     }
     if (t == dom::InputType::Color) {
-      String v(allocator_), next(allocator_);
-      dom::get_value(c, &v);
-      dom::next_color(v.view(), 1, &next);
-      dom::set_value(c, next.view(), true);
-      input_changed(c, true);
+      (void)toggle_colors(c);
       return true;
     }
     if (t == dom::InputType::Checkbox) {
@@ -3240,6 +3621,13 @@ bool Page::move_focus(int32_t direction, uint32_t from) {
     }
     active_frame_ = 0;
     set_focus(n);
+    if (focus_ == n->serial && n->is_tag("input")) {
+      const dom::InputType t = dom::input_type(n);
+      String text(allocator_);
+      dom::get_value(n, &text);
+      if (dom::is_date_type(t)) dom::place_caret(n, 0, direction > 0 ? 0 : 0xFFFE);   // (its first or last part)
+      else if (dom::is_text_field(t)) dom::set_selection(n, 0, static_cast<uint32_t>(text.size()));   // (typing replaces what is there)
+    }
     reveal_node_ = focus_;
     return true;
   }
@@ -3275,7 +3663,7 @@ bool Page::key(FormKey k, char character, uint8_t modifiers) {
       }
     }
   }
-  if (n && picker_.open_for() == n->serial) return picker_key(k, character, modifiers);
+  if (n && (picker_.open_for() == n->serial || colors_.open_for() == n->serial)) return picker_key(k, character, modifiers);
   if (bindings_ && target) {
     static const struct {
       FormKey key;
@@ -3345,7 +3733,9 @@ bool Page::press_key(dom::Node* n, FormKey k, char ch, uint8_t modifiers) {
       return true;
     }
   }
+  const bool date = n->is_tag("input") && dom::is_date_type(dom::input_type(n));
   if (k == FormKey::Tab) {
+    if (date && date_key(n, k, ch, modifiers)) return true;
     return move_focus(shift ? -1 : 1);
   }
   if (k == FormKey::Escape) {
@@ -3367,6 +3757,7 @@ bool Page::press_key(dom::Node* n, FormKey k, char ch, uint8_t modifiers) {
       const bool editable = !dom::is_read_only(n);
       const bool textarea = n->is_tag("textarea");
       auto filtered = [&](char c) { return t != dom::InputType::Number || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '+' || c == 'e' || c == 'E'; };
+      if (date && date_key(n, k, ch, modifiers)) return true;
       if (k == FormKey::Character && ctrl && !alt) {   // the clipboard, and select all
         uint32_t s, e, caret;
         dom::get_selection(n, &s, &e, &caret);
@@ -3389,7 +3780,8 @@ bool Page::press_key(dom::Node* n, FormKey k, char ch, uint8_t modifiers) {
         doc_.touch();
         return true;
       }
-      if (dom::is_date_type(t) && ((space && t != dom::InputType::DateTimeLocal) || k == FormKey::F4 || (alt && (k == FormKey::Down || k == FormKey::Up))) && toggle_picker(n)) return true;
+      if (date && (space || k == FormKey::F4 || (alt && (k == FormKey::Down || k == FormKey::Up))) && toggle_picker(n)) return true;
+      if (date && k != FormKey::Enter) return false;
       if (textarea && alt && shift && (k == FormKey::Left || k == FormKey::Right || k == FormKey::Up || k == FormKey::Down)) {   // what the handle in the corner does
         Style style;
         const BoxRect* box = geometry_ready_ ? geometry_.find(n->serial) : nullptr;
@@ -3403,6 +3795,25 @@ bool Page::press_key(dom::Node* n, FormKey k, char ch, uint8_t modifiers) {
         if (dom::replace_selection(n, StringView(&ch, 1), true)) input_changed(n, false);
         return true;
       }
+      if (ctrl && !alt && (k == FormKey::Left || k == FormKey::Right || k == FormKey::Backspace || k == FormKey::Delete)) {   // by words
+        String v(allocator_);
+        dom::get_value(n, &v);
+        uint32_t s, e, caret;
+        dom::get_selection(n, &s, &e, &caret);
+        Style style;
+        const bool erase = k == FormKey::Backspace || k == FormKey::Delete, rtl = !erase && computed_style(n, &style) && style.direction == Direction::Rtl;
+        const int way = (k == FormKey::Left || k == FormKey::Backspace) != rtl ? -1 : 1;
+        const uint32_t to = t == dom::InputType::Password ? (way < 0 ? 0 : static_cast<uint32_t>(v.size())) : dom::word_step(v.view(), caret, way);
+        if (!erase) {
+          caret_to(n, to, shift);
+          return true;
+        }
+        if (!editable) return true;
+        if (s == e) dom::place_caret(n, caret, to);
+        dom::get_selection(n, &s, &e, &caret);
+        if (s != e && dom::delete_selection(n, way)) input_changed(n, false);
+        return true;
+      }
       if (k == FormKey::Backspace || k == FormKey::Delete) {
         if (editable && dom::delete_selection(n, k == FormKey::Backspace ? -1 : 1)) input_changed(n, false);
         return true;
@@ -3414,6 +3825,7 @@ bool Page::press_key(dom::Node* n, FormKey k, char ch, uint8_t modifiers) {
         return true;
       }
       if (k == FormKey::Home || k == FormKey::End) {
+        if (textarea && !ctrl && caret_line(n, k == FormKey::Home ? paint::LineMove::Start : paint::LineMove::End, shift)) return true;
         dom::move_caret(n, k == FormKey::Home ? INT32_MIN : INT32_MAX, shift);
         return true;
       }
@@ -3447,6 +3859,7 @@ bool Page::press_key(dom::Node* n, FormKey k, char ch, uint8_t modifiers) {
       }
       if (k == FormKey::Up || k == FormKey::Down) {
         if (textarea) {   // (a line up or down, at the same place in it)
+          if (caret_line(n, k == FormKey::Up ? paint::LineMove::Up : paint::LineMove::Down, shift)) return true;
           String v(allocator_);
           dom::get_value(n, &v);
           uint32_t s, e, caret;
@@ -3474,11 +3887,10 @@ bool Page::press_key(dom::Node* n, FormKey k, char ch, uint8_t modifiers) {
               target = static_cast<int64_t>(line_end + 1 + (column < next_len ? column : next_len));
             }
           }
-          dom::move_caret(n, static_cast<int32_t>(target - static_cast<int64_t>(caret)), shift);
+          caret_to(n, static_cast<uint32_t>(target), shift);
           return true;
         }
-        if (t == dom::InputType::Number || t == dom::InputType::Date || t == dom::InputType::Time || t == dom::InputType::DateTimeLocal || t == dom::InputType::Month ||
-            t == dom::InputType::Week) {
+        if (t == dom::InputType::Number) {
           if (editable && dom::step_value(n, k == FormKey::Up ? 1 : -1)) input_changed(n, true);
           return true;
         }
@@ -3487,15 +3899,7 @@ bool Page::press_key(dom::Node* n, FormKey k, char ch, uint8_t modifiers) {
       return false;
     }
     if (t == dom::InputType::Color) {
-      if (space || k == FormKey::Enter || k == FormKey::Up || k == FormKey::Down || k == FormKey::Left || k == FormKey::Right) {
-        String v(allocator_), next(allocator_);
-        dom::get_value(n, &v);
-        dom::next_color(v.view(), (k == FormKey::Up || k == FormKey::Left) ? -1 : 1, &next);
-        dom::set_value(n, next.view(), true);
-        input_changed(n, true);
-        return true;
-      }
-      return false;
+      return (space || k == FormKey::Enter || k == FormKey::F4 || (alt && (k == FormKey::Up || k == FormKey::Down))) && toggle_colors(n);
     }
     if (t == dom::InputType::File) {
       if (space || k == FormKey::Enter) {
@@ -3608,7 +4012,23 @@ bool Page::press_key(dom::Node* n, FormKey k, char ch, uint8_t modifiers) {
 
 // --- Frames ------------------------------------------------------------------------------------------------------------------------
 
+void Page::sync_objects() {
+  lazy_waiting_.clear();
+  pictures_due_ = false;
+  objects_.sync(doc_, object_environment(), base_address(), media_, this);
+}
+
+// Is a picture to be loaded now? One with loading="lazy" waits until it is near what the window shows (and then is never asked about again).
+bool Page::picture_due(const dom::Node* img) {
+  StringView loading;
+  if (!dom::get_attribute(img, "loading", &loading) || !loading.equals_ignore_case("lazy") || !scripts_enabled_ || !layout_fonts_ || !dom::is_connected(img)) return true;
+  for (const uint32_t serial : lazy_due_.view())
+    if (serial == img->serial) return true;
+  return !lazy_waiting_.push_back(img->serial);   // (without memory to wait in it is loaded)
+}
+
 bool Page::frames_due() const {
+  if (pictures_due_) return true;
   for (const UniquePointer<Frame>& f : frames_)
     if ((f->waiting && f->due) || (f->page && f->shown && f->page->frames_due())) return true;
   return false;
@@ -3616,6 +4036,7 @@ bool Page::frames_due() const {
 
 bool Page::changed() const {
   if (doc_.version() != rendered_version_ || media_ != rendered_media_ || fragment_pending_ || scroll_node_ || reveal_node_ || scroll_dirty_ || frame_scrolled_ || fonts_dirty_ || caret_dirty_ || canvas_wanted_.count() != 0) return true;
+  if (pictures_due_) return true;
   for (const UniquePointer<Frame>& f : frames_) {
     const Page* p = f->page.get();
     if (f->waiting && f->due) return true;
@@ -3823,7 +4244,7 @@ void Page::settle() {
   fetch_pending_styles();
   sync_frames();
   objects_.set_now(env_.now_ms());
-  objects_.sync(doc_, object_environment(), base_address(), media_, this);
+  sync_objects();
   settled_version_ = doc_.version();
   deliver_object_events();
 }
@@ -4171,11 +4592,10 @@ struct Area {
 
 }  // namespace
 
-// Is the box of an <iframe> in what the window shows, or not far from it? Goes out through the boxes that clip it and the frames around this page. By the last
+// Is the box of an element (an <iframe>, a picture) in what the window shows, or not far from it? Goes out through the boxes that clip it and the frames around this page. By the last
 // layout: no page is laid out for this. Without a box (display: none) it is nowhere.
-bool Page::near_window(const Frame& frame) {
+bool Page::near_window(uint32_t serial) {
   Page* page = this;
-  uint32_t serial = frame.serial;
   Area area{};
   for (bool inside = false;; inside = true) {
     const BoxRect* box = page->geometry_ready_ ? page->geometry_.find(serial) : nullptr;
@@ -4211,10 +4631,16 @@ bool Page::near_window(const Frame& frame) {
   }
 }
 
-void Page::look_for_lazy_frames() {
+void Page::look_for_lazy_parts() {
+  for (uint64_t i = lazy_waiting_.count(); i > 0; --i) {
+    if (!near_window(lazy_waiting_[i - 1])) continue;
+    if (!lazy_due_.push_back(lazy_waiting_[i - 1])) [[unlikely]] break;
+    lazy_waiting_.remove_at(i - 1);
+    pictures_due_ = true;
+  }
   for (const UniquePointer<Frame>& f : frames_) {
-    if (f->waiting) f->due = f->due || near_window(*f);
-    if (f->page && f->shown) f->page->look_for_lazy_frames();
+    if (f->waiting) f->due = f->due || near_window(f->serial);
+    if (f->page && f->shown) f->page->look_for_lazy_parts();
   }
 }
 

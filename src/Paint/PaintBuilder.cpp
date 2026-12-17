@@ -19,6 +19,7 @@
 #include "Paint/PaintBuilder.hpp"
 #include "Dom/Form.hpp"
 #include "Font/BidiClass.hpp"
+#include "Browser/ColorPanel.hpp"
 #include "Browser/DatePicker.hpp"
 #include "Paint/ControlText.hpp"
 #include "Paint/Raster.hpp"
@@ -263,6 +264,7 @@ class Builder {
       if (e.z < 0) paint_in_clip(e);
     walk(id, ax, ay, 0);   // the backgrounds and borders of blocks
     walk(id, ax, ay, 1);   // floats
+    if (b.look == layout::ControlLook::Field || b.look == layout::ControlLook::Area) paint_selected(id, ax, ay);
     walk(id, ax, ay, 2);   // inline content
     for (const Entry& e : contexts)
       if (e.z >= 0) paint_in_clip(e);
@@ -765,6 +767,7 @@ class Builder {
     if (!native && !(b.look == layout::ControlLook::Fieldset && paint_fieldset_border(b, rect, radii))) paint_border(b, rect, radii);
     if (b.look == layout::ControlLook::Menu) paint_menu(id, ax, ay);
     if (b.look == layout::ControlLook::Field) paint_picker_button(id, ax, ay);
+    if (options_.colors && options_.colors->open_for() == b.node && b.look == layout::ControlLook::Color) popup_of_ = id, popup_x_ = ax, popup_y_ = ay, popup_in_window_ = in_window_;
     if (b.kind == BoxKind::Replaced) paint_replaced(id, ax, ay);
   }
 
@@ -1522,10 +1525,8 @@ class Builder {
     return (popup_in_window_ ? 0 : options_.window.x) + options_.window_width;
   }
 
-  // The open calendar or clock, over everything else on the page.
-  void paint_picker(const Box& b, const dom::Node* field) {
-    constexpr uint32_t kChosen = 0xFF1967D2u, kQuiet = 0xFF6B6B6Bu, kOff = 0xFFB4B4B4u, kInk = 0xFF000000u;
-    browser::DatePicker& picker = *options_.picker;
+  // The panels that open from fields: the letters in them, their ground, and words in the middle of a rectangle.
+  static Style panel_text(const Box& b) {
     Style text = b.style;
     text.code = text.bold = text.italic = false;
     text.font_weight = 400;
@@ -1533,6 +1534,33 @@ class Builder {
     text.font_family = browser::TextRef();
     text.control_font = true;
     text.letter_spacing_px100 = text.word_spacing_px100 = 0;
+    return text;
+  }
+  void open_panel(const IRect& panel, uint32_t node) {
+    fill({panel.x + 2, panel.y + 2, panel.width, panel.height}, 0x30000000u, 4);
+    Op hit;
+    hit.kind = OpKind::Hit;
+    hit.node = node;
+    hit.rect = panel;
+    hit.cursor = static_cast<uint8_t>(browser::Cursor::Default);
+    add(hit);
+    fill(panel, 0xFFFFFFFFu, 3);
+    frame(panel, kControlLine, 3);
+  }
+  void panel_words(const Style& text, StringView words, const IRect& r, uint32_t node, uint32_t ink) {
+    const layout::TextMetrics m = measurer_.metrics(text);
+    const LayoutUnit wide = measurer_.width(text, words);
+    Box line(allocator());
+    line.style = text;
+    emit_text(line, words, LayoutUnit::from_px(r.x) + (LayoutUnit::from_px(r.width) - wide) / 2, LayoutUnit::from_px(r.y + (r.height - m.height().ceil()) / 2), wide, m.height(), node, ink, TextJoint::Break,
+              font::TextOrder::LeftToRight);
+  }
+
+  // The open calendar or clock, over everything else on the page.
+  void paint_picker(const Box& b, const dom::Node* field) {
+    constexpr uint32_t kChosen = 0xFF1967D2u, kQuiet = 0xFF6B6B6Bu, kOff = 0xFFB4B4B4u, kInk = 0xFF000000u;
+    browser::DatePicker& picker = *options_.picker;
+    Style text = panel_text(b);
     const layout::TextMetrics m = measurer_.metrics(text);
     const int32_t from = popup_in_window_ ? 0 : options_.window.y;
     picker.place(snap(popup_x_, popup_y_, b.width, b.height), m.height().ceil() + 8, popup_right(), from, options_.window_height > 0 ? from + options_.window_height : INT32_MAX, popup_in_window_);
@@ -1542,15 +1570,7 @@ class Builder {
       return;
     }
     const IRect panel = picker.panel();
-    fill({panel.x + 2, panel.y + 2, panel.width, panel.height}, 0x30000000u, 4);
-    Op hit;
-    hit.kind = OpKind::Hit;
-    hit.node = field->serial;
-    hit.rect = panel;
-    hit.cursor = static_cast<uint8_t>(browser::Cursor::Default);
-    add(hit);
-    fill(panel, 0xFFFFFFFFu, 3);
-    frame(panel, kControlLine, 3);
+    open_panel(panel, field->serial);
     using Role = browser::DatePicker::Role;
     for (const browser::DatePicker::Item& item : items) {
       const IRect& r = item.rect;
@@ -1569,12 +1589,68 @@ class Builder {
       const StringView words(item.text);
       text.bold = item.role == Role::Title;
       text.font_weight = text.bold ? 700 : 400;
-      const LayoutUnit wide = measurer_.width(text, words);
-      Box line(allocator());
-      line.style = text;
-      emit_text(line, words, LayoutUnit::from_px(r.x) + (LayoutUnit::from_px(r.width) - wide) / 2, LayoutUnit::from_px(r.y + (r.height - m.height().ceil()) / 2), wide, m.height(), field->serial, ink, TextJoint::Break,
-                font::TextOrder::LeftToRight);
+      panel_words(text, words, r, field->serial, ink);
     }
+    popup_bottom_ = panel.bottom() + 4;
+  }
+
+  // The open panel of a colour field.
+  void paint_colors(const Box& b, const dom::Node* field) {
+    constexpr uint32_t kInk = 0xFF000000u, kWhite = 0xFFFFFFFFu, kBlue = 0xFF1967D2u;
+    using Part = browser::ColorPanel::Part;
+    browser::ColorPanel& colors = *options_.colors;
+    Style text = panel_text(b);
+    const layout::TextMetrics m = measurer_.metrics(text);
+    const int32_t from = popup_in_window_ ? 0 : options_.window.y;
+    colors.place(snap(popup_x_, popup_y_, b.width, b.height), m.height().ceil() + 8, popup_right(), from, options_.window_height > 0 ? from + options_.window_height : INT32_MAX, popup_in_window_);
+    const IRect panel = colors.panel();
+    open_panel(panel, field->serial);
+    const auto marked = [&](const IRect& r) { frame(r, kInk, 2), frame({r.x + 1, r.y + 1, r.width - 2, r.height - 2}, kWhite, 1); };   // (seen on any colour)
+    for (uint32_t i = 0; i < colors.swatches(); ++i) {
+      const IRect r = colors.swatch(i), inner{r.x + 2, r.y + 2, r.width - 4, r.height - 4};
+      fill(inner, 0xFF000000u | colors.swatch_color(i), 2);
+      frame(inner, 0x40000000u, 2);
+      if (i == colors.marked()) marked(colors.part() == Part::Swatches ? r : inner);
+    }
+    if (colors.part() == Part::Swatches && colors.marked() == browser::ColorPanel::kNoSwatch) marked(colors.swatch(0));
+    for (uint32_t c = 0; c < 3; ++c) {
+      const IRect r = colors.bar(c), track{r.x, r.y + r.height / 2 - 4, r.width, 8};
+      GradientData ramp;
+      ramp.from = {static_cast<float>(track.x), 0};
+      ramp.to = {static_cast<float>(track.right()), 0};
+      ramp.stop_count = 2;
+      ramp.stops[0] = {0, 0xFF000000u | colors.color_at(c, 0)};
+      ramp.stops[1] = {1, 0xFF000000u | colors.color_at(c, 255)};
+      Op op;
+      op.kind = OpKind::Gradient;
+      op.rect = track;
+      failed_ |= !out_.add_gradient(ramp, &op.gradient);
+      add(op);
+      frame(track, kControlLine, 0);
+      const int32_t x = r.x + colors.level(c) * (r.width - 1) / 255;
+      const IRect knob{x - 4, track.y - 4, 9, 16};
+      const bool on = colors.part() == static_cast<Part>(static_cast<uint32_t>(Part::Red) + c);
+      fill(knob, on ? kBlue : kWhite, 3);
+      frame(knob, on ? kInk : kControlLine, 3);
+      panel_words(text, "R\0G\0B" + 2 * c, {r.x - 18, r.y, 14, r.height}, field->serial, kInk);
+      char number[4] = {};
+      const int32_t level = colors.level(c);
+      uint32_t n = 0;
+      if (level >= 100) number[n++] = static_cast<char>('0' + level / 100);
+      if (level >= 10) number[n++] = static_cast<char>('0' + level / 10 % 10);
+      number[n] = static_cast<char>('0' + level % 10);
+      panel_words(text, number, {r.right() + 4, r.y, 28, r.height}, field->serial, kInk);
+    }
+    fill(colors.sample(), 0xFF000000u | colors.color(), 3);
+    frame(colors.sample(), kControlLine, 3);
+    char code[8];
+    colors.code_text(code);
+    const IRect typed = colors.code(), done = colors.done();
+    frame(typed, colors.part() == Part::Code ? kInk : kControlLine, 3);
+    if (colors.part() == Part::Code) frame({typed.x + 1, typed.y + 1, typed.width - 2, typed.height - 2}, kInk, 2);
+    panel_words(text, code, typed, field->serial, kInk);
+    if (colors.part() == Part::Done) frame(done, kInk, 3);
+    panel_words(text, "Done", done, field->serial, kBlue);
     popup_bottom_ = panel.bottom() + 4;
   }
 
@@ -1584,7 +1660,7 @@ class Builder {
     const Box& b = tree_.box(popup_of_);
     const dom::Node* select = control_of(b);
     if (!select) return;
-    if (select->is_tag("input")) return paint_picker(b, select);
+    if (select->is_tag("input")) return options_.colors && options_.colors->open_for() == b.node ? paint_colors(b, select) : paint_picker(b, select);
     Style text = b.style;
     text.color_argb = 0xFF000000u;
     text.color_argb_set = true;
@@ -1664,6 +1740,17 @@ class Builder {
     CaretPlace place;
     if (start != end || !caret_place(tree_, id, n, measurer_, &place)) return;
     fill({(ax + place.x).round(), (ay + place.y).round(), 1, place.height.round()}, ink_of(b.style));
+  }
+
+  // What is selected in the focused text field, under its text.
+  void paint_selected(BoxId id, LayoutUnit ax, LayoutUnit ay) {
+    const Box& b = tree_.box(id);
+    const dom::Node* n = b.node == options_.focus ? control_of(b) : nullptr;
+    if (!n || dom::is_disabled(n)) return;
+    List<SelectedPlace> places(allocator());
+    failed_ |= !selected_places(tree_, id, n, measurer_, &places);
+    constexpr uint32_t kSelected = 0x663390FFu;   // (over any background, with the text as it is)
+    for (const SelectedPlace& p : places) fill(snap(ax + p.x, ay + p.y, p.width, p.height), kSelected);
   }
 
   // The border of a <fieldset> runs through the middle of its <legend>, and is left out behind it.

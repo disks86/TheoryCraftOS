@@ -46,7 +46,7 @@ inline uint64_t after_element(StringView html, uint64_t from, StringView name) {
 
 struct Attributes {
   StringView src, href, rel, type;
-  bool nomodule = false;
+  bool nomodule = false, lazy = false;
 };
 
 // Reads the attributes of the tag whose name has just been read; `i` ends after the '>' (or at the end of the text).
@@ -81,6 +81,7 @@ inline void read_attributes(StringView html, uint64_t* i, Attributes* out) {
     else if (name.equals_ignore_case("rel")) out->rel = value;
     else if (name.equals_ignore_case("type")) out->type = value.trimmed();
     else if (name.equals_ignore_case("nomodule")) out->nomodule = true;
+    else if (name.equals_ignore_case("loading")) out->lazy = value.equals_ignore_case("lazy");
   }
   if (*i < n) ++*i;   // the '>'
 }
@@ -136,7 +137,7 @@ void scan_resources(StringView html, Visit&& visit) {
     } else if (name.equals_ignore_case("base")) {
       if (!attributes.href.empty()) visit(ResourceKind::Base, attributes.href);
     } else if (name.equals_ignore_case("img")) {
-      if (!attributes.src.empty()) {
+      if (!attributes.src.empty() && !attributes.lazy) {   // (a lazy one may never be asked for)
         visit(ResourceKind::Image, attributes.src);
         ++found;
       }

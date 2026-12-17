@@ -381,7 +381,7 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   CanvasSlot* find_canvas_slot(uint32_t serial);
   CssImage* find_css_image(StringView url);
   int32_t load_image_url(IObjectEnvironment& env, StringView url, bool* failed);
-  void sync_image(dom::Node* n, IObjectEnvironment& env, StringView base, const MediaEnvironment& media, uint32_t* fetched);
+  void sync_image(dom::Node* n, IObjectEnvironment& env, StringView base, const MediaEnvironment& media, ISvgStyles* page);
   void sync_video(dom::Node* n, IObjectEnvironment& env, StringView base, const MediaEnvironment& media, uint32_t* fetched);
   // The media element algorithms; the script side and the control bar both go through them, so the events are the same.
   bool play_slot(VideoSlot& v);

@@ -142,6 +142,14 @@ class IDomHost {
   // characters, which has no width. Empty if the text is not shown. False if memory ran out.
   [[nodiscard]] virtual bool text_boxes(dom::Node* text, uint32_t from, uint32_t to, List<NodeBox>* out) { (void)text; (void)from; (void)to; (void)out; return false; }
   // The place between two characters of a text node that is nearest to viewport position (x, y), in the element that is seen there. False if there is none.
+  // What is at a point of the window if that is a form control: it, and for one that is typed in the place in its text (bytes of what it shows) and where its caret is.
+  struct ControlPlace {
+    dom::Node* control = nullptr;
+    bool typed_in = false;
+    uint32_t at = 0;               // in UTF-16
+    double x = 0, y = 0, height = 0;
+  };
+  [[nodiscard]] virtual bool control_at_point(double x, double y, ControlPlace* out) { (void)x; (void)y; (void)out; return false; }
   [[nodiscard]] virtual bool text_at_point(double x, double y, dom::Node** text, uint32_t* at) { (void)x; (void)y; (void)text; (void)at; return false; }
   // Does the element's box (the last picture's) cut off what sticks out of it (overflow other than visible)? -1 if it has no box there.
   virtual int node_clips(dom::Node* node) { (void)node; return -1; }
@@ -221,6 +229,8 @@ class IDomHost {
   virtual PageObjects& objects() = 0;
   // --- Forms (what is not in the tree: the focus, the open list, the submission)
   virtual dom::Node* focused() = 0;
+  // The <iframe> whose page the user is in, or nullptr.
+  virtual dom::Node* entered_frame() { return nullptr; }
   // Moves the focus to a control (nullptr: nowhere); blur / focus / change events follow.
   virtual void set_focus(dom::Node* control) = 0;
   // What a click does to a control, a label or an option (checks a box, presses a button, opens a list ...). True if the node was one of those.

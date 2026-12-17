@@ -571,8 +571,7 @@ bool PageObjects::canvas_font(const CanvasState& state, StringView text, CanvasF
   return true;
 }
 
-void PageObjects::sync_image(dom::Node* n, IObjectEnvironment& env, StringView base, const MediaEnvironment& media, uint32_t* fetched) {
-  (void)fetched;
+void PageObjects::sync_image(dom::Node* n, IObjectEnvironment& env, StringView base, const MediaEnvironment& media, ISvgStyles* page) {
   ImageSlot* slot = find_image(n->serial);
   String candidate(allocator_);
   if (!choose_source(n, media, &candidate)) {
@@ -603,6 +602,13 @@ void PageObjects::sync_image(dom::Node* n, IObjectEnvironment& env, StringView b
     slot->state = 2;
     slot->announced = true;
     queue(n->serial, "error");
+    return;
+  }
+  if (page && !absolute.view().starts_with("data:") && !page->picture_due(n)) {   // (what it showed until now goes)
+    slot->url.clear();
+    slot->state = 0;
+    slot->cache = -1;
+    slot->announced = false;
     return;
   }
   slot->url.assign(absolute.view());
@@ -1059,7 +1065,7 @@ void PageObjects::sync(dom::Document& doc, IObjectEnvironment& env, StringView b
   for (uint32_t serial = 1; serial <= doc.node_count(); ++serial) {
     dom::Node* n = doc.by_serial(serial);
     if (!n || !n->is_element()) continue;
-    if (is_picture(n)) sync_image(n, env, base, media, nullptr);
+    if (is_picture(n)) sync_image(n, env, base, media, styles);
     else if (n->is_tag("video") || n->is_tag("audio")) sync_video(n, env, base, media, &video_fetches);
     else if (n->is_tag("svg")) sync_svg(doc, n, styles, env, base);
   }

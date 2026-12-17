@@ -920,6 +920,16 @@ bool step_value(Node* n, int32_t steps) {
 
 void get_selection(const Node* n, uint32_t* start, uint32_t* end, uint32_t* caret) {
   String v(n->owner->allocator());
+  if (n->is_tag("input") && is_date_type(input_type(n))) {   // (always one of its parts)
+    DatePart parts[kMostDateParts];
+    *start = *end = *caret = 0;
+    const uint32_t count = date_shown(n, &v) ? date_parts(n, v.view(), parts) : 0;
+    if (count == 0) return;
+    const DatePart& in = parts[date_part_at(parts, count, n->caret)];
+    *start = *caret = in.start;
+    *end = in.end;
+    return;
+  }
   get_value(n, &v);
   const uint32_t len = static_cast<uint32_t>(v.size());
   uint32_t c = n->caret == 0xFFFF || n->caret > len ? len : n->caret;
@@ -936,6 +946,74 @@ void set_selection(Node* n, uint32_t start, uint32_t end) {
   n->owner->touch();
 }
 
+void place_caret(Node* n, uint32_t anchor, uint32_t caret) {
+  const uint16_t a = static_cast<uint16_t>(anchor > 0xFFFE ? 0xFFFE : anchor), c = static_cast<uint16_t>(caret > 0xFFFE ? 0xFFFE : caret);
+  if (n->anchor == a && n->caret == c) return;
+  n->anchor = a;
+  n->caret = c;
+  n->owner->touch();
+}
+
+namespace {
+
+bool is_inside_character(char c) { return (static_cast<uint8_t>(c) & 0xC0) == 0x80; }
+// The place one character before or after one.
+uint32_t character_step(StringView text, uint32_t at, int direction) {
+  const uint32_t size = static_cast<uint32_t>(text.size());
+  if (direction < 0) {
+    if (at > size) return size;
+    while (at > 0 && is_inside_character(text[--at])) {}
+    return at;
+  }
+  if (at >= size) return size;
+  ++at;
+  while (at < size && is_inside_character(text[at])) ++at;
+  return at;
+}
+
+enum class Letter : uint8_t { Space, LineEnd, Word, Sign };
+Letter letter_kind(char c) {
+  if (c == '\n') return Letter::LineEnd;
+  if (static_cast<uint8_t>(c) <= 32) return Letter::Space;
+  const bool word = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || static_cast<uint8_t>(c) >= 0x80;
+  return word ? Letter::Word : Letter::Sign;
+}
+
+}  // namespace
+
+void word_around(StringView text, uint32_t at, uint32_t* start, uint32_t* end) {
+  const uint32_t size = static_cast<uint32_t>(text.size());
+  at = at > size ? size : at;
+  *start = *end = at;
+  if (size == 0) return;
+  if (at == size || (letter_kind(text[at]) != Letter::Word && at > 0 && letter_kind(text[at - 1]) == Letter::Word)) --at;   // (at the end of a word: that one)
+  const Letter kind = letter_kind(text[at]);
+  if (kind == Letter::LineEnd) return;
+  *start = at;
+  *end = at + 1;
+  while (*start > 0 && letter_kind(text[*start - 1]) == kind) --*start;
+  while (*end < size && letter_kind(text[*end]) == kind) ++*end;
+}
+
+uint32_t word_step(StringView text, uint32_t at, int direction) {
+  const uint32_t size = static_cast<uint32_t>(text.size());
+  const auto blank = [&](uint32_t i) { return letter_kind(text[i]) == Letter::Space || letter_kind(text[i]) == Letter::LineEnd; };
+  at = at > size ? size : at;
+  if (direction < 0) {
+    while (at > 0 && blank(at - 1)) --at;
+    if (at == 0) return 0;
+    const Letter kind = letter_kind(text[at - 1]);
+    while (at > 0 && letter_kind(text[at - 1]) == kind) --at;
+    return at;
+  }
+  if (at < size && !blank(at)) {
+    const Letter kind = letter_kind(text[at]);
+    while (at < size && letter_kind(text[at]) == kind) ++at;
+  }
+  while (at < size && blank(at)) ++at;
+  return at;
+}
+
 bool replace_selection(Node* n, StringView text, bool user) {
   String v(n->owner->allocator());
   get_value(n, &v);
@@ -945,7 +1023,11 @@ bool replace_selection(Node* n, StringView text, bool user) {
   const bool limited = user && attr(n, "maxlength").trimmed().parse_uint(&max);
   if (limited) {
     const uint64_t room = max + (e - s) > v.size() ? max + (e - s) - v.size() : 0;
-    if (text.size() > room) text = text.first(room);
+    if (text.size() > room) {
+      uint64_t fits = room;
+      while (fits > 0 && is_inside_character(text[fits])) --fits;
+      text = text.first(fits);
+    }
   }
   String joined(n->owner->allocator());
   joined.append(v.view().first(s));
@@ -966,10 +1048,10 @@ bool delete_selection(Node* n, int direction) {
     get_value(n, &v);
     if (direction < 0) {
       if (s == 0) return false;
-      --s;
+      s = character_step(v.view(), s, -1);
     } else {
       if (e >= v.size()) return false;
-      ++e;
+      e = character_step(v.view(), e, 1);
     }
     set_selection(n, s, e);
   }
@@ -986,7 +1068,11 @@ void move_caret(Node* n, int32_t delta, bool extend) {
   if (delta == INT32_MIN) target = 0;
   else if (delta == INT32_MAX) target = static_cast<int64_t>(v.size());
   else if (!extend && s != e) target = delta < 0 ? s : e;   // (an arrow key leaves the selection at its edge)
-  else target = static_cast<int64_t>(c) + delta;
+  else {
+    uint32_t at = c;
+    for (int32_t left = delta < 0 ? -delta : delta; left > 0 && at != (delta < 0 ? 0 : v.size()); --left) at = character_step(v.view(), at, delta);
+    target = at;
+  }
   if (target < 0) target = 0;
   if (target > static_cast<int64_t>(v.size())) target = static_cast<int64_t>(v.size());
   n->caret = static_cast<uint16_t>(target > 0xFFFE ? 0xFFFE : target);
@@ -1060,18 +1146,7 @@ void clear_files(Node* n) {
   n->owner->touch();
 }
 
-// --- Colors and dates --------------------------------------------------------------------------------------------------------
-
-void next_color(StringView current, int direction, String* out) {
-  static const char* const kPalette[] = {"#000000", "#ffffff", "#ff0000", "#00ff00", "#0000ff", "#ffff00", "#00ffff", "#ff00ff", "#808080", "#c0c0c0", "#800000",
-                                         "#008000", "#000080", "#808000", "#008080", "#800080"};
-  const int count = 16;
-  int at = -1;
-  for (int i = 0; i < count; ++i)
-    if (current.equals_ignore_case(kPalette[i])) at = i;
-  int next = at < 0 ? 0 : ((at + direction) % count + count) % count;
-  out->assign(kPalette[next]);
-}
+// --- Dates ------------------------------------------------------------------------------------------------------------------
 
 namespace {
 
@@ -1228,6 +1303,99 @@ int64_t date_step(const Node* n) {
   if (s.empty() || !parse_number(s, &v) || !(v > 0)) return time ? 60000 : 1;
   v = (v < 1e9 ? v : 1e9) * (time ? 1000 : 1) + 0.5;
   return v < 1 ? 1 : static_cast<int64_t>(v);
+}
+
+StringView date_pattern(InputType type) {
+  switch (type) {
+    case InputType::Date: return "yyyy-mm-dd";
+    case InputType::Time: return "hh:mm";
+    case InputType::DateTimeLocal: return "yyyy-mm-ddThh:mm";
+    case InputType::Month: return "yyyy-mm";
+    case InputType::Week: return "yyyy-Www";
+    default: return StringView();
+  }
+}
+
+bool date_shown(const Node* n, String* out) {
+  const InputType t = input_type(n);
+  const StringView pattern = date_pattern(t);
+  get_value(n, out);
+  const bool empty = out->empty();
+  if (empty && !out->assign(pattern)) return false;
+  const int64_t step = t == InputType::Time || t == InputType::DateTimeLocal ? date_step(n) : 60000;
+  return out->size() > pattern.size() || step == 0 || step % 60000 == 0 || out->append(empty ? ":ss" : ":00");   // (a step that is no whole minutes asks for seconds)
+}
+
+uint32_t date_parts(const Node* n, StringView shown, DatePart out[kMostDateParts]) {
+  static constexpr DatePart kDay[] = {{0, 0, 1, 9999, 1, true}, {0, 0, 1, 12}, {0, 0, 1, 31}}, kWeek = {0, 0, 1, 53}, kClock[] = {{0, 0, 0, 23}, {0, 0, 0, 59}, {0, 0, 0, 59}, {0, 0, 0, 999}};
+  const InputType t = input_type(n);
+  const int64_t step = t == InputType::Time || t == InputType::DateTimeLocal ? date_step(n) : 0;
+  uint32_t count = 0;
+  for (uint32_t i = 0; i < shown.size() && count < kMostDateParts;) {
+    const auto filled = [&](uint32_t at) { return at < shown.size() && ((shown[at] >= '0' && shown[at] <= '9') || (shown[at] >= 'a' && shown[at] <= 'z')); };
+    if (!filled(i)) {
+      ++i;
+      continue;
+    }
+    const uint32_t start = i;
+    while (filled(i)) ++i;
+    const uint32_t clock = t == InputType::Time ? count : t == InputType::DateTimeLocal && count >= 3 ? count - 3 : 4;
+    DatePart& part = out[count];
+    part = clock < 4 ? kClock[clock] : t == InputType::Week && count == 1 ? kWeek : kDay[count < 3 ? count : 2];
+    const int64_t unit = clock == 0 ? 3600000 : clock == 1 ? 60000 : clock == 2 ? 1000 : 1, size = part.high + 1;
+    if (clock < 4 && step > 0 && step % unit == 0 && step / unit < size && size % (step / unit) == 0) part.step = static_cast<int32_t>(step / unit);   // (quarters of an hour)
+    part.start = start;
+    part.end = i;
+    ++count;
+  }
+  return count;
+}
+
+uint32_t date_part_at(const DatePart* parts, uint32_t count, uint32_t caret) {
+  uint32_t at = 0;
+  while (caret != 0xFFFF && at + 1 < count && caret > parts[at].end) ++at;   // (before it was ever moved: the first)
+  return at;
+}
+
+int32_t date_part_number(StringView shown, const DatePart& part) {
+  int32_t number = 0;
+  for (uint32_t i = part.start; i < part.end; ++i) {
+    if (i >= shown.size() || shown[i] < '0' || shown[i] > '9' || number > 100000000) return -1;
+    number = number * 10 + (shown[i] - '0');
+  }
+  return number;
+}
+
+bool set_date_part(Node* n, uint32_t which, int32_t number) {
+  const InputType t = input_type(n);
+  allocators::IAllocator& a = n->owner->allocator();
+  String shown(a), next(a);
+  DatePart parts[kMostDateParts];
+  const uint32_t count = is_date_type(t) && date_shown(n, &shown) ? date_parts(n, shown.view(), parts) : 0;
+  if (which >= count) return false;
+  const DatePart& part = parts[which];
+  const bool milliseconds = part.high == 999;
+  const uint32_t width = part.year ? 4 : milliseconds ? 3 : 2;
+  char text[5] = {};
+  if (number < 0) {   // (the letters of the pattern)
+    const uint32_t clock = t == InputType::Time ? which : t == InputType::DateTimeLocal && which >= 3 ? which - 3 : 4;
+    const char letter = clock < 4 ? "hmsf"[clock] : part.year ? 'y' : t == InputType::Week ? 'w' : which == 1 ? 'm' : 'd';
+    for (uint32_t i = 0; i < width; ++i) text[i] = letter;
+  } else {
+    number = number < part.low ? part.low : number > part.high ? part.high : number;
+    for (uint32_t i = width; i > 0; --i, number /= 10) text[i - 1] = static_cast<char>('0' + number % 10);
+  }
+  if (!next.append(shown.view().first(part.start)) || !next.append(StringView(text, width)) || !next.append(shown.view().substr(part.end))) [[unlikely]] return false;
+  bool filled = false;
+  for (const char c : next.view()) filled = filled || (c >= '0' && c <= '9');
+  if (!filled) next.clear();
+  const uint64_t pattern = date_pattern(t).size();
+  if (next.size() == pattern + 3 && next.view().ends_with(":00") && valid_date_text(t, next.view())) next.truncate(pattern);   // (whole minutes are written without the seconds)
+  String had(a);
+  get_value(n, &had);
+  if (had.view().equals(next.view()) || !set_value(n, next.view(), false)) return false;
+  place_caret(n, part.start, part.start);
+  return true;
 }
 
 double date_scale(InputType t) { return t == InputType::Date ? static_cast<double>(kDayMs) : t == InputType::Week ? 7.0 * static_cast<double>(kDayMs) : 1; }

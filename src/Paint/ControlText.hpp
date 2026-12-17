@@ -34,6 +34,23 @@ struct CaretPlace {
 // False for a box that is no text control, or has no text boxes; or if memory ran out.
 [[nodiscard]] bool caret_place(const layout::BoxTree& tree, layout::BoxId control, const dom::Node* node, layout::FontMeasurer& measurer, CaretPlace* out);
 
+// The same for a place in what is typed that the caret is not at.
+[[nodiscard]] bool place_of(const layout::BoxTree& tree, layout::BoxId control, const dom::Node* node, layout::FontMeasurer& measurer, uint32_t caret, CaretPlace* out);
+
+// The other way round: the place in what is typed (a date field: in what it shows, dom::date_shown) that is nearest to a point. False as above.
+[[nodiscard]] bool caret_at(const layout::BoxTree& tree, layout::BoxId control, const dom::Node* node, layout::FontMeasurer& measurer, layout::LayoutUnit x, layout::LayoutUnit y, uint32_t* at);
+
+// Where the caret of a text area goes by lines as they are seen. `along` is how far along the line it keeps to when it goes up or down (negative: where it is now,
+// which is put there), so that it comes back to its column after a short line. False as above.
+enum class LineMove : uint8_t { Up, Down, Start, End };
+[[nodiscard]] bool caret_by_line(const layout::BoxTree& tree, layout::BoxId control, const dom::Node* node, layout::FontMeasurer& measurer, LineMove move, layout::LayoutUnit* along, uint32_t* at);
+
+// Where the selected text is, piece by piece. False if memory ran out.
+struct SelectedPlace {
+  layout::LayoutUnit x, y, width, height;
+};
+[[nodiscard]] bool selected_places(const layout::BoxTree& tree, layout::BoxId control, const dom::Node* node, layout::FontMeasurer& measurer, List<SelectedPlace>* out);
+
 // Changes `offsets` (before apply_scrolling) so that the caret of the control shows in it. False if memory ran out.
 [[nodiscard]] bool scroll_to_caret(const layout::BoxTree& tree, const dom::Node* control, layout::FontMeasurer& measurer, ScrollOffsets* offsets);
 

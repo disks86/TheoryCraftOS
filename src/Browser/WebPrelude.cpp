@@ -4875,18 +4875,21 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     Object.defineProperty(out, 'item', { value: function (i) { return out[i >>> 0] || null; } });
     return out;
   });
-  // The place in the text under a point of the window (null over a form control, whose text is no node, and where there is no text).
+  // The place in the text under a point of the window (null where there is no text). Over a field it is a place in what is typed there, which is no node: a range is
+  // beside the control then, a CaretPosition names the control itself.
   function CaretPosition() { throw new TypeError('Illegal constructor'); }
   hide(g, 'CaretPosition', CaretPosition);
-  attribute(CaretPosition.prototype, 'offsetNode', function () { if (!this.__range) throw new TypeError('Illegal invocation'); return this.__range.startContainer; });
-  attribute(CaretPosition.prototype, 'offset', function () { if (!this.__range) throw new TypeError('Illegal invocation'); return this.__range.startOffset; });
-  method(CaretPosition.prototype, 'getClientRect', function () { return rectsOf(this.__range).length ? this.__range.getBoundingClientRect() : null; });
-  method(DP, 'caretRangeFromPoint', function (x, y) { var at = caretAt(+x || 0, +y || 0); return at ? newRange(at[0], at[1], at[0], at[1]) : null; });
+  attribute(CaretPosition.prototype, 'offsetNode', function () { if (!this.__range) throw new TypeError('Illegal invocation'); return this.__control || this.__range.startContainer; });
+  attribute(CaretPosition.prototype, 'offset', function () { if (!this.__range) throw new TypeError('Illegal invocation'); return this.__control ? this.__at : this.__range.startOffset; });
+  method(CaretPosition.prototype, 'getClientRect', function () { if (this.__control) return new g.DOMRect(this.__rect[2], this.__rect[3], 0, this.__rect[4]); return rectsOf(this.__range).length ? this.__range.getBoundingClientRect() : null; });
+  method(DP, 'caretRangeFromPoint', function (x, y) { var at = caretAt(+x || 0, +y || 0); if (!at) return null; if (at.length > 2) at = [at[0].parentNode, idxOf(at[0])]; return newRange(at[0], at[1], at[0], at[1]); });
   method(DP, 'caretPositionFromPoint', function (x, y) {
     needArgs(arguments, 2, 'caretPositionFromPoint', 'Document');
     var at = caretAt(+x, +y);
     if (!at) return null;
-    var p = Object.create(CaretPosition.prototype);
+    var p = Object.create(CaretPosition.prototype), box = at;
+    if (at.length > 2) at = [at[0].parentNode, idxOf(at[0])];
+    if (box.length > 2 && box[1] >= 0) { hide(p, '__control', box[0]); hide(p, '__at', box[1]); hide(p, '__rect', box); }
     hide(p, '__range', newRange(at[0], at[1], at[0], at[1]));
     return p;
   });

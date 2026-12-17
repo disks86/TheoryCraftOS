@@ -16,6 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#include "Dom/Form.hpp"
 #include "Gui/Controls/PageView.hpp"
 #include "Gui/ClipboardText.hpp"
 #include "Gui/Window.hpp"
@@ -692,7 +693,10 @@ CursorShape PageView::cursor_shape(int32_t x, int32_t y) const {
   if (pressed_text_ && selecting_) return CursorShape::IBeam;
   paint::HitResult r;
   if (!hit(x, y, &r)) return CursorShape::Arrow;
-  return r.link ? CursorShape::Hand : r.text && selects_at(x, y) ? CursorShape::IBeam : CursorShape::Arrow;
+  if (r.link) return CursorShape::Hand;
+  const dom::Node* field = r.rect.width > 0 && picture_ ? picture_->node(r.node) : nullptr;
+  if (field && r.cursor != static_cast<uint8_t>(browser::Cursor::Default) && (field->is_tag("textarea") || (field->is_tag("input") && dom::is_text_field(dom::input_type(field))))) return CursorShape::IBeam;   // (a click puts the caret there)
+  return r.text && selects_at(x, y) ? CursorShape::IBeam : CursorShape::Arrow;
 }
 
 // --- Text: selecting and finding -----------------------------------------------------------------------------------------------
