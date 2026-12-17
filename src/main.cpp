@@ -224,6 +224,7 @@
 #include "Hardware/Bus/Thunderbolt/ThunderboltNet.hpp"
 #include "Hardware/Bus/Thunderbolt/ThunderboltStartup.hpp"
 #include "Hardware/Bus/Thunderbolt/Usb4Policy.hpp"
+#include "Hardware/Bus/Thunderbolt/Usb4PolicyGroup.hpp"
 #include "Desktop/ThunderboltPrompts.hpp"
 #include "Kernel/Apic.hpp"
 #include "Kernel/Interrupts.hpp"
@@ -354,19 +355,19 @@ static kernel::Frame* on_intel_npu_interrupt(kernel::Frame* frame, void*) {
 #endif
 
 #ifdef TCOS_THUNDERBOLT
-// The desktop's PCIe questions answered through the USB4 connection policy.
+// The desktop's PCIe questions answered through the USB4 connection policies (one per controller).
 struct Usb4Approvals final : desktop::IThunderboltApprovals {
-  hardware::Usb4Policy* policy = nullptr;
+  hardware::Usb4PolicyGroup policies;
   bool next_request(Request* out) override {
     hardware::Usb4DeviceInfo info;
-    if (!policy || !policy->next_request(&info)) return false;
+    if (!policies.next_request(&info)) return false;
     out->id = info.uid;
     __builtin_memcpy(out->vendor, info.vendor, sizeof out->vendor);
     __builtin_memcpy(out->name, info.name, sizeof out->name);
     return true;
   }
-  void approve(uint64_t id, bool always) override { if (policy) policy->approve(id, always); }
-  void deny(uint64_t id) override { if (policy) policy->deny(id); }
+  void approve(uint64_t id, bool always) override { policies.approve(id, always); }
+  void deny(uint64_t id) override { policies.deny(id); }
 };
 
 // Moves the Thunderbolt interrupt (MSI-X or MSI, whichever is on) to another core, when the scheduler finds its work runs there (kernel::set_io_device_retarget).
@@ -419,15 +420,56 @@ static kernel::Frame* on_acpi_sci(kernel::Frame* frame, void* context) {
 #endif
 
 #ifdef TCOS_THUNDERBOLT
-// The firmware says Notify(device, 2) when the controller (or a root port above it) woke the machine: counted, for the desktop loop to act on.
+constexpr uint32_t kMostThunderboltControllers = kernel::kVectorThunderboltCount / 2;
+
+// The firmware says Notify(device, 2) when a controller (or a root port above it) woke the machine: counted, for the desktop loop to act on.
 struct ThunderboltWakeListener final : hardware::IAcpiNotifyListener {
+  struct Source {
+    acpi::Node* controller = nullptr;
+    uint32_t wakes = 0;
+  };
   hardware::AcpiEvents* events = nullptr;
-  acpi::Node* controller = nullptr;
-  uint32_t wakes = 0;
+  Source sources[kMostThunderboltControllers];
   void on_notify(acpi::Node* device, uint32_t value) override {
-    if (value == 2 && events && controller && events->is_within(device, controller)) ++wakes;
+    if (value != 2 || !events) return;
+    for (Source& source : sources)
+      if (source.controller && events->is_within(device, source.controller)) ++source.wakes;
   }
 };
+
+// One Thunderbolt / USB4 host interface and what belongs to it (a machine may have several: AMD's have one per port). Until `startup` has ended nothing else touches the driver.
+struct ThunderboltController {
+  ThunderboltController() = default;
+  ThunderboltController(const ThunderboltController&) = delete;
+  ThunderboltController& operator=(const ThunderboltController&) = delete;
+
+  hardware::PciAddress address = {0, 0, 0};
+  UniquePointer<hardware::ThunderboltDriver> driver;
+  UniquePointer<hardware::ThunderboltStartup> startup;
+  UniquePointer<hardware::FileTbKeyStore> keys;       // the keys of devices approved at the secure level
+  UniquePointer<hardware::ThunderboltNet> net;        // networking to another host on the cable (after the driver: it goes first)
+  hardware::ThunderboltNetLink* link = nullptr;       // its entry in the list of network interfaces, which outlives them both
+  // USB4 hosts (the software connection manager): USB 3 and DisplayPort tunnels for every device, PCIe only for those the user allows
+  // (asked on the desktop, "always" kept in /AppStore/Thunderbolt/Approved).
+  UniquePointer<hardware::FileUsb4ApprovalStore> approved;
+  UniquePointer<hardware::Usb4Policy> policy;
+  uint64_t devices = 0;
+  UniquePointer<hardware::PciMsix> msix;              // its MSI-X, when the machine delivers it
+  UniquePointer<hardware::PciMsi> msi;                // else its MSI
+  bool msi_working = false;                           // an interrupt arrived in the start-up check: the loop reads the channel only when one comes
+  uint8_t vector = 0;                                 // the control channel's; the next one is the data rings'
+  int32_t io_device = -1;                             // its entry in the scheduler's device table (kernel::register_io_device)
+  ThunderboltInterruptRoute route{&msix, &msi};
+  ThunderboltWakeListener::Source* wake = nullptr;    // where the firmware's wake notifications are counted
+  uint32_t wakes_seen = 0, interrupts_seen = 0, idle = 0;
+  bool asleep = false;                                // in D3hot: its registers are not read
+  uint64_t idle_since = 0;
+};
+
+// "Thunderbolt: PCI 0xc6:0x0.5: ..." - which of the controllers a line of the log is about.
+static Entry& thunderbolt_entry(Entry& e, const ThunderboltController& tb) {
+  return e.text("PCI ").hex(tb.address.bus).text(":").hex(tb.address.device).text(".").dec(tb.address.function).text(": ");
+}
 #endif
 
 #ifdef TCOS_AMD_VEGAM
@@ -2681,115 +2723,112 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
 #ifdef TCOS_THUNDERBOLT
     // The Thunderbolt / USB4 host interface: Thunderbolt 3 controllers through their own connection manager firmware (which the BIOS has to have started), USB4 ones through the
     // software connection manager and its policy (USB 3 and display tunnels at once). Devices that are connected are listed and announced on the desktop; none gets a PCIe tunnel,
-    // which would give it access to memory, until the user allows it. On by default (-DTCOS_THUNDERBOLT=OFF leaves it out); a USB4 controller (AMD Strix Halo) with nothing plugged in has run, no device and no Thunderbolt 3 controller yet.
-    // The controller is found here and brought up on a thread of its own (one that does not answer takes two seconds to give up on): the desktop loop does the rest, finish_thunderbolt(),
-    // once that has ended. Until then (`thunderbolt_startup` is set) nothing else touches the driver.
-    UniquePointer<hardware::ThunderboltDriver> thunderbolt;
-    UniquePointer<hardware::ThunderboltStartup> thunderbolt_startup;
-    UniquePointer<hardware::FileTbKeyStore> thunderbolt_keys;       // the keys of devices approved at the secure level
-    UniquePointer<hardware::ThunderboltNet> thunderbolt_net;        // networking to another host on the cable (after the driver: it goes first)
-    hardware::ThunderboltNetLink* thunderbolt_link = nullptr;       // its entry in the list of network interfaces, which outlives them both
-    // USB4 hosts (the software connection manager): USB 3 and DisplayPort tunnels for every device, PCIe only for those the user allows
-    // (asked on the desktop, "always" kept in /AppStore/Thunderbolt/Approved).
-    UniquePointer<hardware::FileUsb4ApprovalStore> usb4_approved;
-    UniquePointer<hardware::Usb4Policy> usb4_policy;
+    // which would give it access to memory, until the user allows it. On by default (-DTCOS_THUNDERBOLT=OFF leaves it out); the two USB4 controllers of an AMD Strix Halo machine have run with nothing plugged in, no device and no Thunderbolt 3 controller yet.
+    // The controllers are found here and each is brought up on a thread of its own (one that does not answer takes two seconds to give up on): the desktop loop does the rest,
+    // finish_thunderbolt(), once that has ended.
+    ThunderboltController thunderbolt_controllers[kMostThunderboltControllers];
+    uint32_t thunderbolt_count = 0;
     Usb4Approvals usb4_approvals;
-    UniquePointer<desktop::ThunderboltPrompts> thunderbolt_prompts;
-    uint64_t thunderbolt_devices = 0;
-    hardware::PciAddress thunderbolt_address = {0, 0, 0};
-    UniquePointer<hardware::PciMsix> thunderbolt_msix;              // its MSI-X, when the machine delivers it
-    UniquePointer<hardware::PciMsi> thunderbolt_msi;                // else its MSI
-    bool thunderbolt_msi_working = false;                           // an interrupt arrived in the start-up check: the loop reads the channel only when one comes
-    int32_t thunderbolt_io_device = -1;                             // its entry in the scheduler's device table (kernel::register_io_device)
-    ThunderboltInterruptRoute thunderbolt_route{&thunderbolt_msix, &thunderbolt_msi};
+    UniquePointer<desktop::ThunderboltPrompts> thunderbolt_prompts;   // (one for all of them: one question at a time)
     if (clock_ok && paging_ok) {
       for (uint32_t i = 0; i < pci.device_count(); ++i) {
         hardware::PciDeviceInfo d;
         if (!pci.pci_device(i, &d) || !hardware::ThunderboltDriver::supports(d)) continue;
+        if (thunderbolt_count == kMostThunderboltControllers) {
+          Entry(Level::Warning, "Thunderbolt").text("more than ").dec(kMostThunderboltControllers).text(" controllers: the others stay off");
+          break;
+        }
+        ThunderboltController& tb = thunderbolt_controllers[thunderbolt_count];
+        tb.address = d.address;
+        tb.vector = static_cast<uint8_t>(kernel::kVectorThunderboltFirst + 2 * thunderbolt_count);
+        ++thunderbolt_count;
         hardware::ThunderboltDriver::Config thunderbolt_config;
 #ifdef TCOS_THUNDERBOLT_START_FIRMWARE
         thunderbolt_config.start_firmware = true;
 #endif
-        thunderbolt = UniquePointer<hardware::ThunderboltDriver>::make(shared_allocator, shared_allocator, thunderbolt_config);
-        if (!thunderbolt) break;
-        thunderbolt_address = d.address;
-        if (thunderbolt->attach(pci, d, register_mapper)) thunderbolt_startup = UniquePointer<hardware::ThunderboltStartup>::make(shared_allocator, *thunderbolt);
-        if (thunderbolt_startup) {
-          thunderbolt_startup->begin();
+        tb.driver = UniquePointer<hardware::ThunderboltDriver>::make(shared_allocator, shared_allocator, thunderbolt_config);
+        if (tb.driver && tb.driver->attach(pci, d, register_mapper)) tb.startup = UniquePointer<hardware::ThunderboltStartup>::make(shared_allocator, *tb.driver);
+        if (tb.startup) {
+          tb.startup->begin();
         } else {
-          Entry(Level::Warning, "Thunderbolt").text(thunderbolt->model() ? thunderbolt->model()->name : "controller").text(" not started: its registers cannot be reached, or memory ran out");
-          thunderbolt = UniquePointer<hardware::ThunderboltDriver>();
+          Entry e(Level::Warning, "Thunderbolt");
+          thunderbolt_entry(e, tb).text(tb.driver && tb.driver->model() ? tb.driver->model()->name : "controller").text(" not started: its registers cannot be reached, or memory ran out");
+          tb.driver = UniquePointer<hardware::ThunderboltDriver>();
         }
-        break;
       }
     }
     // The part of the start that involves the rest of the system: interrupts, networking, the policy and its questions. True if the controller is up.
-    auto finish_thunderbolt = [&]() -> bool {
-      const hardware::ThunderboltDriver::Outcome outcome = thunderbolt_startup->finish();
-      thunderbolt_startup = UniquePointer<hardware::ThunderboltStartup>();
+    auto finish_thunderbolt = [&](ThunderboltController& tb) -> bool {
+      const hardware::ThunderboltDriver::Outcome outcome = tb.startup->finish();
+      tb.startup = UniquePointer<hardware::ThunderboltStartup>();
       if (outcome != hardware::ThunderboltDriver::Outcome::Started) {
-        Entry(Level::Warning, "Thunderbolt").text(thunderbolt->model() ? thunderbolt->model()->name : "controller").text(" not started: ").text(thunderbolt->message());
-        thunderbolt = UniquePointer<hardware::ThunderboltDriver>();
+        Entry e(Level::Warning, "Thunderbolt");
+        thunderbolt_entry(e, tb).text(tb.driver->model() ? tb.driver->model()->name : "controller").text(" not started: ").text(tb.driver->message());
+        tb.driver = UniquePointer<hardware::ThunderboltDriver>();
         return false;
       }
       if (!smb_random.ready()) smb_random.initialize();
-      thunderbolt_keys = UniquePointer<hardware::FileTbKeyStore>::make(shared_allocator, explorer_files.file_system(), shared_allocator);
-      if (thunderbolt_keys && thunderbolt->icm()) thunderbolt->icm()->set_secure(&smb_random, thunderbolt_keys.get());
+      tb.keys = UniquePointer<hardware::FileTbKeyStore>::make(shared_allocator, explorer_files.file_system(), shared_allocator);
+      if (tb.keys && tb.driver->icm()) tb.driver->icm()->set_secure(&smb_random, tb.keys.get());
       // MSI-X first (the first entry of the table carries the control channel's rings), then MSI: the handler, then the message to the core that runs this. Kept only if an interrupt
       // arrives for a request of the controller.
       const uint32_t tb_apic_id = kernel::running() ? kernel::apic::this_apic_id() : 0xFFFF;
+      const uint8_t data_vector = static_cast<uint8_t>(tb.vector + 1);
       if (tb_apic_id <= 0xFF) {
-        thunderbolt_io_device = kernel::register_io_device("thunderbolt", static_cast<int32_t>(kernel::current_core()));
-        kernel::set_device_interrupt_handler(kernel::kVectorThunderbolt, thunderbolt_io_device, &on_thunderbolt_interrupt, thunderbolt.get());
+        tb.io_device = kernel::register_io_device("thunderbolt", static_cast<int32_t>(kernel::current_core()));
+        kernel::set_device_interrupt_handler(tb.vector, tb.io_device, &on_thunderbolt_interrupt, tb.driver.get());
         auto check_interrupt = [&]() {
-          const uint32_t before = thunderbolt->interrupts();
-          thunderbolt->probe_control();
+          const uint32_t before = tb.driver->interrupts();
+          tb.driver->probe_control();
           hardware::delay_us(2000);
-          return thunderbolt->interrupts() != before;
+          return tb.driver->interrupts() != before;
         };
-        thunderbolt_msix = UniquePointer<hardware::PciMsix>::make(shared_allocator, pci, register_mapper);
-        kernel::set_device_interrupt_handler(kernel::kVectorThunderboltData, thunderbolt_io_device, &on_thunderbolt_interrupt, thunderbolt.get());
-        const uint8_t tb_vectors[2] = {kernel::kVectorThunderbolt, kernel::kVectorThunderboltData};     // (entry 0: the control channel, entry 1: the data rings)
-        if (thunderbolt_msix && thunderbolt_msix->enable(thunderbolt_address, tb_vectors, 2, tb_apic_id) && thunderbolt->use_interrupts(true, 0, 1)) thunderbolt_msi_working = check_interrupt();
-        if (!thunderbolt_msi_working) {
-          thunderbolt->use_interrupts(false);
-          thunderbolt_msix = UniquePointer<hardware::PciMsix>();
-          thunderbolt_msi = UniquePointer<hardware::PciMsi>::make(shared_allocator, pci);
-          if (thunderbolt_msi && thunderbolt_msi->enable(thunderbolt_address, 0xFEE00000u | (tb_apic_id << 12), kernel::kVectorThunderbolt) && thunderbolt->use_interrupts(true)) thunderbolt_msi_working = check_interrupt();
+        tb.msix = UniquePointer<hardware::PciMsix>::make(shared_allocator, pci, register_mapper);
+        kernel::set_device_interrupt_handler(data_vector, tb.io_device, &on_thunderbolt_interrupt, tb.driver.get());
+        const uint8_t tb_vectors[2] = {tb.vector, data_vector};     // (entry 0: the control channel, entry 1: the data rings)
+        if (tb.msix && tb.msix->enable(tb.address, tb_vectors, 2, tb_apic_id) && tb.driver->use_interrupts(true, 0, 1)) tb.msi_working = check_interrupt();
+        if (!tb.msi_working) {
+          tb.driver->use_interrupts(false);
+          tb.msix = UniquePointer<hardware::PciMsix>();
+          tb.msi = UniquePointer<hardware::PciMsi>::make(shared_allocator, pci);
+          if (tb.msi && tb.msi->enable(tb.address, 0xFEE00000u | (tb_apic_id << 12), tb.vector) && tb.driver->use_interrupts(true)) tb.msi_working = check_interrupt();
         }
-        if (!thunderbolt_msi_working) {
-          thunderbolt->use_interrupts(false);
-          thunderbolt_msi = UniquePointer<hardware::PciMsi>();
-          kernel::set_device_interrupt_handler(kernel::kVectorThunderbolt, thunderbolt_io_device, nullptr, nullptr);
-          kernel::set_device_interrupt_handler(kernel::kVectorThunderboltData, thunderbolt_io_device, nullptr, nullptr);
-          kernel::unregister_io_device(thunderbolt_io_device);
-          thunderbolt_io_device = -1;
+        if (!tb.msi_working) {
+          tb.driver->use_interrupts(false);
+          tb.msi = UniquePointer<hardware::PciMsi>();
+          kernel::set_device_interrupt_handler(tb.vector, tb.io_device, nullptr, nullptr);
+          kernel::set_device_interrupt_handler(data_vector, tb.io_device, nullptr, nullptr);
+          kernel::unregister_io_device(tb.io_device);
+          tb.io_device = -1;
         } else {
-          kernel::set_io_device_retarget(thunderbolt_io_device, &retarget_thunderbolt_interrupt, &thunderbolt_route);
+          kernel::set_io_device_retarget(tb.io_device, &retarget_thunderbolt_interrupt, &tb.route);
         }
       }
       // networking to another host: offered in our properties, an interface for the network stack that gets an address when the cable's other end answers
-      if (thunderbolt->xdomain_host()) thunderbolt_net = UniquePointer<hardware::ThunderboltNet>::make(shared_allocator, *thunderbolt->xdomain_host(), shared_allocator, smb_random);
-      if (thunderbolt_net && thunderbolt->xdomain_host()->offer_network(hardware::ThunderboltNet::offered_flags(hardware::ThunderboltNet::Config())) && thunderbolt_net->initialize()) {
-        UniquePointer<hardware::ThunderboltNetLink> link = UniquePointer<hardware::ThunderboltNetLink>::make(shared_allocator, thunderbolt_net.get());
+      if (tb.driver->xdomain_host()) tb.net = UniquePointer<hardware::ThunderboltNet>::make(shared_allocator, *tb.driver->xdomain_host(), shared_allocator, smb_random);
+      if (tb.net && tb.driver->xdomain_host()->offer_network(hardware::ThunderboltNet::offered_flags(hardware::ThunderboltNet::Config())) && tb.net->initialize()) {
+        UniquePointer<hardware::ThunderboltNetLink> link = UniquePointer<hardware::ThunderboltNetLink>::make(shared_allocator, tb.net.get());
         hardware::ThunderboltNetLink* raw = link.get();
-        if (link && network.adopt(util::move(link)) && stacks.add(*raw)) thunderbolt_link = raw;   // (a stack may join while the others run)
+        if (link && network.adopt(util::move(link))) {
+          tb.link = raw;                         // (from here on the list has it: it is told when the connection goes)
+          (void)stacks.add(*raw);                // (a stack may join while the others run; without room for one the interface is only listed)
+        }
         stacks.start_service();   // (if this is the first: else it runs already)
       }
       Entry e(Level::Ok, "Thunderbolt");
-      e.text(thunderbolt->model()->name).text(thunderbolt_msix ? " (MSI-X)" : thunderbolt_msi_working ? " (MSI)" : " (polled)");
-      if (thunderbolt->leftover_rings() != 0) e.text(", ").dec(thunderbolt->leftover_rings()).text(" ring(s) of the firmware stopped");
-      if (thunderbolt->icm()) {
-        e.text(", security level ").dec(static_cast<uint32_t>(thunderbolt->icm()->security_level())).text(", firmware ").dec(thunderbolt->icm()->driver_ready().rom_version).text(".").dec(thunderbolt->icm()->driver_ready().ram_version);
-      } else if (thunderbolt->usb4()) {
+      thunderbolt_entry(e, tb).text(tb.driver->model()->name).text(tb.msix ? " (MSI-X)" : tb.msi_working ? " (MSI)" : " (polled)");
+      if (tb.driver->leftover_rings() != 0) e.text(", ").dec(tb.driver->leftover_rings()).text(" ring(s) of the firmware stopped");
+      if (tb.driver->icm()) {
+        e.text(", security level ").dec(static_cast<uint32_t>(tb.driver->icm()->security_level())).text(", firmware ").dec(tb.driver->icm()->driver_ready().rom_version).text(".").dec(tb.driver->icm()->driver_ready().ram_version);
+      } else if (tb.driver->usb4()) {
         // the connection manager is ours: the routers found, and tunnels left by the BIOS that were switched off
-        e.text(", software connection manager: ").dec(thunderbolt->usb4()->present_count()).text(" router(s)");
-        if (thunderbolt->usb4()->preboot_tunnels_closed()) e.text(", ").dec(thunderbolt->usb4()->preboot_tunnels_closed()).text(" tunnel(s) of the BIOS closed");
+        e.text(", software connection manager: ").dec(tb.driver->usb4()->present_count()).text(" router(s)");
+        if (tb.driver->usb4()->preboot_tunnels_closed()) e.text(", ").dec(tb.driver->usb4()->preboot_tunnels_closed()).text(" tunnel(s) of the BIOS closed");
         e.text("; no PCIe tunnel is made until one is approved");
-        usb4_approved = UniquePointer<hardware::FileUsb4ApprovalStore>::make(shared_allocator, explorer_files.file_system(), shared_allocator);
-        usb4_policy = UniquePointer<hardware::Usb4Policy>::make(shared_allocator, *thunderbolt->usb4(), usb4_approved.get());
-        usb4_approvals.policy = usb4_policy.get();
-        if (usb4_policy) thunderbolt_prompts = UniquePointer<desktop::ThunderboltPrompts>::make(shared_allocator, shared_allocator, desktop.windows(), usb4_approvals);
+        tb.approved = UniquePointer<hardware::FileUsb4ApprovalStore>::make(shared_allocator, explorer_files.file_system(), shared_allocator);
+        tb.policy = UniquePointer<hardware::Usb4Policy>::make(shared_allocator, *tb.driver->usb4(), tb.approved.get());
+        if (tb.policy) (void)usb4_approvals.policies.add(*tb.policy);   // (as much room as there are controllers)
+        if (tb.policy && !thunderbolt_prompts) thunderbolt_prompts = UniquePointer<desktop::ThunderboltPrompts>::make(shared_allocator, shared_allocator, desktop.windows(), usb4_approvals);
       }
       return true;
     };
@@ -4899,21 +4938,23 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
 #endif
 #ifdef TCOS_THUNDERBOLT
     ThunderboltWakeListener thunderbolt_wake;
-    uint32_t thunderbolt_wakes_seen = 0;
-    auto arm_thunderbolt_wake = [&]() {                             // (once the controller is up)
+    auto arm_thunderbolt_wake = [&](ThunderboltController& tb) {      // (once the controller is up)
       if (!acpi_events) return;
-      acpi::Node* controller = acpi_events->find_pci_device(pci, thunderbolt_address);
+      acpi::Node* controller = acpi_events->find_pci_device(pci, tb.address);
       uint32_t thunderbolt_node = 0;
-      if (thunderbolt_io_device >= 0 && controller && acpi_events->proximity_domain(controller, &thunderbolt_node))   // (its node, for where its interrupt may go)
-        kernel::set_io_device_node(thunderbolt_io_device, thunderbolt_node);
+      if (tb.io_device >= 0 && controller && acpi_events->proximity_domain(controller, &thunderbolt_node))   // (its node, for where its interrupt may go)
+        kernel::set_io_device_node(tb.io_device, thunderbolt_node);
       thunderbolt_wake.events = acpi_events.get();
-      thunderbolt_wake.controller = controller;
+      tb.wake = &thunderbolt_wake.sources[&tb - thunderbolt_controllers];
+      tb.wake->controller = controller;
       acpi_events->set_listener(&thunderbolt_wake);
       hardware::AcpiEvents::WakeSource source;
-      if (controller && acpi_events->wake_source(controller, &source) && acpi_events->enable_wake(controller))
-        Entry(Level::Ok, "Thunderbolt").text("wake: ACPI event ").dec(source.gpe).text(" armed (from sleep state S").dec(source.deepest_state).text(")");
+      const bool armed = controller && acpi_events->wake_source(controller, &source) && acpi_events->enable_wake(controller);
+      Entry e(armed ? Level::Ok : Level::Info, "Thunderbolt");
+      if (armed)
+        thunderbolt_entry(e, tb).text("wake: ACPI event ").dec(source.gpe).text(" armed (from sleep state S").dec(source.deepest_state).text(")");
       else
-        Entry(Level::Info, "Thunderbolt").text(controller ? "the controller names no wake event in the ACPI tables" : "the controller is not described in the ACPI tables");
+        thunderbolt_entry(e, tb).text(controller ? "the controller names no wake event in the ACPI tables" : "the controller is not described in the ACPI tables");
     };
 #endif
     // The screen's brightness (the Fn keys and the firmware's brightness notifications): the panel's ACPI methods if the tables have them, else the PWM of the PCH as the firmware left it.
@@ -5475,62 +5516,66 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       }
 #endif
 #ifdef TCOS_THUNDERBOLT
-      if (thunderbolt_startup && thunderbolt_startup->finished() && finish_thunderbolt()) arm_thunderbolt_wake();
-      if (thunderbolt && !thunderbolt_startup) {
-        static uint32_t tb_seen = 0, tb_idle = 0;                   // with MSI the channel is read when an interrupt came (and now and then in case one was lost)
-        const uint32_t tb_arrived = thunderbolt->interrupts();
+      for (ThunderboltController& tb : thunderbolt_controllers) {
+        if (tb.startup && tb.startup->finished() && finish_thunderbolt(tb)) arm_thunderbolt_wake(tb);
+        if (tb.driver && !tb.startup) {
+          // with MSI the channel is read when an interrupt came (and now and then in case one was lost)
+          const uint32_t tb_arrived = tb.driver->interrupts();
 #ifdef TCOS_THUNDERBOLT_RUNTIME_PM
-        static bool tb_asleep = false;                              // in D3hot: its registers are not read
-        static uint64_t tb_idle_since = hardware::uptime_us();
-        if (tb_asleep) {
-          // the wake: the firmware's notification (an ACPI event polled below) or, failing that, the PME status of the function
-          if (thunderbolt_wake.wakes != thunderbolt_wakes_seen || thunderbolt->wake_pending()) {
-            thunderbolt_wakes_seen = thunderbolt_wake.wakes;
-            tb_asleep = thunderbolt->resume() != hardware::ThunderboltDriver::Outcome::Started;
-            tb_idle_since = hardware::uptime_us();
-            Entry(tb_asleep ? Level::Warning : Level::Info, "Thunderbolt").text(tb_asleep ? "did not come back from runtime suspend" : "back from runtime suspend");
-          }
-        }
-        if (!tb_asleep)
-#endif
-        if (!thunderbolt_msi_working || tb_arrived != tb_seen || ++tb_idle >= 250) {
-          tb_seen = tb_arrived;
-          tb_idle = 0;
-          thunderbolt->poll();
-          if (thunderbolt->usb4()) thunderbolt->usb4()->tick(hardware::uptime_us() / 1000);       // (the bandwidth groups' timers)
-          if (usb4_policy) usb4_policy->step();                                                   // (tunnels for new devices, the user's answers, displays)
-          if (thunderbolt_net) thunderbolt_net->poll();
-        }
-#ifdef TCOS_THUNDERBOLT_RUNTIME_PM
-        // Idle (no device, no other host, the firmware allows it) for half a minute: sleep, with the wake armed in ACPI so that a plugged in cable is noticed.
-        if (!tb_asleep) {
-          const uint64_t tb_now = hardware::uptime_us();
-          if (thunderbolt->device_count() != 0 || thunderbolt->xdomain_count() != 0 || !acpi_events || !thunderbolt_wake.controller) {
-            tb_idle_since = tb_now;
-          } else if (tb_now - tb_idle_since >= 30000000ull && thunderbolt->runtime_allowed()) {
-            tb_idle_since = tb_now;                                  // (whatever happens, the next try is half a minute away)
-            if (thunderbolt->runtime_suspend(true)) {
-              tb_asleep = true;
-              Entry(Level::Info, "Thunderbolt").text(thunderbolt->wake_armed() ? "runtime suspend, wake armed" : "runtime suspend");
+          if (tb.idle_since == 0) tb.idle_since = hardware::uptime_us();
+          if (tb.asleep) {
+            // the wake: the firmware's notification (an ACPI event polled below) or, failing that, the PME status of the function
+            if ((tb.wake && tb.wake->wakes != tb.wakes_seen) || tb.driver->wake_pending()) {
+              if (tb.wake) tb.wakes_seen = tb.wake->wakes;
+              tb.asleep = tb.driver->resume() != hardware::ThunderboltDriver::Outcome::Started;
+              tb.idle_since = hardware::uptime_us();
+              Entry e(tb.asleep ? Level::Warning : Level::Info, "Thunderbolt");
+              thunderbolt_entry(e, tb).text(tb.asleep ? "did not come back from runtime suspend" : "back from runtime suspend");
             }
           }
-        }
+          if (!tb.asleep)
 #endif
-        if (acpi_events) {
-          if (thunderbolt_wake.wakes != thunderbolt_wakes_seen) {
-            thunderbolt_wakes_seen = thunderbolt_wake.wakes;
-            Entry(Level::Info, "Thunderbolt").text("woken by the firmware's notification");
-            thunderbolt->poll();                                     // (what woke it is in the control channel)
+          if (!tb.msi_working || tb_arrived != tb.interrupts_seen || ++tb.idle >= 250) {
+            tb.interrupts_seen = tb_arrived;
+            tb.idle = 0;
+            tb.driver->poll();
+            if (tb.driver->usb4()) tb.driver->usb4()->tick(hardware::uptime_us() / 1000);       // (the bandwidth groups' timers)
+            if (tb.policy) tb.policy->step();                                                   // (tunnels for new devices, the user's answers, displays)
+            if (tb.net) tb.net->poll();
+          }
+#ifdef TCOS_THUNDERBOLT_RUNTIME_PM
+          // Idle (no device, no other host, the firmware allows it) for half a minute: sleep, with the wake armed in ACPI so that a plugged in cable is noticed.
+          if (!tb.asleep) {
+            const uint64_t tb_now = hardware::uptime_us();
+            if (tb.driver->device_count() != 0 || tb.driver->xdomain_count() != 0 || !tb.wake || !tb.wake->controller) {
+              tb.idle_since = tb_now;
+            } else if (tb_now - tb.idle_since >= 30000000ull && tb.driver->runtime_allowed()) {
+              tb.idle_since = tb_now;                                  // (whatever happens, the next try is half a minute away)
+              if (tb.driver->runtime_suspend(true)) {
+                tb.asleep = true;
+                Entry e(Level::Info, "Thunderbolt");
+                thunderbolt_entry(e, tb).text(tb.driver->wake_armed() ? "runtime suspend, wake armed" : "runtime suspend");
+              }
+            }
+          }
+#endif
+          if (tb.wake) {
+            if (tb.wake->wakes != tb.wakes_seen) {
+              tb.wakes_seen = tb.wake->wakes;
+              Entry e(Level::Info, "Thunderbolt");
+              thunderbolt_entry(e, tb).text("woken by the firmware's notification");
+              tb.driver->poll();                                     // (what woke it is in the control channel)
+            }
+          }
+          const uint64_t now_devices = tb.driver->device_count();
+          if (now_devices != tb.devices) {
+            const char* connected = tb.policy ? "A USB4 or Thunderbolt device was connected" : "A Thunderbolt device was connected (not authorized: no PCIe tunnel)";
+            desktop.notify(StringView("Thunderbolt"), StringView(now_devices > tb.devices ? connected : "A Thunderbolt device was removed"), gui::NoticeKind::Information);
+            tb.devices = now_devices;
           }
         }
-        if (thunderbolt_prompts) thunderbolt_prompts->pump();
-        const uint64_t now_devices = thunderbolt->device_count();
-        if (now_devices != thunderbolt_devices) {
-          const char* connected = usb4_policy ? "A USB4 or Thunderbolt device was connected" : "A Thunderbolt device was connected (not authorized: no PCIe tunnel)";
-          desktop.notify(StringView("Thunderbolt"), StringView(now_devices > thunderbolt_devices ? connected : "A Thunderbolt device was removed"), gui::NoticeKind::Information);
-          thunderbolt_devices = now_devices;
-        }
       }
+      if (thunderbolt_prompts) thunderbolt_prompts->pump();
 #endif
       uint32_t tools_width, tools_height;
       if (vmware_tools.take_resolution(&tools_width, &tools_height)) on_vbox_display_request(&vbox_display, tools_width, tools_height);
@@ -5566,16 +5611,18 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     }
 #endif
 #ifdef TCOS_THUNDERBOLT
-    thunderbolt_startup = UniquePointer<hardware::ThunderboltStartup>();   // (waits for a controller that is still being brought up)
-    if (acpi_events && thunderbolt_wake.controller) acpi_events->disable_wake(thunderbolt_wake.controller);
-    if (thunderbolt_link) thunderbolt_link->detach();                // (the network interface list keeps the entry; it stops using the connection before that goes)
-    if (thunderbolt_msix || thunderbolt_msi) {                      // (before the driver goes: the handler holds a pointer to it)
-      kernel::set_io_device_retarget(thunderbolt_io_device, nullptr, nullptr);   // (waits for a move in progress: it uses the MSI objects)
-      thunderbolt_msix = UniquePointer<hardware::PciMsix>();
-      thunderbolt_msi = UniquePointer<hardware::PciMsi>();
-      kernel::set_device_interrupt_handler(kernel::kVectorThunderbolt, thunderbolt_io_device, nullptr, nullptr);
-      kernel::set_device_interrupt_handler(kernel::kVectorThunderboltData, thunderbolt_io_device, nullptr, nullptr);
-      kernel::unregister_io_device(thunderbolt_io_device);
+    for (ThunderboltController& tb : thunderbolt_controllers) {
+      tb.startup = UniquePointer<hardware::ThunderboltStartup>();   // (waits for a controller that is still being brought up)
+      if (tb.wake && tb.wake->controller) acpi_events->disable_wake(tb.wake->controller);
+      if (tb.link) tb.link->detach();                // (the network interface list keeps the entry; it stops using the connection before that goes)
+      if (tb.msix || tb.msi) {                      // (before the driver goes: the handler holds a pointer to it)
+        kernel::set_io_device_retarget(tb.io_device, nullptr, nullptr);   // (waits for a move in progress: it uses the MSI objects)
+        tb.msix = UniquePointer<hardware::PciMsix>();
+        tb.msi = UniquePointer<hardware::PciMsi>();
+        kernel::set_device_interrupt_handler(tb.vector, tb.io_device, nullptr, nullptr);
+        kernel::set_device_interrupt_handler(static_cast<uint8_t>(tb.vector + 1), tb.io_device, nullptr, nullptr);
+        kernel::unregister_io_device(tb.io_device);
+      }
     }
 #endif
     desktop.save_browser_data();

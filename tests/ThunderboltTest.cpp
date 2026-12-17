@@ -35,6 +35,7 @@
 #include "Hardware/Bus/Thunderbolt/Usb4Domain.hpp"
 #include "FakeUsb4.hpp"
 #include "Hardware/Bus/Thunderbolt/Usb4Policy.hpp"
+#include "Hardware/Bus/Thunderbolt/Usb4PolicyGroup.hpp"
 #include "Hardware/Bus/Thunderbolt/ThunderboltXdomain.hpp"
 #include "Hardware/Bus/Thunderbolt/ThunderboltControl.hpp"
 #include "Hardware/Bus/Pci/PciMsix.hpp"
@@ -4242,6 +4243,47 @@ struct MemoryApprovals final : IUsb4ApprovalStore {
   void remove(uint64_t uid) override { for (size_t i = 0; i < ids.size(); ++i) if (ids[i] == uid) { ids.erase(ids.begin() + static_cast<long>(i)); return; } }
 };
 
+// Two controllers, each with a driver of its own and a dock behind it: the questions of both come one after the other, and an answer reaches only the controller the device is on.
+static void test_usb4_two_controllers() {
+  Usb4Rig first(false), second(false);
+  second.fabric.at(Usb4Rig::kD1).regs[7] ^= 0x5000;                          // (another dock: another id)
+  first.control.stop();
+  second.control.stop();
+  {
+    ThunderboltDriver a(first.alloc), b(second.alloc);
+    CHECK(a.start_device(first.chip, nullptr, TbGeneration::Usb4, nullptr) == ThunderboltDriver::Outcome::Started);
+    CHECK(b.start_device(second.chip, nullptr, TbGeneration::Usb4, nullptr) == ThunderboltDriver::Outcome::Started);
+    CHECK(a.device_count() == 1 && b.device_count() == 1 && a.usb4()->router(1)->uid != b.usb4()->router(1)->uid);
+    MemoryApprovals store;                                                   // (one file for both)
+    Usb4Policy policy_a(*a.usb4(), &store), policy_b(*b.usb4(), &store);
+    Usb4PolicyGroup group;
+    Usb4DeviceInfo request;
+    CHECK(!group.next_request(&request));
+    CHECK(group.add(policy_a) && group.add(policy_b));
+    policy_a.step();
+    policy_b.step();
+    const uint64_t dock_a = a.usb4()->router(1)->uid, dock_b = b.usb4()->router(1)->uid;
+    CHECK(group.next_request(&request) && request.uid == dock_a);
+    group.deny(dock_a);
+    policy_a.step();
+    policy_b.step();
+    CHECK(group.next_request(&request) && request.uid == dock_b);
+    group.approve(dock_b, true);
+    policy_a.step();
+    policy_b.step();
+    CHECK(!group.next_request(&request) && !a.usb4()->pcie_tunnelled(1) && b.usb4()->pcie_tunnelled(1) && store.contains(dock_b) && !store.contains(dock_a));
+    // one of them going away leaves the other alone
+    a.stop();
+    b.poll();
+    CHECK(b.device_count() == 1 && b.usb4()->pcie_tunnelled(1));
+    Usb4PolicyGroup full;
+    for (uint32_t i = 0; i < Usb4PolicyGroup::kMost; ++i) CHECK(full.add(policy_b));
+    CHECK(!full.add(policy_b));
+  }
+  first.control.start();                                                     // (the rigs' destructors stop them)
+  second.control.start();
+}
+
 static void test_usb4_policy() {
   Usb4Rig rig;
   Usb4Domain domain(rig.control, rig.nhi, rig.alloc);
@@ -4428,6 +4470,7 @@ int main() {
   test_usb4_asymmetric();
   test_usb4_clx();
   test_usb4_policy();
+  test_usb4_two_controllers();
   test_usb4_approval_file();
   test_usb4_other_hosts();
   test_usb4_titan_ridge_clx();

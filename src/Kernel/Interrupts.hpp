@@ -43,8 +43,6 @@ constexpr uint8_t kVectorYield = 0x41;     // software interrupt: give up the co
 constexpr uint8_t kVectorWakeup = 0x42;    // inter-processor interrupt: look for work
 constexpr uint8_t kVectorVirtioGpu = 0x50; // MSI-X: the virtio-gpu's command completions
 constexpr uint8_t kVectorAmdVegaM = 0x51;  // MSI: the Radeon RX Vega M's interrupt ring has vectors
-constexpr uint8_t kVectorThunderbolt = 0x52; // MSI: the Thunderbolt host interface's control channel rings
-constexpr uint8_t kVectorThunderboltData = 0x54; // MSI-X: the Thunderbolt data rings (networking)
 constexpr uint8_t kVectorAcpiSci = 0x53;   // I/O APIC: the ACPI system control interrupt
 constexpr uint8_t kVectorWifi = 0x55;      // MSI: the Intel Wi-Fi card (receive, firmware errors)
 constexpr uint8_t kVectorIntelNpu = 0x56;  // MSI: the Intel NPU (message channel, MMU faults, watchdogs)
@@ -58,6 +56,9 @@ constexpr uint8_t kVectorNetworkCount = 16;
 // the system call entry.)
 constexpr uint8_t kVectorStorageFirst = 0xA0;
 constexpr uint8_t kVectorStorageCount = 32;
+// MSI-X and MSI: the Thunderbolt and USB4 host interfaces, two vectors each: the control channel's rings, then the data rings (networking).
+constexpr uint8_t kVectorThunderboltFirst = 0x90;
+constexpr uint8_t kVectorThunderboltCount = 8;
 constexpr uint8_t kVectorSpurious = 0xFF;
 constexpr uint64_t kRflagsInterrupts = 1u << 9;
 #elif defined(__aarch64__)
