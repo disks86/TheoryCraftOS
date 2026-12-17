@@ -24,9 +24,9 @@ namespace browser {
 
 namespace {
 
-// Formats the font system reads. (WOFF 2 needs Brotli, which it does not have.) No format given: it is tried.
+// Formats the font system reads (not Embedded OpenType and SVG fonts). No format given: it is tried.
 constexpr bool readable(FontFormat format) {
-  return format == FontFormat::None || format == FontFormat::Woff || format == FontFormat::TrueType || format == FontFormat::OpenType || format == FontFormat::Collection;
+  return format == FontFormat::None || format == FontFormat::Woff || format == FontFormat::Woff2 || format == FontFormat::TrueType || format == FontFormat::OpenType || format == FontFormat::Collection;
 }
 
 font::FontStyle style_of(uint8_t css) { return css == 1 ? font::FontStyle::Italic : css == 2 ? font::FontStyle::Oblique : font::FontStyle::Normal; }
@@ -60,45 +60,90 @@ bool has_scheme(StringView address) {
 
 }  // namespace
 
+bool PageFonts::make_face(StringView family, const FontFace& css, Face* out) {
+  SharedPointer<font::WebFontFace> face = SharedPointer<font::WebFontFace>::make(allocator_, allocator_);
+  if (!face || !face->family.assign(family)) [[unlikely]] return false;
+  face->weight_min = css.weight_min;
+  face->weight_max = css.weight_max;
+  face->stretch_min = static_cast<uint16_t>(css.stretch_min_x10 / 10);
+  face->stretch_max = static_cast<uint16_t>(css.stretch_max_x10 / 10);
+  face->style = style_of(css.style);
+  for (const UnicodeRange& r : css.unicode_ranges)
+    if (!face->ranges.push_back({r.first, r.last})) [[unlikely]] return false;
+  out->face = face;
+  return true;
+}
+
+bool PageFonts::next_source(StringView sources, uint64_t* at, StringView* source) {
+  if (*at >= sources.size()) return false;
+  uint64_t end = sources.find('\n', *at);
+  if (end == StringView::npos) end = sources.size();
+  *source = sources.substr(*at, end - *at);
+  *at = end + 1;
+  return true;
+}
+
+bool PageFonts::absolute(allocators::IAllocator& allocator, StringView base, StringView value, String* out) {
+  if (value.starts_with("data:") || value.starts_with(kLocal) || value.starts_with(kBuffer)) return out->assign(value);
+  return resolve_reference(allocator, base, value, out);
+}
+
 bool PageFonts::declare(const StyleSheet& sheet, StringView base) {
-  sources_.clear();
-  faces_.clear();
-  list_ = SharedPointer<const font::WebFontList>();
+  css_faces_.clear();
   const uint32_t count = sheet.font_face_count();
-  if (count == 0) return true;
-  SharedPointer<font::WebFontList> list = SharedPointer<font::WebFontList>::make(allocator_, allocator_);
-  if (!list) [[unlikely]] return false;
   for (uint32_t i = 0; i < count; ++i) {
     FontFace css;
     if (!sheet.font_face(i, &css)) break;
-    Face entry;
-    entry.first_source = static_cast<uint32_t>(sources_.count());
-    const File* loaded = nullptr;
+    Face entry(allocator_);
     for (uint32_t k = 0; k < css.source_count; ++k) {
       const FontFaceSource& s = css.sources[k];
-      // (local() names a font of the machine by its full name: this system has only its own families, which the family list finds without a rule)
-      if (s.local || !s.supported_tech || !readable(s.format)) continue;
+      if (!s.supported_tech || !readable(s.format)) continue;
       String address(allocator_);
-      if (s.value.starts_with("data:") ? !address.assign(s.value) : !resolve_reference(allocator_, base, s.value, &address)) continue;
-      const File* known = find(address.view());
-      if (known && known->data && !loaded && entry.source_count == 0) loaded = known;
-      if (known && !known->data) continue;   // (tried before, without luck)
-      if (!sources_.push_back(util::move(address))) [[unlikely]] return false;
-      ++entry.source_count;
+      if (s.local) {
+        if (!address.assign(kLocal) || !address.append(s.value)) [[unlikely]] return false;
+      } else if (!absolute(allocator_, base, s.value, &address)) {
+        continue;
+      }
+      if (address.view().find('\n') != StringView::npos) continue;
+      if (!entry.sources.append(address.view()) || !entry.sources.push_back('\n')) [[unlikely]] return false;
     }
-    SharedPointer<font::WebFontFace> face = SharedPointer<font::WebFontFace>::make(allocator_, allocator_);
-    if (!face || !face->family.assign(css.family)) [[unlikely]] return false;
-    face->weight_min = css.weight_min;
-    face->weight_max = css.weight_max;
-    face->stretch_min = static_cast<uint16_t>(css.stretch_min_x10 / 10);
-    face->stretch_max = static_cast<uint16_t>(css.stretch_max_x10 / 10);
-    face->style = style_of(css.style);
-    for (const UnicodeRange& r : css.unicode_ranges)
-      if (!face->ranges.push_back({r.first, r.last})) [[unlikely]] return false;
-    face->failed = entry.source_count == 0;
-    if (loaded) face->file = loaded->data;
-    if (!faces_.push_back(entry) || !list->faces.push_back(SharedPointer<const font::WebFontFace>(face))) [[unlikely]] return false;
+    bool changed;
+    if (!make_face(css.family, css, &entry) || !settle(entry, &changed) || !css_faces_.push_back(util::move(entry))) [[unlikely]] return false;
   }
+  return publish();
+}
+
+bool PageFonts::settle(Face& entry, bool* changed) {
+  SharedPointer<const font::WebFontFile> data;
+  bool open = false;
+  StringView source;
+  for (uint64_t at = 0; next_source(entry.sources.view(), &at, &source);) {
+    const File* known = find(source);
+    open = !known;
+    if (known) data = known->data;
+    if (open || data) break;   // (one that was tried before, without luck, is passed over)
+  }
+  const bool failed = !open && !data;
+  *changed = data.get() != entry.face->file.get() || failed != entry.face->failed;
+  if (!*changed) return true;
+  SharedPointer<font::WebFontFace> face = copy_of(allocator_, *entry.face);
+  if (!face) [[unlikely]] return false;
+  face->file = data;
+  face->failed = failed;
+  entry.face = face;
+  return true;
+}
+
+bool PageFonts::publish() {
+  ++version_;
+  list_ = SharedPointer<const font::WebFontList>();
+  if (css_faces_.count() + script_faces_.count() == 0) return true;
+  SharedPointer<font::WebFontList> list = SharedPointer<font::WebFontList>::make(allocator_, allocator_);
+  if (!list) [[unlikely]] return false;
+  for (const Face& f : css_faces_.view())
+    if (!list->faces.push_back(f.face)) [[unlikely]] return false;
+  for (const Face& f : script_faces_.view())
+    if (!list->faces.push_back(f.face)) [[unlikely]] return false;
   list_ = list;
   return true;
 }
@@ -109,10 +154,30 @@ const PageFonts::File* PageFonts::find(StringView address) const {
   return nullptr;
 }
 
+uint64_t PageFonts::room() const {
+  const uint64_t left = loaded_bytes_ < kMaxTotalBytes ? kMaxTotalBytes - loaded_bytes_ : 0;
+  return left < kMaxFileBytes ? left : kMaxFileBytes;
+}
+
+// Remembers what came of an address, in place of what was known of it. Null if memory ran out.
+const PageFonts::File* PageFonts::keep(StringView address, SharedPointer<const font::WebFontFile> data) {
+  const uint64_t size = data ? data->sfnt.size() : 0;
+  for (File& f : files_) {
+    if (!f.address.view().equals(address)) continue;
+    loaded_bytes_ += size - (f.data ? f.data->sfnt.size() : 0);
+    f.data = data;
+    return &f;
+  }
+  File file(allocator_);
+  file.data = data;
+  if (!file.address.assign(address) || !files_.push_back(util::move(file))) [[unlikely]] return nullptr;
+  loaded_bytes_ += size;
+  return &files_[files_.count() - 1];
+}
+
 const PageFonts::File* PageFonts::fetch(StringView address, IFontSource& source) {
   if (const File* known = find(address)) return known;
-  File file(allocator_);
-  if (!file.address.assign(address)) [[unlikely]] return nullptr;
+  if (address.starts_with(kLocal)) return keep(address, font::load_local_font(allocator_, address.substr(kLocal.size()), room()));
   ByteBuffer bytes(allocator_);
   bool got;
   if (address.starts_with("data:")) {
@@ -121,38 +186,102 @@ const PageFonts::File* PageFonts::fetch(StringView address, IFontSource& source)
   } else {
     got = source.fetch_font(address, kMaxFileBytes, &bytes);
   }
-  const uint64_t room = kMaxTotalBytes - loaded_bytes_;
-  if (got) file.data = font::load_web_font(allocator_, bytes.view(), room < kMaxFileBytes ? room : kMaxFileBytes);
-  if (file.data) loaded_bytes_ += file.data->sfnt.size();
-  if (!files_.push_back(util::move(file))) [[unlikely]] return nullptr;
-  return &files_[files_.count() - 1];
+  return keep(address, got ? font::load_web_font(allocator_, bytes.view(), room()) : SharedPointer<const font::WebFontFile>());
 }
 
-bool PageFonts::load(ArrayView<const uint32_t> wanted, IFontSource& source) {
-  if (!list_ || wanted.size() == 0) return true;
+bool PageFonts::load(ArrayView<const uint32_t> wanted, IFontSource& source, bool* changed) {
+  *changed = false;
   for (const uint32_t w : wanted)   // (they download side by side)
-    if (w < faces_.count() && faces_[w].source_count != 0) {
-      const StringView address = sources_[faces_[w].first_source].view();
-      if (!address.starts_with("data:") && !find(address)) source.prefetch_font(address);
+    if (w < css_faces_.count()) {
+      uint64_t at = 0;
+      StringView address;
+      if (next_source(css_faces_[w].sources.view(), &at, &address) && !address.starts_with("data:") && !address.starts_with(kLocal) && !find(address)) source.prefetch_font(address);
     }
-  SharedPointer<font::WebFontList> list = SharedPointer<font::WebFontList>::make(allocator_, allocator_);
-  if (!list) [[unlikely]] return false;
-  for (const auto& face : list_->faces.view())
-    if (!list->faces.push_back(face)) [[unlikely]] return false;
   for (const uint32_t w : wanted) {
-    if (w >= faces_.count()) continue;
-    SharedPointer<font::WebFontFace> face = copy_of(allocator_, *list_->faces[w]);
-    if (!face) [[unlikely]] return false;
-    for (uint32_t k = 0; k < faces_[w].source_count && !face->file; ++k) {
-      const File* file = fetch(sources_[faces_[w].first_source + k].view(), source);
-      if (!file) [[unlikely]] return false;
-      face->file = file->data;
+    if (w >= css_faces_.count()) {
+      const uint32_t index = static_cast<uint32_t>(w - css_faces_.count());
+      bool told = index >= script_faces_.count();
+      for (const uint32_t a : asked_.view()) told = told || a == index;
+      if (!told && !asked_.push_back(index)) [[unlikely]] return false;
+      continue;
     }
-    face->failed = !face->file;
-    list->faces[w] = face;
+    Face& face = css_faces_[w];
+    StringView address;
+    for (uint64_t at = 0; next_source(face.sources.view(), &at, &address);) {
+      const File* file = fetch(address, source);
+      if (!file) [[unlikely]] return false;
+      if (file->data) break;
+    }
+    bool fresh;
+    if (!settle(face, &fresh)) [[unlikely]] return false;
+    *changed = *changed || fresh;
   }
-  list_ = list;
-  return true;
+  return !*changed || publish();
+}
+
+bool PageFonts::set_script_face(uint32_t index, StringView family, const FontFace& css, StringView sources, StringView base) {
+  if (index > script_faces_.count() || index >= kMaxScriptFaces) [[unlikely]] return false;
+  Face entry(allocator_);
+  StringView value;
+  for (uint64_t at = 0; next_source(sources, &at, &value);) {
+    String source(allocator_);
+    if (!absolute(allocator_, base, value, &source)) continue;
+    if (!entry.sources.append(source.view()) || !entry.sources.push_back('\n')) [[unlikely]] return false;
+  }
+  bool changed;
+  if (!make_face(family, css, &entry) || !settle(entry, &changed)) [[unlikely]] return false;
+  if (index < script_faces_.count()) script_faces_[index] = util::move(entry);
+  else if (!script_faces_.push_back(util::move(entry))) [[unlikely]] return false;
+  return publish();
+}
+
+bool PageFonts::remove_script_face(uint32_t index) {
+  if (index >= script_faces_.count()) [[unlikely]] return false;
+  script_faces_.remove_at(index);
+  asked_.clear();   // (the numbers are others now: what is still needed is asked for again)
+  drop_unused_buffers();
+  return publish();
+}
+
+void PageFonts::drop_unused_buffers() {
+  for (uint64_t i = files_.count(); i-- > 0;) {
+    if (!files_[i].address.view().starts_with(kBuffer)) continue;
+    bool used = false;
+    for (const Face& f : script_faces_.view()) {
+      StringView source;
+      for (uint64_t at = 0; next_source(f.sources.view(), &at, &source);) used = used || source.equals(files_[i].address.view());
+    }
+    if (used) continue;
+    if (files_[i].data) loaded_bytes_ -= files_[i].data->sfnt.size();
+    files_.remove_at(i);
+  }
+}
+
+void PageFonts::take_asked(List<uint32_t>* out) {
+  out->clear();
+  for (const uint32_t index : asked_.view()) out->push_back(index);
+  asked_.clear();
+}
+
+PageFonts::SourceState PageFonts::state(StringView source) const {
+  const File* known = find(source);
+  return !known ? SourceState::Unknown : known->data ? SourceState::Loaded : SourceState::Failed;
+}
+
+bool PageFonts::store(StringView source, ConstByteView bytes) {
+  const File* known = find(source);
+  if (known && known->data) return true;
+  SharedPointer<const font::WebFontFile> data = source.starts_with(kLocal) ? font::load_local_font(allocator_, source.substr(kLocal.size()), room())
+                                                                          : font::load_web_font(allocator_, bytes, room());
+  const bool usable = static_cast<bool>(data);
+  if (!keep(source, util::move(data))) [[unlikely]] return false;
+  bool changed = false, fresh;
+  for (List<Face>* faces : {&css_faces_, &script_faces_})
+    for (Face& f : *faces) {
+      if (!settle(f, &fresh)) [[unlikely]] return false;
+      changed = changed || fresh;
+    }
+  return (!changed || publish()) && usable;
 }
 
 bool rebase_css_urls(allocators::IAllocator& allocator, StringView css, StringView base, String* out) {

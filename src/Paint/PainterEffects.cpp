@@ -208,11 +208,15 @@ uint32_t conic_samples(const GradientData& g, float radius, graphics::GradientSt
 
 // ---- borders -----------------------------------------------------------------------------------------------------------
 
+// A colour so dark that its two shades would look the same gets two greys, as in other browsers (the border of a button is black).
+bool nearly_black(uint32_t c) { return ((c >> 16) & 0xFF) < 32 && ((c >> 8) & 0xFF) < 32 && (c & 0xFF) < 32; }
 uint32_t darker(uint32_t c) {
+  if (nearly_black(c)) return (c & 0xFF000000u) | 0x545454u;
   auto ch = [&](uint32_t v) { return static_cast<uint32_t>(to_byte(static_cast<float>(v) * 0.6f)); };
   return (c & 0xFF000000u) | (ch((c >> 16) & 0xFF) << 16) | (ch((c >> 8) & 0xFF) << 8) | ch(c & 0xFF);
 }
 uint32_t lighter(uint32_t c) {
+  if (nearly_black(c)) return (c & 0xFF000000u) | 0xA8A8A8u;
   auto ch = [&](uint32_t v) { return static_cast<uint32_t>(to_byte(static_cast<float>(v) + (255.0f - static_cast<float>(v)) * 0.35f)); };
   return (c & 0xFF000000u) | (ch((c >> 16) & 0xFF) << 16) | (ch((c >> 8) & 0xFF) << 8) | ch(c & 0xFF);
 }

@@ -334,6 +334,7 @@ bool DomBindings::custom_validity(const dom::Node* control, String* message) {
   return false;
 }
 
+WheelInterest DomBindings::wheel_interest() { return bind::wheel_interest(*impl_); }
 bool DomBindings::hears_keys() { return bind::hears_keys(*impl_); }
 void DomBindings::own_key_listeners() { impl_->own_keydown = bind::listener_count(*impl_, impl_->vm.global(), "keydown"); }
 

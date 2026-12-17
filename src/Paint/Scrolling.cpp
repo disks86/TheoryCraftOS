@@ -103,7 +103,7 @@ class Scroller {
  public:
   Scroller(BoxTree& tree, ScrollOffsets* offsets, List<ScrollArea>* areas) : tree_(tree), offsets_(*offsets), areas_(*areas) {}
 
-  bool run(uint32_t html, uint32_t body) {
+  bool run(uint32_t html, uint32_t body, const IRect& window, bool* sticks) {
     const BoxId root = tree_.root();
     if (root == layout::kNoBox) return true;
     give_to_window(root, html, body);
@@ -111,11 +111,19 @@ class Scroller {
     extent(tree_, root, LayoutUnit(), LayoutUnit(), true, 0, &all);
     Box& r = tree_.box(root);
     r.height = layout::max(r.height, all.bottom);   // (a page is as long as what is on it: <html> and <body> can be lower than their content)
+    if (!window.empty()) stick(root, window_of(window.x, window.y, window.right(), window.bottom()), LayoutUnit(), LayoutUnit(), 0);
+    if (sticks) *sticks = stuck_;
     walk(root, LayoutUnit(), LayoutUnit(), kEverywhere, 0);
     return !failed_;
   }
 
  private:
+  // What sticky boxes are held in.
+  struct Window {
+    LayoutUnit left, top, right, bottom;
+  };
+  static Window window_of(int32_t left, int32_t top, int32_t right, int32_t bottom) { return {LayoutUnit::from_px(left), LayoutUnit::from_px(top), LayoutUnit::from_px(right), LayoutUnit::from_px(bottom)}; }
+
   // The overflow of <html>, or of <body> when <html> says nothing, is the window's.
   void give_to_window(BoxId root, uint32_t html, uint32_t body) {
     const auto give = [](Box& b) {
@@ -172,7 +180,7 @@ class Scroller {
       shift(id, dx, dy);
       put_back(id, dx, dy, holds_absolutes(b), 0);
     }
-    stick(id, b, LayoutUnit(), LayoutUnit(), 0);
+    stick(id, {b.border.left, b.border.top, b.width - b.border.right, b.height - b.border.bottom}, LayoutUnit(), LayoutUnit(), 0);
   }
 
   // The boxes placed against this one, with those in its inline boxes.
@@ -204,7 +212,7 @@ class Scroller {
 
   // position: sticky: a box that would leave the area at an edge it names is held there, as long as the box around it is in view. (x, y) is where `id` is in the
   // area's border box.
-  void stick(BoxId id, const Box& area, LayoutUnit x, LayoutUnit y, uint32_t depth) {
+  void stick(BoxId id, const Window& area, LayoutUnit x, LayoutUnit y, uint32_t depth) {
     if (depth > kMaxDepth) [[unlikely]] return;
     const Box& around = tree_.box(id);
     for (const BoxId cid : around.children.view()) {
@@ -216,8 +224,9 @@ class Scroller {
       if (placeless(c) || c.style.position == Position::Fixed) continue;
       if (c.style.position == Position::Sticky) {
         const browser::Length* inset = c.style.inset;
-        c.x = held_at(c.x, c.width, x, area.border.left, area.width - area.border.right, inset[3], inset[1], around.content_left(), around.content_left() + around.content_width(), c.margin.left, c.margin.right);
-        c.y = held_at(c.y, c.height, y, area.border.top, area.height - area.border.bottom, inset[0], inset[2], around.content_top(), around.content_top() + around.content_height(), c.margin.top, c.margin.bottom);
+        stuck_ = true;
+        c.x = held_at(c.x, c.width, x, area.left, area.right, inset[3], inset[1], around.content_left(), around.content_left() + around.content_width(), c.margin.left, c.margin.right);
+        c.y = held_at(c.y, c.height, y, area.top, area.bottom, inset[0], inset[2], around.content_top(), around.content_top() + around.content_height(), c.margin.top, c.margin.bottom);
       }
       if (!clips(c)) stick(cid, area, x + c.x, y + c.y, depth + 1);
     }
@@ -243,6 +252,7 @@ class Scroller {
   ScrollOffsets& offsets_;
   List<ScrollArea>& areas_;
   bool failed_ = false;
+  bool stuck_ = false;   // a sticky box was found
 };
 
 }  // namespace
@@ -297,9 +307,9 @@ void ScrollArea::zoom(uint32_t percent) {
   max_y = z(max_y);
 }
 
-bool apply_scrolling(BoxTree& tree, uint32_t html, uint32_t body, ScrollOffsets* offsets, List<ScrollArea>* areas) {
+bool apply_scrolling(BoxTree& tree, uint32_t html, uint32_t body, ScrollOffsets* offsets, List<ScrollArea>* areas, const IRect& window, bool* sticks) {
   areas->clear();
-  return Scroller(tree, offsets, areas).run(html, body);
+  return Scroller(tree, offsets, areas).run(html, body, window, sticks);
 }
 
 bool scroll_into_view(const BoxTree& tree, uint32_t node, bool to_start, ScrollOffsets* offsets) {

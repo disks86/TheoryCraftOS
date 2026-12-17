@@ -714,7 +714,7 @@ bool read_style(Vm& vm, CanvasBitmap* bm, const Value& v, CanvasPaint* paint, St
 
 bool is_state_property(StringView k) {
   static const char* const kNames[] = {"fillStyle", "strokeStyle", "lineWidth", "lineCap", "lineJoin", "miterLimit", "lineDashOffset", "globalAlpha", "globalCompositeOperation",
-                                       "imageSmoothingEnabled", "textAlign", "textBaseline", "shadowBlur", "shadowOffsetX", "shadowOffsetY", "shadowColor", "font"};
+                                       "imageSmoothingEnabled", "textAlign", "textBaseline", "direction", "shadowBlur", "shadowOffsetX", "shadowOffsetY", "shadowColor", "font"};
   for (const char* n : kNames)
     if (k.equals(n)) return true;
   return false;
@@ -758,6 +758,7 @@ bool ctx_get(Vm& vm, JsObject* o, JsString* key, Value* out) {
     *out = str_value(vm, kNames[s.text_baseline < 6 ? s.text_baseline : 0]);
     return true;
   }
+  if (IS("direction")) { *out = str_value(vm, s.direction == 1 ? "ltr" : s.direction == 2 ? "rtl" : "inherit"); return true; }
   if (IS("shadowBlur")) { *out = num_value(s.shadow_blur); return true; }
   if (IS("shadowOffsetX")) { *out = num_value(s.shadow_x); return true; }
   if (IS("shadowOffsetY")) { *out = num_value(s.shadow_y); return true; }
@@ -808,7 +809,7 @@ HostClass::Set ctx_set(Vm& vm, JsObject* o, JsString* key, const Value& value) {
   if (IS("shadowBlur")) return number(&s.shadow_blur, [](double v) { return v >= 0; });
   if (IS("shadowOffsetX")) return number(&s.shadow_x, [](double) { return true; });
   if (IS("shadowOffsetY")) return number(&s.shadow_y, [](double) { return true; });
-  if (IS("lineCap") || IS("lineJoin") || IS("globalCompositeOperation") || IS("textAlign") || IS("textBaseline") || IS("shadowColor") || IS("font")) {
+  if (IS("lineCap") || IS("lineJoin") || IS("globalCompositeOperation") || IS("textAlign") || IS("textBaseline") || IS("direction") || IS("shadowColor") || IS("font")) {
     if (!arg_text(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
     const StringView t = text.view();
     if (IS("lineCap")) {
@@ -830,6 +831,10 @@ HostClass::Set ctx_set(Vm& vm, JsObject* o, JsString* key, const Value& value) {
       static const char* const kNames[] = {"alphabetic", "top", "hanging", "middle", "ideographic", "bottom"};
       for (uint8_t i = 0; i < 6; ++i)
         if (t.equals(kNames[i])) s.text_baseline = i;
+    } else if (IS("direction")) {
+      static const char* const kNames[] = {"inherit", "ltr", "rtl"};
+      for (uint8_t i = 0; i < 3; ++i)
+        if (t.equals(kNames[i])) s.direction = i;
     } else if (IS("shadowColor")) {
       uint32_t color;
       if (parse_color(t, &color)) s.shadow_color = color;
@@ -1595,8 +1600,26 @@ NATIVE(ctx_clear_rect) {
   return true;
 }
 
+// Does text drawn by the context run from right to left? With direction = "inherit" it does what the style of its canvas says (a canvas that is not in the page: left
+// to right). Called without the lock of the objects: working out a style may need them.
+bool runs_right_to_left(Vm& vm, PageObjects& objects, const Value& self) {
+  uint8_t direction = 0;
+  {
+    PageObjects::Lock lock(objects);
+    const CanvasBitmap* bm = context_bitmap(objects, self);
+    if (!bm) return false;
+    direction = bm->state().direction;
+  }
+  if (direction != 0) return direction == 2;
+  DomBindings::Impl& c = impl(vm);
+  const dom::Node* canvas = c.doc.by_serial(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(self.as_object()->host_data)));
+  Style s;
+  return canvas && canvas->is_tag("canvas") && dom::is_connected(canvas) && c.host.computed_style(canvas, &s) && s.direction == Direction::Rtl;
+}
+
 bool text_call(Vm& vm, const Value& self, const Value* args, uint32_t argc, bool stroke, const char* name) {
   PageObjects& objects = objs(vm);
+  const bool rtl = runs_right_to_left(vm, objects, self);
   PageObjects::Lock lock(objects);
   CanvasBitmap* bm = context_bitmap(objects, self);
   if (!bm) return true;
@@ -1608,7 +1631,7 @@ bool text_call(Vm& vm, const Value& self, const Value* args, uint32_t argc, bool
   if (argc > 3 && !args[3].is_undefined() && !vm.to_number(args[3], &max_width)) return false;
   if (!finite(x) || !finite(y)) return true;
   CanvasFont font;
-  if (objects.canvas_font(bm->state(), text, &font)) (void)draw_canvas_text(*bm, vm.allocator(), font, text, x, y, max_width, stroke);
+  if (objects.canvas_font(bm->state(), text, &font)) (void)draw_canvas_text(*bm, vm.allocator(), font, text, x, y, max_width, stroke, rtl);
   else if (stroke) bm->stroke_text(text.view(), x, y, max_width);
   else bm->fill_text(text.view(), x, y, max_width);
   objects.mark_dirty();
@@ -1618,13 +1641,14 @@ NATIVE(ctx_fill_text) { (void)result; return text_call(vm, self, args, argc, fal
 NATIVE(ctx_stroke_text) { (void)result; return text_call(vm, self, args, argc, true, "strokeText"); }
 
 NATIVE(ctx_measure_text) {
+  const bool rtl = runs_right_to_left(vm, objs(vm), self);
   CTX();
   String text(vm.allocator());
   if (!arg_text(vm, arg_at(args, argc, 0), &text)) return false;
   const double size = bm->state().font_size;
   CanvasTextMetrics t;
   CanvasFont font;
-  if (!objects.canvas_font(bm->state(), text, &font) || !measure_canvas_text(vm.allocator(), font, text, bm->state().text_align, bm->state().text_baseline, &t)) {
+  if (!objects.canvas_font(bm->state(), text, &font) || !measure_canvas_text(vm.allocator(), font, text, bm->state().text_align, bm->state().text_baseline, &t, rtl)) {
     t.width = t.right = bm->measure_text(text.view());
     t.ascent = t.font_ascent = size * 0.75, t.descent = t.font_descent = size * 0.25;
   }

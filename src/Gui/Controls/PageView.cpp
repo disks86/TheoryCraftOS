@@ -365,6 +365,7 @@ void PageView::note_mouse(MouseInput::Kind kind, const MouseArgs& args) {
     m.x = picture_mode_ ? to_css(args.x, zoom) : args.x - kMargin;
     m.y = picture_mode_ ? to_css(args.y + scroll_y_, zoom) : args.y + static_cast<int32_t>(top_) * kLineHeight;
   }
+  if (kind == Kind::Wheel) m.wheel = args.wheel, m.waits = wheel_interest_ == 2, m.view_x = args.x, m.view_y = args.y;
   MouseInput* last = mouse_count_ ? &mouse_queue_[(mouse_first_ + mouse_count_ - 1) % kMouseQueue] : nullptr;
   if (last && kind == Kind::Move && last->kind == Kind::Move) {
     *last = m;
@@ -465,11 +466,20 @@ bool PageView::scroll_area_by(int32_t x, int32_t y, int32_t pixels) {
   return false;
 }
 
+void PageView::wheel_scroll(int32_t x, int32_t y, int32_t wheel) {
+  UiGuard lock(this);
+  const int32_t lines = wheel > 0 ? -3 : wheel < 0 ? 3 : 0;
+  if (lines != 0 && scroll_area_by(x, y, lines * kLineHeight)) return;
+  scroll_by(lines);
+}
+
 void PageView::on_mouse_wheel(const MouseArgs& args) {
   UiGuard lock(this);
-  const int32_t lines = args.wheel > 0 ? -3 : args.wheel < 0 ? 3 : 0;
-  if (lines != 0 && scroll_area_by(args.x, args.y, lines * kLineHeight)) return;
-  scroll_by(lines);
+  if (args.wheel != 0 && wheel_interest_ != 0 && mouse_handler_.function && mouse_count_ < kMouseQueue) {   // (a page that does not answer does not keep the wheel)
+    note_mouse(MouseInput::Kind::Wheel, args);
+    if (wheel_interest_ == 2) return;
+  }
+  wheel_scroll(args.x, args.y, args.wheel);
 }
 
 bool PageView::press_area_bar(int32_t x, int32_t y) {

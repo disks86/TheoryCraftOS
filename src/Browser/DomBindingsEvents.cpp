@@ -107,6 +107,11 @@ NATIVE(add_event_listener) {
     const dom::Node* node = node_of(self);
     passive = target == vm.global() || (node && (node->type == dom::NodeType::Document || node == c.doc.document_element() || node == c.doc.body()));
   }
+  if (type.view().equals("wheel") || type.view().equals("mousewheel")) {
+    DomBindings::Impl& c = impl(vm);
+    (passive ? c.wheel_told : c.wheel_asked) = true;
+    c.wheel_old_name |= type.view().equals("mousewheel");
+  }
   JsObject* l = listeners_of(vm, target, true);
   JsString* key = vm.intern(type.view());
   Value list_value;
@@ -455,6 +460,12 @@ bool invoke(DomBindings::Impl& c, dom::Node* node, JsObject* current, StringView
     return l && vm.get_plain(l, vm.intern(type), &list_value) && list_value.is_object() ? list_value.as_object() : nullptr;
   };
   JsObject* list = current_list();
+  if ((!list || list->length == 0) && c.wheel_old_name && type.equals("wheel") && event_flag(vm, e, "isTrusted")) {   // nothing here listens for `wheel`: it is a mousewheel, as it was once called
+    vm.define_named(e, "type", str_value(vm, "mousewheel"));
+    const bool go_on = invoke(c, node, current, "mousewheel", phase, event);
+    vm.define_named(e, "type", str_value(vm, "wheel"));
+    return go_on;
+  }
   if (!list) return true;
   JsObject* entries = vm.new_array(list->length);
   if (!entries) return false;
@@ -520,6 +531,17 @@ Value make_event(DomBindings::Impl& c, StringView type, const EventInit& init, J
     if (StringView(interface).equals("MouseEvent") || StringView(interface).equals("PointerEvent")) {
       vm.define_named(e, "movementX", num_value(init.movement_x));
       vm.define_named(e, "movementY", num_value(init.movement_y));
+    }
+    if (type.equals("wheel")) {
+      vm.define_named(e, "deltaX", num_value(init.wheel_x));
+      vm.define_named(e, "deltaY", num_value(init.wheel_y));
+      vm.define_named(e, "deltaZ", num_value(0));
+      vm.define_named(e, "deltaMode", num_value(0));   // (pixels)
+      const double old_x = init.wheel_x * -1.2, old_y = init.wheel_y * -1.2;   // (what it was called before: 120 for a notch, up is positive)
+      vm.define_named(e, "wheelDeltaX", num_value(old_x));
+      vm.define_named(e, "wheelDeltaY", num_value(old_y));
+      vm.define_named(e, "wheelDelta", num_value(old_y != 0 ? old_y : old_x));
+      vm.define_named(e, "which", num_value(0));
     }
     if (StringView(interface).equals("PointerEvent")) {
       vm.define_named(e, "pointerId", num_value(1));
@@ -834,6 +856,12 @@ uint32_t listener_count(DomBindings::Impl& c, JsObject* target, StringView type)
   JsObject* l = listeners_of(c.vm, target, false);
   Value v;
   return l && c.vm.get_plain(l, c.vm.intern(type), &v) && v.is_object() ? v.as_object()->length : 0;
+}
+
+WheelInterest wheel_interest(DomBindings::Impl& c) {
+  if (c.wheel_asked || c.doc.has_wheel_handler) return WheelInterest::Asked;
+  Value v;
+  return c.wheel_told || inline_handler(c, nullptr, c.vm.global(), "wheel", &v) ? WheelInterest::Told : WheelInterest::None;
 }
 
 bool hears_keys(DomBindings::Impl& c) {

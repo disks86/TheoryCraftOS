@@ -1575,6 +1575,7 @@ void WebBrowser::settle() {
     else if (changed != 0) page_.invalidate_objects(ArrayView<const uint32_t>(nodes, changed));
   }
   update_key_capture();
+  page_.set_wheel_interest(static_cast<uint8_t>(live_->wheel_interest()));
   const uint64_t now_ms = __atomic_load_n(&uptime_ms_, __ATOMIC_ACQUIRE);
   const bool shown = __atomic_load_n(&page_shown_, __ATOMIC_ACQUIRE);
   const bool must = defer_scroll_ >= 0 || restore_scroll_ >= 0;
@@ -1787,17 +1788,22 @@ void WebBrowser::on_pointer(void* self, Control&) {
   b->settle();
 }
 
+static constexpr int32_t kWheelStep = 100;   // deltaY of one notch of the wheel, in CSS pixels (as in other browsers: pages divide by it)
+
 // The page's scripts hear what the mouse does. One release at a time: the click it makes is queued right after it and comes before the next press.
 void WebBrowser::on_mouse(void* self, Control& sender) {
   auto* b = static_cast<WebBrowser*>(self);
   PageView::MouseInput m;
   bool any = false;
   while (b->page_.take_mouse(&m)) {
-    if (!b->live_) continue;
     using From = PageView::MouseInput::Kind;
+    if (!b->live_) {
+      if (m.kind == From::Wheel && m.waits) b->page_.wheel_scroll(m.view_x, m.view_y, m.wheel);
+      continue;
+    }
     using To = browser::Page::PointerInput;
     To input;
-    input.kind = m.kind == From::Down ? To::Kind::Down : m.kind == From::Up ? To::Kind::Up : m.kind == From::Leave ? To::Kind::Leave : To::Kind::Move;
+    input.kind = m.kind == From::Down ? To::Kind::Down : m.kind == From::Up ? To::Kind::Up : m.kind == From::Leave ? To::Kind::Leave : m.kind == From::Wheel ? To::Kind::Wheel : To::Kind::Move;
     input.button = m.button == MouseButton::Right ? 2 : m.button == MouseButton::Middle ? 1 : 0;
     input.buttons = static_cast<uint8_t>((m.left ? 1 : 0) | (m.right ? 2 : 0) | (m.middle ? 4 : 0));
     input.ctrl = (m.modifiers & hardware::modifier::kControl) != 0;
@@ -1808,6 +1814,12 @@ void WebBrowser::on_mouse(void* self, Control& sender) {
     input.x = m.x;
     input.y = m.y;
     any = true;
+    if (m.kind == From::Wheel) {
+      input.wheel_y = m.wheel > 0 ? -kWheelStep : kWheelStep;
+      input.waits = m.waits;
+      if (b->live_->pointer(input) && m.waits) b->page_.wheel_scroll(m.view_x, m.view_y, m.wheel);
+      continue;
+    }
     if (!b->live_->pointer(input)) b->page_.drop_press();
     if (m.kind == From::Up) {
       b->queue(b->mouse_handler_, sender, true);
@@ -1848,7 +1860,9 @@ void WebBrowser::on_view_scrolled(void* self, Control&) {
     y = b->page_.scroll_y();
   }
   b->live_->set_scroll(y);
+  b->in_timers_ = true;   // (boxes that stick to the window move while it scrolls: they are drawn as often as a timer may, not for every step)
   b->settle();
+  b->in_timers_ = false;
 }
 
 void WebBrowser::update_media() {

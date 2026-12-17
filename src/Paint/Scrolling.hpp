@@ -56,7 +56,9 @@ constexpr int32_t kScrollBarThickness = 10;
 // Finds the boxes of `tree` (laid out, in page order: one inside another comes after it) and moves their content by `offsets`, which are held to what there is
 // (a box that is not there any more keeps its entry: it can come back). overflow on <html> and <body> belongs to the window, which scrolls the page: they are
 // not areas. False if memory ran out.
-[[nodiscard]] bool apply_scrolling(layout::BoxTree& tree, uint32_t html, uint32_t body, ScrollOffsets* offsets, List<ScrollArea>* areas);
+// `window`: the part of the page it shows (none for a picture of the whole page): what the sticky boxes that are in no area are held in. `sticks` becomes true if
+// there are any, whose place then depends on how far the page is scrolled.
+[[nodiscard]] bool apply_scrolling(layout::BoxTree& tree, uint32_t html, uint32_t body, ScrollOffsets* offsets, List<ScrollArea>* areas, const IRect& window = IRect(), bool* sticks = nullptr);
 
 // Changes `offsets` (before apply_scrolling) so that the box of `node` shows in every box it is inside of: at the top of each (`to_start`), or just far enough.
 // False if memory ran out.

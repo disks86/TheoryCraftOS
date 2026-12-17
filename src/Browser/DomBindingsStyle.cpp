@@ -959,6 +959,7 @@ Value build_computed_snapshot(DomBindings::Impl& c, dom::Node* element, PseudoEl
   else set("color", t.view());
   t.clear();
   if (s.background_argb != 0 && (s.background_argb >> 24) != 0xFF) rgba_text(s.background_argb, &t);
+  else if (!s.own_background && s.background_argb != 0) rgb_text(s.background_argb & 0xFFFFFFu, &t);   // (the face of a form control)
   else if (s.background) rgb_text(s.background, &t);
   else t.assign("rgba(0, 0, 0, 0)");
   set("backgroundColor", t.view());

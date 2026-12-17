@@ -24,6 +24,21 @@
 
 namespace browser {
 
+// The fonts of the page, for text on canvases and in drawings.
+class ICanvasFonts {
+ public:
+  // Null: there are none (the text is drawn in the screen font).
+  virtual font::FontSet* canvas_fonts() = 0;
+  // `text` is drawn with `font`: what that needs and is not loaded is to be loaded. (A canvas drawn before that has the text in another font, as in other browsers.)
+  virtual void want_glyphs(font::FontHandle font, StringView text) = 0;
+  // Changes when a drawing with text in it would look different with the fonts there are now.
+  virtual uint64_t fonts_version() { return 0; }
+
+ protected:
+  constexpr ICanvasFonts() = default;
+  ~ICanvasFonts() = default;
+};
+
 constexpr double kMostFontSize = 4096;   // pixels
 constexpr font::Fixed canvas_font_size(double px) { return static_cast<font::Fixed>((px < kMostFontSize ? px : kMostFontSize) * font::kFixedOne + 0.5); }
 
@@ -50,11 +65,12 @@ struct CanvasTextMetrics {
   double left = 0, right = 0, ascent = 0, descent = 0;    // of its ink
   double font_ascent = 0, font_descent = 0;               // of the font
 };
-// `align` and `baseline` as in CanvasState. False if memory ran out.
-[[nodiscard]] bool measure_canvas_text(allocators::IAllocator& allocator, const CanvasFont& font, StringView text, uint8_t align, uint8_t baseline, CanvasTextMetrics* out);
+// `align` and `baseline` as in CanvasState; `rtl`: the text is a paragraph that runs from right to left (and starts at the right). False if memory ran out.
+[[nodiscard]] bool measure_canvas_text(allocators::IAllocator& allocator, const CanvasFont& font, StringView text, uint8_t align, uint8_t baseline, CanvasTextMetrics* out,
+                                       bool rtl = false);
 
 // Draws `text` at (x, y) with the context's state (alignment, baseline, styles, transform); wider than `max_width` it is squeezed. False if memory ran out.
 [[nodiscard]] bool draw_canvas_text(CanvasBitmap& bitmap, allocators::IAllocator& allocator, const CanvasFont& font, StringView text, double x, double y, double max_width,
-                                    bool stroke);
+                                    bool stroke, bool rtl = false);
 
 }  // namespace browser

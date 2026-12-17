@@ -96,6 +96,8 @@ struct DomBindings::Impl {
   List<CustomValidity> custom_validity;   // setCustomValidity() messages of controls
   uint32_t own_keydown = 0;               // of the window's keydown listeners, how many are the browser's own
   int32_t scroll_line = 0;
+  // Listeners for `wheel` the page ever added: ones that may prevent scrolling, ones that only hear of it, and ones that use its old name, mousewheel.
+  bool wheel_asked = false, wheel_told = false, wheel_old_name = false;
   uint32_t pointer_capture = 0;   // the serial of the element that captured the pointer (0: none)
   int pointer_buttons = 0;        // the mouse buttons held
   bool page_hidden = false;   // document.hidden / visibilityState: true while the page is being left
@@ -253,6 +255,7 @@ void js_name_from_css(StringView css, String* out);
 // Fires `error` on the window for an uncaught exception in an event handler, hook or timer (text: what the exception said).
 void fire_error_event(DomBindings::Impl& c, StringView text);
 bool hears_keys(DomBindings::Impl& c);
+WheelInterest wheel_interest(DomBindings::Impl& c);
 uint32_t listener_count(DomBindings::Impl& c, JsObject* target, StringView type);
 }  // namespace bind
 

@@ -24,6 +24,7 @@
 #include "Layout/FontMeasurer.hpp"
 #include "Layout/Layout.hpp"
 #include "Layout/Table.hpp"
+#include "Paint/ControlText.hpp"
 #include "Paint/PaintBuilder.hpp"
 #include "Browser/ResourceScan.hpp"
 #include "Browser/Url.hpp"
@@ -144,7 +145,7 @@ Page::Page(allocators::IAllocator& allocator, IPageEnvironment& environment, Str
       workers_(allocator),
       computed_cache_(allocator),
       geometry_(allocator),
-      hit_map_(allocator),
+      inline_pieces_(allocator), hit_map_(allocator),
       scroll_offsets_(allocator),
       scroll_areas_(allocator),
       scrolled_(allocator) {
@@ -531,6 +532,7 @@ bool Page::load_document(StringView html) {
     EventInit bubbling;
     bubbling.cancelable = false;
     bindings_->dispatch(doc_.root(), "DOMContentLoaded", bubbling);
+    load_told_ = true;
     bindings_->set_ready_state("complete");
     EventInit plain;
     plain.cancelable = false;
@@ -538,6 +540,9 @@ bool Page::load_document(StringView html) {
     bindings_->dispatch(doc_.root(), "readystatechange", plain);
     bindings_->dispatch(nullptr, "load", plain);   // (load is the window's)
     bindings_->call_hook("__fire_pageshow", nullptr, 0);
+    // (with fonts of its own to lay text out with, document.fonts is ready after the first picture; if none comes, as for a page nobody looks at, soon)
+    const DomBindings::HookArg pending = DomBindings::HookArg::of(layout_fonts_ != nullptr && !fonts_told_ && web_fonts_.list());
+    bindings_->call_hook("__font_load_end", &pending, 1);
     if (bindings_->errors()) {
       String text(allocator_);
       bindings_->take_error(&text);
@@ -870,7 +875,9 @@ bool Page::render(HtmlDocument* out) {
   rendered_version_ = doc_.version();
   caret_dirty_ = false;
   rendered_media_ = media_;
+  pictured_ = true;
   deliver_object_events();
+  if (layout_fonts_) tell_font_news();
   return ok;
 }
 
@@ -910,7 +917,7 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
       layout_options.viewport_height = layout::LayoutUnit::from_px(media_.height);
       layout_options.measurer = &measurer;
       layout_options.sheet = &style_cache_;
-      ok = layout::layout_tree(out->tree, layout_options) && settle_scrolling(out->tree);
+      ok = layout::layout_tree(out->tree, layout_options) && settle_scrolling(out->tree, measurer);
     }
     lap(&phase_.layout);
     if (ok) {
@@ -919,11 +926,13 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
       paint_options.sheet = &style_cache_;
       paint_options.doc = &doc_;
       paint_options.focus = focus_;
+      paint_options.open_select = open_select_;
       paint_options.caret_hidden = !caret_visible_;
       paint_options.scroll_areas = scroll_areas_.view();
       ok = paint::build_display_list(out->tree, paint_options, &out->list);
     }
     if (!ok || !load_wanted_fonts(out->list, fonts)) break;
+    objects_.sync(doc_, object_environment(), address_.view(), media_, this);   // (the text in drawings takes up the fonts too)
   }
   out->fonts = web_fonts_.list();
   out->scroll_areas.clear();
@@ -938,9 +947,12 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
   rendered_version_ = doc_.version();
   caret_dirty_ = false;
   scroll_dirty_ = false;
+  fonts_dirty_ = false;
   rendered_media_ = media_;
+  pictured_ = true;
   deliver_object_events();
   fire_scroll_events();
+  tell_font_news();
   if (ok && bindings_) {   // (what is on screen has changed: intersection observers look again)
     bindings_->call_hook("__ro_run", nullptr, 0);   // (resize observers first, then intersection observers)
     lap(&phase_.observers);
@@ -1132,7 +1144,7 @@ bool Page::pointer(const PointerInput& input) {
   init.ctrl = input.ctrl;
   init.shift = input.shift;
   init.alt = input.alt;
-  if (pointer_seen_) {
+  if (pointer_seen_ && input.kind != Kind::Wheel) {
     init.movement_x = input.x - pointer_x_;
     init.movement_y = input.y - pointer_y_;
   }
@@ -1218,6 +1230,14 @@ bool Page::pointer(const PointerInput& input) {
         bindings_->clear_pointer_capture();
         follow_capture();
       }
+      break;
+    }
+    case Kind::Wheel: {
+      init.wheel_x = input.wheel_x;
+      init.wheel_y = input.wheel_y;
+      init.cancelable = input.waits;
+      dom::Node* n = under ? doc_.by_serial(under->serial) : nullptr;   // (a captured pointer does not capture the wheel)
+      wanted = !n || fire_pointer(n, "wheel", init);
       break;
     }
     case Kind::Leave: break;
@@ -1472,10 +1492,12 @@ void Page::scroll_node_into_view(dom::Node* node) {
 // their parent's border box, so the offsets of the ancestors are added on the way down).
 void Page::record_geometry(const layout::BoxTree& tree) {
   geometry_.clear();
+  inline_pieces_.clear();
   geometry_ready_ = true;
   geometry_version_ = doc_.version();
   geometry_serials_ = doc_.node_count();
   geometry_scrolled_ = false;
+  geometry_fonts_ = false;
   if (tree.empty()) return;
   struct Pending {
     layout::BoxId id;
@@ -1510,6 +1532,24 @@ void Page::record_geometry(const layout::BoxTree& tree) {
   }
 }
 
+// What scripts measure comes from the last layout. Before the first picture there is none: a script that runs while the page is still being read makes one of what
+// has been read so far, and again when more of it is there, so that the sizes it gets are right. (Up to kMostEarlyLayout for the whole page: a page that measures
+// in hundreds of scripts must come up at some point, and then the sizes are as old as refresh_geometry() lets them be.)
+bool Page::ensure_geometry() {
+  if (pictured_) {
+    if (geometry_version_ != doc_.version()) refresh_geometry();
+  } else if (!geometry_ready_ || geometry_version_ != doc_.version() || (load_told_ && !objects_early_)) {
+    constexpr uint64_t kMostEarlyLayout = 2000000;
+    if (load_told_) {   // (who waited for `load` finds the pictures of the page in place, at their sizes)
+      objects_early_ = true;
+      objects_.sync(doc_, object_environment(), address_.view(), media_, this);
+    }
+    refresh_geometry(!geometry_ready_ || early_layout_us_ < kMostEarlyLayout);
+    early_layout_us_ += geometry_cost_us_;
+  }
+  return geometry_ready_;
+}
+
 // A script asks for a size after the page changed: the boxes are made and laid out again (not painted), so that what it measures is what is there now. A page
 // that changes and measures in turn would lay out on every read, so the time spent here is held to a fifth: in between, the sizes are the last ones.
 void Page::refresh_geometry(bool force) {
@@ -1531,7 +1571,7 @@ void Page::refresh_geometry(bool force) {
     layout_options.viewport_height = layout::LayoutUnit::from_px(media_.height);
     layout_options.measurer = &measurer;
     layout_options.sheet = &style_cache_;
-    ok = layout::layout_tree(tree, layout_options) && settle_scrolling(tree);
+    ok = layout::layout_tree(tree, layout_options) && settle_scrolling(tree, measurer);
   }
   if (ok) record_geometry(tree);
   geometry_done_us_ = env_.monotonic_us();
@@ -1551,8 +1591,10 @@ void Page::record_inline_boxes(const layout::BoxTree& tree, const layout::Box& c
     piece.y = static_cast<double>(y100 + f.y.to_px100()) / 100.0;
     piece.width = static_cast<double>(f.width.to_px100()) / 100.0;
     piece.height = static_cast<double>(f.height.to_px100()) / 100.0;
-    if (const BoxRect* known = geometry_.find(b.node)) {
-      if (!known->pieces) continue;
+    const BoxRect* known = geometry_.find(b.node);
+    if (known && !known->pieces) continue;
+    if (!inline_pieces_.push_back({b.node, {piece.x, piece.y, piece.width, piece.height}})) [[unlikely]] note_error("Out of memory keeping where the lines are");
+    if (known) {
       const double right = known->x + known->width > piece.x + piece.width ? known->x + known->width : piece.x + piece.width;
       const double bottom = known->y + known->height > piece.y + piece.height ? known->y + known->height : piece.y + piece.height;
       piece.x = known->x < piece.x ? known->x : piece.x;
@@ -1566,18 +1608,30 @@ void Page::record_inline_boxes(const layout::BoxTree& tree, const layout::Box& c
 
 // --- Boxes that scroll ----------------------------------------------------------------------------------------------------------------
 
-bool Page::settle_scrolling(layout::BoxTree& tree) {
+bool Page::settle_scrolling(layout::BoxTree& tree, layout::FontMeasurer& measurer) {
   const dom::Node* html = doc_.document_element();
   const dom::Node* body = doc_.body();
   bool ok = true;
   if (scroll_target_ != 0) ok = paint::scroll_into_view(tree, scroll_target_, true, &scroll_offsets_);
   if (ok && reveal_node_ != 0) ok = paint::scroll_into_view(tree, reveal_node_, false, &scroll_offsets_);
-  return ok && paint::apply_scrolling(tree, html ? html->serial : 0, body ? body->serial : 0, &scroll_offsets_, &scroll_areas_);
+  // the text control that has the focus shows its caret, when that moved (else it stays where the wheel brought it); one that lost it shows its start again
+  const dom::Node* control = focused();
+  uint32_t start = 0, end = 0, caret = 0;
+  if (control && (control->is_tag("textarea") || (control->is_tag("input") && dom::is_text_field(dom::input_type(control))))) dom::get_selection(control, &start, &end, &caret);
+  else control = nullptr;
+  const uint32_t serial = control ? control->serial : 0;
+  if (caret_shown_in_ != 0 && caret_shown_in_ != serial) {
+    const dom::Node* left = doc_.by_serial(caret_shown_in_);
+    if (left && left->is_tag("input")) scroll_offsets_.remove(caret_shown_in_);
+  }
+  if (ok && control && (caret_shown_in_ != serial || caret_shown_at_ != caret)) ok = paint::scroll_to_caret(tree, control, measurer, &scroll_offsets_);
+  caret_shown_in_ = serial;
+  caret_shown_at_ = caret;
+  return ok && paint::apply_scrolling(tree, html ? html->serial : 0, body ? body->serial : 0, &scroll_offsets_, &scroll_areas_, {0, scroll_y_, media_.width, media_.height}, &page_sticks_);
 }
 
 bool Page::scroll_box(dom::Node* node, ScrollBox* out) {
-  if (!node || !geometry_ready_) return false;
-  if (geometry_version_ != doc_.version()) refresh_geometry();
+  if (!node || !ensure_geometry()) return false;
   for (const paint::ScrollArea& a : scroll_areas_) {
     if (a.node != node->serial) continue;
     *out = {a.x, a.y, a.max_x, a.max_y, a.view.width, a.view.height};
@@ -1626,9 +1680,8 @@ void Page::fire_scroll_events() {
 }
 
 bool Page::node_rect(dom::Node* node, double* rect8) {
-  if (!node || !geometry_ready_ || !dom::is_connected(node)) return false;
-  if (geometry_version_ != doc_.version()) refresh_geometry();
-  if (geometry_scrolled_) refresh_geometry(true);   // (a script scrolled a box and asks where things are now)
+  if (!node || !dom::is_connected(node) || !ensure_geometry()) return false;
+  if (geometry_scrolled_ || geometry_fonts_) refresh_geometry(true);   // (a script scrolled a box, or loaded a font, and asks where things are now)
   const BoxRect* r = geometry_.find(node->serial);
   if (!r && node->serial > geometry_serials_) {   // (an element made since the last layout has no box in it yet: the budget would make it 0 x 0, and
     refresh_geometry(true);                      // YouTube's grid, reading its width as 0, then waits for a resize that never comes)
@@ -1646,8 +1699,19 @@ bool Page::node_rect(dom::Node* node, double* rect8) {
   return true;
 }
 
+bool Page::node_boxes(dom::Node* node, List<NodeBox>* out) {
+  double r[8];
+  out->clear();
+  if (!node_rect(node, r)) return false;
+  const BoxRect* box = geometry_.find(node->serial);
+  if (!box || !box->pieces) return out->push_back({r[0], r[1], r[2], r[3]});
+  for (const InlinePiece& piece : inline_pieces_.view())
+    if (piece.node == node->serial && !out->push_back(piece.box)) [[unlikely]] return false;
+  return true;
+}
+
 int Page::node_clips(dom::Node* node) {
-  if (!node || !geometry_ready_) return -1;
+  if (!node || !ensure_geometry()) return -1;
   const BoxRect* r = geometry_.find(node->serial);
   return r ? (r->clips ? 1 : 0) : -1;
 }
@@ -1678,6 +1742,7 @@ void Page::set_scroll(int32_t y) {
   if (y < 0) y = 0;
   if (y == scroll_y_) return;
   scroll_y_ = y;
+  if (page_sticks_) scroll_dirty_ = geometry_scrolled_ = true;   // (the boxes that stick to the window are elsewhere on the page now)
   if (!bindings_) return;
   bindings_->set_scroll(y);
   EventInit bubbling;
@@ -1737,11 +1802,60 @@ bool Page::load_wanted_fonts(const paint::DisplayList& list, font::FontSet& font
    private:
     Page& page_;
   } source(*this);
-  if (!ok || !web_fonts_.load(wanted.view(), source)) [[unlikely]] {
+  bool changed = false;
+  if (!ok || !web_fonts_.load(wanted.view(), source, &changed)) [[unlikely]] {
     note_error("Out of memory loading the page's fonts");
     return false;
   }
-  return wanted.count() != 0;
+  return changed;
+}
+
+bool Page::font_face_set(uint32_t index, StringView family, StringView descriptors, StringView sources) {
+  String css(allocator_);
+  StyleSheet sheet(allocator_);
+  FontFace face;
+  if (!css.append("@font-face{font-family:f;src:local(f);") || !css.append(descriptors) || !css.push_back('}') || !sheet.parse(css.view()) || !sheet.font_face(0, &face) ||
+      !web_fonts_.set_script_face(index, family, face, sources, address_.view())) [[unlikely]] return false;
+  fonts_dirty_ = geometry_fonts_ = true;
+  return true;
+}
+
+bool Page::font_face_remove(uint32_t index) {
+  if (!web_fonts_.remove_script_face(index)) [[unlikely]] return false;
+  fonts_dirty_ = geometry_fonts_ = true;
+  return true;
+}
+
+int Page::font_source_state(StringView source) {
+  String address(allocator_);
+  return PageFonts::absolute(allocator_, address_.view(), source, &address) ? static_cast<int>(web_fonts_.state(address.view())) : 2;
+}
+
+bool Page::font_source_store(StringView source, ConstByteView bytes) {
+  if (source.empty()) return static_cast<bool>(font::load_web_font(allocator_, bytes, PageFonts::kMaxFileBytes));
+  String address(allocator_);
+  if (!PageFonts::absolute(allocator_, address_.view(), source, &address)) return false;
+  const SharedPointer<const font::WebFontList> before = web_fonts_.list();
+  const bool usable = web_fonts_.store(address.view(), bytes);
+  if (web_fonts_.list().get() != before.get()) fonts_dirty_ = geometry_fonts_ = true;
+  return usable;
+}
+
+void Page::tell_font_news() {
+  List<uint32_t> asked(allocator_);
+  web_fonts_.take_asked(&asked);
+  if (fonts_told_ && asked.count() == 0 && fonts_news_.get() == web_fonts_.list().get()) return;
+  fonts_told_ = true;
+  fonts_news_ = web_fonts_.list();
+  if (!bindings_) return;
+  String numbers(allocator_);
+  for (const uint32_t index : asked.view()) {
+    if (!numbers.empty()) numbers.push_back(',');
+    numbers.append_uint(index);
+  }
+  const DomBindings::HookArg arg = DomBindings::HookArg::of(numbers.view());
+  bindings_->call_hook("__font_news", &arg, 1);
+  flush_errors();
 }
 
 // :target is the element the fragment of the address names.
@@ -2869,7 +2983,7 @@ bool Page::press_key(dom::Node* n, FormKey k, char ch, uint8_t modifiers) {
 // --- Frames ------------------------------------------------------------------------------------------------------------------------
 
 bool Page::changed() const {
-  if (doc_.version() != rendered_version_ || media_ != rendered_media_ || fragment_pending_ || scroll_node_ || reveal_node_ || scroll_dirty_ || caret_dirty_) return true;
+  if (doc_.version() != rendered_version_ || media_ != rendered_media_ || fragment_pending_ || scroll_node_ || reveal_node_ || scroll_dirty_ || fonts_dirty_ || caret_dirty_ || canvas_wanted_.count() != 0) return true;
   for (uint64_t i = 0; i < frames_.count(); ++i)
     if (frames_[i]->page && frames_[i]->page->changed()) return true;
   return false;
@@ -2887,6 +3001,15 @@ bool Page::hears_keys() {
   for (uint64_t i = 0; i < frames_.count(); ++i)
     if (frames_[i]->page && frames_[i]->page->hears_keys()) return true;
   return false;
+}
+
+WheelInterest Page::wheel_interest() {
+  WheelInterest most = bindings_ ? bindings_->wheel_interest() : WheelInterest::None;
+  for (uint64_t i = 0; i < frames_.count(); ++i) {
+    const WheelInterest one = frames_[i]->page ? frames_[i]->page->wheel_interest() : WheelInterest::None;
+    most = one > most ? one : most;
+  }
+  return most;
 }
 
 bool Page::caret_blinks() const {
@@ -3164,6 +3287,7 @@ bool Page::sync_frames() {
     f->page = UniquePointer<Page>::make(allocator_, allocator_, f->env, address.view(), frame_media, scripts_enabled_ && !sandboxed);
     if (!f->page) continue;
     f->page->set_script_limits(instruction_limit_, memory_limit_);
+    f->page->set_layout_fonts(layout_fonts_);
     f->page->set_parent(this, n->serial, depth_ + 1);
     f->page->set_visible(!hidden_);
     f->page->set_character_set(frame_charset);

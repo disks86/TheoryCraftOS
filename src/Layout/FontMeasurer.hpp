@@ -53,7 +53,7 @@ class FontMeasurer final : public ITextMeasurer {
     bool used = false;
     uint32_t family_offset = 0, family_length = 0;
     uint16_t weight = 0, stretch = 0, size = 0;
-    bool italic = false, code = false;
+    bool italic = false, code = false, control = false;
     font::FontHandle handle;
   };
   static constexpr uint32_t kCacheSize = 64;

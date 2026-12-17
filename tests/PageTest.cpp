@@ -27,6 +27,7 @@
 #include <signal.h>
 #include <sys/time.h>
 #include <map>
+#include <memory>
 #include <algorithm>
 #include <time.h>
 #include <math.h>
@@ -41,6 +42,7 @@
 #include "Allocators/Allocator.hpp"
 #include "Gui/Controls/PageText.hpp"
 #include "Browser/Page.hpp"
+#include "Browser/Svg.hpp"
 #include "Dom/LegacyEncodings.hpp"
 #include "Browser/CacheStore.hpp"
 #include "Browser/ServiceWorker.hpp"
@@ -5718,14 +5720,14 @@ static void test_page_fonts() {
     };
     CHECK(page.render_picture(&picture, fonts));
     CHECK(picture.fonts && picture.fonts->faces.count() == 3 && picture.fonts->faces[0]->file && !picture.fonts->faces[1]->file && picture.fonts->faces[2]->failed);
-    CHECK(count("lib/fonts/mine.woff") == 1 && count("broken.ttf") == 1 && count("lost.woff") == 1 && count("bold.woff") == 0 && count("eot") == 0 && count("woff2") == 0);
+    CHECK(count("lib/fonts/mine.woff") == 2 && count("broken.ttf") == 1 && count("lost.woff") == 1 && count("bold.woff") == 0 && count("eot") == 0 && count("woff2") == 1);
     CHECK(count("lib/pics/dot.png") == 1 && count("not/this") == 0);
     page.set_scroll(1);
     page.run_due_timers(1e12);
     CHECK(std::string(page.log().data(), page.log().size()) == "true true true\n");
     PagePicture again(a);
     CHECK(page.render_picture(&again, fonts));   // (the bold text shows now)
-    CHECK(count("bold.woff") == 1 && count("lib/fonts/mine.woff") == 1 && count("lost.woff") == 1 && again.fonts->faces[1]->file);
+    CHECK(count("bold.woff") == 1 && count("lib/fonts/mine.woff") == 2 && count("lost.woff") == 1 && again.fonts->faces[1]->file);
     Page plain(a, env, "https://app.example/", media, false);
     plain.load("<p>iiii");
     PagePicture none(a);
@@ -5777,6 +5779,69 @@ struct PageTalk {
   }
 };
 static const char kRunner[] = "<i id=run onclick=\"new Function(this.getAttribute('data-code'))()\"></i>";
+
+static std::string read_text_file(const char* path);
+// Fonts made by scripts are drawn with, in the page and on canvases, and document.fonts says what the engine loads by itself.
+static void test_script_fonts() {
+  TestAllocator a;
+  MediaEnvironment media;
+  media.width = 400;
+  media.height = 300;
+  // (shapes: 1000 units to the em; the letters A and B, made by scripts/gen_web_font_test_data.py)
+  const std::string shapes = read_text_file("tests/data/webfonts/shapes.woff2"), otf = read_text_file("tests/data/webfonts/shapes.otf");
+  CHECK(!shapes.empty() && !otf.empty());
+  {
+    FakeEnvironment env(a);
+    for (const char* name : {"one", "two"}) env.net.answers[std::string("GET https://app.example/f/") + name + ".woff2"] = {200, "Content-Type: font/woff2\r\n", shapes};
+    env.blobs["https://app.example/f/css.otf"] = otf;
+    font::FontSet fonts(a);
+    fonts.add_bundled_fonts();
+    Page page(a, env, "https://app.example/p/page.html", media, true);
+    page.set_layout_fonts(&fonts);
+    PageTalk talk{page};
+    page.load((std::string(kRunner) + "<style>@font-face { font-family: Css; src: url(/f/css.otf) } @font-face { font-family: Gone; src: local(No Such), url(/f/gone.woff) } @font-face { font-family: Idle; src: url(/f/idle.woff) }"
+              "@font-face { font-family: Here; src: local('Courier New Bold') } span { font-size: 40px }</style>"
+              "<span id=plain>AB</span> <span id=one style='font-family:One'>AB</span> <span id=two style='font-family:Two'>AB</span> <span id=css style='font-family:Css'>AB</span>"
+              "<span id=gone style='font-family:Gone'>AB</span> <span id=here style='font-family:Here'>AB</span> <span id=bold style='font-family:monospace;font-weight:bold'>AB</span><canvas id=c width=100 height=50></canvas>"
+              "<script>var w = function (id) { return Math.round(document.getElementById(id).getBoundingClientRect().width * 10) / 10; }, fonts = document.fonts;"
+              "var bytes = fetch('/f/one.woff2').then(function (r) { return r.arrayBuffer(); }), one, two, names = function (e) { return e.type + ' ' + e.fontfaces.map(function (f) { return f.family; }).join(); };"
+              "['loading', 'loadingdone', 'loadingerror'].forEach(function (n) { fonts.addEventListener(n, function (e) { console.log(names(e)); }); });"
+              "fonts.ready.then(function () { console.log('ready', Array.from(fonts).map(function (f) { return f.family + ' ' + f.status; }).join()); });</script>").c_str());
+    page.run_due_timers(1);
+    CHECK(talk.said() == "");
+    PagePicture picture(a);
+    CHECK(page.render_picture(&picture, fonts));
+    page.run_due_timers(2);
+    CHECK(talk.said() == "loading \nloadingdone Css,Here\nloadingerror Gone\nready Css loaded,Gone error,Idle unloaded,Here loaded\n");
+    CHECK(!page.changed());
+    CHECK(talk.run("console.log(w('css') !== w('plain'), w('gone') === w('plain'), w('here') === w('bold'), w('one') === w('plain'))") == "true true true true\n");
+    // from bytes: at once once it is loaded, on the page and on a canvas
+    talk.run("bytes.then(function (b) { one = new FontFace('One', b); console.log(one.status); fonts.add(one); return one.loaded; }).then(function (f) { console.log(f === one, one.status, w('one') === w('css'));"
+             "var x = document.getElementById('c').getContext('2d'); x.font = '40px One, serif'; console.log(Math.abs(x.measureText('AB').width - w('css')) < 0.1); })");
+    for (int i = 0; i < 4; ++i) page.run_due_timers(1e18);
+    const std::string log(page.log().data(), page.log().size());
+    CHECK(log.find("true loaded true\ntrue\n") != std::string::npos && log.find("loadingdone One\n") != std::string::npos);
+    if (log.find("true loaded true\ntrue\n") == std::string::npos) printf("%s\n", log.c_str());
+    CHECK(page.changed());
+    CHECK(page.render_picture(&picture, fonts) && picture.fonts->faces.count() == 5 && picture.fonts->faces[4]->file);
+    // from an address: loaded when text needs it, and the page is drawn again
+    CHECK(talk.run("two = new FontFace('Two', 'url(../f/two.woff2)'); fonts.add(two); console.log(two.status)") == "unloaded\n");
+    for (int i = 0; i < 6; ++i) {
+      if (page.changed()) CHECK(page.render_picture(&picture, fonts));
+      page.run_due_timers(1e18);
+    }
+    CHECK(!page.changed() && talk.run("console.log(two.status, w('two') === w('css'))") == "loaded true\n");
+    CHECK(picture.fonts->faces.count() == 6 && picture.fonts->faces[5]->file);
+    // another family, other characters, and out again
+    CHECK(talk.run("two.family = 'Zwei'; console.log(w('two') === w('plain')); two.family = '\"Two\"'; console.log(w('two') === w('css')); two.unicodeRange = 'U+61'; console.log(w('two') === w('plain'));"
+                   "two.unicodeRange = 'U+41-42'; console.log(w('two') === w('css'), fonts.delete(two), w('two') === w('plain'), fonts.size); fonts.clear(); console.log(w('one') === w('plain'), fonts.size);"
+                   "fonts.add(one); console.log(w('one') === w('css'))") == "true\ntrue\ntrue\ntrue true true 5\ntrue 4\ntrue\n");
+    CHECK(page.render_picture(&picture, fonts) && picture.fonts->faces.count() == 5 && picture.fonts->faces[4]->file);
+    // nobody asked for the font no text uses
+    for (const std::string& f : env.fetched) CHECK(f.find("idle") == std::string::npos);
+  }
+  CHECK(a.live == 0);
+}
 
 // Boxes on a page that scroll by themselves (overflow: auto and scroll), and what scripts and the painter see of them.
 static void test_inner_scrolling_with(TestAllocator& a) {
@@ -5851,6 +5916,308 @@ static void test_inner_scrolling() {
   CHECK(a.live == 0);
 }
 
+// Form controls without any style of the page's, and with some: sizes (the ones Chrome gives them, where the fonts are the same), what is drawn, lists that open.
+static void test_control_looks_with(TestAllocator& a) {
+  MediaEnvironment media;
+  media.width = 600;
+  media.height = 400;
+  font::FontSet fonts(a);
+  fonts.add_bundled_fonts();
+  FakeEnvironment env(a);
+  Page page(a, env, "http://example.com/", media, true);
+  page.set_layout_fonts(&fonts);
+  PageTalk talk{page};
+  page.load((std::string("<!doctype html><style>body{margin:0;font:30px serif;color:red;line-height:3;text-align:right;letter-spacing:4px} .own{border:0;background:#0000ff;color:#fff;padding:0} .none{appearance:none} .unset{all:unset}"
+             " .block{display:block}</style>") + kRunner +
+             "<button id=b>Go</button><button id=own class=own>Go</button><button id=off disabled>Go</button><button id=un class=unset>Go</button><button id=tall style='width:100px;height:60px'>Go</button>"
+             "<input type=submit id=sub><input type=button id=empty value=''><input id=f value='some text'><input id=hint placeholder='type here'><input type=password id=pw value='a\xC3\xA9z'>"
+             "<input id=five size=5><input type=checkbox id=c checked><input type=radio id=r><input type=range id=range value=25><input type=color id=col value='#123456'><input type=file id=file><br>"
+             "<select id=s><option>a<option selected>a much longer one<optgroup label=G><option id=o3>third<option id=o4 disabled>fourth</optgroup></select><select id=list size=3><option id=l1>one<option id=l2>two<option>three<option id=l4>four</select>"
+             "<textarea id=t>one\ntwo\n\nfour</textarea><textarea id=t4 rows=4 cols=30></textarea><progress id=p value=.5></progress><meter id=m value=.9></meter><button id=bl class=block>Block</button>"
+             "<script>var started;</script><fieldset id=fs><legend id=lg>Name</legend><i id=in>x</i></fieldset>").c_str());
+  PagePicture picture(a);
+  CHECK(page.render_picture(&picture, fonts));
+  auto size = [&](const char* id) {
+    std::string s = talk.run((std::string("var r = document.getElementById('") + id + "').getBoundingClientRect(); console.log(Math.round(r.width) + 'x' + Math.round(r.height))").c_str());
+    return s.substr(0, s.size() - (s.empty() ? 0 : 1));
+  };
+  const struct { const char *id, *size; } sizes[] = {{"f", "185x21"}, {"five", "65x21"}, {"hint", "185x21"}, {"pw", "185x21"}, {"c", "13x13"}, {"r", "13x13"}, {"range", "129x16"}, {"col", "50x27"}, {"t", "182x36"},
+                                                     {"t4", "262x66"}, {"p", "160x16"}, {"m", "80x16"}, {"tall", "100x60"}, {"empty", "16x21"}};
+  for (const auto& s : sizes) {
+    const std::string got = size(s.id);
+    CHECK(got == s.size);
+    if (got != s.size) printf("   %s is %s, not %s\n", s.id, got.c_str(), s.size);
+  }
+  CHECK(size("b").substr(size("b").size() - 3) == "x21" && size("own").substr(size("own").size() - 3) == "x15");
+  CHECK(talk.run("w = function (id) { return document.getElementById(id).getBoundingClientRect().width; }; console.log(Math.round(w('b') - w('own')) == 16, w('s') > w('b') * 2, w('bl') < 100, w('sub') > w('b'))") == "true true true true\n");
+  CHECK(talk.run("var c = getComputedStyle(document.getElementById('b')); console.log(c.color, c.textAlign, c.letterSpacing, c.paddingLeft, c.borderTopWidth, c.boxSizing, c.display, c.backgroundColor)") ==
+        "rgb(0, 0, 0) center normal 6px 2px border-box inline-block rgb(239, 239, 239)\n");
+  // the frame of one: filled and lined; the page's own background instead of it
+  auto serial_of = [&](const char* id) {
+    for (uint32_t serial = 1; const dom::Node* n = page.document().by_serial(serial); ++serial) {
+      StringView v;
+      if (n->is_element() && dom::get_attribute(n, "id", &v) && v.equals(id)) return serial;
+    }
+    return 0u;
+  };
+  auto drawn = [&](const char* id) {   // the colours that fill something where the element is, and "|" for a line around it; then the text
+    const std::string at = talk.run((std::string("var r = document.getElementById('") + id + "').getBoundingClientRect(); console.log(Math.round(r.x), Math.round(r.y), Math.round(r.right), Math.round(r.bottom))").c_str());
+    int l = 0, t = 0, r = 0, b = 0;
+    CHECK(sscanf(at.c_str(), "%d %d %d %d", &l, &t, &r, &b) == 4);
+    std::string out;
+    for (uint64_t i = 0; i < picture.list.count(); ++i) {
+      const paint::Op& op = picture.list.op(i);
+      if (op.rect.x < l - 1 || op.rect.y < t - 1 || op.rect.right() > r + 1 || op.rect.bottom() > b + 1 || op.rect.width < 2) continue;
+      char color[16];
+      snprintf(color, sizeof color, "%08x ", op.color);
+      if (op.kind == paint::OpKind::FillRect) out += color;
+      if (op.kind == paint::OpKind::Border) out += "| ";
+      if (op.kind == paint::OpKind::Text) out += std::string(picture.list.text(op).data(), picture.list.text(op).size()) + " ";
+    }
+    return out;
+  };
+  const struct { const char *id, *drawn; } looks[] = {{"b", "ffefefef | Go "}, {"own", "ff0000ff Go "}, {"off", "4cefefef | Go "}, {"un", "Go "}, {"sub", "ffefefef | Submit "}, {"f", "ffffffff | some text "}, {"hint", "ffffffff | type here "},
+                                                      {"pw", "ffffffff | \xE2\x80\xA2\xE2\x80\xA2\xE2\x80\xA2 "}, {"c", "ff0075ff "}, {"r", "ffffffff | "}, {"col", "ffefefef | ff123456 | "}, {"t", "ffffffff | one two 30808080 e0707070 "},
+                                                      {"p", "ffefefef ff0075ff | "}, {"m", "ffefefef ff107c10 | "}, {"file", "ffefefef | Choose File  No file chosen "}};
+  for (const auto& s : looks) {
+    const std::string got = drawn(s.id);
+    CHECK(got == s.drawn);
+    if (got != s.drawn) printf("   %s is drawn as %s, not %s\n", s.id, got.c_str(), s.drawn);
+  }
+  // a list that opens is drawn over the page, below its control, and takes a click
+  auto rows = [&] {
+    std::string out;
+    bool inside = false;
+    for (uint64_t i = 0; i < picture.list.count(); ++i) {
+      const paint::Op& op = picture.list.op(i);
+      inside = inside || (op.kind == paint::OpKind::FillRect && op.color == 0x30000000u);
+      if (inside && op.kind == paint::OpKind::Text) out += std::string(picture.list.text(op).data(), picture.list.text(op).size()) + "|";
+    }
+    return out;
+  };
+  CHECK(rows().empty());
+  page.click(serial_of("s"), 1, 1);
+  CHECK(page.changed() && page.render_picture(&picture, fonts) && rows() == "a|a much longer one|G|third|fourth|");
+  page.click(serial_of("o4"), 1, 1);   // (disabled: it stays open)
+  CHECK(page.render_picture(&picture, fonts) && !rows().empty());
+  page.click(serial_of("o3"), 1, 1);
+  CHECK(page.render_picture(&picture, fonts) && rows().empty() && talk.run("console.log(document.getElementById('s').selectedIndex)") == "2\n");
+  // one that shows its options takes it on the option
+  CHECK(talk.run("var l = document.getElementById('l2').getBoundingClientRect(), o = document.getElementById('list').getBoundingClientRect(); console.log(l.height > 14, l.y > o.y, l.width > 20, document.getElementById('list').scrollHeight > document.getElementById('list').clientHeight)") ==
+        "true true true true\n");
+  page.click(serial_of("l2"), 1, 1);
+  CHECK(page.render_picture(&picture, fonts) && talk.run("console.log(document.getElementById('list').selectedIndex)") == "1\n");
+  // the caret: on its line in a text area (which scrolls to it), and in sight in a field with more text than room
+  auto caret = [&](const char* id) -> paint::IRect {
+    page.document().by_serial(serial_of(id));
+    CHECK(page.render_picture(&picture, fonts));
+    for (uint64_t i = 0; i < picture.list.count(); ++i) {
+      const paint::Op& op = picture.list.op(i);
+      if (op.kind == paint::OpKind::FillRect && op.rect.width == 1 && op.rect.height > 10) return op.rect;
+    }
+    return {};
+  };
+  auto top_of = [&](const char* id, const char* side) { return atoi(talk.run((std::string("console.log(Math.round(document.getElementById('") + id + "').getBoundingClientRect()." + side + "))").c_str()).c_str()); };
+  const auto put = [&](const char* id, uint32_t at) {
+    dom::Node* n = page.document().by_serial(serial_of(id));
+    page.click(n->serial, 1, 1);
+    dom::set_selection(n, at, at);
+    page.document().touch();
+  };
+  put("t", 0);
+  const paint::IRect first = caret("t");
+  CHECK(first.y >= top_of("t", "top") && first.y < top_of("t", "top") + 8 && first.x >= top_of("t", "left") && first.x < top_of("t", "left") + 6);
+  put("t", 7);   // ("two|")
+  const paint::IRect second = caret("t");
+  CHECK(second.y > first.y + 10 && second.x > first.x + 10);
+  put("t", 8);   // (the empty line: the area scrolls)
+  const paint::IRect third = caret("t");
+  CHECK(third.x == first.x && third.bottom() <= top_of("t", "bottom") && third.y > first.y && talk.run("console.log(document.getElementById('t').scrollTop > 5)") == "true\n");
+  talk.run("document.getElementById('five').value = 'a long text that does not fit'");
+  put("five", 29);
+  const paint::IRect at_end = caret("five");
+  CHECK(at_end.x > top_of("five", "left") + 30 && at_end.x < top_of("five", "right") && at_end.height > 10);
+  put("five", 0);
+  CHECK(caret("five").x < top_of("five", "left") + 8);
+  page.click(serial_of("in"), 1, 1);
+  CHECK(caret("five").empty());
+  // the legend stands in the border, which is left out behind it
+  CHECK(talk.run("var g = document.getElementById('lg').getBoundingClientRect(), s = document.getElementById('fs').getBoundingClientRect(); console.log(g.y === s.y, g.width < 200, document.getElementById('in').getBoundingClientRect().y >= g.bottom)") ==
+        "true true true\n");
+}
+// Boxes that stick to the window, the wheel, and the way text on canvases runs.
+static void test_sticky_wheel_direction_with(TestAllocator& a) {
+  MediaEnvironment media;
+  media.width = 400;
+  media.height = 200;
+  font::FontSet fonts(a);
+  fonts.add_bundled_fonts();
+  const auto serial_of = [](Page& page, const char* id) {
+    for (uint32_t serial = 1; const dom::Node* n = page.document().by_serial(serial); ++serial) {
+      StringView v;
+      if (n->is_element() && dom::get_attribute(n, "id", &v) && v.equals(id)) return serial;
+    }
+    return 0u;
+  };
+  {
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, true);
+    page.set_layout_fonts(&fonts);
+    PageTalk talk{page};
+    page.load((std::string("<!doctype html><style>body{margin:0}</style>") + kRunner +
+               "<div id=before style='height:50px'></div><div id=part style='height:500px'><div id=head style='position:sticky;top:10px;height:30px'><b id=in>x</b></div><div style='height:300px'></div>"
+               "<div id=low style='position:sticky;bottom:0;height:20px'></div></div><div style='height:1000px'></div><script>var scrolls = 0; addEventListener('scroll', function () { ++scrolls; });</script>").c_str());
+    PagePicture picture(a);
+    CHECK(page.render_picture(&picture, fonts) && !page.changed());
+    const char* kTops = "console.log(['head', 'in', 'low'].map(function (i) { return Math.round(document.getElementById(i).getBoundingClientRect().y); }).join())";
+    const auto tops = [&] {
+      const std::string s = talk.run(kTops);
+      return std::make_pair(atoi(s.c_str()), atoi(s.substr(s.rfind(',') + 1).c_str()));
+    };
+    CHECK(tops() == std::make_pair(50, 180));   // (the second is held at the bottom: its place is at 380)
+    page.set_scroll(100);
+    CHECK(page.changed());
+    CHECK(tops() == std::make_pair(10, 180));
+    CHECK(page.render_picture(&picture, fonts) && !page.changed() && tops() == std::make_pair(10, 180));
+    page.set_scroll(300);
+    CHECK(tops() == std::make_pair(10, 80) && page.render_picture(&picture, fonts));
+    page.set_scroll(530);   // (what it is in ends at 550: it goes with it)
+    CHECK(tops() == std::make_pair(-10, -150) && page.render_picture(&picture, fonts));
+    page.set_scroll(0);
+    CHECK(tops() == std::make_pair(50, 180) && talk.run("console.log(scrolls)") == "4\n");
+  }
+  {   // a page with nothing that sticks is not drawn again for scrolling
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, true);
+    page.set_layout_fonts(&fonts);
+    page.load("<!doctype html><p style='height:2000px'>x</p>");
+    PagePicture picture(a);
+    CHECK(page.render_picture(&picture, fonts));
+    page.set_scroll(100);
+    CHECK(!page.changed() && page.wheel_interest() == browser::WheelInterest::None);
+  }
+  const auto interest = [&](const char* html) {
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, true);
+    page.load(html);
+    return page.wheel_interest();
+  };
+  using browser::WheelInterest;
+  CHECK(interest("<div id=d></div><script>d.addEventListener('wheel', function () {})</script>") == WheelInterest::Asked);
+  CHECK(interest("<div id=d></div><script>d.addEventListener('wheel', function () {}, { passive: true })</script>") == WheelInterest::Told);
+  CHECK(interest("<script>addEventListener('wheel', function () {})</script>") == WheelInterest::Told);
+  CHECK(interest("<script>document.addEventListener('wheel', function () {}, { passive: false })</script>") == WheelInterest::Asked);
+  CHECK(interest("<div onwheel='return false'></div><script>1</script>") == WheelInterest::Asked);
+  CHECK(interest("<div id=d></div><script>d.onwheel = null</script>") == WheelInterest::None);
+  CHECK(interest("<div id=d></div><script>d.onwheel = function () {}</script>") == WheelInterest::Asked);
+  CHECK(interest("<script>onwheel = function () {}</script>") == WheelInterest::Told);
+  CHECK(interest("<script>addEventListener('click', function () {})</script>") == WheelInterest::None);
+  {
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, true);
+    page.set_layout_fonts(&fonts);
+    PageTalk talk{page};
+    page.load((std::string("<!doctype html><style>body{margin:0}</style>") + kRunner +
+               "<div id=out><div id=d style='height:50px'></div><div id=old style='height:50px'></div><div id=free style='height:50px'></div></div><script>"
+               "var said = []; function say(e) { said.push(e.type + ':' + e.target.id + ':' + e.deltaX + ',' + e.deltaY + ',' + e.deltaMode + ':' + e.wheelDelta + ':' + (e instanceof WheelEvent) + ':' + e.clientY + ':' + e.cancelable + ':' + e.ctrlKey); }"
+               "document.getElementById('d').addEventListener('wheel', function (e) { say(e); e.preventDefault(); });"
+               "document.getElementById('d').addEventListener('mousewheel', say);"
+               "document.getElementById('old').addEventListener('mousewheel', function (e) { say(e); e.preventDefault(); });"
+               "document.getElementById('out').addEventListener('wheel', function (e) { said.push('out ' + e.type); });</script>").c_str());
+    PagePicture picture(a);
+    CHECK(page.render_picture(&picture, fonts));
+    Page::PointerInput turn;
+    turn.kind = Page::PointerInput::Kind::Wheel;
+    turn.node = serial_of(page, "d");
+    turn.x = 5, turn.y = 6;
+    turn.wheel_y = 100;
+    turn.waits = turn.ctrl = true;
+    const auto said = [&] { return talk.run("console.log(said.join(' | ')); said = []"); };
+    CHECK(!page.pointer(turn) && said() == "wheel:d:0,100,0:-120:true:6:true:true | out wheel\n");
+    turn.waits = turn.ctrl = false;   // (it scrolled already: nothing to prevent)
+    turn.wheel_y = -100;
+    CHECK(page.pointer(turn) && said() == "wheel:d:0,-100,0:120:true:6:false:false | out wheel\n");
+    turn.waits = true;
+    turn.node = serial_of(page, "old");
+    CHECK(!page.pointer(turn) && said() == "mousewheel:old:0,-100,0:120:true:6:true:false | out wheel\n");
+    turn.node = serial_of(page, "free");
+    CHECK(page.pointer(turn) && said() == "out wheel\n");
+  }
+  {
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, true);
+    page.set_layout_fonts(&fonts);
+    PageTalk talk{page};
+    page.load((std::string("<!doctype html>") + kRunner + "<div id=w><canvas id=c width=200 height=40></canvas></div><script>var g = document.getElementById('c').getContext('2d');"
+               "g.font = '20px sans-serif'; function reach(t) { var m = g.measureText(t); return (m.actualBoundingBoxLeft > m.width / 2 ? 'left' : m.actualBoundingBoxRight > m.width / 2 ? 'right' : 'both'); }"
+               "function ink(x0, x1) { var d = g.getImageData(x0, 0, x1 - x0, 40).data, n = 0; for (var i = 3; i < d.length; i += 4) n += d[i] > 100; return n; }"
+               "function draws(t) { g.clearRect(0, 0, 200, 40); g.fillText(t, 100, 25); return (ink(0, 99) > 0 ? 'l' : '') + (ink(101, 200) > 0 ? 'r' : ''); }</script>").c_str());
+    CHECK(talk.run("console.log(g.direction, reach('WWWW'), draws('WWWW')); g.direction = 'rtl'; console.log(g.direction, reach('WWWW'), draws('WWWW'))") == "inherit right r\nrtl left l\n");
+    CHECK(talk.run("g.textAlign = 'end'; console.log(draws('WWWW')); g.textAlign = 'left'; console.log(draws('WWWW')); g.textAlign = 'right'; console.log(draws('WWWW')); g.textAlign = 'start'") == "r\nr\nl\n");
+    CHECK(talk.run("g.save(); g.direction = 'ltr'; g.direction = 'sideways'; console.log(g.direction, draws('WWWW')); g.restore(); console.log(g.direction); g.reset(); console.log(g.direction)") == "ltr r\nrtl\ninherit\n");
+    CHECK(talk.run("g.font = '20px sans-serif'; document.getElementById('w').style.direction = 'rtl'; console.log(g.direction, draws('WWWW')); document.getElementById('w').dir = 'rtl'; document.getElementById('c').style.direction = 'ltr'; console.log(draws('WWWW'))") ==
+          "inherit l\nr\n");
+    // the order of the text too: a full stop at the end of a right-to-left line is at its left
+    CHECK(talk.run("function first(t) { g.textAlign = 'left'; g.clearRect(0, 0, 200, 40); g.fillText(t, 100, 25); return ink(100, 106); } g.direction = 'ltr'; var a = first('WW.'); g.direction = 'rtl'; console.log(first('WW.') < a)") == "true\n");
+  }
+}
+static void test_sticky_wheel_direction() {
+  TestAllocator a;
+  test_sticky_wheel_direction_with(a);
+  CHECK(a.live == 0);
+}
+
+static void test_control_looks() {
+  TestAllocator a;
+  test_control_looks_with(a);
+  CHECK(a.live == 0);
+}
+
+// Scripts that measure while the page is still being read: sizes of what is there so far, as it is styled by then.
+static void test_early_layout_with(TestAllocator& a) {
+  MediaEnvironment media;
+  media.width = 300;
+  media.height = 200;
+  font::FontSet fonts(a);
+  fonts.add_bundled_fonts();
+  FakeEnvironment env(a);
+  env.files["http://example.com/s.css"] = ".late{width:77px;height:5px}";
+  env.blobs["http://example.com/dot.png"] = make_picture(a, 4, 4, 0xFFFF0000u);
+  Page page(a, env, "http://example.com/", media, true);
+  page.set_layout_fonts(&fonts);
+  page.load("<!doctype html><style>body{margin:0} div{height:20px} #scroll{overflow:auto;height:30px} #scroll p{height:100px;margin:0}</style><link rel=stylesheet href=s.css><div id=a>one</div>"
+            "<script>function h(id) { return document.getElementById(id).offsetHeight; } function box(id) { var r = document.getElementById(id).getBoundingClientRect(); return [r.x, r.y, r.width, r.height].join(); }"
+            "console.log(h('a'), box('a'), document.body.offsetHeight, document.documentElement.scrollHeight, document.getElementById('b'));</script>"
+            "<div id=b class=late>two</div><script>console.log(box('b'), document.body.offsetHeight, document.getElementById('b').offsetTop, document.getElementById('b').clientWidth);"
+            "document.getElementById('a').style.height = '50px'; console.log(box('b'), getComputedStyle(document.getElementById('b')).width);</script>"
+            "<span id=s>text</span><div id=scroll><p>x</p></div><script>console.log(box('s').split(',')[2] > 10, document.getElementById('s').getClientRects().length, document.getElementById('scroll').scrollHeight);"
+            "document.getElementById('scroll').scrollTop = 15; console.log(document.getElementById('scroll').scrollTop, document.querySelector('p').getBoundingClientRect().y - document.getElementById('scroll').getBoundingClientRect().y);</script>"
+            "<div style='width:60px'><b id=lines>word word word</b></div><script>var l = document.getElementById('lines').getClientRects(); console.log(l.length, l[0].y < l.item(1).y, l[2].height > 5, document.createElement('p').getClientRects().length);</script>"
+            "<style>#a{height:7px !important}</style><script>console.log(h('a'));</script><script defer src='data:text/javascript,console.log(1)'></script>"
+            "<img id=pic src=dot.png><script>document.addEventListener('DOMContentLoaded', function () { console.log('ready', h('scroll'), box('b')); });"
+            "addEventListener('load', function () { var i = document.getElementById('pic'); console.log('load', i.offsetWidth === i.naturalWidth && i.offsetWidth > 0, document.createElement('div').offsetHeight); });</script>"
+            "<iframe srcdoc=\"<style>body{margin:0}</style><p id=p style='width:40px;height:30px'></p><script>var r = document.getElementById('p').getBoundingClientRect(); parent.console.log('frame', r.width, r.height)</script>\"></iframe>");
+  const std::string log(page.log().data(), page.log().size());
+  const std::string wanted =
+      "20 0,0,300,20 20 200 null\n0,20,77,5 25 20 77\n0,50,77,5 77px\ntrue 1 100\n15 -15\n3 true true 0\n7\n";
+  CHECK(log.find(wanted) == 0 && log.find("ready 30 0,7,77,5\nload true 0\n") != std::string::npos);
+  if (log.find(wanted) != 0 || log.find("load true 0") == std::string::npos) printf("%s\n", log.c_str());
+  PagePicture picture(a);
+  CHECK(page.render_picture(&picture, fonts));
+  const std::string after(page.log().data(), page.log().size());
+  CHECK(after.find("frame 40 30\n") != std::string::npos);
+  if (after.find("frame 40 30") == std::string::npos) printf("%s\n", after.c_str());
+  // without fonts to lay out with there is nothing to measure
+  Page blind(a, env, "http://example.com/", media, true);
+  blind.load("<div id=a style='height:20px'></div><script>console.log(document.getElementById('a').offsetHeight)</script>");
+  CHECK(std::string(blind.log().data(), blind.log().size()) == "0\n");
+}
+static void test_early_layout() {
+  TestAllocator a;
+  test_early_layout_with(a);
+  CHECK(a.live == 0);
+}
+
 // The Tab key steps through links, controls and what has a tabindex; Enter follows a link; the ring is drawn for the keyboard only.
 static void test_keyboard_focus_with(TestAllocator& a) {
   MediaEnvironment media;
@@ -5871,7 +6238,7 @@ static void test_keyboard_focus_with(TestAllocator& a) {
   CHECK(page.render_picture(&picture, fonts));
   auto rings = [&] {
     uint32_t n = 0;
-    for (uint64_t i = 0; i < picture.list.count(); ++i) n += picture.list.op(i).kind == paint::OpKind::Border;
+    for (uint64_t i = 0; i < picture.list.count(); ++i) n += picture.list.op(i).kind == paint::OpKind::Border && picture.list.op(i).border_colors[0] == 0xFF005FCCu;   // (controls have lines of their own)
     return n;
   };
   CHECK(rings() == 0);
@@ -5947,6 +6314,248 @@ static void test_canvas_fonts() {
         inked += p < 255, soft += p > 0 && p < 255, right += p < 255 && x > 46;
       }
     CHECK(inked > 60 && soft > 20 && right == 0);
+  }
+  CHECK(a.live == 0);
+}
+
+// The text of a drawing asks for the web font it names, and is drawn with it once it is here.
+static void test_svg_web_font() {
+  TestAllocator a;
+  {
+    FakeEnvironment env(a);
+    const ConstByteView mono = font::bundled_mono_faces()[0].woff;
+    env.blobs["https://app.example/mine.woff"] = std::string(reinterpret_cast<const char*>(mono.data()), mono.size());
+    MediaEnvironment media;
+    media.width = 400;
+    media.height = 300;
+    font::FontSet fonts(a);
+    fonts.add_bundled_fonts();
+    Page page(a, env, "https://app.example/page.html", media, true);
+    page.set_layout_fonts(&fonts);
+    page.load("<style>@font-face { font-family: Mine; src: url(mine.woff) }</style><svg width=100 height=30><text x=2 y=20 style='font: 20px Mine, sans-serif'>iiii</text></svg>");
+    PagePicture picture(a);
+    const auto reach = [&] {   // the last column with ink in it: four narrow letters, or four that are as wide as all others
+      for (uint64_t i = 0; i < picture.list.count(); ++i) {
+        const paint::Op& op = picture.list.op(i);
+        if (op.kind != paint::OpKind::Object) continue;
+        Surface32 target(a, 100, 30);
+        graphics::SoftwareRenderer2D renderer(target.surface);
+        renderer.fill_rect({0, 0, 100, 30}, 0xFFFFFFFFu);
+        page.objects().paint_object(renderer, op.node, ObjectKind::Svg, 0, 0, 100, 30, Rect2D{0, 0, 100, 30});
+        for (int32_t x = 99; x >= 0; --x)
+          for (int32_t y = 0; y < 30; ++y)
+            if ((target.at(x, y) & 0xFF) < 128) return x;
+      }
+      return -1;
+    };
+    CHECK(page.render_picture(&picture, fonts));
+    (void)reach();   // (drawing it is what asks for the font, at the latest)
+    page.run_due_timers(1e18);
+    CHECK(page.render_picture(&picture, fonts));
+    int asked = 0;
+    for (const std::string& f : env.fetched) asked += f.find("mine.woff") != std::string::npos;
+    const int32_t last = reach();
+    CHECK(asked == 1 && last > 38 && last < 52);
+    if (asked != 1 || last <= 38 || last >= 52) printf("   asked %d times, ink up to %d\n", asked, last);
+  }
+  CHECK(a.live == 0);
+}
+
+// The filters and the text of drawings, by the colours of pixels; what Chrome draws was compared by eye and by difference when they were written.
+static void test_svg_filters_and_text() {
+  TestAllocator a;
+  {
+    font::FontSet fonts(a);
+    fonts.add_bundled_fonts();
+    struct Drawn {
+      explicit Drawn(TestAllocator& a) : image(a) {}
+      media::Image image;
+      uint32_t at(uint32_t x, uint32_t y) { return image.frame(0)[uint64_t{y} * image.width() + x]; }
+      // The box around everything that is inked more than a little, within columns [x0, x1) and rows [y0, y1).
+      std::string box(uint32_t x0 = 0, uint32_t x1 = 1000, uint32_t y0 = 0, uint32_t y1 = 1000) {
+        uint32_t l = 9999, t = 9999, r = 0, b = 0;
+        for (uint32_t y = y0; y < image.height() && y < y1; ++y)
+          for (uint32_t x = x0; x < image.width() && x < x1; ++x)
+            if (at(x, y) >> 24 > 100) l = std::min(l, x), t = std::min(t, y), r = std::max(r, x + 1), b = std::max(b, y + 1);
+        return r ? std::to_string(l) + " " + std::to_string(t) + " " + std::to_string(r) + " " + std::to_string(b) : "empty";
+      }
+    };
+    auto draw = [&](const std::string& content, Drawn* out) {
+      const std::string svg = "<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100'>" + content + "</svg>";
+      CHECK(rasterize_svg(a, StringView(svg.data(), svg.size()), &out->image, &fonts));
+    };
+    auto near = [](uint32_t got, uint32_t want, int by = 2) {
+      for (int shift = 0; shift < 32; shift += 8)
+        if (std::abs(static_cast<int>(got >> shift & 255) - static_cast<int>(want >> shift & 255)) > by) return false;
+      return true;
+    };
+    // a filter on a red square from 20 to 60: the colour of some pixels
+    struct Pixel {
+      uint32_t x, y, color;
+    };
+    auto filtered = [&](const char* name, const std::string& primitives, std::vector<Pixel> wanted, const char* attributes = "filterUnits='userSpaceOnUse' x='0' y='0' width='100' height='100' color-interpolation-filters='sRGB'") {
+      Drawn d(a);
+      draw(std::string("<filter id='f' ") + attributes + ">" + primitives + "</filter><rect x='20' y='20' width='40' height='40' fill='#ff0000' filter='url(#f)'/>", &d);
+      for (const Pixel& p : wanted)
+        if (!near(d.at(p.x, p.y), p.color)) {
+          printf("   filter %s at %u %u: %08x, not %08x\n", name, p.x, p.y, d.at(p.x, p.y), p.color);
+          ++g_failed;
+        }
+    };
+    filtered("flood", "<feFlood flood-color='#00ff00' flood-opacity='.5'/>", {{0, 0, 0x8000FF00}, {99, 99, 0x8000FF00}});
+    filtered("flood part", "<feFlood flood-color='blue' x='10' y='5' width='20' height='50%'/>", {{9, 20, 0}, {10, 5, 0xFF0000FF}, {29, 54, 0xFF0000FF}, {30, 20, 0}, {20, 55, 0}});
+    filtered("default region", "<feFlood flood-color='blue'/>", {{15, 30, 0}, {16, 16, 0xFF0000FF}, {63, 63, 0xFF0000FF}, {64, 30, 0}}, "");
+    filtered("box units", "<feFlood flood-color='blue' x='.5' y='0' width='.5' height='1'/>", {{39, 30, 0}, {40, 30, 0xFF0000FF}, {59, 59, 0xFF0000FF}, {60, 30, 0}}, "primitiveUnits='objectBoundingBox'");
+    filtered("offset", "<feOffset dx='10' dy='-5'/>", {{29, 30, 0}, {30, 15, 0xFFFF0000}, {69, 54, 0xFFFF0000}, {70, 30, 0}, {40, 55, 0}});
+    filtered("offset, not drawn outside", "<feOffset dx='30'/>", {{49, 30, 0}, {50, 30, 0xFFFF0000}, {63, 30, 0xFFFF0000}, {64, 30, 0}}, "");
+    // (a blurred edge is half of it; far inside nothing changes; the sum of the colour is kept)
+    filtered("blur", "<feGaussianBlur stdDeviation='4'/>", {{40, 40, 0xFFFF0000}, {3, 40, 0}, {77, 40, 0}});
+    for (const char* deviation : {"1", "1.5", "3", "4.4", "5"}) {
+      Drawn d(a);
+      draw(std::string("<filter id='f' filterUnits='userSpaceOnUse' x='0' y='0' width='100' height='100'><feGaussianBlur stdDeviation='") + deviation + " 0'/></filter><rect x='20' y='20' width='40' height='40' filter='url(#f)'/>", &d);
+      uint32_t sum = 0;
+      for (uint32_t x = 0; x < 100; ++x) sum += d.at(x, 40) >> 24;
+      CHECK(std::abs(static_cast<int>(sum) - 40 * 255) < 60 && std::abs(static_cast<int>(d.at(19, 40) >> 24) + static_cast<int>(d.at(20, 40) >> 24) - 255) <= 2);
+      CHECK(d.at(40, 19) == 0 && d.at(40, 20) >> 24 > 250);
+      for (uint32_t x = 0; x < 40; ++x) CHECK(std::abs(static_cast<int>(d.at(x, 40) >> 24) - static_cast<int>(d.at(79 - x, 40) >> 24)) <= 1 || deviation[0] == '3');
+    }
+    filtered("merge", "<feOffset dx='20' result='o'/><feFlood flood-color='blue' width='30' height='30' result='b'/><feMerge><feMergeNode in='o'/><feMergeNode in='b'/><feMergeNode in='SourceGraphic'/></feMerge>",
+             {{5, 5, 0xFF0000FF}, {25, 25, 0xFFFF0000}, {75, 30, 0xFFFF0000}, {75, 65, 0}});
+    filtered("matrix", "<feColorMatrix values='0 0 0 0 .2  0 0 0 0 .4  1 0 0 0 0  0 0 0 .5 0'/>", {{30, 30, 0x803366FF}, {5, 5, 0}});
+    filtered("luminance", "<feColorMatrix type='luminanceToAlpha'/>", {{30, 30, 0x36000000}});
+    filtered("saturate", "<feColorMatrix type='saturate' values='0'/>", {{30, 30, 0xFF363636}});
+    filtered("transfer", "<feFlood flood-color='#4080c0' flood-opacity='.5'/><feComponentTransfer><feFuncR type='table' tableValues='1 0'/><feFuncG type='discrete' tableValues='0 .2 .8 1'/><feFuncB type='gamma' exponent='2' offset='.1'/><feFuncA type='linear' slope='.5' intercept='.5'/></feComponentTransfer>",
+             {{5, 5, 0xC0BFCCAA}});
+    const std::string green = "<feFlood flood-color='#00ff00' x='40' y='0' width='60' height='100' result='g'/>";
+    filtered("over", green + "<feComposite in='SourceGraphic' in2='g'/>", {{30, 30, 0xFFFF0000}, {50, 30, 0xFFFF0000}, {80, 30, 0xFF00FF00}});
+    filtered("in", green + "<feComposite in='g' in2='SourceGraphic' operator='in'/>", {{30, 30, 0}, {50, 30, 0xFF00FF00}, {80, 30, 0}});
+    filtered("out", green + "<feComposite in='g' in2='SourceGraphic' operator='out'/>", {{30, 30, 0}, {50, 30, 0}, {80, 30, 0xFF00FF00}});
+    filtered("atop", green + "<feComposite in='g' in2='SourceGraphic' operator='atop'/>", {{30, 30, 0xFFFF0000}, {50, 30, 0xFF00FF00}, {80, 30, 0}});
+    filtered("xor", green + "<feComposite in='g' in2='SourceGraphic' operator='xor'/>", {{30, 30, 0xFFFF0000}, {50, 30, 0}, {80, 30, 0xFF00FF00}});
+    filtered("lighter", green + "<feComposite in='g' in2='SourceGraphic' operator='lighter'/>", {{30, 30, 0xFFFF0000}, {50, 30, 0xFFFFFF00}});
+    filtered("arithmetic", green + "<feComposite in='g' in2='SourceGraphic' operator='arithmetic' k2='.25' k3='.5' k4='.1'/>", {{5, 5, 0x1AFFFFFF}, {50, 30, 0xD9B4691E}});
+    for (const auto& [mode, color] : std::vector<std::pair<const char*, uint32_t>>{{"normal", 0xFF4080C0}, {"multiply", 0xFF336030}, {"screen", 0xFFD9E0D0}, {"darken", 0xFF408040}, {"lighten", 0xFFCCC0C0}, {"difference", 0xFF8C4080},
+                                                                                  {"exclusion", 0xFFA68090 + 0x00000F}, {"overlay", 0xFFB2C060}, {"hard-light", 0xFF66C0A0}})
+      filtered(mode, std::string("<feFlood flood-color='#ccc040' result='b'/><feFlood flood-color='#4080c0'/><feBlend in2='b' mode='") + mode + "'/>", {{5, 5, color}});
+    filtered("erode", "<feMorphology radius='5 2'/>", {{24, 40, 0}, {25, 22, 0xFFFF0000}, {54, 57, 0xFFFF0000}, {55, 40, 0}, {40, 21, 0}});
+    filtered("dilate", "<feMorphology operator='dilate' radius='3'/>", {{16, 40, 0}, {17, 17, 0xFFFF0000}, {62, 62, 0xFFFF0000}, {63, 40, 0}});
+    filtered("tile", "<feOffset x='10' y='10' width='20' height='20'/><feTile/>", {{5, 5, 0xFFFF0000}, {15, 15, 0}, {25, 25, 0xFFFF0000}, {45, 65, 0xFFFF0000}, {35, 65, 0}});
+    filtered("displacement", "<feFlood flood-color='#ff8080' result='m'/><feDisplacementMap in='SourceGraphic' in2='m' scale='20' xChannelSelector='R' yChannelSelector='A'/>", {{9, 30, 0}, {10, 10, 0xFFFF0000}, {49, 49, 0xFFFF0000}, {50, 30, 0}});
+    filtered("convolve", "<feConvolveMatrix order='3 1' kernelMatrix='1 0 1' edgeMode='none'/>", {{30, 30, 0xFFFF0000}, {19, 30, 0x80FF0000}, {18, 30, 0}, {20, 30, 0x80FF0000}, {60, 30, 0x80FF0000}});
+    filtered("convolve off", "<feConvolveMatrix order='3' kernelMatrix='1 2 3'/>", {{30, 30, 0xFFFF0000}, {5, 5, 0}});
+    filtered("diffuse", "<feDiffuseLighting diffuseConstant='1' lighting-color='#ffff00'><feDistantLight azimuth='0' elevation='30'/></feDiffuseLighting>", {{40, 40, 0xFF808000}, {5, 5, 0xFF808000}, {19, 40, 0xFF000000}, {60, 40, 0xFFFFFF00 - 0x00070700}});
+    filtered("specular", "<feSpecularLighting specularExponent='1'><feDistantLight elevation='90'/></feSpecularLighting>", {{40, 40, 0xFFFFFFFF}});
+    filtered("image that is not there", "<feImage href='#i'/>", {{5, 5, 0}, {30, 30, 0}});
+    {
+      Drawn d(a);
+      draw("<defs><rect id='i' width='10' height='10' fill='blue'/></defs><filter id='f' filterUnits='userSpaceOnUse' x='0' y='0' width='100' height='100'><feImage href='#i' x='30' y='30' width='50' height='50'/></filter><rect width='5' height='5' filter='url(#f)'/>"
+           "<filter id='self' filterUnits='userSpaceOnUse' x='0' y='0' width='9' height='9'><feImage href='#r'/></filter><rect id='r' width='5' height='5' filter='url(#self)'/>", &d);
+      CHECK(d.box() == "30 30 40 40");
+    }
+    // in linear light a blur between red and green is brighter than in sRGB
+    for (const bool linear : {true, false}) {
+      Drawn d(a);
+      draw(std::string("<filter id='f' ") + (linear ? "" : "style='color-interpolation-filters:sRGB'") + "><feGaussianBlur stdDeviation='6'/></filter><g filter='url(#f)'><rect width='50' height='100' fill='red'/><rect x='50' width='50' height='100' fill='lime'/></g>", &d);
+      CHECK(near(d.at(50, 50), linear ? 0xFFB8BE00 : 0xFF7A8500, 8));
+    }
+    // noise: the reference values of the specification's code do not depend on where it is cut
+    {
+      Drawn d(a), e(a);
+      draw("<filter id='f' filterUnits='userSpaceOnUse' x='0' y='0' width='100' height='100'><feTurbulence baseFrequency='.05' numOctaves='2' seed='3'/></filter><rect width='1' height='1' filter='url(#f)'/>", &d);
+      draw("<filter id='f' filterUnits='userSpaceOnUse' x='40' y='40' width='20' height='20'><feTurbulence baseFrequency='.05' numOctaves='2' seed='3'/></filter><rect width='1' height='1' filter='url(#f)'/>", &e);
+      uint32_t colors = 0;
+      for (uint32_t i = 40; i < 60; ++i) {
+        CHECK(d.at(i, 50) == e.at(i, 50));
+        colors += d.at(i, 50) != d.at(i - 1, 50);
+      }
+      CHECK(colors > 15 && e.at(39, 50) == 0);
+    }
+    // the filter property: functions, lists, an address that is none, and 'none'; what is turned or scaled
+    auto styled = [&](const char* style, std::vector<Pixel> wanted, const char* around = "") {
+      Drawn d(a);
+      draw(std::string("<g ") + around + "><rect x='20' y='20' width='40' height='40' fill='#ff0000' style='" + style + "'/></g>", &d);
+      for (const Pixel& p : wanted)
+        if (!near(d.at(p.x, p.y), p.color)) printf("   style %s at %u %u: %08x, not %08x\n", style, p.x, p.y, d.at(p.x, p.y), p.color), ++g_failed;
+    };
+    styled("filter: none", {{30, 30, 0xFFFF0000}});
+    styled("filter: url(#nowhere)", {{30, 30, 0xFFFF0000}});
+    styled("filter: nonsense(3)", {{30, 30, 0xFFFF0000}});
+    styled("filter: drop-shadow(10px 10px 0 #00ff00)", {{30, 30, 0xFFFF0000}, {65, 65, 0xFF00FF00}, {71, 65, 0}});
+    styled("filter: drop-shadow(rgb(0 0 255) -10px 0)", {{15, 30, 0xFF0000FF}, {61, 30, 0}});
+    styled("filter: invert(1) opacity(50%)", {{30, 30, 0x8000FFFF}});
+    styled("filter: brightness(.5) grayscale(1)", {{30, 30, 0xFF1B1B1B}});
+    styled("filter: hue-rotate(.5turn) saturate(0)", {{30, 30, 0xFF555555}});
+    styled("filter: sepia(1) contrast(0)", {{30, 30, 0xFF808080}});
+    styled("filter: blur(0)", {{30, 30, 0xFFFF0000}, {19, 30, 0}});
+    styled("filter: drop-shadow(10px 0 0 #00ff00)", {{30, 15, 0xFF00FF00}, {30, 9, 0}, {30, 65, 0}}, "transform='rotate(-90) translate(-80)'");
+    styled("filter: drop-shadow(10px 0 0 #00ff00)", {{50, 20, 0xFFFF0000}, {69, 29, 0xFFFF0000}, {49, 20, 0xFF00FF00}, {45, 20, 0xFF00FF00}, {44, 20, 0}, {70, 20, 0}}, "transform='translate(80) scale(-1 1) scale(.5)'");
+    styled("opacity: .5; stroke: #0000ff; stroke-width: 10", {{40, 40, 0x80FF0000}, {22, 40, 0x800000FF}});
+    {   // a group is see-through as one, a filter on it sees all of it, and one on an empty or flat element shows nothing
+      Drawn d(a);
+      draw("<g opacity='.5'><rect width='40' height='40' fill='red'/><rect x='20' width='40' height='40' fill='blue'/><g opacity='.5'><rect y='50' width='20' height='20'/></g></g>"
+           "<filter id='f'><feFlood/></filter><g filter='url(#f)'/><path d='M0 90H50' stroke='red' filter='url(#f)'/><filter id='e'></filter><rect x='80' y='80' width='10' height='10' filter='url(#e)'/>", &d);
+      CHECK(near(d.at(30, 10), 0x800000FF) && near(d.at(10, 10), 0x80FF0000) && near(d.at(10, 60), 0x40000000) && d.at(10, 90) == 0 && d.at(85, 85) == 0);
+    }
+    // --- text: where its letters are. A block of the screen width of "H" is easy to find.
+    auto text = [&](const std::string& markup) {
+      auto d = std::make_unique<Drawn>(a);
+      draw("<g font-family='TCOS Sans' font-size='20'>" + markup + "</g>", d.get());
+      return d;
+    };
+    const std::string h = text("<text x='10' y='30'>H</text>")->box();
+    CHECK(h == "12 16 23 30" || h == "11 16 23 30" || h == "12 16 22 30");
+    if (h != "12 16 23 30" && h != "11 16 23 30" && h != "12 16 22 30") printf("   H is at %s\n", h.c_str());
+    for (const char* same : {"<text x='10' y='30'><tspan>H</tspan></text>", "<text><tspan x='10' y='30'>H</tspan></text>", "<text x='5' y='20'><tspan dx='5' dy='10'>H</tspan></text>", "<text x='50' y='50'><tspan x='10' y='30'>\n  H \n</tspan></text>",
+                             "<text transform='translate(10 30)'>H</text>", "<text x='10 60' y='30'> <tspan>H</tspan></text>", "<text x='5' y='10' dx='.25em' dy='1em'>H</text>", "<text x='10' y='30'><title>no</title>H<desc>no</desc><tspan display='none'>H</tspan></text>",
+                             "<text x='10' y='30'>H<tspan visibility='hidden'>H</tspan></text>", "<text x='10' y='30' textLength='0'>H</text>", "<text x='10' y='20'><tspan baseline-shift='-10'>H</tspan></text>"})
+      if (text(same)->box() != h) printf("   text %s is at %s, not %s\n", same, text(same)->box().c_str(), h.c_str()), ++g_failed;
+    CHECK(text("<text x='10 60' y='30 90'>HH</text>")->box(50) == "62 76 73 90" || text("<text x='10 60' y='30 90'>HH</text>")->box(50).substr(3) == text("<text x='60' y='90'>H</text>")->box().substr(3));
+    CHECK(text("<text x='10' y='30'>H<tspan x='10' dy='40'>H</tspan></text>")->box(0, 100, 40) == text("<text x='10' y='70'>H</text>")->box());
+    CHECK(text("<text y='30'><tspan x='10 50'>H<tspan>H</tspan></tspan></text>")->box(40) == text("<text x='50' y='30'>H</text>")->box());   // (a list goes on in the spans inside)
+    // the parts of a line with a place of their own are aligned each by itself
+    CHECK(text("<text x='50' y='30' text-anchor='middle'>HHH<tspan x='50' y='70'>HHH</tspan></text>")->box(0, 100, 40) == text("<text x='50' y='70' text-anchor='middle'>HHH</text>")->box());
+    CHECK(text("<text x='90' y='30' text-anchor='end'>H<tspan fill='red'>H</tspan>H</text>")->box() == text("<text x='90' y='30' text-anchor='end'>HHH</text>")->box());
+    {
+      auto d = text("<text x='10' y='30'>H<tspan fill='#ff0000'>H</tspan><tspan style='fill:#00ff00;font-size:40px'>H</tspan></text>");
+      const uint32_t first = d->at(12, 25), second = d->at(13 + 14, 25), third = d->at(44, 8);
+      CHECK(first >> 24 > 100 && (first & 0xFFFFFF) == 0 && second >> 24 > 100 && (second & 0xFFFFFF) == 0xFF0000 && third == 0xFF00FF00);
+    }
+    CHECK(text("<text x='10' y='30'>H  <tspan> H</tspan></text>")->box() == text("<text x='10' y='30'>H H</text>")->box());
+    CHECK(text("<text x='10' y='30' xml:space='preserve'>H  H</text>")->box() != text("<text x='10' y='30'>H H</text>")->box());
+    {   // spread, stretched, spaced and turned
+      const std::string spread = text("<text x='10' y='30' textLength='80'>HHH</text>")->box(), glyphs = text("<text x='10' y='30' textLength='80' lengthAdjust='spacingAndGlyphs'>HHH</text>")->box();
+      uint32_t l = 0, t = 0, r = 0, b = 0;
+      CHECK(sscanf(spread.c_str(), "%u %u %u %u", &l, &t, &r, &b) == 4 && l <= 12 && r >= 86 && r <= 90 && b == 30);
+      CHECK(sscanf(glyphs.c_str(), "%u %u %u %u", &l, &t, &r, &b) == 4 && l >= 12 && r >= 83 && r <= 90 && b == 30);
+      CHECK(text("<text x='10' y='30' letter-spacing='20'>HH</text>")->box(30) == text("<text x='44.44' y='30'>H</text>")->box() || text("<text x='10' y='30' letter-spacing='20'>HH</text>")->box(25, 44) == "empty");
+      CHECK(text("<text x='30' y='30' rotate='90'>H</text>")->box() == text("<text transform='translate(30 30) rotate(90)'>H</text>")->box());
+    }
+    for (const char* baseline : {"middle", "central", "hanging", "text-before-edge", "text-after-edge"}) {
+      uint32_t l = 0, t = 0, r = 0, b = 0;
+      CHECK(sscanf(text(std::string("<text x='10' y='50' dominant-baseline='") + baseline + "'>H</text>")->box().c_str(), "%u %u %u %u", &l, &t, &r, &b) == 4);
+      const bool below = baseline[0] == 'h' || strstr(baseline, "before"), above = strstr(baseline, "after") != nullptr;
+      CHECK(below ? t >= 49 : above ? b <= 50 : t < 50 && b > 50);
+    }
+    // a gradient in the box of the text, and a filter on it
+    {
+      auto d = text("<linearGradient id='g'><stop stop-color='#ff0000'/><stop offset='1' stop-color='#0000ff'/></linearGradient><text x='10' y='30' fill='url(#g)'>HHHH</text>");
+      CHECK((d->at(13, 25) >> 16 & 255) > 200 && (d->at(13, 25) & 255) < 60 && (d->at(13 + 3 * 14, 25) & 255) > 150);
+      CHECK(text("<filter id='f'><feOffset dx='1'/></filter><text x='9' y='30' filter='url(#f)'>H</text>")->box() == h);
+    }
+    // anything goes in the attributes: no crash, no endless work
+    const char* const odd[] = {"", "-1", "1e9", "1e400", "-1e9", "nan", ".5 .5 .5", "0 0", "100%", "#", "url(", "SourceAlpha"};
+    for (const char* tag : {"feGaussianBlur stdDeviation", "feOffset dx", "feMorphology radius", "feTurbulence baseFrequency", "feTurbulence seed", "feTurbulence numOctaves", "feTurbulence stitchTiles='stitch' baseFrequency", "feConvolveMatrix kernelMatrix='1' order",
+                            "feConvolveMatrix order='1' kernelMatrix", "feDisplacementMap scale", "feFlood x", "feFlood width", "feImage href", "feSpecularLighting specularExponent", "feColorMatrix values", "feDropShadow stdDeviation", "feTile in", "feBlend in2", "feUnknown in"})
+      for (const char* value : odd)
+        for (const char* place : {"", "primitiveUnits='objectBoundingBox'"}) {
+          Drawn d(a);
+          draw(std::string("<filter id='f' ") + place + "><" + tag + "='" + value + "'><feSpotLight z='" + value + "'/></" + std::string(tag).substr(0, std::string(tag).find(' ')) + "></filter><rect x='20' y='20' width='10' height='10' filter='url(#f)'/>", &d);
+        }
+    for (const char* value : odd)
+      for (const char* name : {"x", "y", "width", "height"}) {
+        Drawn d(a);
+        draw(std::string("<filter id='f' filterUnits='userSpaceOnUse' ") + name + "='" + value + "'><feGaussianBlur stdDeviation='2'/></filter><rect x='20' y='20' width='10' height='10' filter='url(#f)'/><text " + (name[0] == 'w' ? "dx" : name[0] == 'h' ? "rotate" : name) + "='" + value + "'>ab</text>", &d);
+      }
   }
   CHECK(a.live == 0);
 }
@@ -8231,6 +8840,37 @@ int main(int argc, char** argv) {
     printf(g_failed ? "%d check(s) failed\n" : "service worker tests passed\n", g_failed);
     return g_failed ? 1 : 0;
   }
+  if (getenv("ONLY_FONTS")) {   // (just the fonts of pages)
+    test_page_fonts();
+    test_script_fonts();
+    test_canvas_fonts();
+    printf(g_failed ? "%d check(s) failed\n" : "page font tests passed\n", g_failed);
+    return g_failed ? 1 : 0;
+  }
+  if (getenv("ONLY_LAYOUT")) {   // (just measuring while the page loads)
+    test_early_layout();
+  test_control_looks();
+  test_sticky_wheel_direction();
+    printf(g_failed ? "%d check(s) failed\n" : "measuring tests passed\n", g_failed);
+    return g_failed ? 1 : 0;
+  }
+  if (getenv("ONLY_SMALL")) {
+    test_sticky_wheel_direction();
+    printf(g_failed ? "%d check(s) failed\n" : "sticky, wheel and direction tests passed\n", g_failed);
+    return g_failed ? 1 : 0;
+  }
+  if (getenv("ONLY_FORMS")) {   // (just the looks of form controls)
+    test_control_looks();
+    printf(g_failed ? "%d check(s) failed\n" : "form control tests passed\n", g_failed);
+    return g_failed ? 1 : 0;
+  }
+  if (getenv("ONLY_SVG")) {   // (just the filters and the text of drawings)
+    test_styled_svg();
+    test_svg_filters_and_text();
+    test_svg_web_font();
+    printf(g_failed ? "%d check(s) failed\n" : "drawing tests passed\n", g_failed);
+    return g_failed ? 1 : 0;
+  }
   if (argc > 1) {   // (a scratch: PageTest 'script' prints what the script logs, with timers run)
     printf("%s\n", run_async(argv[1], "https://app.example/dir/page.html", wpt_site, 4000).c_str());
     return 0;
@@ -8269,9 +8909,13 @@ int main(int argc, char** argv) {
   test_inserted_classic_scripts();
   test_images();
   test_page_fonts();
+  test_script_fonts();
   test_inner_scrolling();
   test_keyboard_focus();
+  test_early_layout();
   test_styled_svg();
+  test_svg_filters_and_text();
+  test_svg_web_font();
   test_canvas_fonts();
   test_picture_paint();
   test_canvas_scripts();

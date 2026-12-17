@@ -24,6 +24,7 @@ namespace font {
 namespace {
 constexpr uint32_t kWoffSignature = 0x774F4646;  // 'wOFF'
 constexpr uint32_t kWoff2Signature = 0x774F4632;  // 'wOF2'
+constexpr uint32_t kOpenType = 0x4F54544F;  // 'OTTO': CFF outlines
 constexpr uint32_t kMaxWoffTables = 64;
 
 struct WoffTable {
@@ -56,7 +57,7 @@ bool decode_woff(ConstByteView woff, ByteBuffer* sfnt, uint64_t max_output) {
   r.be32();  // totalSfntSize: advisory, often wrong, so the real sizes are summed below
   if (!r.skip(24) || !r.ok()) return false;  // version, metadata and private block fields
   if (length > woff.size() || num_tables == 0 || num_tables > kMaxWoffTables) return false;
-  if (flavor != 0x00010000 && flavor != 0x74727565) return false;  // TrueType outlines only
+  if (flavor != 0x00010000 && flavor != 0x74727565 && flavor != kOpenType) return false;
 
   WoffTable tables[kMaxWoffTables];
   uint64_t out_offset = 12 + uint64_t{16} * num_tables;
@@ -125,11 +126,11 @@ bool decode_woff(ConstByteView woff, ByteBuffer* sfnt, uint64_t max_output) {
 
 bool font_to_sfnt(ConstByteView data, ByteBuffer* sfnt, uint64_t max_output) {
   if (is_woff(data)) return decode_woff(data, sfnt, max_output);
-  if (is_woff2(data)) return false;
+  if (is_woff2(data)) return decode_woff2(data, sfnt, max_output);
   ByteReader r(data);
   const uint32_t version = r.be32();
   if (!r.ok()) [[unlikely]] return false;
-  const bool plain = version == 0x00010000 || version == 0x74727565 /* 'true' */ || version == 0x74746366 /* 'ttcf' */;
+  const bool plain = version == 0x00010000 || version == 0x74727565 /* 'true' */ || version == 0x74746366 /* 'ttcf' */ || version == kOpenType;
   if (!plain || data.size() > max_output) return false;
   return sfnt->append(data);
 }
