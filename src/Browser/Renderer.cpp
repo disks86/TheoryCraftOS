@@ -64,6 +64,9 @@ void control_text(Style* s, uint32_t ink) {
   s->font_weight = plain.font_weight;
   s->font_stretch_x10 = plain.font_stretch_x10;
   s->font_variant = plain.font_variant;
+  s->font_kerning = plain.font_kerning;
+  s->font_optical_sizing = plain.font_optical_sizing;
+  s->font_features = s->font_variations = TextRef();
   s->font_family = TextRef();
   s->control_font = true;
   s->bold = s->italic = s->code = s->underline = s->strike = s->pre = s->justify = false;

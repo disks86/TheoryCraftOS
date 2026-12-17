@@ -23,6 +23,9 @@
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
 #include "Font/FontTypes.hpp"
+#include "Font/OpenTypeLayout.hpp"
+#include "Font/TrueType.hpp"
+#include "Font/Variations.hpp"
 #include "ObjectContainer/List.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/SharedPointer.hpp"
@@ -44,13 +47,19 @@ struct WebFontFile {
 };
 
 struct WebFontFace {
-  explicit WebFontFace(allocators::IAllocator& allocator) : family(allocator), ranges(allocator) {}
+  explicit WebFontFace(allocators::IAllocator& allocator) : family(allocator), ranges(allocator), features(allocator), variations(allocator) {}
   String family;
   uint16_t weight_min = 400, weight_max = 400;      // 1..1000
   uint16_t stretch_min = 100, stretch_max = 100;    // percent
   FontStyle style = FontStyle::Normal;
+  float slant_min = 14, slant_max = 14;              // Oblique: the angles it serves, in degrees
+  // Nothing was said about them: a variable font serves everything its axes reach.
+  bool weight_auto = false, stretch_auto = false, style_auto = false;
+  FontAdjustment adjustment;                        // size-adjust, ascent-override ...
   bool failed = false;                              // none of its sources could be had: the next family stands in
   List<CodepointRange> ranges;                      // empty: all of Unicode
+  List<FontFeature> features;                       // font-feature-settings and font-variation-settings of the rule: what the text asks for comes on top
+  List<FontVariation> variations;
   SharedPointer<const WebFontFile> file;            // null: not loaded (yet)
 };
 

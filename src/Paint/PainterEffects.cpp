@@ -548,6 +548,23 @@ bool DisplayPainter::paint_group(graphics::IRenderer2D& r, const DisplayList& li
 
   // a filter chain: what it needs around the visible part (blurs and shadows read their surroundings)
   const FilterData& chain = list.filter(op.data);
+  if (!chain.effect && chain.count == 0) return run(r, list, begin + 1, close, dx, dy, clip_visible, groups);
+  if (chain.effect) {
+    // (it may take what is far from a pixel into account; what is too far from all that shows is left out)
+    constexpr int32_t kReach = 512;
+    const IRect visible = g.intersection(clip_visible), area = g.intersection(grown(visible, kReach));
+    if (visible.empty()) return true;
+    Pixmap content(allocator_);
+    if (!content.create(area.width, area.height)) return run(r, list, begin + 1, close, dx, dy, clip_visible, groups) && false;
+    {
+      graphics::SoftwareRenderer2D inner(content.surface(), nullptr, &allocator_);
+      inner.set_blend(graphics::BlendMode::Alpha);
+      (void)run(inner, list, begin + 1, close, dx - area.x, dy - area.y, IRect{0, 0, area.width, area.height}, groups + 1);
+    }
+    if (!chain.effect->run(allocator_, content.pixels(), shifted(area, -dx, -dy))) return false;
+    r.draw_image(content.surface(), graphics::Rect2D{visible.x - area.x, visible.y - area.y, static_cast<uint32_t>(visible.width), static_cast<uint32_t>(visible.height)}, visible.x, visible.y);
+    return true;
+  }
   int32_t reach = 0;
   for (uint32_t i = 0; i < chain.count && i < kMaxFilterSteps; ++i) {
     const FilterStep& step = chain.steps[i];

@@ -195,6 +195,9 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   void paint_background_image(graphics::IRenderer2D& r, uint32_t node, StringView url, int32_t x, int32_t y, uint32_t w, uint32_t h, const Rect2D& clip) override;
   // --- CSS pictures (the url() layers of background-image and mask-image): the page names those its display list uses (the address as the style wrote it),
   // then has the ones not tried yet fetched (relative to `base`) before the list is painted. One that cannot be had is not drawn (a mask of it hides its box).
+  // The effects of the elements in the page's drawings on a box of the page (make_group_effect).
+  SharedPointer<const paint::IGroupEffect> group_effect(const dom::Node* element, const Style& style, const StyleSheet& sheet, const paint::IRect& box, const paint::IRect& content, ISvgStyles* styles,
+                                                        IObjectEnvironment& env, StringView base);
   void want_css_image(StringView url);
   void fetch_css_images(IObjectEnvironment& env, StringView base);
   // A click inside a video's rectangle w x h at (lx, ly): the control bar or the picture act on the player. True if something was done.
@@ -371,7 +374,10 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   VideoSlot* ensure_video(uint32_t serial);   // (a script can set the volume or the rate of an element before the page has been drawn: the slot is made then)
   CanvasSlot* find_canvas(uint32_t serial);
   SvgSlot* find_svg(uint32_t serial);
-  void sync_svg(dom::Document& doc, dom::Node* n, ISvgStyles* styles);
+  void sync_svg(dom::Document& doc, dom::Node* n, ISvgStyles* styles, IObjectEnvironment& env, StringView base);
+  // The picture of an <image> or <feImage> in a drawing. (A class of its own hands them out, with what is needed to load them.)
+  class SvgPictures;
+  bool svg_picture(const dom::Node* element, StringView address, IObjectEnvironment& env, StringView base, ImageSource* out);
   CanvasSlot* find_canvas_slot(uint32_t serial);
   CssImage* find_css_image(StringView url);
   int32_t load_image_url(IObjectEnvironment& env, StringView url, bool* failed);
@@ -409,6 +415,13 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   List<UniquePointer<CanvasSlot>> canvases_;
   List<UniquePointer<SvgSlot>> svgs_;
   List<UniquePointer<CssImage>> css_images_;
+  // The addresses of the <image> elements whose load or error event is out.
+  struct SvgPicture {
+    explicit SvgPicture(allocators::IAllocator& a) : url(a) {}
+    uint32_t serial = 0;
+    String url;
+  };
+  List<SvgPicture> svg_pictures_;
   static constexpr uint32_t kMaxCssImages = 256;
   List<Event> events_;
   media::MseHub mse_;

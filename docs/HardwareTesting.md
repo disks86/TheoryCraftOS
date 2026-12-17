@@ -72,8 +72,8 @@ The runner makes a 2 GB image as the installer would, uploads all of it, attache
 | 5 | not started | The kernel never connected and left no log, or the run could not begin |
 
 `<build>/hil/` has `log.txt`, `screen.jpg` (the screen when the run was decided), `screen-shutdown.jpg` (if the system then failed to shut
-down) and, with `--snapshot-every`, `screen-NNN.jpg`. `log-times.txt` is the log with the seconds from the restart to each line's arrival (the lines
-from before the network was up all come at once). When the KVM has no picture, the runner sends the command "picture" and the kernel answers with
+down) and, with `--snapshot-every`, `screen-NNN.jpg`. `log-times.txt` is the log with two times for each line: the seconds from the restart, and the
+seconds by the kernel's own clock. Its first line says when the kernel started and when the runner chose the drive in the firmware's boot menu. When the KVM has no picture, the runner sends the command "picture" and the kernel answers with
 its own, read back from the screen's memory, on a second connection: then the file ends in `.png`. It shows what the kernel drew, not whether the
 monitor gets a signal. It does not need the desktop to be alive, but it does need the network.
 
@@ -108,6 +108,8 @@ usual, except that it still mounts only the boot disk.
 
 - **The log** is copied into a 1 MiB ring from the first line on. A connection that comes late, or again, gets what it has not had. If more
   than the ring holds was logged in between, the runner notes in its log how much is missing.
+- **Each line** has the kernel's time in front: a byte 01h, its milliseconds as 8 hexadecimal digits, and a blank. The runner takes it off, so
+  `log.txt` is the plain text; only the copy on the USB drive still has it.
 - **The connection** is made by the kernel and begins with `TCOS-HARDWARE-TEST 1 <token> <position>`. The log follows from that position.
   A zero byte each second says that the machine is alive.
 - **The runner may send** `restart` or `poweroff`, each on a line of its own, and nothing else. Both are an orderly shutdown.
@@ -149,6 +151,10 @@ hardware's start uses `--until 'Boot: (hardware ready|[0-9]+ failures)'`.
 - The KVM shows the machine a second, empty USB drive. Asking it again and again whether it was ready cost 10 of those 42 seconds; a drive that
   answers "medium not present" is now left alone at once, and the desktop appears after about 31 seconds. A sleep of 200 us really takes a
   scheduler tick, so waits go by the clock, not by the sum of their sleeps (`WaitFor.hpp`).
+- Where those 31 seconds go (Framework Desktop, by the kernel's own clock): 21 until the runner has chosen the drive in the firmware's boot menu
+  (it presses the key for 18 seconds and waits 2 more, however early the menu is there), 2.7 while the firmware loads the kernel, and 7 in the kernel:
+  2.3 until the network is up (1.8 of them starting USB), 2.8 until the desktop is started, 7.0 until the last line (2.0 of them waiting for
+  the USB4 router, which does not answer). The runner counts from when it sees the machine on, about 3 seconds later than the processor does.
 - The kernel may stop where QEMU never does. When neither the log nor the desktop's loop moves for 15 seconds, the log gets the main thread's
   call stack ("Main thread: quiet for 15 s, ...", five times at most), and the runner prints it with the names of the functions. Return
   addresses are picked off the stack, so a name may be a leftover of an earlier call.

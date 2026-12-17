@@ -40,6 +40,13 @@ SharedPointer<font::WebFontFace> copy_of(allocators::IAllocator& allocator, cons
   face->stretch_min = from.stretch_min;
   face->stretch_max = from.stretch_max;
   face->style = from.style;
+  face->slant_min = from.slant_min;
+  face->slant_max = from.slant_max;
+  face->weight_auto = from.weight_auto;
+  face->stretch_auto = from.stretch_auto;
+  face->style_auto = from.style_auto;
+  face->adjustment = from.adjustment;
+  if (!face->features.append(from.features.view()) || !face->variations.append(from.variations.view())) [[unlikely]] return SharedPointer<font::WebFontFace>();
   for (const font::CodepointRange& r : from.ranges.view())
     if (!face->ranges.push_back(r)) [[unlikely]] return SharedPointer<font::WebFontFace>();
   return face;
@@ -68,6 +75,15 @@ bool PageFonts::make_face(StringView family, const FontFace& css, Face* out) {
   face->stretch_min = static_cast<uint16_t>(css.stretch_min_x10 / 10);
   face->stretch_max = static_cast<uint16_t>(css.stretch_max_x10 / 10);
   face->style = style_of(css.style);
+  face->slant_min = static_cast<float>(css.oblique_min_x100) / 100;
+  face->slant_max = static_cast<float>(css.oblique_max_x100) / 100;
+  face->weight_auto = css.weight_auto;
+  face->stretch_auto = css.stretch_auto;
+  face->style_auto = css.style_auto;
+  face->adjustment = css.adjustment;
+  if (!font::add_variant_features(css.variant, &face->features)) [[unlikely]] return false;
+  (void)font::parse_feature_settings(css.features, &face->features);
+  (void)font::parse_variation_settings(css.variations, &face->variations);
   for (const UnicodeRange& r : css.unicode_ranges)
     if (!face->ranges.push_back({r.first, r.last})) [[unlikely]] return false;
   out->face = face;

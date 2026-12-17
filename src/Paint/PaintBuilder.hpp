@@ -24,8 +24,8 @@
 //
 // Beyond that: box-shadow (blurred, spread, inset) and text-shadow, transform (2D; 3D is flattened) and filter as groups of operations, clip-path
 // basic shapes, conic / repeating gradients with colour hints, url() background layers (the painter asks the object painter), list-style-image,
-// outlines with offsets and every border style. Not painted: backdrop-filter, mask, background-clip: text, clip-path path() and url(), filter url(),
-// background-attachment, selection and the caret.
+// outlines with offsets and every border style. The filters, clips and masks of
+// a drawing, and clip-path: path(), are IGroupEffects. Not painted: backdrop-filter, background-clip: text, background-attachment and the selection.
 #pragma once
 #include "Dom/Dom.hpp"
 #include "Layout/Box.hpp"
@@ -54,6 +54,17 @@ class IFramePictures {
   ~IFramePictures() = default;
 };
 
+// Makes the effects of the <filter>, <clipPath> and <mask> elements that the style of an element names. The box is its border box; it draws in `content` (both
+// in page coordinates). Null: they change nothing, or are not there.
+class IGroupEffects {
+ public:
+  virtual SharedPointer<const IGroupEffect> group_effect(uint32_t node, const browser::Style& style, const IRect& box, const IRect& content) = 0;
+
+ protected:
+  IGroupEffects() = default;
+  ~IGroupEffects() = default;
+};
+
 struct PaintOptions {
   layout::FontMeasurer* measurer = nullptr;       // required: the fonts of the text
   const browser::StyleSheet* sheet = nullptr;     // gradients, shadows (without it only colours and borders are drawn)
@@ -62,6 +73,7 @@ struct PaintOptions {
   bool caret_hidden = false;                      // the caret is in the hidden half of its blink: it is left out (nothing else moves)
   ArrayView<const ScrollArea> scroll_areas;       // the boxes that scroll (apply_scrolling): they get scroll bars
   const dom::Document* doc = nullptr;             // finds the links (their text is blue when the page does not say) and form controls
+  IGroupEffects* effects = nullptr;               // filter: url(), clip-path: url() and mask: url(#...) (nullptr: they do nothing)
   IFramePictures* frames = nullptr;               // the pages of the <iframe>s (nullptr: they stay empty)
 };
 

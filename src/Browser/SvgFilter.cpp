@@ -584,10 +584,82 @@ SvgFilterRun::Shared SvgFilterRun::run_primitive(const dom::Node* n, const SvgFi
     const Shared moved = displacement(n, *own, *in2.picture);
     return in_space(moved, in.linear, linear);
   }
+  if (tag.equals("feconvolvematrix") || tag.equals("fediffuselighting") || tag.equals("fespecularlighting")) {
+    bool failed = false;
+    Shared out = in_kernel_units(n, look, in, *area, &failed);
+    if (out || failed) return out;
+  }
   if (tag.equals("feconvolvematrix")) return convolve(n, in.picture, in.area, *area);
   if (tag.equals("fediffuselighting")) return lighting(n, picture, in.area, look, false);
   if (tag.equals("fespecularlighting")) return lighting(n, picture, in.area, look, true);
   return offset(picture, 0, 0);   // (a primitive that is not known does nothing)
+}
+
+SvgFilterRun::Shared SvgFilterRun::resampled(const Picture& in, const SvgFilterRun& to, double across, double down) const {
+  // What the pixel `i` of the result is made of: the pixels under it, or (where those are larger) the two its middle is between.
+  const auto parts = [](uint32_t i, double by, uint32_t size, auto&& use) {
+    const auto inside = [size](int32_t k) { return static_cast<uint32_t>(clamp_int(k, 0, static_cast<int32_t>(size) - 1)); };
+    if (by > 1) {
+      const double start = i * by, end = start + by;
+      for (int32_t k = floor_int(start); k < end; ++k) {
+        const double from = k > start ? k : start, until = k + 1 < end ? k + 1 : end;
+        use(inside(k), static_cast<float>((until - from) / by));
+      }
+    } else {
+      const double middle = (i + 0.5) * by - 0.5;
+      const int32_t k = floor_int(middle);
+      use(inside(k), static_cast<float>(1 - (middle - k)));
+      use(inside(k + 1), static_cast<float>(middle - k));
+    }
+  };
+  const uint32_t w = to.frame_.width, h = to.frame_.height;
+  Picture rows(allocator_, w, frame_.height);   // (its rows first, then its columns)
+  Shared out = to.make_picture();
+  if (!rows.valid() || !out) [[unlikely]] return Shared();
+  for (uint32_t y = 0; y < frame_.height; ++y) {
+    const ArrayView<const Pixel> from = in.row(y);
+    const ArrayView<Pixel> row = rows.row(y);
+    for (uint32_t x = 0; x < w; ++x) parts(x, across, frame_.width, [&](uint32_t k, float weight) { row[x] = sum(row[x], scaled(from[k], weight)); });
+  }
+  for (uint32_t y = 0; y < h; ++y) {
+    const ArrayView<Pixel> row = out->row(y);
+    parts(y, down, frame_.height, [&](uint32_t k, float weight) {
+      const ArrayView<const Pixel> from = static_cast<const Picture&>(rows).row(k);
+      for (uint32_t x = 0; x < w; ++x) row[x] = sum(row[x], scaled(from[x], weight));
+    });
+  }
+  return out;
+}
+
+SvgFilterRun::Shared SvgFilterRun::in_kernel_units(const dom::Node* n, const SvgFilterLook& look, const Input& in, const Area& area, bool* failed) const {
+  const StringView given = attr(n, "kernelunitlength");
+  if (given.empty()) return Shared();
+  double x, y;
+  number_pair(given, 0, &x, &y);
+  const double across = length_x(x), down = length_y(y);   // (pixels of this picture in one of the others)
+  const auto same = [](double v) { return v > 1 - 1.0 / 64 && v < 1 + 1.0 / 64; };
+  if (!(across > 0) || !(down > 0) || (same(across) && same(down))) return Shared();   // (zero and less: as if it was not there)
+  const double w = frame_.width / across, h = frame_.height / down;
+  if (!(w * h < static_cast<double>(SvgFilterFrame::kMaxPixels))) return Shared();   // (finer than can be worked with)
+  SvgFilterFrame frame = frame_;
+  frame.scale_x = frame_.scale_x / across;
+  frame.scale_y = frame_.scale_y / down;
+  frame.width = static_cast<uint32_t>(-floor_int(-w));
+  frame.height = static_cast<uint32_t>(-floor_int(-h));
+  if (frame.width == 0) frame.width = 1;
+  if (frame.height == 0) frame.height = 1;
+  SvgFilterRun coarse(allocator_, frame, host_);
+  coarse.by_box_ = by_box_;
+  const auto smaller = [&](const Area& a) {
+    return Area{clamp_int(floor_int(a.x0 / across), 0, static_cast<int32_t>(frame.width)), clamp_int(floor_int(a.y0 / down), 0, static_cast<int32_t>(frame.height)),
+                clamp_int(-floor_int(-a.x1 / across), 0, static_cast<int32_t>(frame.width)), clamp_int(-floor_int(-a.y1 / down), 0, static_cast<int32_t>(frame.height))};
+  };
+  const Shared small = coarse.to_linear_.empty() || coarse.to_srgb_.empty() ? Shared() : resampled(*in.picture, coarse, across, down);
+  Shared made;
+  if (small) made = n->is_tag("feconvolvematrix") ? coarse.convolve(n, small, smaller(in.area), smaller(area)) : coarse.lighting(n, *small, smaller(in.area), look, n->is_tag("fespecularlighting"));
+  Shared out = made ? coarse.resampled(*made, *this, 1 / across, 1 / down) : Shared();
+  *failed = !out;
+  return out;
 }
 
 bool SvgFilterRun::run_function(const SvgFilterStep& step) {
@@ -916,11 +988,8 @@ SvgFilterRun::Shared SvgFilterRun::image(const dom::Node* n, bool linear, const 
     if (!host_.draw_referenced(address.substr(1), &bitmap)) return out;
   } else {
     media::Image picture(allocator_);
-    if (!host_.read_picture(address, &picture) || picture.width() == 0 || picture.height() == 0) return out;
     ImageSource source;
-    source.width = source.pitch = picture.width();
-    source.height = picture.height();
-    source.pixels = picture.frame(0);
+    if (!host_.read_picture(n, address, &picture, &source) || !source.valid()) return out;
     double w = to.x1 - to.x0, h = to.y1 - to.y0, x = to.x0, y = to.y0, sx = 0, sy = 0, sw = source.width, sh = source.height;
     const StringView aspect = attr(n, "preserveaspectratio");
     if (!aspect.starts_with("none")) {

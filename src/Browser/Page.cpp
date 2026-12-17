@@ -1001,6 +1001,7 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
     if (ok) {
       paint::PaintOptions paint_options;
       paint_options.frames = this;
+      paint_options.effects = this;
       paint_options.measurer = &measurer;
       paint_options.sheet = &style_cache_;
       paint_options.doc = &doc_;
@@ -2033,6 +2034,20 @@ bool Page::font_source_store(StringView source, ConstByteView bytes) {
   const bool usable = web_fonts_.store(address.view(), bytes);
   if (web_fonts_.list().get() != before.get()) fonts_dirty_ = geometry_fonts_ = true;
   return usable;
+}
+
+SharedPointer<const paint::IGroupEffect> Page::group_effect(uint32_t node, const Style& style, const paint::IRect& box, const paint::IRect& content) {
+  const dom::Node* element = doc_.by_serial(node);
+  if (!element) return {};
+  return objects_.group_effect(element, style, style_cache_, box, content, this, object_environment(), address_.view());
+}
+
+// Of a page nobody looks at, a worker's: no picture is made that would load the fonts its canvases drew text with.
+void Page::load_canvas_fonts() {
+  if (canvas_wanted_.empty()) return;
+  if (layout_fonts_ && layout_fonts_->use_web_fonts(web_fonts_.list())) (void)load_wanted_fonts(paint::DisplayList(allocator_), *layout_fonts_);
+  canvas_wanted_.clear();
+  tell_font_news();
 }
 
 void Page::tell_font_news() {
@@ -4185,6 +4200,7 @@ uint32_t Page::worker_start(StringView source, StringView url, StringView name, 
   scope.worker_runtime_ = runtime.get();
   scope.worker_depth_ = worker_depth_ + 1;
   scope.window_id_ = root()->next_window_id_++;
+  scope.set_layout_fonts(layout_fonts_);                        // (its canvases draw text with them and with the fonts of its own `fonts`)
   scope.set_script_limits(instruction_limit_, memory_limit_);   // (a task of a worker may run as long, and the worker hold as much, as a task of its page)
   if (!scope.load("<!doctype html><html><head></head><body></body></html>") || !scope.start_engine()) {
     error->assign("The script engine could not be started.");
@@ -4297,6 +4313,7 @@ void Page::worker_pump() {
     if (!w->closed && w->page->engine_) {
       if (engine_) w->page->engine_->vm().set_skew(engine_->vm().skew());
       w->page->run_due_timers(now);
+      w->page->load_canvas_fonts();
     }
     if (w->closed && !w->close_told) {
       w->close_told = true;

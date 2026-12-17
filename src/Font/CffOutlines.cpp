@@ -181,7 +181,8 @@ bool CffOutlines::parse(ConstByteView data, uint32_t units_per_em) {
   charset_.clear();
   dicts_.clear();
   strings_ = Index();
-  fd_select_ = variations_ = ConstByteView();
+  fd_select_ = ConstByteView();
+  variations_ = ItemVariationStore();
   if (data.size() < 5 || (data[0] != 1 && data[0] != 2) || units_per_em == 0) return false;
   version2_ = data[0] == 2;
   uint64_t at = data[2];
@@ -236,7 +237,7 @@ bool CffOutlines::parse(ConstByteView data, uint32_t units_per_em) {
     if (!dicts_.push_back(dict)) [[unlikely]] return false;
   }
   if (top.fd_select != 0 && top.fd_select < data.size()) fd_select_ = data.dropped(top.fd_select);
-  if (version2_ && top.variations != 0 && top.variations < data.size() && data.size() - top.variations > 2) variations_ = data.dropped(uint64_t{top.variations} + 2);   // (its length first)
+  if (version2_ && top.variations != 0 && top.variations < data.size() && data.size() - top.variations > 2) variations_ = ItemVariationStore(data.dropped(uint64_t{top.variations} + 2));   // (its length first)
   return true;
 }
 
@@ -263,12 +264,6 @@ bool CffOutlines::read_charset(uint32_t offset) {
   if (!charset_.resize(count)) [[unlikely]] return false;
   for (uint64_t g = had; g < count; ++g) charset_[g] = 0;
   return true;
-}
-
-// How many regions of the design space the values of a variable font depend on (ItemVariationStore, ItemVariationData).
-uint32_t CffOutlines::region_count(uint32_t variation) const {
-  if (variation >= be(variations_, 6, 2)) return 0;
-  return be(variations_, uint64_t{be(variations_, 8 + uint64_t{variation} * 4, 4)} + 4, 2);
 }
 
 uint32_t CffOutlines::font_dict_of(uint32_t glyph) const {
@@ -437,11 +432,16 @@ bool CffOutlines::run(ConstByteView p, Run* r, uint32_t depth) const {
         if (!version2_ || n == 0 || s[n - 1] < 0 || s[n - 1] > 0xFFFF) return false;
         r->variation = static_cast<uint32_t>(s[n - 1]);
         break;
-      case 16: {   // blend: values, then what each region of the design space adds to them, which is nothing at the default instance
+      case 16: {   // blend: values, then for each of them what each region of the design space adds to it
         if (!version2_ || n == 0 || s[n - 1] < 0 || s[n - 1] > kMaxStack) return false;
-        const uint32_t values = static_cast<uint32_t>(s[--n]), all = values * (region_count(r->variation) + 1);
+        const uint32_t values = static_cast<uint32_t>(s[--n]), regions = variations_.region_count(r->variation), all = values * (regions + 1);
         if (all > n) return false;
         n -= all - values;
+        const uint32_t first = n - values;
+        for (uint32_t region = 0; region < regions && !place_.empty(); ++region) {
+          const double scalar = static_cast<double>(variations_.scalar(r->variation, region, place_));
+          for (uint32_t i = 0; i < values; ++i) s[first + i] += scalar * s[n + i * regions + region];
+        }
         clears = false;
         break;
       }

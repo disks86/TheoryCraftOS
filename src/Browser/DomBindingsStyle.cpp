@@ -1152,22 +1152,47 @@ Value build_computed_snapshot(DomBindings::Impl& c, dom::Node* element, PseudoEl
   t.push_back('%');
   set("fontStretch", t.view());
   {
-    const uint16_t v = s.font_variant;
-    const char* caps = v & kVariantSmallCaps ? "small-caps" : v & kVariantAllSmallCaps ? "all-small-caps" : v & kVariantPetiteCaps ? "petite-caps" : v & kVariantAllPetiteCaps ? "all-petite-caps"
-                       : v & kVariantUnicase ? "unicase" : v & kVariantTitlingCaps ? "titling-caps" : "normal";
-    set("fontVariantCaps", caps);
-    set("fontVariant", caps);
-    t.clear();
-    static const struct { uint16_t bit; const char* name; } kNumeric[] = {{kVariantLiningNums, "lining-nums"}, {kVariantOldstyleNums, "oldstyle-nums"}, {kVariantProportionalNums, "proportional-nums"},
-                                                                         {kVariantTabularNums, "tabular-nums"}, {kVariantDiagonalFractions, "diagonal-fractions"},
-                                                                         {kVariantStackedFractions, "stacked-fractions"}, {kVariantOrdinal, "ordinal"}, {kVariantSlashedZero, "slashed-zero"}};
-    for (const auto& n : kNumeric)
-      if (v & n.bit) {
+    struct Name {
+      uint32_t mask, bits;
+      const char* text;
+    };
+    using namespace variant;
+    // In the order the specification writes them in.
+    static constexpr Name kNames[] = {
+        {kNoLigatures, kNoLigatures, "none"}, {kCommonLigatures, kCommonLigatures, "common-ligatures"}, {kNoCommonLigatures, kNoCommonLigatures, "no-common-ligatures"},
+        {kDiscretionaryLigatures, kDiscretionaryLigatures, "discretionary-ligatures"}, {kNoDiscretionaryLigatures, kNoDiscretionaryLigatures, "no-discretionary-ligatures"},
+        {kHistoricalLigatures, kHistoricalLigatures, "historical-ligatures"}, {kNoHistoricalLigatures, kNoHistoricalLigatures, "no-historical-ligatures"},
+        {kContextual, kContextual, "contextual"}, {kNoContextual, kNoContextual, "no-contextual"},
+        {kSmallCaps, kSmallCaps, "small-caps"}, {kAllSmallCaps, kAllSmallCaps, "all-small-caps"}, {kPetiteCaps, kPetiteCaps, "petite-caps"}, {kAllPetiteCaps, kAllPetiteCaps, "all-petite-caps"},
+        {kUnicase, kUnicase, "unicase"}, {kTitlingCaps, kTitlingCaps, "titling-caps"}, {kHistoricalForms, kHistoricalForms, "historical-forms"},
+        {kLiningNums, kLiningNums, "lining-nums"}, {kOldstyleNums, kOldstyleNums, "oldstyle-nums"}, {kProportionalNums, kProportionalNums, "proportional-nums"},
+        {kTabularNums, kTabularNums, "tabular-nums"}, {kDiagonalFractions, kDiagonalFractions, "diagonal-fractions"}, {kStackedFractions, kStackedFractions, "stacked-fractions"},
+        {kOrdinal, kOrdinal, "ordinal"}, {kSlashedZero, kSlashedZero, "slashed-zero"}, {kEastAsianForm, kJis78, "jis78"}, {kEastAsianForm, kJis83, "jis83"}, {kEastAsianForm, kJis90, "jis90"},
+        {kEastAsianForm, kJis04, "jis04"}, {kEastAsianForm, kSimplified, "simplified"}, {kEastAsianForm, kTraditional, "traditional"}, {kFullWidth, kFullWidth, "full-width"},
+        {kProportionalWidth, kProportionalWidth, "proportional-width"}, {kRuby, kRuby, "ruby"}, {kSub, kSub, "sub"}, {kSuper, kSuper, "super"}};
+    const auto names = [&](uint32_t bits) {
+      t.clear();
+      for (const Name& n : kNames) {
+        if ((bits & n.mask) != n.bits) continue;
         if (!t.empty()) t.push_back(' ');
-        t.append(n.name);
+        t.append(n.text);
+        bits &= ~n.mask;
       }
-    set("fontVariantNumeric", t.empty() ? StringView("normal") : t.view());
-    set("fontVariantLigatures", v & kVariantNoLigatures ? "none" : "normal");
+      return t.empty() ? StringView("normal") : t.view();
+    };
+    set("fontVariant", names(s.font_variant));
+    set("fontVariantCaps", names(s.font_variant & kCapsMask));
+    set("fontVariantNumeric", names(s.font_variant & kNumericMask));
+    set("fontVariantLigatures", names(s.font_variant & kLigaturesMask));
+    set("fontVariantEastAsian", names(s.font_variant & kEastAsianMask));
+    set("fontVariantPosition", names(s.font_variant & kPositionMask));
+    set("fontVariantAlternates", names(s.font_variant & kAlternatesMask));
+    set("fontKerning", s.font_kerning == font::FontKerning::None ? "none" : s.font_kerning == font::FontKerning::Normal ? "normal" : "auto");
+    set("fontOpticalSizing", s.font_optical_sizing ? "auto" : "none");
+    const StringView features = text_of(s.font_features, "normal"), variations = text_of(s.font_variations, "normal");
+    set("fontFeatureSettings", features);
+    set("webkitFontFeatureSettings", features);
+    set("fontVariationSettings", variations);
   }
   t.clear();
   if (s.letter_spacing_px100 == 0) t.append("normal");

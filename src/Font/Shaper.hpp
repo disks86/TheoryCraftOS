@@ -25,9 +25,10 @@
 
 // Text -> positioned glyphs. UTF-8 is decoded to code points, each code point is mapped to a glyph of the first font in the CSS fallback chain that has
 // one, advances come from the font, adjacent glyphs of the same font are kerned from its 'kern' table, and letter-spacing / word-spacing are added.
-// Text with characters that run from right to left goes another way (ComplexShaper.cpp): Arabic letters take the form their neighbours ask for, lam and
-// alef become one glyph, the marks of Arabic and Hebrew sit on their letter, and the glyphs come out in the order they are seen in. There is no
-// support for other complex scripts (the Indic ones, Thai's marks, Syriac) and none for the contextual features of a font.
+// Text goes another way (ComplexShaper.cpp) if it has characters that run from right to left or marks that stand on letters, or if its font says with GSUB and
+// GPOS tables how its glyphs go together (OpenTypeLayout.hpp): ligatures, kerning, forms and marks are then the font's. Without such tables Arabic letters
+// take the form their neighbours ask for if the font has it as a character, lam and alef become one glyph, and marks are put where they usually are. The glyphs
+// come out in the order they are seen in. The scripts whose letters change places (the Indic ones, Khmer, Myanmar) are not put in that order.
 // The entry points are FontSet::shape() and FontSet::measure() (FontSet.hpp).
 namespace font {
 
@@ -60,7 +61,7 @@ struct ShapedGlyph {
   Fixed y_offset = 0;      // up
   static constexpr uint8_t kRightToLeft = 1;   // the character starts at the right edge of its advance
   static constexpr uint8_t kMark = 2;          // a mark on the character before it: no place of its own for the caret
-  static constexpr uint8_t kLigature = 4;      // it shows the next character too, whose own glyph is FontSet::kFaceNone
+  static constexpr uint8_t kLigature = 4;      // it shows the next characters too, whose own glyphs are FontSet::kFaceNone
   uint8_t flags = 0;
 };
 
@@ -82,5 +83,7 @@ uint64_t offset_at(const GlyphRun& run, Fixed x, uint64_t size);
 
 // Code points that produce no glyph and no advance: controls and invisible formatting characters.
 bool is_invisible(uint32_t codepoint);
+// Unicode's canonical combining class: 0 for characters that stand by themselves.
+uint32_t combining_class(uint32_t codepoint);
 
 }  // namespace font

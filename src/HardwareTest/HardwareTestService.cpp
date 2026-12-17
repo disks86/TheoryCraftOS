@@ -125,6 +125,8 @@ void Service::read_request(efi::SystemTable* st, efi::Handle boot_volume) {
   const network::Ipv4Address a = request_->host;
   Entry(Level::Info, "Hardware test").text("log to ").dec(a.octets[0]).text(".").dec(a.octets[1]).text(".").dec(a.octets[2]).text(".").dec(a.octets[3])
       .text(":").dec(request_->port).text(request_->boot_disk_only ? ", other disks left alone" : ", all disks mounted");
+  if (const uint64_t ticks = hardware::tsc_ticks_per_us())   // (what the firmware took, as far as the processor counts it)
+    Entry(Level::Info, "Hardware test").text("the kernel started ").dec(hardware::tsc_origin() / ticks / 1000).text(" ms after the processor's counter");
 }
 
 // A machine that hangs on somebody's desk has no debugger: it says itself where its main thread is (scripts/hil-run.py names the addresses).

@@ -307,7 +307,7 @@ static void test_fonts() {
   List<FontFamily> families(g_alloc);
   CHECK(p.sheet.font_families(a, &families) && families.count() == 3);
   CHECK(families[0].name.equals("Helvetica Neue") && families[0].generic == GenericFamily::None && families[1].name.equals("Arial") && families[2].generic == GenericFamily::SansSerif && families[2].name.empty());
-  CHECK(a.font_weight == 300 && !a.bold && a.font_stretch_x10 == 750 && a.font_variant == kVariantSmallCaps);
+  CHECK(a.font_weight == 300 && !a.bold && a.font_stretch_x10 == 750 && a.font_variant == variant::kSmallCaps);
   CHECK(a.letter_spacing_px100 == 200 && a.word_spacing_px100 == 300);   // (0.1em of 20px)
   Style b = p.style("b"), b2 = p.style("b2");
   CHECK(b.font_weight == 700 && b.bold && b2.font_weight == 900 && b2.bold);   // (bolder than 700 is 900)
@@ -315,7 +315,7 @@ static void test_fonts() {
   Style c = p.style("c");
   CHECK(c.font_weight == 850 && c.bold && c.font_stretch_x10 == 625);
   Style d = p.style("d");
-  CHECK(d.italic && d.font_weight == 700 && d.font_stretch_x10 == 1250 && d.font_variant == kVariantSmallCaps && d.font_px == 12 && d.line_height_px100 == 2000);
+  CHECK(d.italic && d.font_weight == 700 && d.font_stretch_x10 == 1250 && d.font_variant == variant::kSmallCaps && d.font_px == 12 && d.line_height_px100 == 2000);
   List<FontFamily> dfam(g_alloc);
   CHECK(p.sheet.font_families(d, &dfam) && dfam.count() == 2 && dfam[0].name.equals("Fira Sans") && dfam[1].generic == GenericFamily::Monospace);
   Style e = p.style("e");   // malformed values leave the defaults
@@ -323,7 +323,7 @@ static void test_fonts() {
   CHECK(e.font_family.empty() && p.sheet.font_families(e, &efam) && efam.count() == 0);
   CHECK(e.font_weight == 400 && e.font_stretch_x10 == 1000 && e.letter_spacing_px100 == 0 && e.font_variant == 0);
   Style f = p.style("f");
-  CHECK(f.font_variant == (kVariantTabularNums | kVariantSlashedZero | kVariantNoLigatures));
+  CHECK(f.font_variant == (variant::kTabularNums | variant::kSlashedZero | variant::kNoLigatures));
   CHECK(p.style("g2").font_weight == 700 && p.style("g").font_weight == 400);   // (bolder than 400 is 700)
   Style h2 = p.style("h2");   // inherited
   CHECK(!h2.font_family.empty() && p.sheet.text(h2.font_family).equals("monospace"));
@@ -808,14 +808,43 @@ static std::string sig_num(long long v) { return std::to_string(v); }
 #define SIG(expr) [](const StyleSheet& sheet, const Style& s) -> std::string { (void)sheet; return (expr); }
 #define TXT(ref) std::string(std::string(sheet.text(s.ref).data(), sheet.text(s.ref).size()))
 
+static void test_font_settings() {
+  Page p("<style>#a{font-variant:small-caps tabular-nums no-common-ligatures full-width} #b{font-variant:none} #c{font-variant:none small-caps} #d{font-variant:lining-nums oldstyle-nums}"
+         "#e{font-feature-settings:'smcp' 1,\"liga\" off;font-variation-settings:'wght' 1e2;font-kerning:none;font-optical-sizing:none} #f{font-feature-settings:smcp;font-variation-settings:'wght'}"
+         "#g{font-variant-numeric:small-caps;font-variant-caps:normal} #h{font:italic 12px serif}"
+         "@font-face{font-family:V;src:url(v.woff2) format('woff2-variations');font-weight:100 900;font-stretch:75% 125%;font-style:oblique 12deg 0deg;size-adjust:90%;ascent-override:80%;"
+         "descent-override:20.5%;line-gap-override:0%;font-feature-settings:'ss01';font-variation-settings:'opsz' 12;font-variant:ordinal}"
+         "@font-face{font-family:W;src:url(w.ttf);ascent-override:-1%;size-adjust:normal;font-weight:auto;descent-override:normal}</style>"
+         "<div id=a>a</div><div id=b>b</div><div id=c>c</div><div id=d>d</div><div id=e>e<span id=e2>x</span><p id=h>h</p></div><div id=f>f</div><div id=g>g</div>");
+  CHECK(p.style("a").font_variant == (variant::kSmallCaps | variant::kTabularNums | variant::kNoCommonLigatures | variant::kFullWidth));
+  CHECK(p.style("b").font_variant == variant::kNoLigatures && p.style("c").font_variant == 0 && p.style("d").font_variant == 0);
+  const Style e = p.style("e2"), f = p.style("f"), h = p.style("h");
+  CHECK(p.sheet.text(e.font_features).equals("'smcp' 1,\"liga\" off") && p.sheet.text(e.font_variations).equals("'wght' 1e2") && e.font_kerning == font::FontKerning::None && !e.font_optical_sizing);
+  CHECK(f.font_features.length == 0 && f.font_variations.length == 0 && p.style("g").font_variant == 0);
+  CHECK(h.font_features.length == 0 && h.font_variations.length == 0 && h.font_kerning == font::FontKerning::Auto && h.font_optical_sizing);   // (font resets them)
+  FontFace v, w;
+  CHECK(p.sheet.font_face(0, &v) && p.sheet.font_face(1, &w));
+  CHECK(v.weight_min == 100 && v.weight_max == 900 && !v.weight_auto && v.stretch_min_x10 == 750 && v.stretch_max_x10 == 1250 && v.style == 2 && v.oblique_min_x100 == 0 && v.oblique_max_x100 == 1200);
+  CHECK(v.adjustment.size == 0.9f && v.adjustment.ascent == 0.8f && v.adjustment.descent == 0.205f && v.adjustment.line_gap == 0 && v.variant == variant::kOrdinal);
+  CHECK(v.features.equals("'ss01'") && v.variations.equals("'opsz' 12"));
+  CHECK(w.weight_auto && w.stretch_auto && w.style_auto && w.adjustment == font::FontAdjustment());
+}
+
 static void test_property_matrix() {
   static const PropertyRow rows[] = {
       {"font-family", "'Q Font', serif", true, SIG(TXT(font_family))},
       {"font-weight", "800", true, SIG(sig_num(s.font_weight) + (s.bold ? "b" : ""))},
       {"font-stretch", "150%", true, SIG(sig_num(s.font_stretch_x10))},
-      {"font-variant-caps", "small-caps", true, SIG(sig_num(s.font_variant & kVariantCapsMask))},
-      {"font-variant-numeric", "tabular-nums", true, SIG(sig_num(s.font_variant & kVariantNumericMask))},
-      {"font-variant-ligatures", "none", true, SIG(sig_num(s.font_variant & kVariantNoLigatures))},
+      {"font-variant-caps", "small-caps", true, SIG(sig_num(s.font_variant & variant::kCapsMask))},
+      {"font-variant-numeric", "tabular-nums", true, SIG(sig_num(s.font_variant & variant::kNumericMask))},
+      {"font-variant-ligatures", "none", true, SIG(sig_num(s.font_variant & variant::kNoLigatures))},
+      {"font-variant-east-asian", "jis78 ruby", true, SIG(sig_num(s.font_variant & variant::kEastAsianMask))},
+      {"font-variant-position", "super", true, SIG(sig_num(s.font_variant & variant::kPositionMask))},
+      {"font-variant-alternates", "historical-forms", true, SIG(sig_num(s.font_variant & variant::kAlternatesMask))},
+      {"font-kerning", "none", true, SIG(sig_num(int(s.font_kerning)))},
+      {"font-feature-settings", "'smcp', 'liga' off", true, SIG(TXT(font_features))},
+      {"font-variation-settings", "'wght' 650", true, SIG(TXT(font_variations))},
+      {"font-optical-sizing", "none", true, SIG(sig_num(s.font_optical_sizing))},
       {"letter-spacing", "3px", true, SIG(sig_num(s.letter_spacing_px100))},
       {"word-spacing", "4px", true, SIG(sig_num(s.word_spacing_px100))},
       {"border-top-left-radius", "7px 8px", false, SIG(sig_num(s.radius[0].h.x100) + "," + sig_num(s.radius[0].v.x100))},
@@ -898,7 +927,7 @@ static void test_property_matrix() {
          "<div id=p><div id=c>c</div><div id=d>d</div></div>");
   Style c = p.style("c"), d = p.style("d");
   CHECK(c.radius[2].h.x100 == 300 && c.outline_width_px100 == 100 && c.outline_color == 0xFFFF0000 && c.column_rule_color == 0xFF0000FF && !c.transition_property.empty() && !c.animation_name.empty() &&
-        c.overscroll_x == OverscrollBehavior::Contain && c.font_variant == (kVariantSmallCaps | kVariantTabularNums) && c.container_type == 2 && !c.background_image.empty());
+        c.overscroll_x == OverscrollBehavior::Contain && c.font_variant == (variant::kSmallCaps | variant::kTabularNums) && c.container_type == 2 && !c.background_image.empty());
   CHECK(d.radius[2].h.x100 == 0 && d.outline_style == BorderStyle::None && d.column_rule_style == BorderStyle::None && d.transition_property.empty() && d.animation_name.empty() &&
         d.overscroll_x == OverscrollBehavior::Auto && d.font_variant == 0 && d.container_type == 0 && d.background_image.empty());
 }
@@ -1187,6 +1216,7 @@ int main() {
   test_math_and_functions();
   test_color_functions();
   test_cascade_layers();
+  test_font_settings();
   test_property_matrix();
   test_imports();
   test_font_faces();

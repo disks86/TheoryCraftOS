@@ -310,7 +310,10 @@ class Builder {
 
   // --- transforms, filters and clip-path: groups around a stacking context
   struct Effects {
-    uint64_t transform_op = kNoOp, filter_op = kNoOp;
+    uint64_t transform_op = kNoOp, filter_op = kNoOp, effect_op = kNoOp;
+    const Box* box = nullptr;        // (of the effect)
+    IRect border;
+    bool own_filter = false;         // the whole filter property is the effect's
     bool clip_path = false, mask = false;
     int32_t filter_grow = 0;
   };
@@ -389,7 +392,19 @@ class Builder {
       }
     }
     if (!s.mask_image.empty()) e.mask = open_mask(b, ax, ay);
-    if (!s.filter.empty()) {
+    const auto names = [&](const browser::TextRef& value, StringView what) { return !value.empty() && options_.sheet->text(value).find(what) != StringView::npos; };
+    e.own_filter = names(s.filter, "url(");
+    if (options_.effects && b.node && (e.own_filter || names(s.clip_path, "url(") || names(s.clip_path, "path(") || names(s.mask_image, "#"))) {
+      // (what it is is made when what is in the box is known: close_effects)
+      Op op;
+      op.kind = OpKind::PushFilter;
+      failed_ |= !out_.add_filter(FilterData(), &op.data);
+      e.effect_op = out_.count();
+      e.box = &b;
+      e.border = snap(ax, ay, b.width, b.height);
+      add(op);
+    }
+    if (!s.filter.empty() && !(e.own_filter && options_.effects)) {
       List<browser::FilterFunction> fns(allocator());
       FilterData data;
       if (options_.sheet->filters(s.filter, s, &fns)) {
@@ -431,6 +446,7 @@ class Builder {
     if (!options_.sheet->mask_layers(b.style, &layers)) return false;
     for (const browser::BackgroundLayer& layer : layers) {
       if (layer.image != browser::BackgroundLayer::Url || layer.url.empty()) continue;
+      if (layer.url.starts_with('#')) return false;   // (a <mask>: open_effects)
       const IRect border_rect = snap(ax, ay, b.width, b.height);
       ImageLayerData d;
       d.origin = d.clip = border_rect;
@@ -460,6 +476,15 @@ class Builder {
   void close_effects(const Effects& e) {
     if (e.filter_op != kNoOp) {
       out_.mutable_op(e.filter_op).rect = grow_rect(content_bounds(e.filter_op + 1), e.filter_grow);
+      Op op;
+      op.kind = OpKind::PopFilter;
+      add(op);
+    }
+    if (e.effect_op != kNoOp) {
+      const IRect content = content_bounds(e.effect_op + 1);
+      SharedPointer<const IGroupEffect> effect = options_.effects->group_effect(e.box->node, e.box->style, e.border, content);
+      out_.mutable_op(e.effect_op).rect = effect ? effect->bounds(content) : content;
+      out_.mutable_filter(out_.op(e.effect_op).data).effect = effect;
       Op op;
       op.kind = OpKind::PopFilter;
       add(op);
