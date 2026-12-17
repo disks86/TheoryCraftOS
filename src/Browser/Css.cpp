@@ -1733,8 +1733,8 @@ void copy_property(Prop p, const Style& from, Style* to) {
     case pClear: to->clear = from.clear; break;
     case pOverflowX: to->overflow_x = from.overflow_x; break;
     case pOverflowY: to->overflow_y = from.overflow_y; break;
-    case pWidth: to->width = from.width; break;
-    case pHeight: to->height = from.height; break;
+    case pWidth: to->width = from.width; to->width_said = true; break;
+    case pHeight: to->height = from.height; to->height_said = true; break;
     case pMinWidth: to->min_width = from.min_width; break;
     case pMinHeight: to->min_height = from.min_height; break;
     case pMaxWidth: to->max_width = from.max_width; break;
@@ -3855,6 +3855,7 @@ void CssApply::apply_value(Prop p, StringView value) {
         if (l.kind == Length::Px && l.px100 < 0) break;
         if (p == pWidth && l.kind == Length::None) break;
         if (p == pMaxWidth && l.kind == Length::Auto) l = none_like(l);
+        style->width_said = style->width_said || p == pWidth;
         (p == pWidth ? style->width : p == pMinWidth ? style->min_width : style->max_width) = l;
       }
       break;
@@ -3863,6 +3864,7 @@ void CssApply::apply_value(Prop p, StringView value) {
         if (l.kind == Length::Px && l.px100 < 0) break;
         if (p == pHeight && l.kind == Length::None) break;
         if (p == pMaxHeight && l.kind == Length::Auto) l = none_like(l);
+        style->height_said = style->height_said || p == pHeight;
         (p == pHeight ? style->height : p == pMinHeight ? style->min_height : style->max_height) = l;
       }
       break;

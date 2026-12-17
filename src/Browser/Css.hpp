@@ -308,6 +308,7 @@ struct Style {
 
   // the box
   Length width, height, min_width, min_height, max_width, max_height;
+  bool width_said = false, height_said = false;   // a style sheet gave the property a value, also `auto`: the width or height attribute of a picture does not count then
   Length margin[4];           // top, right, bottom, left (auto or pixels)
   Length padding[4];
   int32_t border_px100[4] = {0, 0, 0, 0};
@@ -373,6 +374,7 @@ struct Style {
     s.background_argb = 0;
     s.opaque_zero = false;
     s.width = s.height = s.min_width = s.min_height = Length();
+    s.width_said = s.height_said = false;
     s.max_width = s.max_height = Length::of(Length::None);
     for (int i = 0; i < 4; ++i) {
       s.margin[i] = Length::px(0);

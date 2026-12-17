@@ -510,15 +510,17 @@ bool PageObjects::fetch_blob(StringView url, ByteBuffer* out) {
   return false;
 }
 
-int32_t PageObjects::load_image_url(IObjectEnvironment& env, StringView url, bool* failed) {
+int32_t PageObjects::load_image_url(IObjectEnvironment& env, StringView url, bool* failed, bool lazy) {
   *failed = false;
   for (uint64_t i = 0; i < cache_.count(); ++i)
     if (cache_[i]->url.view().equals(url)) {
       *failed = !cache_[i]->ok;
       return cache_[i]->ok ? static_cast<int32_t>(i) : -1;
     }
-  if (fetched_images_ >= kMaxImages * 2) return -1;
-  ++fetched_images_;
+  // (those that wait until somebody comes near do not hold up the page: there may be many more of them)
+  uint32_t& fetches = lazy ? lazy_fetches_ : fetched_images_;
+  if (fetches >= (lazy ? kMaxLazyImages : kMaxImages * 2)) return -1;
+  ++fetches;
   auto entry = UniquePointer<CachedImage>::make(allocator_, allocator_);
   if (!entry) [[unlikely]] return -1;
   entry->url.assign(url);
@@ -578,6 +580,9 @@ void PageObjects::sync_image(dom::Node* n, IObjectEnvironment& env, StringView b
   if (!choose_source(n, media, &candidate)) {
     if (slot) {
       slot->url.clear();
+      slot->source.clear();
+      slot->next.clear();
+      slot->waiting = slot->due = false;
       slot->state = 0;
       slot->cache = -1;
       slot->announced = false;
@@ -586,10 +591,6 @@ void PageObjects::sync_image(dom::Node* n, IObjectEnvironment& env, StringView b
     }
     return;
   }
-  String absolute(allocator_);
-  bool resolved = true;
-  if (candidate.view().starts_with("data:") || candidate.view().starts_with("blob:")) absolute.assign(candidate.view());
-  else resolved = resolve_reference(allocator_, base, candidate.view(), &absolute);
   if (!slot) {
     auto fresh = UniquePointer<ImageSlot>::make(allocator_, allocator_);
     if (!fresh || !images_.push_back(util::move(fresh))) return;
@@ -597,19 +598,45 @@ void PageObjects::sync_image(dom::Node* n, IObjectEnvironment& env, StringView b
     slot->serial = n->serial;
   }
   slot->seen = true;
-  if (resolved && slot->url.view().equals(absolute.view()) && slot->state != 0) return;
+  bool resolved = true;
+  if (slot->next.empty() || !slot->source.view().equals(candidate.view())) {   // (a <base> or an address of the page that changes later is not for a picture that has its address)
+    if (!slot->source.assign(candidate.view())) [[unlikely]] return;
+    slot->next.clear();
+    if (candidate.view().starts_with("data:") || candidate.view().starts_with("blob:")) resolved = slot->next.assign(candidate.view());
+    else resolved = resolve_reference(allocator_, base, candidate.view(), &slot->next);
+  }
+  if (resolved && slot->url.view().equals(slot->next.view()) && slot->state != 0) {
+    slot->waiting = slot->due = false;
+    return;
+  }
   if (!resolved) {
+    slot->waiting = slot->due = false;
+    slot->next.clear();
+    if (slot->state == 2 && slot->url.view().equals(candidate.view())) return;   // (told already)
     slot->url.assign(candidate.view());
+    slot->cache = -1;
     slot->state = 2;
     slot->announced = true;
     queue(n->serial, "error");
     return;
   }
-  slot->url.assign(absolute.view());
+  StringView loading;
+  const bool lazy = lazy_images_ && n->is_tag("img") && dom::get_attribute(n, "loading", &loading) && loading.equals_ignore_case("lazy");
+  if (lazy && !slot->due && !has_picture(slot->next.view())) {   // (a picture that is here already costs nothing: it is shown at once)
+    slot->waiting = true;
+    if (slot->state != 1) {   // (the one that was there before stays until the new one comes)
+      slot->url.assign(slot->next.view());
+      slot->cache = -1;
+      slot->state = 0;
+    }
+    return;
+  }
+  slot->waiting = slot->due = false;
+  slot->url.assign(slot->next.view());
   release_scaled(&slot->scaled);
   slot->announced = false;
   bool failed;
-  const int32_t idx = load_image_url(env, absolute.view(), &failed);
+  const int32_t idx = load_image_url(env, slot->url.view(), &failed, lazy);
   if (idx >= 0) {
     slot->cache = idx;
     slot->state = 1;
@@ -617,12 +644,39 @@ void PageObjects::sync_image(dom::Node* n, IObjectEnvironment& env, StringView b
     slot->announced = true;
     queue(n->serial, "load");
     dirty_ = true;
-  } else if (failed) {
+  } else if (failed || lazy) {   // (a lazy one is not tried again and again, whatever the reason)
     slot->cache = -1;
     slot->state = 2;
     slot->announced = true;
     queue(n->serial, "error");
+    dirty_ = true;
   }
+}
+
+bool PageObjects::has_picture(StringView url) const {
+  for (const auto& c : cache_.view())
+    if (c->ok && c->url.view().equals(url)) return true;
+  return false;
+}
+
+bool PageObjects::waiting_images(List<uint32_t>* out) {
+  Lock lock(*this);
+  out->clear();
+  for (const auto& i : images_.view())
+    if (i->waiting && !i->due && !out->push_back(i->serial)) [[unlikely]] return false;
+  return true;
+}
+
+void PageObjects::image_due(uint32_t serial) {
+  Lock lock(*this);
+  if (ImageSlot* slot = find_image(serial)) slot->due = slot->waiting;
+}
+
+bool PageObjects::images_due() {
+  Lock lock(*this);
+  for (const auto& i : images_.view())
+    if (i->due) return true;
+  return false;
 }
 
 // --- Videos -----------------------------------------------------------------------------------------------------------------------
@@ -1052,6 +1106,7 @@ bool is_picture(const dom::Node* n) { return n->is_tag("img") || (n->is_tag("inp
 
 void PageObjects::sync(dom::Document& doc, IObjectEnvironment& env, StringView base, const MediaEnvironment& media, ISvgStyles* styles) {
   Lock lock(*this);
+  media_ = media;
   for (uint64_t i = 0; i < images_.count(); ++i) images_[i]->seen = false;
   for (uint64_t i = 0; i < videos_.count(); ++i) videos_[i]->seen = false;
   for (uint64_t i = 0; i < svgs_.count(); ++i) svgs_[i]->seen = false;
@@ -1256,6 +1311,7 @@ bool PageObjects::object_info(const dom::Node* element, ObjectInfo* out) {
   if (is_picture(element)) {
     out->kind = ObjectKind::Image;
     const ImageSlot* s = find_image(element->serial);
+    out->pending = s && s->waiting && s->state == 0;
     if (s && s->state == 1 && s->cache >= 0) {
       const media::Image& im = cache_[static_cast<uint64_t>(s->cache)]->image;
       out->width = im.width();
@@ -1561,14 +1617,14 @@ bool PageObjects::object_clicked(uint32_t serial, int32_t lx, int32_t ly, uint32
 
 // --- Script side ----------------------------------------------------------------------------------------------------------------
 
-void PageObjects::image_state(uint32_t serial, ImageState* out) {
+void PageObjects::image_state(const dom::Node* img, ImageState* out) {
   Lock lock(*this);
-  ImageSlot* s = find_image(serial);
+  ImageSlot* s = find_image(img->serial);
   if (!s) return;
   out->known = true;
   out->current_source.assign(s->url.view());
   if (s->state == 1 && s->cache >= 0) {
-    out->complete = true;
+    out->complete = !s->waiting;   // (another picture is to take its place)
     out->width = cache_[static_cast<uint64_t>(s->cache)]->image.width();
     out->height = cache_[static_cast<uint64_t>(s->cache)]->image.height();
   } else if (s->state == 2) {
@@ -1577,6 +1633,8 @@ void PageObjects::image_state(uint32_t serial, ImageState* out) {
   } else {
     out->complete = s->url.empty();
   }
+  // (a script gave it another address since: that one is still to come, whatever is shown now)
+  if (String wanted(allocator_); choose_source(img, media_, &wanted) && !wanted.view().equals(s->source.view())) out->complete = false;
 }
 
 bool PageObjects::image_pixels(uint32_t serial, ImageSource* out) {

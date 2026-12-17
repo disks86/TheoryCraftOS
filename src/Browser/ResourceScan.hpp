@@ -17,7 +17,7 @@
  */
 
 // A quick look through a page's HTML, before it is read properly, for the resources it will ask for: <script src>, <link rel=stylesheet href> and <img src>
-// (and for <base href>, which says where they are).
+// (not for a picture with loading="lazy", which is for later; and for <base href>, which says where they are).
 // The browser starts downloading them at once (see ResourcePrefetcher), so they arrive while the page is read and its scripts run. It only has to be right most of
 // the time: a resource that is named here and never used costs a download, one that is missed is fetched when the page asks for it.
 //
@@ -45,7 +45,7 @@ inline uint64_t after_element(StringView html, uint64_t from, StringView name) {
 }
 
 struct Attributes {
-  StringView src, href, rel, type;
+  StringView src, href, rel, type, loading;
   bool nomodule = false;
 };
 
@@ -80,6 +80,7 @@ inline void read_attributes(StringView html, uint64_t* i, Attributes* out) {
     else if (name.equals_ignore_case("href")) out->href = value.trimmed();
     else if (name.equals_ignore_case("rel")) out->rel = value;
     else if (name.equals_ignore_case("type")) out->type = value.trimmed();
+    else if (name.equals_ignore_case("loading")) out->loading = value;
     else if (name.equals_ignore_case("nomodule")) out->nomodule = true;
   }
   if (*i < n) ++*i;   // the '>'
@@ -136,7 +137,7 @@ void scan_resources(StringView html, Visit&& visit) {
     } else if (name.equals_ignore_case("base")) {
       if (!attributes.href.empty()) visit(ResourceKind::Base, attributes.href);
     } else if (name.equals_ignore_case("img")) {
-      if (!attributes.src.empty()) {
+      if (!attributes.src.empty() && !attributes.loading.equals_ignore_case("lazy")) {
         visit(ResourceKind::Image, attributes.src);
         ++found;
       }

@@ -124,9 +124,17 @@ box, cut to it and scrolled. A frame without a background shows the page behind 
 
 `loading="lazy"` on an `<iframe>` with a `src` or `srcdoc` leaves the frame empty (`about:blank`), or with the page it had, until its box is within 1250 pixels of what the
 window shows (`Page::near_window`). That distance also holds in boxes that scroll, and for the window around a frame; a box that cuts off without scrolling has none, and a frame
-that is not displayed is not loaded at all. `Page::look_for_lazy_frames` looks after each picture and each scroll, and `sync_frames` loads what it found, so the `load` of the
+that is not displayed is not loaded at all. `Page::look_for_lazy` looks after each picture and each scroll, and `sync_frames` loads what it found, so the `load` of the
 window does not wait for them. A frame loads at once when `loading` changes to `eager`, when a link, a form or `location` points it somewhere, without scripts, and in the text engine.
-Lazy `<img>` is not told apart: pictures load with the page.
+
+`<img loading="lazy">` waits in the same way and by the same distance, with or without `srcset` and `<picture>` (`PageObjects::sync_image`, `ImageSlot::waiting`):
+
+- Until it is loaded it is an empty box, without its alternative text, `complete` is false and `currentSrc` is already the address. `width` and `height` attributes give the box
+  its shape (also with `height: auto` in a style sheet), as does `aspect-ratio`, so the page does not move when the picture comes.
+- A picture that this page has loaded already is shown at once. When `src` changes, the old picture stays until the new one is near and loaded.
+- Pictures that are not displayed or not in the document wait, and `img.decode()` waits with them. `load` and `error` are fired as for other pictures.
+- The look ahead for resources (`scan_resources`) leaves them out. They do not count towards the 128 pictures a page may load at once, but share its limit of 24 million pixels.
+- A page is not held in place when pictures without a given size load above what the window shows (there is no scroll anchoring).
 
 A window has at most 1000 frames, those in frames included (as in Chromium), nested at most 16 deep: loading and drawing a frame runs inside of that of the page around
 it, on the same stack. Those beyond that stay empty. So does an `<iframe>` whose address is that of its own page or of one around it, as HTML asks.
