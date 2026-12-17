@@ -20,6 +20,7 @@
 #include "Hardware/Mmio.hpp"
 #include "Hardware/RandomAccessMemory/IRandomAccessMemory.hpp"
 #include "Kernel/Paging.hpp"
+#include "Kernel/Sync.hpp"
 
 namespace hardware {
 
@@ -46,7 +47,10 @@ class MmioMapper {
   bool ensure_mapped(uint64_t physical, uint64_t length, MmioRegion* region);
   // Gives back one use of a window from map() / ensure_mapped().
   void release(const MmioRegion& region);
-  uint32_t mapping_count() const { return count_; }
+  uint32_t mapping_count() const {
+    kernel::ScopedMutex guard(mutex_);
+    return count_;
+  }
   // Is the whole range already mapped 1:1 (by the firmware or by us)?
   bool is_mapped(uint64_t physical, uint64_t length) const { return tables_.is_mapped(physical, length); }
 
@@ -60,6 +64,7 @@ class MmioMapper {
   bool add(uint64_t physical, uint64_t length, MmioKind kind, bool kept, MmioRegion* region);
   kernel::PageTables& tables_;
   const IRandomAccessMemory& ram_;
+  mutable kernel::Mutex mutex_;   // the table below, and the page tables while a range is looked at and filled: drivers start, and ACPI methods run, on several threads
   Mapping mappings_[kMaxMappings];
   uint32_t count_ = 0;
 };

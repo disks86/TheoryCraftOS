@@ -222,6 +222,7 @@
 #include "Hardware/Bus/Pci/PciMsix.hpp"
 #include "Hardware/Bus/Thunderbolt/ThunderboltDriver.hpp"
 #include "Hardware/Bus/Thunderbolt/ThunderboltNet.hpp"
+#include "Hardware/Bus/Thunderbolt/ThunderboltStartup.hpp"
 #include "Hardware/Bus/Thunderbolt/Usb4Policy.hpp"
 #include "Desktop/ThunderboltPrompts.hpp"
 #include "Kernel/Apic.hpp"
@@ -2681,7 +2682,10 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     // The Thunderbolt / USB4 host interface: Thunderbolt 3 controllers through their own connection manager firmware (which the BIOS has to have started), USB4 ones through the
     // software connection manager and its policy (USB 3 and display tunnels at once). Devices that are connected are listed and announced on the desktop; none gets a PCIe tunnel,
     // which would give it access to memory, until the user allows it. On by default (-DTCOS_THUNDERBOLT=OFF leaves it out); none of it has run on a real controller.
+    // The controller is found here and brought up on a thread of its own (one that does not answer takes two seconds to give up on): the desktop loop does the rest, finish_thunderbolt(),
+    // once that has ended. Until then (`thunderbolt_startup` is set) nothing else touches the driver.
     UniquePointer<hardware::ThunderboltDriver> thunderbolt;
+    UniquePointer<hardware::ThunderboltStartup> thunderbolt_startup;
     UniquePointer<hardware::FileTbKeyStore> thunderbolt_keys;       // the keys of devices approved at the secure level
     UniquePointer<hardware::ThunderboltNet> thunderbolt_net;        // networking to another host on the cable (after the driver: it goes first)
     hardware::ThunderboltNetLink* thunderbolt_link = nullptr;       // its entry in the list of network interfaces, which outlives them both
@@ -2709,73 +2713,85 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         thunderbolt = UniquePointer<hardware::ThunderboltDriver>::make(shared_allocator, shared_allocator, thunderbolt_config);
         if (!thunderbolt) break;
         thunderbolt_address = d.address;
-        if (thunderbolt->start(pci, d, register_mapper) == hardware::ThunderboltDriver::Outcome::Started) {
-          if (!smb_random.ready()) smb_random.initialize();
-          thunderbolt_keys = UniquePointer<hardware::FileTbKeyStore>::make(shared_allocator, explorer_files.file_system(), shared_allocator);
-          if (thunderbolt_keys && thunderbolt->icm()) thunderbolt->icm()->set_secure(&smb_random, thunderbolt_keys.get());
-          // MSI-X first (the first entry of the table carries the control channel's rings), then MSI: the handler, then the message to the core that runs this. Kept only if an interrupt
-          // arrives for a request of the controller.
-          const uint32_t tb_apic_id = kernel::running() ? kernel::apic::this_apic_id() : 0xFFFF;
-          if (tb_apic_id <= 0xFF) {
-            thunderbolt_io_device = kernel::register_io_device("thunderbolt", static_cast<int32_t>(kernel::current_core()));
-            kernel::set_device_interrupt_handler(kernel::kVectorThunderbolt, thunderbolt_io_device, &on_thunderbolt_interrupt, thunderbolt.get());
-            auto check_interrupt = [&]() {
-              const uint32_t before = thunderbolt->interrupts();
-              thunderbolt->probe_control();
-              hardware::delay_us(2000);
-              return thunderbolt->interrupts() != before;
-            };
-            thunderbolt_msix = UniquePointer<hardware::PciMsix>::make(shared_allocator, pci, register_mapper);
-            kernel::set_device_interrupt_handler(kernel::kVectorThunderboltData, thunderbolt_io_device, &on_thunderbolt_interrupt, thunderbolt.get());
-            const uint8_t tb_vectors[2] = {kernel::kVectorThunderbolt, kernel::kVectorThunderboltData};     // (entry 0: the control channel, entry 1: the data rings)
-            if (thunderbolt_msix && thunderbolt_msix->enable(d.address, tb_vectors, 2, tb_apic_id) && thunderbolt->use_interrupts(true, 0, 1)) thunderbolt_msi_working = check_interrupt();
-            if (!thunderbolt_msi_working) {
-              thunderbolt->use_interrupts(false);
-              thunderbolt_msix = UniquePointer<hardware::PciMsix>();
-              thunderbolt_msi = UniquePointer<hardware::PciMsi>::make(shared_allocator, pci);
-              if (thunderbolt_msi && thunderbolt_msi->enable(d.address, 0xFEE00000u | (tb_apic_id << 12), kernel::kVectorThunderbolt) && thunderbolt->use_interrupts(true)) thunderbolt_msi_working = check_interrupt();
-            }
-            if (!thunderbolt_msi_working) {
-              thunderbolt->use_interrupts(false);
-              thunderbolt_msi = UniquePointer<hardware::PciMsi>();
-              kernel::set_device_interrupt_handler(kernel::kVectorThunderbolt, thunderbolt_io_device, nullptr, nullptr);
-              kernel::set_device_interrupt_handler(kernel::kVectorThunderboltData, thunderbolt_io_device, nullptr, nullptr);
-              kernel::unregister_io_device(thunderbolt_io_device);
-              thunderbolt_io_device = -1;
-            } else {
-              kernel::set_io_device_retarget(thunderbolt_io_device, &retarget_thunderbolt_interrupt, &thunderbolt_route);
-            }
-          }
-          // networking to another host: offered in our properties, an interface for the network stack that gets an address when the cable's other end answers
-          if (thunderbolt->xdomain_host()) thunderbolt_net = UniquePointer<hardware::ThunderboltNet>::make(shared_allocator, *thunderbolt->xdomain_host(), shared_allocator, smb_random);
-          if (thunderbolt_net && thunderbolt->xdomain_host()->offer_network(hardware::ThunderboltNet::offered_flags(hardware::ThunderboltNet::Config())) && thunderbolt_net->initialize()) {
-            UniquePointer<hardware::ThunderboltNetLink> link = UniquePointer<hardware::ThunderboltNetLink>::make(shared_allocator, thunderbolt_net.get());
-            hardware::ThunderboltNetLink* raw = link.get();
-            stacks.stop_service();
-            if (link && network.adopt(util::move(link)) && stacks.add(*raw)) thunderbolt_link = raw;
-            stacks.start_service();
-          }
-          Entry e(Level::Ok, "Thunderbolt");
-          e.text(thunderbolt->model()->name).text(thunderbolt_msix ? " (MSI-X)" : thunderbolt_msi_working ? " (MSI)" : " (polled)");
-          if (thunderbolt->icm()) {
-            e.text(", security level ").dec(static_cast<uint32_t>(thunderbolt->icm()->security_level())).text(", firmware ").dec(thunderbolt->icm()->driver_ready().rom_version).text(".").dec(thunderbolt->icm()->driver_ready().ram_version);
-          } else if (thunderbolt->usb4()) {
-            // the connection manager is ours: the routers found, and tunnels left by the BIOS that were switched off
-            e.text(", software connection manager: ").dec(thunderbolt->usb4()->present_count()).text(" router(s)");
-            if (thunderbolt->usb4()->preboot_tunnels_closed()) e.text(", ").dec(thunderbolt->usb4()->preboot_tunnels_closed()).text(" tunnel(s) of the BIOS closed");
-            e.text("; no PCIe tunnel is made until one is approved");
-            usb4_approved = UniquePointer<hardware::FileUsb4ApprovalStore>::make(shared_allocator, explorer_files.file_system(), shared_allocator);
-            usb4_policy = UniquePointer<hardware::Usb4Policy>::make(shared_allocator, *thunderbolt->usb4(), usb4_approved.get());
-            usb4_approvals.policy = usb4_policy.get();
-            if (usb4_policy) thunderbolt_prompts = UniquePointer<desktop::ThunderboltPrompts>::make(shared_allocator, shared_allocator, desktop.windows(), usb4_approvals);
-          }
+        if (thunderbolt->attach(pci, d, register_mapper)) thunderbolt_startup = UniquePointer<hardware::ThunderboltStartup>::make(shared_allocator, *thunderbolt);
+        if (thunderbolt_startup) {
+          thunderbolt_startup->begin();
         } else {
-          Entry(Level::Warning, "Thunderbolt").text(thunderbolt->model() ? thunderbolt->model()->name : "controller").text(" not started: ").text(thunderbolt->message());
+          Entry(Level::Warning, "Thunderbolt").text(thunderbolt->model() ? thunderbolt->model()->name : "controller").text(" not started: its registers cannot be reached, or memory ran out");
           thunderbolt = UniquePointer<hardware::ThunderboltDriver>();
         }
         break;
       }
     }
+    // The part of the start that involves the rest of the system: interrupts, networking, the policy and its questions. True if the controller is up.
+    auto finish_thunderbolt = [&]() -> bool {
+      const hardware::ThunderboltDriver::Outcome outcome = thunderbolt_startup->finish();
+      thunderbolt_startup = UniquePointer<hardware::ThunderboltStartup>();
+      if (outcome != hardware::ThunderboltDriver::Outcome::Started) {
+        Entry(Level::Warning, "Thunderbolt").text(thunderbolt->model() ? thunderbolt->model()->name : "controller").text(" not started: ").text(thunderbolt->message());
+        thunderbolt = UniquePointer<hardware::ThunderboltDriver>();
+        return false;
+      }
+      if (!smb_random.ready()) smb_random.initialize();
+      thunderbolt_keys = UniquePointer<hardware::FileTbKeyStore>::make(shared_allocator, explorer_files.file_system(), shared_allocator);
+      if (thunderbolt_keys && thunderbolt->icm()) thunderbolt->icm()->set_secure(&smb_random, thunderbolt_keys.get());
+      // MSI-X first (the first entry of the table carries the control channel's rings), then MSI: the handler, then the message to the core that runs this. Kept only if an interrupt
+      // arrives for a request of the controller.
+      const uint32_t tb_apic_id = kernel::running() ? kernel::apic::this_apic_id() : 0xFFFF;
+      if (tb_apic_id <= 0xFF) {
+        thunderbolt_io_device = kernel::register_io_device("thunderbolt", static_cast<int32_t>(kernel::current_core()));
+        kernel::set_device_interrupt_handler(kernel::kVectorThunderbolt, thunderbolt_io_device, &on_thunderbolt_interrupt, thunderbolt.get());
+        auto check_interrupt = [&]() {
+          const uint32_t before = thunderbolt->interrupts();
+          thunderbolt->probe_control();
+          hardware::delay_us(2000);
+          return thunderbolt->interrupts() != before;
+        };
+        thunderbolt_msix = UniquePointer<hardware::PciMsix>::make(shared_allocator, pci, register_mapper);
+        kernel::set_device_interrupt_handler(kernel::kVectorThunderboltData, thunderbolt_io_device, &on_thunderbolt_interrupt, thunderbolt.get());
+        const uint8_t tb_vectors[2] = {kernel::kVectorThunderbolt, kernel::kVectorThunderboltData};     // (entry 0: the control channel, entry 1: the data rings)
+        if (thunderbolt_msix && thunderbolt_msix->enable(thunderbolt_address, tb_vectors, 2, tb_apic_id) && thunderbolt->use_interrupts(true, 0, 1)) thunderbolt_msi_working = check_interrupt();
+        if (!thunderbolt_msi_working) {
+          thunderbolt->use_interrupts(false);
+          thunderbolt_msix = UniquePointer<hardware::PciMsix>();
+          thunderbolt_msi = UniquePointer<hardware::PciMsi>::make(shared_allocator, pci);
+          if (thunderbolt_msi && thunderbolt_msi->enable(thunderbolt_address, 0xFEE00000u | (tb_apic_id << 12), kernel::kVectorThunderbolt) && thunderbolt->use_interrupts(true)) thunderbolt_msi_working = check_interrupt();
+        }
+        if (!thunderbolt_msi_working) {
+          thunderbolt->use_interrupts(false);
+          thunderbolt_msi = UniquePointer<hardware::PciMsi>();
+          kernel::set_device_interrupt_handler(kernel::kVectorThunderbolt, thunderbolt_io_device, nullptr, nullptr);
+          kernel::set_device_interrupt_handler(kernel::kVectorThunderboltData, thunderbolt_io_device, nullptr, nullptr);
+          kernel::unregister_io_device(thunderbolt_io_device);
+          thunderbolt_io_device = -1;
+        } else {
+          kernel::set_io_device_retarget(thunderbolt_io_device, &retarget_thunderbolt_interrupt, &thunderbolt_route);
+        }
+      }
+      // networking to another host: offered in our properties, an interface for the network stack that gets an address when the cable's other end answers
+      if (thunderbolt->xdomain_host()) thunderbolt_net = UniquePointer<hardware::ThunderboltNet>::make(shared_allocator, *thunderbolt->xdomain_host(), shared_allocator, smb_random);
+      if (thunderbolt_net && thunderbolt->xdomain_host()->offer_network(hardware::ThunderboltNet::offered_flags(hardware::ThunderboltNet::Config())) && thunderbolt_net->initialize()) {
+        UniquePointer<hardware::ThunderboltNetLink> link = UniquePointer<hardware::ThunderboltNetLink>::make(shared_allocator, thunderbolt_net.get());
+        hardware::ThunderboltNetLink* raw = link.get();
+        if (link && network.adopt(util::move(link)) && stacks.add(*raw)) thunderbolt_link = raw;   // (a stack may join while the others run)
+        stacks.start_service();   // (if this is the first: else it runs already)
+      }
+      Entry e(Level::Ok, "Thunderbolt");
+      e.text(thunderbolt->model()->name).text(thunderbolt_msix ? " (MSI-X)" : thunderbolt_msi_working ? " (MSI)" : " (polled)");
+      if (thunderbolt->icm()) {
+        e.text(", security level ").dec(static_cast<uint32_t>(thunderbolt->icm()->security_level())).text(", firmware ").dec(thunderbolt->icm()->driver_ready().rom_version).text(".").dec(thunderbolt->icm()->driver_ready().ram_version);
+      } else if (thunderbolt->usb4()) {
+        // the connection manager is ours: the routers found, and tunnels left by the BIOS that were switched off
+        e.text(", software connection manager: ").dec(thunderbolt->usb4()->present_count()).text(" router(s)");
+        if (thunderbolt->usb4()->preboot_tunnels_closed()) e.text(", ").dec(thunderbolt->usb4()->preboot_tunnels_closed()).text(" tunnel(s) of the BIOS closed");
+        e.text("; no PCIe tunnel is made until one is approved");
+        usb4_approved = UniquePointer<hardware::FileUsb4ApprovalStore>::make(shared_allocator, explorer_files.file_system(), shared_allocator);
+        usb4_policy = UniquePointer<hardware::Usb4Policy>::make(shared_allocator, *thunderbolt->usb4(), usb4_approved.get());
+        usb4_approvals.policy = usb4_policy.get();
+        if (usb4_policy) thunderbolt_prompts = UniquePointer<desktop::ThunderboltPrompts>::make(shared_allocator, shared_allocator, desktop.windows(), usb4_approvals);
+      }
+      return true;
+    };
 #endif
 #ifdef TCOS_AMD_VEGAM
     // The Radeon RX Vega M of a Kaby Lake-G machine: the memory controller with its GART, the interrupt ring, the engines' microcode through the SMC, the graphics engine with
@@ -4883,7 +4899,8 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
 #ifdef TCOS_THUNDERBOLT
     ThunderboltWakeListener thunderbolt_wake;
     uint32_t thunderbolt_wakes_seen = 0;
-    if (thunderbolt && acpi_events) {
+    auto arm_thunderbolt_wake = [&]() {                             // (once the controller is up)
+      if (!acpi_events) return;
       acpi::Node* controller = acpi_events->find_pci_device(pci, thunderbolt_address);
       uint32_t thunderbolt_node = 0;
       if (thunderbolt_io_device >= 0 && controller && acpi_events->proximity_domain(controller, &thunderbolt_node))   // (its node, for where its interrupt may go)
@@ -4896,7 +4913,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         Entry(Level::Ok, "Thunderbolt").text("wake: ACPI event ").dec(source.gpe).text(" armed (from sleep state S").dec(source.deepest_state).text(")");
       else
         Entry(Level::Info, "Thunderbolt").text(controller ? "the controller names no wake event in the ACPI tables" : "the controller is not described in the ACPI tables");
-    }
+    };
 #endif
     // The screen's brightness (the Fn keys and the firmware's brightness notifications): the panel's ACPI methods if the tables have them, else the PWM of the PCH as the firmware left it.
     hardware::AcpiBacklight* acpi_backlight_ptr = nullptr;
@@ -5457,7 +5474,8 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       }
 #endif
 #ifdef TCOS_THUNDERBOLT
-      if (thunderbolt) {
+      if (thunderbolt_startup && thunderbolt_startup->finished() && finish_thunderbolt()) arm_thunderbolt_wake();
+      if (thunderbolt && !thunderbolt_startup) {
         static uint32_t tb_seen = 0, tb_idle = 0;                   // with MSI the channel is read when an interrupt came (and now and then in case one was lost)
         const uint32_t tb_arrived = thunderbolt->interrupts();
 #ifdef TCOS_THUNDERBOLT_RUNTIME_PM
@@ -5547,6 +5565,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     }
 #endif
 #ifdef TCOS_THUNDERBOLT
+    thunderbolt_startup = UniquePointer<hardware::ThunderboltStartup>();   // (waits for a controller that is still being brought up)
     if (acpi_events && thunderbolt_wake.controller) acpi_events->disable_wake(thunderbolt_wake.controller);
     if (thunderbolt_link) thunderbolt_link->detach();                // (the network interface list keeps the entry; it stops using the connection before that goes)
     if (thunderbolt_msix || thunderbolt_msi) {                      // (before the driver goes: the handler holds a pointer to it)

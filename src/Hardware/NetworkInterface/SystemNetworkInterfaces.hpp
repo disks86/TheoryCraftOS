@@ -22,6 +22,7 @@
 #include "Hardware/Bus/Usb/IUsbBus.hpp"
 #include "Hardware/NetworkInterface/INetworkInterface.hpp"
 #include "Hardware/RegisterMapper.hpp"
+#include "Kernel/Sync.hpp"
 #include "ObjectContainer/List.hpp"
 #include "Utility/UniquePointer.hpp"
 #include "uefi.hpp"
@@ -49,10 +50,18 @@ class SystemNetworkInterfaces {
   void shutdown();
 
   // Takes an interface that was made elsewhere (it needs more than the PCI bus to be made: a file system for firmware, say). It is stopped and freed with the others.
-  bool adopt(UniquePointer<INetworkInterface> interface) { return interface && interfaces_.push_back(util::move(interface)); }
+  // Other threads may be going through the list meanwhile: an interface stays where it is until shutdown(), so what at() gave them stays good.
+  bool adopt(UniquePointer<INetworkInterface> interface) {
+    kernel::ScopedMutex guard(list_mutex_);
+    return interface && interfaces_.push_back(util::move(interface));
+  }
 
-  uint32_t count() const { return static_cast<uint32_t>(interfaces_.count()); }
+  uint32_t count() const {
+    kernel::ScopedMutex guard(list_mutex_);
+    return static_cast<uint32_t>(interfaces_.count());
+  }
   INetworkInterface* at(uint32_t index) const {
+    kernel::ScopedMutex guard(list_mutex_);
     return index < interfaces_.count() ? interfaces_[index].get() : nullptr;
   }
 
@@ -66,6 +75,7 @@ class SystemNetworkInterfaces {
   efi::SystemTable* st_;
   IRegisterMapper* mapper_ = nullptr;
   IUsbBus* usb_ = nullptr;
+  mutable kernel::Mutex list_mutex_;   // adopt() against count() and at(); initialize() and shutdown() run while nobody else uses the list
   List<UniquePointer<INetworkInterface>> interfaces_;
 };
 

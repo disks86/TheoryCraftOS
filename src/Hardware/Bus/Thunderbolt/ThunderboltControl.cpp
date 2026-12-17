@@ -26,6 +26,8 @@ namespace hardware {
 
 namespace {
 constexpr uint32_t kPollStepUs = 50, kConfigRetries = 4;
+// An answer comes within microseconds. After this long without one it is looked for less often, with steps long enough for delay_us() to sleep instead of keeping the core busy.
+constexpr uint32_t kQuickPollUs = 2000, kSlowPollStepUs = 500;
 constexpr uint32_t kConfigHeaderBytes = 12, kMaxConfigWords = (tb_frame::kMaxBody - kConfigHeaderBytes) / 4;
 constexpr uint32_t kReplyMarker = 1u << 9;       // the "unknown" field of the header, set in replies
 
@@ -244,11 +246,17 @@ uint32_t TbControl::poll(IThunderboltEvents* events) {
 }
 
 TbControl::Result TbControl::wait(uint32_t timeout_us, IThunderboltEvents* events) {
-  for (uint32_t waited = 0;; waited += kPollStepUs) {
+  // The clock's time: a sleep takes a tick of the scheduler (about 1 ms) however short it was asked to be. The sum of the steps is a second limit, for where the clock does not run yet.
+  const uint64_t start = uptime_us();
+  for (uint32_t waited = 0;;) {
+    const bool late = (waited >= timeout_us) | (uptime_us() - start >= timeout_us);   // (looked at before the last poll: an answer that came during the sleep still counts)
     poll(events);
     if (pending_.done) return pending_.result;
-    if (waited >= timeout_us) return Result::Timeout;
-    delay_us(kPollStepUs);
+    if (late) return Result::Timeout;
+    const uint32_t left = timeout_us - waited, wanted = waited < kQuickPollUs ? kPollStepUs : kSlowPollStepUs;
+    const uint32_t step = left < wanted ? left : wanted;
+    delay_us(step);
+    waited += step;
   }
 }
 
