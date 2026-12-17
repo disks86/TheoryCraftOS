@@ -10,14 +10,24 @@ conformance suites passes is in [ConformanceTests.md](ConformanceTests.md). This
 |---|---|
 | `Font/Woff2Decode.cpp`, `Media/Brotli.cpp` | WOFF2: the compressed stream, the transformed `glyf`/`loca` and `hmtx` tables |
 | `Font/CffOutlines.cpp` | OpenType fonts with CFF outlines (`OTTO`), also in PDF and XPS documents |
+| `Font/Variations.cpp` | variable fonts: `fvar`, `avar`, `gvar`, `HVAR`, `MVAR`, and the blends of `CFF2` |
+| `Font/OpenTypeLayout.cpp` | `GSUB`, `GPOS` and `GDEF`: ligatures, kerning, marks, the features a style turns on |
+| `Font/ComplexShaper.cpp` | text to glyphs: directions, scripts, Arabic joining, and the fallback for fonts without those tables |
 | `Browser/PageFonts` | the `@font-face` rules of a page and the fonts of its scripts: what is loaded, when, and what hears of it |
 
 A web font is fetched when text on the page, on a canvas or in a drawing needs a character of it. `local()` sources are looked for among the bundled fonts by full or
 PostScript name. `FontFace` and `document.fonts` load fonts for real: states, promises and the `loading`, `loadingdone` and `loadingerror` events follow the files,
 and a font that arrives is drawn in the page and on canvases.
 
-Not there: the axes of variable fonts (the default instance shows), kerning from `GPOS` and ligatures from `GSUB`, `size-adjust` and the `*-override` descriptors,
-`document.fonts` in workers.
+Text is shaped as HarfBuzz does it; `tests/FontShapingReferenceTest.cpp` compares glyph by glyph with the HarfBuzz of the host. A face without layout tables takes a
+short path with its `kern` table. `font-kerning`, `font-variant-*`, `font-feature-settings`, `font-optical-sizing` and `font-variation-settings` reach the shaper through
+`paint::FontSpec`; what an `@font-face` rule says of features and axes comes first and the element's own last. A variable font takes the weight, width and slant of
+the element within the ranges the rule gives. Each place in the space of its axes is a face of its own, made when text needs it (`FontSet::varied_face`).
+
+`fonts` in a worker is a set of its own. Its faces are drawn with on the worker's `OffscreenCanvas`.
+
+Not there: small capitals made of capitals where a font has none, the language systems `lang` picks, the reordering Indic, Khmer and Myanmar scripts need,
+`@font-feature-values`, and `fontKerning`, `letterSpacing` and the like as properties of a canvas.
 
 ## Drawings (SVG)
 

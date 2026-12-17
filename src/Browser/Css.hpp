@@ -47,6 +47,7 @@
 #pragma once
 #include "Browser/Media.hpp"
 #include "Dom/Selector.hpp"
+#include "Font/FontFeatures.hpp"
 #include "ObjectContainer/Dictionary.hpp"
 #include "ObjectContainer/List.hpp"
 #include "Utility/UniquePointer.hpp"
@@ -97,13 +98,8 @@ enum class UnicodeBidi : uint8_t { Normal, Embed, Isolate, Override, IsolateOver
 enum class ColorScheme : uint8_t { Normal, Light, Dark, LightDark };
 enum class OverscrollBehavior : uint8_t { Auto, Contain, None };
 
-// font-variant (caps, numeric and ligature keywords): the bits of Style::font_variant.
-constexpr uint16_t kVariantSmallCaps = 1, kVariantAllSmallCaps = 2, kVariantPetiteCaps = 4, kVariantAllPetiteCaps = 8, kVariantUnicase = 16, kVariantTitlingCaps = 32,
-                   kVariantTabularNums = 64, kVariantProportionalNums = 128, kVariantLiningNums = 256, kVariantOldstyleNums = 512, kVariantSlashedZero = 1024,
-                   kVariantNoLigatures = 2048, kVariantOrdinal = 4096, kVariantDiagonalFractions = 8192, kVariantStackedFractions = 16384;
-constexpr uint16_t kVariantCapsMask = kVariantSmallCaps | kVariantAllSmallCaps | kVariantPetiteCaps | kVariantAllPetiteCaps | kVariantUnicase | kVariantTitlingCaps;
-constexpr uint16_t kVariantNumericMask = kVariantTabularNums | kVariantProportionalNums | kVariantLiningNums | kVariantOldstyleNums | kVariantSlashedZero | kVariantOrdinal |
-                                         kVariantDiagonalFractions | kVariantStackedFractions;
+// The keywords of font-variant: the bits of Style::font_variant.
+namespace variant = font::variant;
 
 // A length or percentage of something not known yet (a radius or an offset that is a percentage of the box), or auto.
 struct Dimension {
@@ -230,7 +226,10 @@ struct Style {
   // the pixel engine's text properties (inherited)
   uint16_t font_weight = 400;       // 1..1000; `bold` follows it (>= 600) when it is given
   uint16_t font_stretch_x10 = 1000; // font-stretch as a percentage x10 (500..2000; normal is 1000, condensed 750, expanded 1250)
-  uint16_t font_variant = 0;        // kVariant* bits
+  uint32_t font_variant = 0;        // variant::k* bits
+  font::FontKerning font_kerning = font::FontKerning::Auto;
+  bool font_optical_sizing = true;  // auto (or none)
+  TextRef font_features, font_variations;   // font-feature-settings and font-variation-settings as written (empty: normal)
   bool control_font = false;        // in a form control: without a font-family of the page's the font is the one of controls (sans-serif)
   TextRef font_family;              // the list as written (read it with StyleSheet::font_families()); empty: the default
   int32_t letter_spacing_px100 = 0, word_spacing_px100 = 0;   // normal is 0
@@ -613,6 +612,11 @@ struct FontFace {
   uint16_t stretch_min_x10 = 1000, stretch_max_x10 = 1000;    // percent x10
   ArrayView<const UnicodeRange> unicode_ranges;               // empty: every character
   FontDisplay display = FontDisplay::Auto;
+  // Nothing was said about them (or auto): what the file is, or the whole range of a variable font.
+  bool weight_auto = true, style_auto = true, stretch_auto = true;
+  font::FontAdjustment adjustment;                            // size-adjust, ascent-override, descent-override and line-gap-override
+  uint32_t variant = 0;                                       // font-variant: variant::k* bits
+  StringView features, variations;                            // font-feature-settings and font-variation-settings
   // Does the face cover the code point (its unicode-range)?
   bool covers(uint32_t code_point) const {
     if (unicode_ranges.size() == 0) return true;
@@ -732,6 +736,9 @@ class StyleSheet {
   void set_layer(StringView layer_path);
   uint32_t import_count() const { return static_cast<uint32_t>(imports_.count()); }
   bool import_at(uint32_t index, ImportRule* out) const;
+  // The values of font-variant (variant::k* bits) and font-stretch (whole percent) by themselves; false if the text is not one.
+  static bool font_variant_of(StringView value, uint32_t* bits);
+  static bool font_stretch_of(StringView value, uint16_t* percent);
   uint32_t font_face_count() const { return static_cast<uint32_t>(font_faces_.count()); }
   bool font_face(uint32_t index, FontFace* out) const;
   // Does any rule declare a transition or an animation (or is there an @keyframes)?
@@ -812,6 +819,10 @@ class StyleSheet {
     int32_t oblique_min_x100 = 1400, oblique_max_x100 = 1400;
     uint32_t first_range = 0, range_count = 0;
     FontDisplay display = FontDisplay::Auto;
+    bool weight_auto = true, style_auto = true, stretch_auto = true;
+    font::FontAdjustment adjustment;
+    uint32_t variant = 0;
+    Span features, variations;
   };
   struct Registration {
     Span name, syntax, initial;

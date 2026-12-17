@@ -5843,6 +5843,78 @@ static void test_script_fonts() {
   CHECK(a.live == 0);
 }
 
+// Ligatures, kerning and the other features of a font, variable fonts, and what @font-face says about the size and the height of one.
+static void test_font_settings() {
+  TestAllocator a;
+  MediaEnvironment media;
+  media.width = 800;
+  media.height = 600;
+  {
+    FakeEnvironment env(a);
+    for (const char* name : {"variable.ttf", "layout.ttf"}) env.blobs[std::string("https://app.example/") + name] = read_text_file((std::string("tests/data/webfonts/") + name).c_str());
+    font::FontSet fonts(a);
+    fonts.add_bundled_fonts();
+    Page page(a, env, "https://app.example/page.html", media, true);
+    page.set_layout_fonts(&fonts);
+    PageTalk talk{page};
+    // (both fonts have 1000 units to the em: with letters of 100 pixels ten are one)
+    page.load((std::string(kRunner) + "<style>@font-face{font-family:V;src:url(variable.ttf) format('truetype-variations')} @font-face{font-family:Set;src:url(variable.ttf);font-weight:400}"
+              "@font-face{font-family:L;src:url(layout.ttf)} @font-face{font-family:Half;src:url(layout.ttf);size-adjust:50%;ascent-override:100%;descent-override:20%;line-gap-override:0%}"
+              "@font-face{font-family:Lig;src:url(layout.ttf);font-feature-settings:'liga' 0}"
+              "div{font:100px V;font-optical-sizing:none} .l{font-family:L} span{white-space:pre}</style>"
+              "<div><span id=v>A</span> <span id=v7 style='font-weight:700'>A</span> <span id=v9 style='font-weight:900'>A</span> <span id=s9 style='font-variation-settings:\"wght\" 900'>A</span>"
+              "<span id=set style='font-family:Set;font-weight:900'>A</span> <span id=wide style='font-stretch:150%'>A</span> <span id=w2 style='font-variation-settings:\"wdth\" 150'>A</span>"
+              "<span id=up style='font-variation-settings:\"wght\" 650, \"wdth\" 120'>A</span></div>"
+              "<div class=l><span id=ffi>ffi</span> <span id=no style='font-variant-ligatures:none'>ffi</span> <span id=off style='font-feature-settings:\"liga\" off'>ffi</span> <span id=gap style='letter-spacing:1px'>ffi</span>"
+              "<span id=face style='font-family:Lig'>ffi</span> <span id=av>av</span> <span id=av0 style='font-kerning:none'>av</span> <span id=small style='font-feature-settings:\"smcp\"'>a</span>"
+              "<span id=half style='font-family:Half'>a</span> <span id=lig-a>a</span></div><div id=line style='font-family:Half;width:50px;line-height:normal'>a</div>"
+              "<script>var w = function (id) { return Math.round(document.getElementById(id).getBoundingClientRect().width * 10) / 10; };</script>").c_str());
+    PagePicture picture(a);
+    for (int i = 0; i < 4; ++i) {
+      CHECK(page.render_picture(&picture, fonts));
+      page.run_due_timers(1e18);
+    }
+    CHECK(talk.run("console.log(w('v') !== w('v7'), w('v7') !== w('v9'), w('s9') === w('v9'), w('set') === w('v'), w('wide') === w('w2'), w('wide') !== w('v'))") == "true true true true true true\n");
+    // (advances of layout.ttf are 400 and 7 for each number of a glyph: f is 6, i is 9, ffi is 55)
+    CHECK(talk.run("console.log(w('ffi'), w('no'), w('off'), w('gap'), w('face'), w('av0') - w('av') > 1, w('small') > w('lig-a'), w('half') * 2 === w('lig-a'))") == "78.5 134.7 134.7 137.7 134.7 true true true\n");
+    CHECK(talk.run("console.log(document.getElementById('line').offsetHeight)") == "60\n");
+    CHECK(talk.run("var c = getComputedStyle(document.getElementById('no')); console.log(c.fontVariantLigatures, c.fontVariant, c.fontKerning, c.fontFeatureSettings, c.fontVariationSettings, c.fontOpticalSizing);"
+                   "console.log(getComputedStyle(document.getElementById('s9')).fontVariationSettings, CSS.supports('font-variation-settings', '\"wght\" 1'))") ==
+          "none none auto normal normal none\n\"wght\" 900 true\n");
+    // The numbers of variations are mixed one by one in an animation.
+    CHECK(talk.run("var up = document.getElementById('up'), anim = up.animate([{fontVariationSettings: '\"wght\" 400, \"wdth\" 100'}, {fontVariationSettings: '\"wght\" 900, \"wdth\" 140'}], 1000); anim.pause(); anim.currentTime = 500;"
+                   "console.log(getComputedStyle(up).fontVariationSettings); var mid = w('up'); anim.cancel(); console.log(w('up') !== mid, (up.style.fontVariationSettings = '\"wght\" 650, \"wdth\" 120', w('up') === mid))") ==
+          "\"wght\" 650, \"wdth\" 120\nfalse true\n");
+    // The same from a script.
+    CHECK(talk.run("var f = new FontFace('S', 'url(layout.ttf)', {sizeAdjust: '200%', featureSettings: '\"liga\" off'}); document.fonts.add(f); console.log(f.sizeAdjust, f.ascentOverride); document.getElementById('half').style.fontFamily = 'S';"
+                   "f.load().then(function () { console.log(w('half') === w('lig-a') * 2); }); try { f.sizeAdjust = 'normal'; } catch (e) { console.log(e.name); }") == "200% normal\nSyntaxError\n");
+    for (int i = 0; i < 4; ++i) {
+      CHECK(page.render_picture(&picture, fonts));
+      page.run_due_timers(1e18);
+    }
+    const std::string log(page.log().data(), page.log().size());
+    CHECK(log.size() > 5 && log.substr(log.size() - 5) == "true\n");
+  }
+  {   // a worker has fonts of its own for its canvases; what it adds is not the page's
+    FakeEnvironment env(a);
+    env.blobs["https://app.example/layout.ttf"] = read_text_file("tests/data/webfonts/layout.ttf");
+    env.net.answers["GET https://app.example/layout.ttf"] = {200, "Content-Type: font/ttf\r\n", env.blobs["https://app.example/layout.ttf"]};
+    font::FontSet fonts(a);
+    fonts.add_bundled_fonts();
+    Page page(a, env, "https://app.example/page.html", media, true);
+    page.set_layout_fonts(&fonts);
+    page.load((std::string(kRunner) + "<script>var src = \"var x = new OffscreenCanvas(50, 50).getContext('2d'), f = new FontFace('W', 'url(https://app.example/layout.ttf)'), got = [typeof document, self.fonts.size, f.status];"
+              "var width = function () { x.font = '100px W, serif'; return Math.round(x.measureText('ffi').width * 10) / 10; }; fonts.add(f); got.push(fonts.size, fonts instanceof FontFaceSet, width() === 78.5);"
+              "fonts.onloadingdone = function (e) { got.push(e.type, e.fontfaces.length, f.status, width(), fonts.check('10px W')); postMessage(got.join()); };\";"
+              "var w = new Worker(URL.createObjectURL(new Blob([src]))); w.onmessage = function (e) { console.log(e.data, document.fonts.size); }; w.onerror = function (e) { console.log(e.message); };</script>").c_str());
+    for (int i = 0; i < 8; ++i) page.run_due_timers(1e18);
+    const std::string log(page.log().data(), page.log().size());
+    CHECK(log == "undefined,0,unloaded,1,true,false,loadingdone,1,loaded,78.5,true 0\n");
+    if (log.find("78.5") == std::string::npos) printf("%s\n", log.c_str());
+  }
+  CHECK(a.live == 0);
+}
+
 // Boxes on a page that scroll by themselves (overflow: auto and scroll), and what scripts and the painter see of them.
 static void test_inner_scrolling_with(TestAllocator& a) {
   MediaEnvironment media;
@@ -9268,6 +9340,9 @@ static int run_real_wpt(const char* root, const char* file) {
   _Exit(0);   // (no leak check, no teardown: the runs are for the list of results)
 }
 
+// PAGE_TEST=test_name runs only that one.
+#define RUN(test) do { const char* only = getenv("PAGE_TEST"); if (!only || !strcmp(only, #test)) test(); } while (0)
+
 int main(int argc, char** argv) {
   if (const char* real = getenv("WPT_REAL_FILE")) return run_real_wpt(getenv("WPT_ROOT") ? getenv("WPT_ROOT") : ".", real);
   if (const char* html_file = getenv("PROBE_HTML")) {   // loads a saved page as the document at https://app.example/ (PROBE_ROOT serves its files) and prints the log
@@ -9458,14 +9533,14 @@ int main(int argc, char** argv) {
   if (getenv("ONLY_GL")) {   // (just the WebGL and WebGPU tests)
     test_webgl();
     test_webgpu();
-  test_webgpu_mapping();
-  test_webgpu_compressed();
-  test_webgpu_rg11b10();
-  test_etc2_eac();
-  test_webgpu_sliced_3d();
-  test_webgl_pbo();
-  test_webgl_compressed();
-  test_webgl_bptc_astc();
+  RUN(test_webgpu_mapping);
+  RUN(test_webgpu_compressed);
+  RUN(test_webgpu_rg11b10);
+  RUN(test_etc2_eac);
+  RUN(test_webgpu_sliced_3d);
+  RUN(test_webgl_pbo);
+  RUN(test_webgl_compressed);
+  RUN(test_webgl_bptc_astc);
     printf(g_failed ? "%d check(s) failed\n" : "webgl and webgpu tests passed\n", g_failed);
     return g_failed ? 1 : 0;
   }
@@ -9498,15 +9573,16 @@ int main(int argc, char** argv) {
   if (getenv("ONLY_FONTS")) {   // (just the fonts of pages)
     test_page_fonts();
     test_script_fonts();
+  RUN(test_font_settings);
     test_canvas_fonts();
     printf(g_failed ? "%d check(s) failed\n" : "page font tests passed\n", g_failed);
     return g_failed ? 1 : 0;
   }
   if (getenv("ONLY_LAYOUT")) {   // (just measuring while the page loads)
     test_early_layout();
-  test_control_looks();
-  test_sticky_wheel_direction();
-  test_fixed_boxes();
+  RUN(test_control_looks);
+  RUN(test_sticky_wheel_direction);
+  RUN(test_fixed_boxes);
     printf(g_failed ? "%d check(s) failed\n" : "measuring tests passed\n", g_failed);
     return g_failed ? 1 : 0;
   }
@@ -9536,97 +9612,97 @@ int main(int argc, char** argv) {
     printf("%s\n", run_async(argv[1], "https://app.example/dir/page.html", wpt_site, 4000).c_str());
     return 0;
   }
-  test_tree();
-  test_attributes();
-  test_style();
-  test_selectors_js();
-  test_events();
-  test_timers_and_window();
-  test_shadow_rendering();
-  test_url();
-  test_search_params();
-  test_headers();
-  test_blob_text();
-  test_abort();
-  test_fetch();
-  test_xhr();
-  test_fetch_wire();
-  test_storage();
-  test_cookies_web();
-  test_navigation();
-  test_clipboard();
-  test_wasm();
-  test_cache_api();
-  test_webrtc();
-  test_messaging();
-  test_history_api();
-  test_scripts_during_load();
-  test_page_rendering();
-  test_pointer_events();
-  test_clicks_and_resize();
-  test_external_and_errors();
-  test_document_encoding();
-  test_modules();
-  test_inserted_classic_scripts();
-  test_images();
-  test_page_fonts();
-  test_script_fonts();
-  test_inner_scrolling();
-  test_keyboard_focus();
-  test_early_layout();
-  test_control_looks();
-  test_sticky_wheel_direction();
-  test_fixed_boxes();
-  test_frame_pictures();
-  test_transformed_geometry();
-  test_kept_layout();
-  test_many_frames();
-  test_styled_svg();
-  test_svg_filters_and_text();
-  test_svg_web_font();
-  test_canvas_fonts();
-  test_picture_paint();
-  test_canvas_scripts();
-  test_webgl();
-  test_webgpu();
-  test_webgpu_mapping();
-  test_webgpu_compressed();
-  test_webgpu_rg11b10();
-  test_etc2_eac();
-  test_webgpu_sliced_3d();
-  test_webgl_pbo();
-  test_webgl_compressed();
-  test_webgl_bptc_astc();
-  test_page_text();
-  test_page_text_right_to_left();
-  test_streamed_video();
-  test_video();
-  test_audio();
-  test_media_api();
-  test_mse();
-  test_eme();
-  test_eme_playback();
-  test_blob_media();
-  test_webm_page();
-  test_text_tracks();
-  test_dash_page();
-  test_dashjs();
-  test_fullscreen();
-  test_fullscreen_more();
-  test_picture_in_picture();
-  test_platform();
-  test_fetch_xhr_full();
-  test_streams();
-  test_forms();
-  test_table_wrap();
-  test_details_and_dialog();
-  test_template();
-  test_iframe();
-  test_interface_surface();
-  test_reference_surface();
-  test_svg();
-  test_input_more();
-  test_wpt();
+  RUN(test_tree);
+  RUN(test_attributes);
+  RUN(test_style);
+  RUN(test_selectors_js);
+  RUN(test_events);
+  RUN(test_timers_and_window);
+  RUN(test_shadow_rendering);
+  RUN(test_url);
+  RUN(test_search_params);
+  RUN(test_headers);
+  RUN(test_blob_text);
+  RUN(test_abort);
+  RUN(test_fetch);
+  RUN(test_xhr);
+  RUN(test_fetch_wire);
+  RUN(test_storage);
+  RUN(test_cookies_web);
+  RUN(test_navigation);
+  RUN(test_clipboard);
+  RUN(test_wasm);
+  RUN(test_cache_api);
+  RUN(test_webrtc);
+  RUN(test_messaging);
+  RUN(test_history_api);
+  RUN(test_scripts_during_load);
+  RUN(test_page_rendering);
+  RUN(test_pointer_events);
+  RUN(test_clicks_and_resize);
+  RUN(test_external_and_errors);
+  RUN(test_document_encoding);
+  RUN(test_modules);
+  RUN(test_inserted_classic_scripts);
+  RUN(test_images);
+  RUN(test_page_fonts);
+  RUN(test_script_fonts);
+  RUN(test_inner_scrolling);
+  RUN(test_keyboard_focus);
+  RUN(test_early_layout);
+  RUN(test_control_looks);
+  RUN(test_sticky_wheel_direction);
+  RUN(test_fixed_boxes);
+  RUN(test_frame_pictures);
+  RUN(test_transformed_geometry);
+  RUN(test_kept_layout);
+  RUN(test_many_frames);
+  RUN(test_styled_svg);
+  RUN(test_svg_filters_and_text);
+  RUN(test_svg_web_font);
+  RUN(test_canvas_fonts);
+  RUN(test_picture_paint);
+  RUN(test_canvas_scripts);
+  RUN(test_webgl);
+  RUN(test_webgpu);
+  RUN(test_webgpu_mapping);
+  RUN(test_webgpu_compressed);
+  RUN(test_webgpu_rg11b10);
+  RUN(test_etc2_eac);
+  RUN(test_webgpu_sliced_3d);
+  RUN(test_webgl_pbo);
+  RUN(test_webgl_compressed);
+  RUN(test_webgl_bptc_astc);
+  RUN(test_page_text);
+  RUN(test_page_text_right_to_left);
+  RUN(test_streamed_video);
+  RUN(test_video);
+  RUN(test_audio);
+  RUN(test_media_api);
+  RUN(test_mse);
+  RUN(test_eme);
+  RUN(test_eme_playback);
+  RUN(test_blob_media);
+  RUN(test_webm_page);
+  RUN(test_text_tracks);
+  RUN(test_dash_page);
+  RUN(test_dashjs);
+  RUN(test_fullscreen);
+  RUN(test_fullscreen_more);
+  RUN(test_picture_in_picture);
+  RUN(test_platform);
+  RUN(test_fetch_xhr_full);
+  RUN(test_streams);
+  RUN(test_forms);
+  RUN(test_table_wrap);
+  RUN(test_details_and_dialog);
+  RUN(test_template);
+  RUN(test_iframe);
+  RUN(test_interface_surface);
+  RUN(test_reference_surface);
+  RUN(test_svg);
+  RUN(test_input_more);
+  RUN(test_wpt);
   if (g_failed) {
     printf("%d check(s) failed\n", g_failed);
     return 1;

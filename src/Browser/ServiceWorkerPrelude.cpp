@@ -726,6 +726,8 @@ const char kScopePrelude[] = R"JSPRELUDE((function (g) {
   define('registration', snapshot);
   define('serviceWorker', function () { var r = snapshot(); return r.active && r.active.__id === __sws_id() ? r.active : r.waiting && r.waiting.__id === __sws_id() ? r.waiting : r.installing; });
   define('clients', function () { return clients; });
+  var workerFonts = g.document.fonts;
+  define('fonts', function () { return workerFonts; });
   hide(g, 'skipWaiting', function () { __sws_skip_waiting(); return Promise.resolve(); });
   ['oninstall', 'onactivate', 'onfetch', 'onmessage', 'onmessageerror', 'onsync', 'onperiodicsync', 'onpush', 'onpushsubscriptionchange', 'onnotificationclick', 'onnotificationclose'].forEach(function (name) {
     if (g[name] === undefined) g[name] = null;

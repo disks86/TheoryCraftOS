@@ -33,7 +33,6 @@ constexpr StringView kArabicName = "TCOS Arabic";
 constexpr uint32_t kFallbackInstance = 0xFFFFFFFFu;
 constexpr uint32_t kSpecialFaceKey = 0x3FFFFE;  // glyph cache face ids of the console font (+1: the tofu box)
 constexpr uint32_t kMaxFamilies = 16;
-constexpr uint32_t kGsubTag = 0x47535542;  // "GSUB"
 
 char lower(char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; }
 
@@ -128,11 +127,15 @@ bool next_family(StringView list, uint64_t* pos, String* name) {
 
 uint64_t fnv(uint64_t h, uint8_t byte) { return (h ^ byte) * 1099511628211ull; }
 
-uint64_t hash_query(StringView families, uint32_t weight, uint32_t style, uint32_t stretch, uint32_t generic, uint32_t scope) {
+uint64_t hash_query(const FontQuery& q, uint32_t weight, uint32_t stretch) {
   uint64_t h = 1469598103934665603ull;
-  for (const char c : families) h = fnv(h, static_cast<uint8_t>(c));
-  h = fnv(h, 0);
-  const uint32_t values[5] = {weight, style, stretch, generic, scope};
+  const StringView texts[3] = {q.families, q.features, q.variations};
+  for (const StringView text : texts) {
+    for (const char c : text) h = fnv(h, static_cast<uint8_t>(c));
+    h = fnv(h, 0);
+  }
+  const uint32_t values[7] = {weight, static_cast<uint32_t>(q.style) | static_cast<uint32_t>(q.kerning) << 4 | uint32_t{q.optical_sizing} << 8 | uint32_t{static_cast<uint16_t>(q.slant)} << 16, stretch, static_cast<uint32_t>(q.default_generic), q.scope,
+                              q.variant & 0xFFFF, q.variant >> 16};
   for (const uint32_t v : values) {
     h = fnv(h, static_cast<uint8_t>(v));
     h = fnv(h, static_cast<uint8_t>(v >> 8));
@@ -253,7 +256,7 @@ uint64_t g_next_serial = 0;
 }
 
 FontSet::FontSet(allocators::IAllocator& allocator, GlyphCacheLimits cache_limits)
-    : serial_(__atomic_add_fetch(&g_next_serial, 1, __ATOMIC_RELAXED)), allocator_(allocator), faces_(allocator), instances_(allocator), instance_index_(allocator), cache_(allocator, cache_limits), fallback_(allocator), asked_(allocator), complex_(allocator) {}
+    : allocator_(allocator), serial_(__atomic_add_fetch(&g_next_serial, 1, __ATOMIC_RELAXED)), faces_(allocator), varied_(allocator), instances_(allocator), instance_index_(allocator), cache_(allocator, cache_limits), fallback_(allocator), complex_(allocator), asked_(allocator) {}
 
 bool FontSet::add_face(UniquePointer<Face>&& face) {
   if (!face || faces_.count() >= kMaxFaces) return false;
@@ -296,7 +299,7 @@ bool FontSet::add_web_font(const WebFontDescriptor& d, ConstByteView data, uint3
   const uint64_t room = kMaxWebFontBytes - web_font_bytes_;
   if (!font_to_sfnt(data, &loaded->storage, room < kMaxSingleFontBytes ? room : kMaxSingleFontBytes)) return false;
   if (!loaded->font.parse(loaded->storage.view())) return false;
-  loaded->forms.parse(loaded->font.table(kGsubTag));
+  loaded->read_layout();
   UniquePointer<Face> face = UniquePointer<Face>::make(allocator_, allocator_);
   if (!face || !face->family.assign(d.family)) [[unlikely]] return false;
   const FaceMetrics& fm = loaded->font.metrics();
@@ -313,7 +316,18 @@ bool FontSet::add_web_font(const WebFontDescriptor& d, ConstByteView data, uint3
   return true;
 }
 
+void FontSet::LoadedFont::read_layout() {
+  layout.parse(font.table(ot::tag('G', 'S', 'U', 'B')), font.table(ot::tag('G', 'P', 'O', 'S')), font.table(ot::tag('G', 'D', 'E', 'F')), font.glyph_count());
+  layout.set_place(font.place());
+}
+
 TrueTypeFont* FontSet::load(uint32_t face_id) {
+  LoadedFont* const loaded = loaded_font(face_id);
+  return loaded ? &loaded->font : nullptr;
+}
+
+FontSet::LoadedFont* FontSet::loaded_font(uint32_t face_id) {
+  if (face_id >= first_varied_ && face_id - first_varied_ < varied_.count()) return &varied_[face_id - first_varied_]->loaded;
   if (face_id >= faces_.count()) return nullptr;
   Face& f = *faces_[face_id];
   if (f.broken) return nullptr;
@@ -324,17 +338,92 @@ TrueTypeFont* FontSet::load(uint32_t face_id) {
       f.broken = true;
       return nullptr;
     }
-    loaded->forms.parse(loaded->font.table(kGsubTag));
+    loaded->read_layout();
     f.loaded = static_cast<UniquePointer<LoadedFont>&&>(loaded);
   }
-  return &f.loaded->font;
+  return f.loaded.get();
+}
+
+void FontSet::forget_varied() {
+  first_varied_ = first_varied_ + varied_.count() < (1u << 21) ? first_varied_ + static_cast<uint32_t>(varied_.count()) : kMaxFaces;   // (the glyph cache has 22 bits for a face)
+  if (first_varied_ == kMaxFaces) cache_.clear();
+  varied_.clear();
+  ++generation_;   // (instances remember them)
+}
+
+uint32_t FontSet::varied_face(Instance& instance, uint32_t face_id, Fixed size) {
+  if (face_id >= faces_.count()) return face_id;
+  const TrueTypeFont* base = load(face_id);
+  if (!base || base->axes().empty()) return face_id;
+  for (const VariedUse& use : instance.varied.view())
+    if (use.face == face_id && use.size == size) return use.varied;
+  const Face& face = *faces_[face_id];
+  List<FontVariation> settings(allocator_);
+  const auto within = [](float v, float low, float high) { return v < low ? low : v > high ? high : v; };
+  bool ok = settings.push_back({ot::tag('w', 'g', 'h', 't'), within(instance.weight, face.weight, face.weight_max)}) &&
+            settings.push_back({ot::tag('w', 'd', 't', 'h'), within(instance.stretch, face.stretch, face.stretch_max)});
+  if (face.style == FontStyle::Italic) ok = ok && settings.push_back({ot::tag('i', 't', 'a', 'l'), 1});
+  if (face.style == FontStyle::Oblique) {
+    const float slant = within(instance.style == FontStyle::Normal ? 0 : instance.slant, face.slant_min, face.slant_max);
+    ok = ok && settings.push_back({ot::tag('s', 'l', 'n', 't'), -slant});   // (the axis counts the other way round)
+  }
+  if (instance.optical_sizing) ok = ok && settings.push_back({ot::tag('o', 'p', 's', 'z'), static_cast<float>(size) / kFixedOne});
+  List<int16_t> place(allocator_);
+  if (!ok || !settings.append(face.variations.view()) || !settings.append(instance.variations.view()) || !base->place_for(settings.view(), &place)) [[unlikely]] return face_id;
+  uint32_t found = kNone;
+  bool moved = false;
+  for (const int16_t c : place.view()) moved = moved || c != 0;
+  if (!moved) found = face_id;
+  for (uint32_t i = 0; i < varied_.count() && found == kNone; ++i) {
+    const Coordinates has = varied_[i]->loaded.font.place();
+    bool same = varied_[i]->face == face_id && has.size() == place.count();
+    for (uint64_t k = 0; k < place.count() && same; ++k) same = has[k] == place[k];
+    if (same) found = first_varied_ + i;
+  }
+  if (found == kNone) {
+    UniquePointer<VariedFace> varied = UniquePointer<VariedFace>::make(allocator_, allocator_);
+    if (!varied) [[unlikely]] return face_id;
+    const LoadedFont& from = *face.loaded;
+    varied->face = face_id;
+    varied->loaded.file = from.file;   // (the bytes stay where they are: with the face, which is there as long as this)
+    if (!varied->loaded.font.parse(from.sfnt()) || !varied->loaded.font.set_place(place.view())) [[unlikely]] return face_id;
+    varied->loaded.font.adjust(face.adjustment);
+    varied->loaded.read_layout();
+    found = first_varied_ + static_cast<uint32_t>(varied_.count());
+    if (!varied_.push_back(util::move(varied))) [[unlikely]] return face_id;
+  }
+  (void)instance.varied.push_back({face_id, size, found});   // (without it, it is looked for again)
+  return found;
+}
+
+const OpenTypeLayout::Plan* FontSet::plan_for(LoadedFont& loaded, const Face& face, const Instance& instance, bool spaced, ArrayView<const uint32_t> scripts, bool right_to_left) {
+  List<FontFeature> features(allocator_);
+  if (!features.append(face.features.view()) || !features.append((spaced ? instance.spaced_features : instance.features).view())) [[unlikely]] return nullptr;
+  const uint32_t script = scripts.empty() ? 0 : scripts[0];
+  for (const UniquePointer<LoadedFont::CachedPlan>& known : loaded.plans.view()) {
+    bool same = known->script == script && known->right_to_left == right_to_left && known->features.count() == features.count();
+    for (uint64_t i = 0; i < features.count() && same; ++i) same = known->features[i] == features[i];
+    if (same) return &known->plan;
+  }
+  constexpr uint64_t kMostPlans = 32;
+  if (loaded.plans.count() >= kMostPlans) loaded.plans.clear();
+  UniquePointer<LoadedFont::CachedPlan> made = UniquePointer<LoadedFont::CachedPlan>::make(allocator_, allocator_);
+  if (!made || !made->features.append(features.view()) || !loaded.layout.make_plan(scripts, right_to_left, features.view(), &made->plan)) [[unlikely]] return nullptr;
+  made->script = script;
+  made->right_to_left = right_to_left;
+  const OpenTypeLayout::Plan* const plan = &made->plan;
+  return loaded.plans.push_back(util::move(made)) ? plan : nullptr;
 }
 
 const TrueTypeFont* FontSet::font_of(uint32_t face) { return load(face); }
 
-ConstByteView FontSet::sfnt_of(uint32_t face) { return load(face) ? faces_[face]->loaded->sfnt() : ConstByteView(); }
+ConstByteView FontSet::sfnt_of(uint32_t face) {
+  if (face >= first_varied_ && face - first_varied_ < varied_.count()) face = varied_[face - first_varied_]->face;
+  return load(face) ? faces_[face]->loaded->sfnt() : ConstByteView();
+}
 
 bool FontSet::face_info(uint32_t face, FaceInfo* out) const {
+  if (face >= first_varied_ && face - first_varied_ < varied_.count()) face = varied_[face - first_varied_]->face;
   if (face >= faces_.count()) return false;
   const Face& f = *faces_[face];
   out->family = f.family.view();
@@ -424,12 +513,14 @@ void FontSet::rebuild_groups(Instance& instance) {
     instance.ascii_face.push_back(kUnresolved);
     instance.ascii_glyph.push_back(0);
   }
+  instance.varied.clear();
   instance.generation = generation_;
 }
 
 bool FontSet::use_web_fonts(const SharedPointer<const WebFontList>& list) {
   if (list.get() == web_fonts_.get()) return true;
   while (faces_.count() != 0 && faces_[faces_.count() - 1]->web_index != kNone) faces_.remove_at(faces_.count() - 1);   // (they were added last)
+  forget_varied();
   web_fonts_ = list;
   pending_faces_ = 0;
   asked_.clear();
@@ -452,11 +543,23 @@ bool FontSet::use_web_fonts(const SharedPointer<const WebFontList>& list) {
     face->web_index = i;
     face->scope = i < list->scopes.count() ? list->scopes[i] : uint16_t{0};
     for (const CodepointRange& r : web.ranges.view()) ok = face->ranges.push_back(r) && ok;
+    ok = face->features.append(web.features.view()) && face->variations.append(web.variations.view()) && ok;
+    face->adjustment = web.adjustment;
+    face->slant_min = web.slant_min;
+    face->slant_max = web.slant_max;
     if (web.file) {
       face->loaded = UniquePointer<LoadedFont>::make(allocator_, allocator_);
       if (!face->loaded) [[unlikely]] return false;
       face->loaded->file = web.file;
       if (!face->loaded->font.parse(web.file->sfnt.view())) [[unlikely]] continue;
+      for (const FontAxis& axis : face->loaded->font.axes()) {
+        const auto whole = [](float v, float most) { return static_cast<uint16_t>(v < 1 ? 1 : v > most ? most : v + 0.5f); };
+        if (web.weight_auto && axis.tag == ot::tag('w', 'g', 'h', 't')) face->weight = whole(axis.min, 1000), face->weight_max = whole(axis.max, 1000);
+        if (web.stretch_auto && axis.tag == ot::tag('w', 'd', 't', 'h')) face->stretch = whole(axis.min, 1000), face->stretch_max = whole(axis.max, 1000);
+        if (web.style_auto && axis.tag == ot::tag('s', 'l', 'n', 't') && axis.min < axis.max) face->style = FontStyle::Oblique, face->slant_min = -axis.max, face->slant_max = -axis.min;
+      }
+      face->loaded->font.adjust(face->adjustment);
+      face->loaded->read_layout();
     } else {
       face->pending = true;
       ++pending_faces_;
@@ -513,9 +616,10 @@ FontHandle FontSet::match(const FontQuery& q) {
   handle.size = size;
   const uint16_t weight = q.weight < 1 ? 1 : q.weight > 1000 ? 1000 : q.weight;
   const uint16_t stretch = q.stretch < 50 ? 50 : q.stretch > 200 ? 200 : q.stretch;
-  const uint64_t h = hash_query(q.families, weight, static_cast<uint32_t>(q.style), stretch, static_cast<uint32_t>(q.default_generic), q.scope);
+  const uint64_t h = hash_query(q, weight, stretch);
   auto same = [&](const Instance& i) {
-    return i.weight == weight && i.style == q.style && i.stretch == stretch && i.default_generic == q.default_generic && i.scope == q.scope && i.families.view().equals(q.families);
+    return i.weight == weight && i.style == q.style && i.stretch == stretch && i.default_generic == q.default_generic && i.scope == q.scope && i.kerning == q.kerning && i.optical_sizing == q.optical_sizing && i.slant == q.slant &&
+           i.variant == q.variant && i.families.view().equals(q.families) && i.features_css.view().equals(q.features) && i.variations_css.view().equals(q.variations);
   };
   if (const uint32_t* found = instance_index_.find(h)) {
     if (same(*instances_[*found])) {
@@ -538,6 +642,20 @@ FontHandle FontSet::match(const FontQuery& q) {
   instance->stretch = stretch;
   instance->default_generic = q.default_generic;
   instance->scope = q.scope;
+  instance->kerning = q.kerning;
+  instance->optical_sizing = q.optical_sizing;
+  instance->slant = q.slant;
+  instance->variant = q.variant;
+  if (!instance->features_css.assign(q.features) || !instance->variations_css.assign(q.variations)) [[unlikely]] return handle;
+  // What is on and off, in the order that counts: font-variant, what letter-spacing turns off, and last font-feature-settings. (A list that is none says nothing.)
+  List<FontFeature>&plain = instance->features, &spaced = instance->spaced_features;
+  bool ok = add_variant_features(q.variant, &plain) && (q.kerning == FontKerning::Auto || plain.push_back({ot::tag('k', 'e', 'r', 'n'), q.kerning == FontKerning::Normal}));
+  ok = ok && spaced.append(plain.view());
+  if (!(q.variant & variant::kCommonLigatures)) ok = ok && spaced.push_back({ot::tag('l', 'i', 'g', 'a'), 0}) && spaced.push_back({ot::tag('c', 'l', 'i', 'g'), 0});
+  if (!ok) [[unlikely]] return handle;
+  (void)parse_feature_settings(q.features, &plain);
+  (void)parse_feature_settings(q.features, &spaced);
+  (void)parse_variation_settings(q.variations, &instance->variations);
   const uint32_t index = static_cast<uint32_t>(instances_.count());
   if (!instances_.push_back(static_cast<UniquePointer<Instance>&&>(instance))) return handle;
   instance_index_.put(h, index);
@@ -617,9 +735,13 @@ uint32_t FontSet::primary_face(Instance& instance) {
 }
 
 ScaledMetrics FontSet::metrics(FontHandle font) {
+  if (varied_.count() >= kMaxVariedFaces) forget_varied();
   Instance* instance = instance_at(font.instance);
   const uint32_t face = primary_face(*instance);
-  if (face != kUnresolved) return load(face)->scaled_metrics(font.size);
+  if (face != kUnresolved) {
+    const TrueTypeFont* varied = load(varied_face(*instance, face, font.size));
+    return (varied ? varied : load(face))->scaled_metrics(font.size);
+  }
   ScaledMetrics m;  // the console font: 12 rows above the baseline, 4 below, 8x16 cell
   m.ascent = font.size * 3 / 4;
   m.descent = font.size / 4;

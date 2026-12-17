@@ -481,6 +481,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool font_source_store(StringView source, ConstByteView bytes) override;
   // Tells document.fonts which fonts the last picture loaded and which of its own faces it needs.
   void tell_font_news();
+  void load_canvas_fonts();
   font::FontSet* canvas_fonts() override;
   void want_glyphs(font::FontHandle font, StringView text) override;
   uint64_t fonts_version() override { return web_fonts_.version(); }

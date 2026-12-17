@@ -93,7 +93,7 @@ struct Paint {
 };
 
 struct Look {
-  explicit Look(allocators::IAllocator& a) : fill(a), stroke(a), families(a), filter(a) { stroke.kind = Paint::Kind::None; }
+  explicit Look(allocators::IAllocator& a) : fill(a), stroke(a), families(a), features(a), variations(a), filter(a) { stroke.kind = Paint::Kind::None; }
   Paint fill, stroke;
   uint32_t color = 0xFF000000u;
   uint32_t stop_color = 0xFF000000u;   // (of a gradient's <stop>; not inherited)
@@ -103,6 +103,10 @@ struct Look {
   bool even_odd = false, italic = false, hidden = false;
   uint16_t weight = 400;
   String families;                     // font-family; "": the default
+  String features, variations;         // font-feature-settings and font-variation-settings
+  uint32_t variant = 0;                // font-variant (variant::k* bits)
+  uint16_t stretch = 100;
+  font::FontKerning kerning = font::FontKerning::Auto;
   // Of filters. (filter, flood-... and lighting-color are not inherited.)
   String filter;                       // "": none
   uint32_t flood_color = 0xFF000000u, lighting_color = 0xFFFFFFFFu;
@@ -288,6 +292,18 @@ class SvgDrawer final : private ISvgFilterHost {
       if (!parse_canvas_font(v, s->font_size, &font)) return;
       s->font_size = font.size, s->weight = font.weight, s->italic = font.italic;
       (void)s->families.assign(font.families);
+    } else if (name.equals("font-feature-settings")) {
+      List<font::FontFeature> read(a_);
+      if (font::parse_feature_settings(v, &read)) (void)s->features.assign(read.empty() ? StringView() : v);
+    } else if (name.equals("font-variation-settings")) {
+      List<font::FontVariation> read(a_);
+      if (font::parse_variation_settings(v, &read)) (void)s->variations.assign(read.empty() ? StringView() : v);
+    } else if (name.equals("font-kerning")) {
+      s->kerning = v.equals("none") ? font::FontKerning::None : v.equals("normal") ? font::FontKerning::Normal : font::FontKerning::Auto;
+    } else if (name.equals("font-variant")) {
+      (void)StyleSheet::font_variant_of(v, &s->variant);
+    } else if (name.equals("font-stretch")) {
+      (void)StyleSheet::font_stretch_of(v, &s->stretch);
     } else if (name.equals("font-style")) {
       s->italic = v.starts_with("italic") || v.starts_with("oblique");
     } else if (name.equals("text-anchor")) {
@@ -328,6 +344,11 @@ class SvgDrawer final : private ISvgFilterHost {
     else if (name.equals("font-family")) (void)s->families.assign(from.families);
     else if (name.equals("font-weight")) s->weight = from.weight;
     else if (name.equals("font-style")) s->italic = from.italic;
+    else if (name.equals("font-feature-settings")) (void)s->features.assign(from.features);
+    else if (name.equals("font-variation-settings")) (void)s->variations.assign(from.variations);
+    else if (name.equals("font-kerning")) s->kerning = from.kerning;
+    else if (name.equals("font-variant")) s->variant = from.variant;
+    else if (name.equals("font-stretch")) s->stretch = from.stretch;
     else if (name.equals("font")) s->font_size = from.font_size, s->weight = from.weight, s->italic = from.italic, (void)s->families.assign(from.families);
     else if (name.equals("visibility")) s->hidden = from.hidden;
     else if (name.equals("filter")) (void)s->filter.assign(from.filter);
@@ -350,6 +371,10 @@ class SvgDrawer final : private ISvgFilterHost {
       s->weight = own.font_weight ? own.font_weight : own.bold ? 700 : 400;
       s->italic = own.italic;
       (void)s->families.assign(styles_->svg_sheet().text(own.font_family));
+      (void)s->features.assign(styles_->svg_sheet().text(own.font_features));
+      (void)s->variations.assign(styles_->svg_sheet().text(own.font_variations));
+      s->variant = own.font_variant, s->kerning = own.font_kerning;
+      if (own.font_stretch_x10 >= 10) s->stretch = static_cast<uint16_t>(own.font_stretch_x10 / 10);
     }
     constexpr uint32_t kDeepest = 64;
     const dom::Node* around[kDeepest];
@@ -442,6 +467,11 @@ class SvgDrawer final : private ISvgFilterHost {
     s.weight = p.weight;
     s.italic = p.italic;
     (void)s.families.assign(p.families);
+    (void)s.features.assign(p.features);
+    (void)s.variations.assign(p.variations);
+    s.variant = p.variant;
+    s.stretch = p.stretch;
+    s.kerning = p.kerning;
     s.hidden = p.hidden;
     s.linear_filters = p.linear_filters;
     s.baseline = p.baseline;
@@ -777,6 +807,11 @@ class SvgDrawer final : private ISvgFilterHost {
     query.weight = s.weight;
     query.style = s.italic ? font::FontStyle::Italic : font::FontStyle::Normal;
     query.size = canvas_font_size(s.font_size);
+    query.stretch = s.stretch;
+    query.variant = s.variant;
+    query.kerning = s.kerning;
+    query.features = s.features;
+    query.variations = s.variations;
     return fonts_->match(query);
   }
   CanvasFont canvas_font_of(const Look& s) { return {fonts_, font_of(s), s.font_size < kMostFontSize ? s.font_size : kMostFontSize}; }

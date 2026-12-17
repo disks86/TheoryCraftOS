@@ -245,13 +245,17 @@ struct GradientData {
 
 // A font as the style asked for it (what FontSet::match() takes), with the family list kept here.
 struct FontSpec {
-  explicit FontSpec(allocators::IAllocator& allocator) : families(allocator) {}
-  String families;
+  explicit FontSpec(allocators::IAllocator& allocator) : families(allocator), features(allocator), variations(allocator) {}
+  String families, features, variations;
   uint16_t weight = 400;
   font::FontStyle style = font::FontStyle::Normal;
   uint16_t stretch = 100;
   font::Fixed size = 16 * font::kFixedOne;
   font::GenericFamily default_generic = font::GenericFamily::Serif;
+  font::FontKerning kerning = font::FontKerning::Auto;
+  bool optical_sizing = true;
+  int16_t slant = 14;
+  uint32_t variant = 0;
   uint16_t scope = 0;   // the page whose web fonts it can be (dom::frame_tag_of the serials of its elements)
 
   font::FontQuery query() const {
@@ -263,7 +267,31 @@ struct FontSpec {
     q.size = size;
     q.default_generic = default_generic;
     q.scope = scope;
+    q.features = features.view();
+    q.variations = variations.view();
+    q.kerning = kerning;
+    q.optical_sizing = optical_sizing;
+    q.slant = slant;
+    q.variant = variant;
     return q;
+  }
+  [[nodiscard]] bool assign(const font::FontQuery& q) {
+    weight = q.weight;
+    style = q.style;
+    stretch = q.stretch;
+    size = q.size;
+    default_generic = q.default_generic;
+    scope = q.scope;
+    kerning = q.kerning;
+    optical_sizing = q.optical_sizing;
+    slant = q.slant;
+    variant = q.variant;
+    return families.assign(q.families) && features.assign(q.features) && variations.assign(q.variations);
+  }
+  bool is(const font::FontQuery& q) const {
+    return weight == q.weight && style == q.style && stretch == q.stretch && size == q.size && default_generic == q.default_generic && scope == q.scope && kerning == q.kerning &&
+           optical_sizing == q.optical_sizing && slant == q.slant && variant == q.variant && families.view().equals(q.families) && features.view().equals(q.features) &&
+           variations.view().equals(q.variations);
   }
 };
 
@@ -336,21 +364,13 @@ class DisplayList {
   bool add_font(const font::FontQuery& query, uint32_t* index) {
     // (the fonts of a page are few: look at the last ones first, where a repeat usually is)
     for (uint64_t i = fonts_.count(); i > 0 && fonts_.count() - i < 16; --i) {
-      const FontSpec& f = fonts_[i - 1];
-      if (f.weight == query.weight && f.style == query.style && f.stretch == query.stretch && f.size == query.size && f.default_generic == query.default_generic && f.scope == query.scope &&
-          f.families.view().equals(query.families)) {
+      if (fonts_[i - 1].is(query)) {
         *index = static_cast<uint32_t>(i - 1);
         return true;
       }
     }
     FontSpec spec(allocator_);
-    spec.weight = query.weight;
-    spec.style = query.style;
-    spec.stretch = query.stretch;
-    spec.size = query.size;
-    spec.default_generic = query.default_generic;
-    spec.scope = query.scope;
-    if (!spec.families.assign(query.families)) [[unlikely]] return false;
+    if (!spec.assign(query)) [[unlikely]] return false;
     *index = static_cast<uint32_t>(fonts_.count());
     return fonts_.push_back(util::move(spec));
   }
