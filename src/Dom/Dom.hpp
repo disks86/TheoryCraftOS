@@ -24,6 +24,7 @@
 // A Document owns all of its nodes, attached or not, and frees them together. Every change made through the functions here bumps the document's
 // version(), which is how the browser knows the page has to be drawn again. The script engine hangs its wrapper object for a node on Node::script.
 #pragma once
+#include "Dom/FrameSerial.hpp"
 #include "ObjectContainer/List.hpp"
 #include "Utility/Move.hpp"
 #include "Utility/String.hpp"
@@ -108,6 +109,7 @@ enum class DomError : uint8_t { None, HierarchyRequest, NotFound, OutOfMemory, T
 class Document {
  public:
   static constexpr uint32_t kMaxNodes = 400000;
+  static_assert(kMaxNodes < 1u << kSerialBits);
 
   explicit Document(allocators::IAllocator& allocator);
   ~Document();

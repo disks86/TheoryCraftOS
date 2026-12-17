@@ -450,7 +450,7 @@ bool FontSet::use_web_fonts(const SharedPointer<const WebFontList>& list) {
     face->stretch = web.stretch_min;
     face->stretch_max = web.stretch_max;
     face->web_index = i;
-    face->scope = i < list->scopes.count() ? list->scopes[i] : uint8_t{0};
+    face->scope = i < list->scopes.count() ? list->scopes[i] : uint16_t{0};
     for (const CodepointRange& r : web.ranges.view()) ok = face->ranges.push_back(r) && ok;
     if (web.file) {
       face->loaded = UniquePointer<LoadedFont>::make(allocator_, allocator_);

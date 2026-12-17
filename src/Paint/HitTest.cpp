@@ -122,15 +122,15 @@ struct HitMapSource {
 };
 
 void find_element(const dom::Document* doc, HitResult* result) {
-  const uint32_t page = result->node & 0xFF000000u;   // (which frame it is in: the serials in its document are without that)
-  const dom::Node* n = doc ? doc->by_serial(result->node & 0xFFFFFF) : nullptr;
+  const uint32_t page = dom::frame_tag_of(result->node);   // (which frame it is in: the serials in its document are without that)
+  const dom::Node* n = doc ? doc->by_serial(dom::serial_in_frame(result->node)) : nullptr;
   if (n && n->type == dom::NodeType::Text) {
     n = n->parent;
-    if (n) result->node = page | n->serial;
+    if (n) result->node = dom::framed_serial(page, n->serial);
   }
   for (; n; n = n->parent)
     if (n->is_tag("a") && dom::has_attribute(n, "href")) {
-      result->link = page | n->serial;
+      result->link = dom::framed_serial(page, n->serial);
       return;
     }
 }

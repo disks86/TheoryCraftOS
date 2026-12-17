@@ -191,6 +191,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   void set_layout_fonts(font::FontSet* fonts) { layout_fonts_ = fonts; }
   // Has the tree changed, or the display (set_media()), since the last render()?
   bool changed() const;
+  // How often the boxes of this page were laid out for a picture (a picture that only shows something new in its frames needs no layout).
+  uint64_t layouts() const { return layouts_; }
   // Did something visible change that is not in the tree (a canvas drawn on, a video frame)? Then the view only needs painting again.
   bool take_visual_change();
   // What changed on screen without the page changing: see PageObjects::take_changes (the serials of the elements whose picture alone changed). Frames count too.
@@ -229,7 +231,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool step_objects(double now_ms);
   PageObjects& objects() override { return objects_; }
 
-  // A file the user picked for the file input with that node serial (the top byte says which frame): its name, type and bytes.
+  // A file the user picked for the file input with that node serial (which says which frame it is in): its name, type and bytes.
   void file_chosen(uint32_t node_serial, StringView name, StringView type, ConstByteView bytes);
 
   // --- History
@@ -351,6 +353,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   void scroll_box_to(dom::Node* node, int32_t x, int32_t y) override;
   bool node_rect(dom::Node* node, double* rect8) override;
   bool node_boxes(dom::Node* node, List<NodeBox>* out) override;
+  bool node_bounds(dom::Node* node, NodeBox* out) override;
   int node_clips(dom::Node* node) override;
   bool elements_at_point(double x, double y, List<dom::Node*>* out) override;
   bool fetch_classic_script(StringView address, String* text) override { return fetch_text_via_sw(address, "script", kMaxScriptBytes, text); }
@@ -508,13 +511,21 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   uint64_t settled_version_ = 0;   // the document's version at the last settle()
   Frame* frame_at(uint32_t iframe);
   void drop_frame_page(Frame& frame);
-  // The number the elements of the page in `iframe` (of the pages in its frames: what it has for them as `inner`) have in the top byte of their serials here.
+  // The number the elements of the page in `iframe` (of the pages in its frames: what it has for them as `inner`) have as the tag of their serials here.
   struct FrameTag {
     uint32_t iframe = 0, inner = 0;
   };
-  static constexpr uint32_t kMaxFrameTags = 254, kNoFrameTag = 255;
+  static constexpr uint32_t kMaxFrameTags = dom::kMaxFrameTag - 1, kNoFrameTag = dom::kMaxFrameTag;
   List<FrameTag> frame_tags_;
   uint32_t frame_tag(uint32_t iframe, uint32_t inner);
+  // Where the last search ended: the next one mostly looks for the same frame or the one after it.
+  uint64_t frame_hint_ = 0;
+  uint32_t tag_hint_ = 0;
+  // The frames of a window, those in frames included, and how deep they can be nested: each is a page of its own, and a page in a page is loaded and drawn from within
+  // the drawing of the one around it (stack).
+  static constexpr uint32_t kMaxFrames = 1000, kMaxFrameDepth = 16;
+  uint32_t frame_count() const;
+  bool holds_address(StringView address) const;   // is this page, or one around it, the one at that address (apart from the fragment)?
   // The frame an element is in (null: in none, or it is gone), and its serial in that page.
   Frame* frame_of(uint32_t node, uint32_t* inside);
   // A place on this page, as one on the page in a frame.
@@ -609,7 +620,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   };
   List<Deferred> deferred_;              // scripts that wait for the end of the page
   PageObjects objects_;
-  FramePainter painter_{objects_};
+  FramePainter painter_{allocator_, objects_};
   uint32_t errors_ = 0;
   // Time spent per phase of the load, in microseconds (see timing_summary).
   struct PhaseTimes {
@@ -629,6 +640,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
     bool clips = false;   // overflow other than visible
     bool pieces = false;  // an inline box: what its pieces on the lines cover together
     bool window = false;  // it is fixed to the window: (x, y) is a place in the window, not on the page
+    uint32_t place = 0;   // places_: what the transforms of the element and of those around it do to the box (0: there are none)
   };
   // The computed style of elements scripts asked for: getComputedStyle walks every ancestor, and each is a pass over all the rules. Kept while the style
   // sheet's rules, the media and the focus are as they were, and until a change could have altered it: an entry is good while its epoch is the document's,
@@ -648,6 +660,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
     uint32_t node = 0;
     NodeBox box;          // (in the window, if the element's BoxRect is)
   };
+  List<paint::Affine> places_;               // from a place in a box as it was laid out to where it is drawn (the first moves nothing)
+  NodeBox bounds_of(const BoxRect& rect, const NodeBox& box) const;   // the rectangle `box`, which is in `rect`, takes up on the page as it is drawn
   List<InlinePiece> inline_pieces_;          // where the inline elements are on each line
   paint::HitMap hit_map_;                    // what the last picture says is under each point (elementFromPoint)
   bool geometry_ready_ = false;
@@ -666,7 +680,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   int32_t scroll_y_ = 0;
   bool page_sticks_ = false;   // a box of the page sticks to the window: where it is depends on scroll_y_
   void record_geometry(const layout::BoxTree& tree);
-  void record_inline_boxes(const layout::BoxTree& tree, const layout::Box& container, int64_t x100, int64_t y100, bool window);
+  void record_inline_boxes(const layout::BoxTree& tree, const layout::Box& container, int64_t x100, int64_t y100, bool window, uint32_t place);
   // How far the page is scrolled as its scripts see it (window.scrollTo() holds for them at once, before the window has followed).
   int32_t window_y() const { return bindings_ ? bindings_->scroll_y() : scroll_y_; }
   void mark_target(dom::Node* target);
@@ -677,6 +691,30 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   List<uint32_t> scrolled_;
   bool scroll_dirty_ = false;         // one was moved since the last picture ...
   bool geometry_scrolled_ = false;    // ... and since geometry_ was recorded
+  bool frame_scrolled_ = false;       // the page in a frame was: this one is drawn again, but its boxes stay where they are
+  // The boxes of the last picture, laid out and scrolled. As long as nothing of this page changed (only the pages in its frames did, or the caret blinks) the next
+  // picture is painted from them as they are.
+  struct MeasuredObject {   // what the boxes of the pictures, videos ... were made for
+    uint32_t serial = 0;
+    bool known = false;
+    ObjectInfo info;
+  };
+  class MeasuredObjects;
+  struct KeptLayout {
+    explicit KeptLayout(allocators::IAllocator& a) : tree(a), measured(a) {}
+    layout::BoxTree tree;
+    bool valid = false;
+    uint64_t version = 0, styles = 0;   // of the document, and style_generation_
+    MediaEnvironment media;
+    uint32_t focus = 0;
+    const font::FontSet* fonts = nullptr;
+    SharedPointer<const font::WebFontList> web_fonts;
+    List<MeasuredObject> measured;
+  };
+  KeptLayout kept_;
+  bool kept_layout_holds(const font::FontSet& fonts);
+  uint64_t style_generation_ = 0;     // the times the text the styles point to was let go
+  uint64_t layouts_ = 0;
   bool fonts_dirty_ = false, geometry_fonts_ = false;   // the same for scripts having changed the fonts of the page
   bool fonts_told_ = false;                             // document.fonts knows of a picture ...
   SharedPointer<const font::WebFontList> fonts_news_;   // ... that was drawn with these

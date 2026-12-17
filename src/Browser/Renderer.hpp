@@ -43,7 +43,7 @@ class IStyleSource {
 // The pages of the <iframe>s of a page, drawn already.
 class IFrameSource {
  public:
-  // The drawn page of an <iframe> element (nullptr: it has none), and the tag its nodes carry in the runs (a node serial with the number of the frame in its top byte).
+  // The drawn page of an <iframe> element (nullptr: it has none), and the tag its nodes carry in the runs (dom::framed_serial).
   virtual const HtmlDocument* frame_document(const dom::Node* iframe, uint32_t* tag) = 0;
 
  protected:

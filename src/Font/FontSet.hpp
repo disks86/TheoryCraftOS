@@ -74,7 +74,7 @@ struct FontQuery {
   uint16_t stretch = 100;                               // percent: 50 ultra-condensed .. 100 normal .. 200 ultra-expanded
   Fixed size = 16 * kFixedOne;                          // computed font-size in px
   GenericFamily default_generic = GenericFamily::Serif; // used when no listed family exists (the UA's standard font)
-  uint8_t scope = 0;                                    // whose web fonts it can be drawn with (WebFontList::scopes)
+  uint16_t scope = 0;                                    // whose web fonts it can be drawn with (WebFontList::scopes)
 };
 
 // A resolved font at a size: what layout holds per text style. Plain data, freely copied.
@@ -180,7 +180,7 @@ class FontSet {
     bool bundled = false;
     bool pending = false;        // declared by the page, its file not loaded: passed over when a glyph is looked for
     uint32_t web_index = kNone;  // its place in the list of use_web_fonts()
-    uint8_t scope = 0;           // ... and whose it is
+    uint16_t scope = 0;           // ... and whose it is
     ConstByteView bundled_data;
     List<CodepointRange> ranges;
     UniquePointer<LoadedFont> loaded;
@@ -193,7 +193,7 @@ class FontSet {
     FontStyle style = FontStyle::Normal;
     uint16_t stretch = 100;
     GenericFamily default_generic = GenericFamily::Serif;
-    uint8_t scope = 0;
+    uint16_t scope = 0;
     uint32_t generation = 0xFFFFFFFFu;  // of the face list the groups were built from
     List<uint32_t> group_faces;         // face ids, family group after family group
     List<uint32_t> group_starts;        // index into group_faces where each group begins (the last group ends at count())

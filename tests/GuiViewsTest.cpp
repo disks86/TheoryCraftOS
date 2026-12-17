@@ -10398,7 +10398,7 @@ static void test_web_navigation() {
       for (uint32_t serial = 1; const dom::Node* n = inside->by_serial(serial); ++serial) field = n->is_tag("input") ? serial : field;
       for (uint64_t i = 0; i < b->page().picture()->list.count(); ++i) {
         const paint::Op& op = b->page().picture()->list.op(i);
-        if (op.node == (b->page().picture()->frames[0].tag << 24 | field) && op.rect.width >= 100) x = at.x + op.rect.x + 20, y = at.y + op.rect.y + op.rect.height / 2;
+        if (op.node == dom::framed_serial(b->page().picture()->frames[0].tag, field) && op.rect.width >= 100) x = at.x + op.rect.x + 20, y = at.y + op.rect.y + op.rect.height / 2;
       }
       click(w, x, y);
       type_text(w, "hi");

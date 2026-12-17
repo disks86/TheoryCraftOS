@@ -432,7 +432,7 @@ class DocumentRenderer {
       const uint32_t indent_here = r.indent + indent() + 2 < kMaxIndent ? r.indent + indent() + 2 : kMaxIndent;
       const uint8_t breaks = first ? 1 : r.breaks;
       first = false;
-      const uint32_t node = r.node ? (tag << 24) | r.node : 0;
+      const uint32_t node = r.node ? dom::framed_serial(tag, r.node) : 0;
       if (r.flags & kRunRule) {
         failed_ |= !out_.add_run(StringView(), kRunRule, 0, static_cast<uint8_t>(indent_here), breaks, -1, 0, r.color, 0, node);
         continue;

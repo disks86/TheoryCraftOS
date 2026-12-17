@@ -10618,13 +10618,13 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     defineGetter(g, 'cookieStore', function () { return store; });
   }());
   // ---------------------------------------------------------------------------------------------------------------------------------- IntersectionObserver
-  // Works in document coordinates from __rect() (the boxes of the last picture); the observers look again after every picture and every scroll.
+  // Works in document coordinates from __bounds() (the boxes of the last picture, as they are drawn); the observers look again after every picture and every scroll.
   (function () {
     var active = [];   // observers that have targets
     var pendingRun = false;
     var rectClass = function (l, t, r, b) { return new DOMRectReadOnly(l, t, r - l, b - t); };
     var clientRect = function (rc) { return rectClass(rc.l, rc.t - g.scrollY, rc.r, rc.b - g.scrollY); };
-    var boxOf = function (el) { var r = __rect(el); return r ? { l: r[0], t: r[1], r: r[0] + r[2], b: r[1] + r[3] } : null; };
+    var boxOf = function (el) { var r = __bounds(el); return r ? { l: r[0], t: r[1], r: r[0] + r[2], b: r[1] + r[3] } : null; };
     var meet = function (a, b) {   // the overlap of two rectangles (touching edges count); null if there is none
       var l = Math.max(a.l, b.l), t = Math.max(a.t, b.t), r = Math.min(a.r, b.r), bt = Math.min(a.b, b.b);
       return l <= r && t <= bt ? { l: l, t: t, r: r, b: bt } : null;

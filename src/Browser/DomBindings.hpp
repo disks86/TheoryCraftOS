@@ -129,12 +129,14 @@ class IDomHost {
   // the width and height of its content box (0 for an inline box that is not replaced) and the padding at its left and top. False
   // if it has no box (display: none, not in the document) or there is nothing to lay text out with; layout_ready() says whether there was a picture of the page.
   virtual bool node_rect(dom::Node* node, double* rect8) { (void)node; (void)rect8; return false; }
-  // The boxes an element is drawn in, as node_rect() has them: one, or for an inline element one on each line it is on (x, y, width and height of each, in a row).
-  // False if it has none; `*out` is empty then.
+  // The boxes an element is drawn in: one, or for an inline element one on each line it is on, where they are on the page once the transforms of the element and of
+  // those around it moved them (node_rect() is the layout, before that): for a turned box the upright rectangle around it. False if it has none; `*out` is empty then.
   struct NodeBox {
     double x = 0, y = 0, width = 0, height = 0;
   };
   virtual bool node_boxes(dom::Node* node, List<NodeBox>* out) { (void)node; (void)out; return false; }
+  // The rectangle all of them are in (CSSOM View's bounding client rect, on the page). False if it has none.
+  virtual bool node_bounds(dom::Node* node, NodeBox* out) { (void)node; (void)out; return false; }
   // Does the element's box (the last picture's) cut off what sticks out of it (overflow other than visible)? -1 if it has no box there.
   virtual int node_clips(dom::Node* node) { (void)node; return -1; }
   virtual bool layout_ready() { return false; }

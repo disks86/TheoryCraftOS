@@ -23,6 +23,7 @@
 // Transforms, filters, blurred shadows, clip paths and background pictures are operations too: groups (PushTransform / PushFilter) carry the
 // bounds of what is inside, and the data that does not fit an Op (matrices, filter chains, shapes) lives in tables of the list.
 #pragma once
+#include "Dom/FrameSerial.hpp"
 #include "Font/FontSet.hpp"
 #include "Graphics/Graphics2D/IRenderer2D.hpp"
 #include "ObjectContainer/List.hpp"
@@ -182,8 +183,8 @@ struct Op {
   IRect rect;                            // where it draws (Text: the content area of the run, for hit testing and culling)
   uint32_t color = 0;                    // FillRect, Text: 0xAARRGGBB
   graphics::CornerRadii radii;           // FillRect, Border, Gradient, PushClip
-  uint32_t node = 0;                     // Text, Object and Hit: the serial of the element it belongs to (0: none); the top byte says which frame it is in (0: none, the page
-                                         // itself). Image, PushMask: only that byte means something. PushTransform: the <iframe> whose page is in it (0: it is no frame)
+  uint32_t node = 0;                     // Text, Object and Hit: the serial of the element it belongs to (0: none), with the frame it is in (dom::frame_tag_of; 0: none, the
+                                         // page itself). Image, PushMask: only the frame means something. PushTransform: the <iframe> whose page is in it (0: it is no frame)
   uint32_t data = 0;                     // PushTransform, PushFilter, PushClipPath, Shadow, Image, PushMask: an index into the list's table of that kind
 
   // Border
@@ -251,7 +252,7 @@ struct FontSpec {
   uint16_t stretch = 100;
   font::Fixed size = 16 * font::kFixedOne;
   font::GenericFamily default_generic = font::GenericFamily::Serif;
-  uint8_t scope = 0;   // the page whose web fonts it can be (the top byte of the serials of its elements)
+  uint16_t scope = 0;   // the page whose web fonts it can be (dom::frame_tag_of the serials of its elements)
 
   font::FontQuery query() const {
     font::FontQuery q;
@@ -387,7 +388,7 @@ class DisplayList {
   }
 
   // Appends the entries of `other`, the page of a frame of this one. `node_of` gives the number an element of it has in this list (never 0 for one that is not);
-  // the top byte of that also tells its fonts and its pictures from this page's. What is fixed to the window of that page goes where it is while it is
+  // the tag in that also tells its fonts and its pictures from this page's. What is fixed to the window of that page goes where it is while it is
   // scrolled to `window_y`. False if memory ran out.
   template <class NodeOf>
   [[nodiscard]] bool append(const DisplayList& other, int32_t window_y, NodeOf&& node_of) {
@@ -399,7 +400,7 @@ class DisplayList {
     List<uint32_t> fonts(allocator_);
     for (const FontSpec& f : other.fonts_) {
       font::FontQuery q = f.query();
-      q.scope = static_cast<uint8_t>(node_of(uint32_t{f.scope} << 24 | 1) >> 24);
+      q.scope = static_cast<uint16_t>(dom::frame_tag_of(node_of(dom::framed_serial(f.scope, 1))));
       uint32_t index = 0;
       ok = ok && add_font(q, &index) && fonts.push_back(index);
     }
