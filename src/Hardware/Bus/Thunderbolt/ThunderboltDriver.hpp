@@ -53,6 +53,11 @@ class ThunderboltDriver {
   }
 
   Outcome start(IPciBus& pci, const PciDeviceInfo& device, IRegisterMapper& mapper);
+  // start() in its two halves, for a caller that does not want to wait for the controller: attach() finds and maps the registers (quick; false with outcome() set when it cannot),
+  // bring_up() talks to the controller, which takes seconds when it does not answer or a link is slow to come up. bring_up() may run on another thread (ThunderboltStartup) as long as
+  // nobody else touches the driver until it has returned.
+  [[nodiscard]] bool attach(IPciBus& pci, const PciDeviceInfo& device, IRegisterMapper& mapper);
+  Outcome bring_up();
   // The part after the registers are reachable (tests bring their own).
   // `cio`: the PCIe-to-CIO registers if there are any (see ThunderboltCio).
   // `nhi_config`: the NHI's PCI configuration space, which an Ice Lake controller needs for its power handling (force power, the link controller's mailbox); not otherwise.
@@ -120,6 +125,7 @@ class ThunderboltDriver {
   UniquePointer<Usb4Domain> usb4_;
   const char* usb4_error_ = "";
   const TbNhiDevice* model_ = nullptr;
+  bool intel_ = false;                                          // (attach() found an Intel controller: it has the force power and LTR registers)
   Outcome outcome_ = Outcome::NotStarted;
 };
 

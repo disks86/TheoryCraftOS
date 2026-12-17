@@ -23,6 +23,7 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <thread>
 #include <vector>
 #include "Hardware/Bus/Pci/PciBar.hpp"
 #include "Hardware/Mmio.hpp"
@@ -312,6 +313,34 @@ int main() {
     CHECK(pt2.query(0xC0000000, &m) && m.page_size == kGiB);                                           // the firmware's page stayed as it was
     CHECK(!pci.find(nic.address)->latched[0] && pci.find(nic.address)->command == 0x0007);
     CHECK(pci_map_all_bars(pci, mapper2) == 0);   // everything is mapped now
+  }
+  // ---- several threads at once: each range is in the table once, whoever asked for it first
+  {
+    TestAllocator alloc;
+    FakeCpu cpu(4);
+    FakeRam ram;
+    kernel::PageTables tables(cpu, alloc);
+    CHECK(tables.initialize());
+    MmioMapper mapper(tables, ram);
+    constexpr uint32_t kThreads = 4, kRanges = 40;
+    uint32_t refused = 0;
+    std::vector<std::thread> threads;
+    for (uint32_t t = 0; t < kThreads; ++t)
+      threads.emplace_back([&, t] {
+        for (uint32_t round = 0; round < 50; ++round)
+          for (uint32_t i = 0; i < kRanges; ++i) {
+            MmioRegion region;
+            const uint64_t address = 0x800000000ull + uint64_t((i + t * 7) % kRanges) * 0x10000;
+            if (!mapper.ensure_mapped(address, 0x2000, &region) || region.address() != address) __atomic_add_fetch(&refused, 1, __ATOMIC_RELAXED);
+            else if (round != 0) mapper.release(region);           // (the first round's use stays)
+          }
+      });
+    for (std::thread& t : threads) t.join();
+    CHECK(refused == 0 && mapper.mapping_count() == kRanges);
+    for (uint32_t i = 0; i < kRanges; ++i) {
+      for (uint32_t t = 0; t < kThreads; ++t) mapper.release(MmioRegion(0x800000000ull + i * 0x10000ull, 0x2000));
+      CHECK(mapper.mapping_count() == kRanges - 1 - i);            // (every use was counted)
+    }
   }
   if (g_failed) {
     printf("%d check(s) failed\n", g_failed);

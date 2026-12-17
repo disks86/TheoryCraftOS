@@ -32,6 +32,7 @@ struct ObjectInfo {
   ObjectKind kind = ObjectKind::None;
   uint32_t width = 0, height = 0;   // the natural size in pixels
   bool ready = false;               // the picture is there (an image that is not shows its alternative text)
+  bool pending = false;             // a picture with loading="lazy" that is not loaded yet: an empty box, not its alternative text
   bool shape_only = false;          // the size above is a guess that keeps the shape: the object is as wide as its container when the page gives no width (an svg with only a viewBox)
 };
 

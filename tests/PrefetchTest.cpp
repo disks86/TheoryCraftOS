@@ -57,6 +57,7 @@ static void test_scan() {
   CHECK(scan("<link rel='icon' href=i.png><link rel='alternate stylesheet' href=s.css><a href=z.css>") == "C:s.css");
   CHECK(scan("<style>img{} <img src=no.png></style><textarea><img src=no2.png></textarea><img src=yes.png>") == "I:yes.png");
   CHECK(scan("<img alt='a>b' src=ok.png>") == "I:ok.png");
+  CHECK(scan("<img src=later.png loading=lazy><img loading='LAZY' src=later.png><img loading=eager src=a.png><img loading src=b.png>") == "I:a.png I:b.png");
   CHECK(scan("<base target=x><base href='lib/'><script src=a.js></script>") == "B:lib/ S:a.js");
   CHECK(scan("") == "");
   CHECK(scan("<") == "" && scan("<script src") == "" && scan("<img src='unterminated") == "I:unterminated");

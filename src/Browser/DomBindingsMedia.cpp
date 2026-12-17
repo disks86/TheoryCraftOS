@@ -140,7 +140,7 @@ void base64_encode(ConstByteView bytes, String* out) {
   }
 }
 
-// --- Thenables: what canvas.toBlob() and img.decode() hand back, something that .then() and .catch() work on -------------------------
+// --- Thenables: what canvas.toBlob() hands back, something that .then() and .catch() work on -------------------------
 
 NATIVE(thenable_then) {
   const Value fn = arg_at(args, argc, 0);
@@ -255,7 +255,7 @@ bool media_get(DomBindings::Impl& c, dom::Node* n, StringView k, Value* out) {
     if (IS("naturalWidth") || IS("naturalHeight") || IS("complete") || IS("currentSrc") || (IS("width") && !dom::has_attribute(n, "width")) ||
         (IS("height") && !dom::has_attribute(n, "height")) || IS("x") || IS("y")) {
       PageObjects::ImageState st(vm.allocator());
-      objs(vm).image_state(n->serial, &st);
+      objs(vm).image_state(n, &st);
       if (IS("naturalWidth") || IS("width")) *out = num_value(st.width);
       else if (IS("naturalHeight") || IS("height")) *out = num_value(st.height);
       else if (IS("complete")) *out = bool_value(st.known ? st.complete : !(dom::has_attribute(n, "src") || dom::has_attribute(n, "srcset")));
@@ -555,15 +555,6 @@ NATIVE(video_quality_native) {
   vm.array_push(a, num_value(static_cast<double>(presented)));
   vm.array_push(a, num_value(static_cast<double>(dropped)));
   *result = Value::make_object(a);
-  return true;
-}
-
-NATIVE(el_decode) {   // img.decode(): the picture is fetched when the page is drawn; nothing to wait for here
-  (void)args;
-  (void)argc;
-  dom::Node* n = this_node(vm, self);
-  if (!n) return false;
-  *result = make_thenable(impl(vm));
   return true;
 }
 
@@ -1716,7 +1707,7 @@ NATIVE(ctx_draw_image) {
     dom::Node* n = node_of(source);
     if (n && n->is_tag("img")) {
       PageObjects::ImageState st(vm.allocator());
-      objects.image_state(n->serial, &st);
+      objects.image_state(n, &st);
       if (st.broken) [[unlikely]] return throw_dom(vm, "InvalidStateError", "The HTMLImageElement provided is in the 'broken' state.");
     }
     return true;   // (not there yet: nothing to draw)
@@ -1982,7 +1973,6 @@ bool install_media(DomBindings::Impl& c) {
   vm.define_native(ep, "load", el_load, 0);
   vm.define_native(ep, "fastSeek", el_fast_seek, 1);
   vm.define_native(ep, "canPlayType", el_can_play_type, 1);
-  vm.define_native(ep, "decode", el_decode, 0);
   vm.define_native(ep, "captureStream", el_capture_stream, 0);
   vm.define_native(ep, "getContext", canvas_get_context, 1);
   vm.define_native(ep, "toDataURL", canvas_to_data_url, 0);

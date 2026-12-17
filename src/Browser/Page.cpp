@@ -925,7 +925,7 @@ bool Page::render(HtmlDocument* out) {
   sync_frames();
   for (UniquePointer<Frame>& f : frames_) f->shown = f->placed = false;   // (frame_document() says which are)
   objects_.set_now(env_.now_ms());
-  sync_objects();
+  objects_.sync(doc_, object_environment(), base_address(), media_, this);
   RenderOptions options;
   options.media = media_;
   options.styles = this;
@@ -976,7 +976,7 @@ bool Page::kept_layout_holds(const font::FontSet& fonts) {
   for (const MeasuredObject& had : kept_.measured.view()) {   // (a picture that arrived, a video whose size is known now)
     const dom::Node* n = doc_.by_serial(had.serial);
     ObjectInfo now;
-    if (!n || objects_.object_info(n, &now) != had.known || now.kind != had.info.kind || now.width != had.info.width || now.height != had.info.height || now.ready != had.info.ready ||
+    if (!n || objects_.object_info(n, &now) != had.known || now.kind != had.info.kind || now.width != had.info.width || now.height != had.info.height || now.ready != had.info.ready || now.pending != had.info.pending ||
         now.shape_only != had.info.shape_only) return false;
   }
   return true;
@@ -1024,7 +1024,7 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
   lap(&phase_.styles_fetch);
   sync_frames();
   objects_.set_now(env_.now_ms());
-  sync_objects();
+  objects_.sync(doc_, object_environment(), base_address(), media_, this);
   bool ok = false, laid_out = false;
   const bool retargeted = fragment_pending_;   // (:target may be another element now)
   find_scroll_target();
@@ -1074,7 +1074,7 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
       ok = paint::build_display_list(kept_.tree, options, &out->list);
     }
     if (!ok || !load_wanted_fonts(out->list, fonts)) break;
-    sync_objects();   // (the text in drawings takes up the fonts too)
+    objects_.sync(doc_, object_environment(), base_address(), media_, this);   // (the text in drawings takes up the fonts too)
   }
   out->scroll_areas.clear();
   if (ok && laid_out) {
@@ -1113,7 +1113,7 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
     flush_errors();
   }
   lap(&phase_.observers_end);
-  if (ok && !parent_) look_for_lazy_parts();   // (a page in a frame waits until it is known where that is)
+  if (ok && !parent_) look_for_lazy();   // (a page in a frame waits until it is known where that is)
   phase_.render += env_.monotonic_us() - render_started;
   return ok;
 }
@@ -1793,7 +1793,7 @@ bool Page::ensure_geometry(bool hits) {
   if (ready && !loaded && (hits ? hit_version_ : geometry_version_) == doc_.version()) return true;
   if (loaded) {   // (who waited for `load` finds the pictures of the page in place, at their sizes)
     objects_early_ = true;
-    sync_objects();
+    objects_.sync(doc_, object_environment(), base_address(), media_, this);
   }
   refresh_geometry(!ready, hits);
   return hits ? hits_ready_ : geometry_ready_;
@@ -2254,7 +2254,7 @@ void Page::set_scroll(paint::ScrollOffset to) {
   }
   scroll_ = to;
   if (page_sticks_) scroll_dirty_ = geometry_scrolled_ = true;   // (the boxes that stick to the window are elsewhere on the page now)
-  if (!parent_) look_for_lazy_parts();
+  if (!parent_) look_for_lazy();
   if (!bindings_) return;
   bindings_->set_scroll(to.x, to.y);
   EventInit bubbling;
@@ -4012,33 +4012,17 @@ bool Page::press_key(dom::Node* n, FormKey k, char ch, uint8_t modifiers) {
 
 // --- Frames ------------------------------------------------------------------------------------------------------------------------
 
-void Page::sync_objects() {
-  lazy_waiting_.clear();
-  pictures_due_ = false;
-  objects_.sync(doc_, object_environment(), base_address(), media_, this);
-}
-
-// Is a picture to be loaded now? One with loading="lazy" waits until it is near what the window shows (and then is never asked about again).
-bool Page::picture_due(const dom::Node* img) {
-  StringView loading;
-  if (!dom::get_attribute(img, "loading", &loading) || !loading.equals_ignore_case("lazy") || !scripts_enabled_ || !layout_fonts_ || !dom::is_connected(img)) return true;
-  for (const uint32_t serial : lazy_due_.view())
-    if (serial == img->serial) return true;
-  return !lazy_waiting_.push_back(img->serial);   // (without memory to wait in it is loaded)
-}
-
-bool Page::frames_due() const {
-  if (pictures_due_) return true;
+bool Page::lazy_due() {
+  if (objects_.images_due()) return true;
   for (const UniquePointer<Frame>& f : frames_)
-    if ((f->waiting && f->due) || (f->page && f->shown && f->page->frames_due())) return true;
+    if ((f->waiting && f->due) || (f->page && f->shown && f->page->lazy_due())) return true;
   return false;
 }
 
-bool Page::changed() const {
-  if (doc_.version() != rendered_version_ || media_ != rendered_media_ || fragment_pending_ || scroll_node_ || reveal_node_ || scroll_dirty_ || frame_scrolled_ || fonts_dirty_ || caret_dirty_ || canvas_wanted_.count() != 0) return true;
-  if (pictures_due_) return true;
+bool Page::changed() {
+  if (doc_.version() != rendered_version_ || media_ != rendered_media_ || fragment_pending_ || scroll_node_ || reveal_node_ || scroll_dirty_ || frame_scrolled_ || fonts_dirty_ || caret_dirty_ || canvas_wanted_.count() != 0 || objects_.images_due()) return true;
   for (const UniquePointer<Frame>& f : frames_) {
-    const Page* p = f->page.get();
+    Page* p = f->page.get();
     if (f->waiting && f->due) return true;
     if (p && (f->shown ? p->changed() || p->scroll_asked_ : p->doc_.version() != p->settled_version_)) return true;
   }
@@ -4244,7 +4228,7 @@ void Page::settle() {
   fetch_pending_styles();
   sync_frames();
   objects_.set_now(env_.now_ms());
-  sync_objects();
+  objects_.sync(doc_, object_environment(), base_address(), media_, this);
   settled_version_ = doc_.version();
   deliver_object_events();
 }
@@ -4563,7 +4547,7 @@ void Page::retire_frame(UniquePointer<Frame> frame) {
   detached_frames_.push_back(util::move(frame));
 }
 
-// As far as this from the window a lazy frame is loaded, so that it is there when somebody scrolls to it (what Chromium has for a fast connection).
+// As far as this from the window a lazy frame or picture is loaded, so that it is there when somebody scrolls to it (what Chromium has for a fast connection).
 static constexpr double kLazyDistance = 1250;
 
 namespace {
@@ -4592,7 +4576,7 @@ struct Area {
 
 }  // namespace
 
-// Is the box of an element (an <iframe>, a picture) in what the window shows, or not far from it? Goes out through the boxes that clip it and the frames around this page. By the last
+// Is the box of an element in what the window shows, or not far from it? Goes out through the boxes that clip it and the frames around this page. By the last
 // layout: no page is laid out for this. Without a box (display: none) it is nowhere.
 bool Page::near_window(uint32_t serial) {
   Page* page = this;
@@ -4631,16 +4615,14 @@ bool Page::near_window(uint32_t serial) {
   }
 }
 
-void Page::look_for_lazy_parts() {
-  for (uint64_t i = lazy_waiting_.count(); i > 0; --i) {
-    if (!near_window(lazy_waiting_[i - 1])) continue;
-    if (!lazy_due_.push_back(lazy_waiting_[i - 1])) [[unlikely]] break;
-    lazy_waiting_.remove_at(i - 1);
-    pictures_due_ = true;
-  }
+void Page::look_for_lazy() {
+  List<uint32_t> waiting(allocator_);
+  if (!objects_.waiting_images(&waiting)) [[unlikely]] note_error("Out of memory looking for the pictures near the window");
+  for (const uint32_t serial : waiting.view())
+    if (near_window(serial)) objects_.image_due(serial);
   for (const UniquePointer<Frame>& f : frames_) {
     if (f->waiting) f->due = f->due || near_window(f->serial);
-    if (f->page && f->shown) f->page->look_for_lazy_parts();
+    if (f->page && f->shown) f->page->look_for_lazy();
   }
 }
 

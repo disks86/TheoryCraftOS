@@ -26,29 +26,47 @@ constexpr uint16_t kPciCommand = 0x04;
 }
 
 ThunderboltDriver::Outcome ThunderboltDriver::start(IPciBus& pci, const PciDeviceInfo& device, IRegisterMapper& mapper) {
+  return attach(pci, device, mapper) ? bring_up() : outcome_;
+}
+
+bool ThunderboltDriver::attach(IPciBus& pci, const PciDeviceInfo& device, IRegisterMapper& mapper) {
   stop();
   model_ = tb_find_host(device.vendor_id, device.device_id, device.class_code, device.subclass, device.prog_if);
-  if (!model_) return outcome_ = Outcome::UnknownDevice;
-  const bool intel = device.vendor_id == 0x8086;     // (the force power and LTR registers, and the PCIe-to-CIO capability, are Intel's)
+  if (!model_) [[unlikely]] {
+    outcome_ = Outcome::UnknownDevice;
+    return false;
+  }
+  intel_ = device.vendor_id == 0x8086;               // (the force power and LTR registers, and the PCIe-to-CIO capability, are Intel's)
   // memory space and bus mastering; the status bits above the command register clear when written, so only the low half is kept
   const uint32_t command = pci.read32(device.address, kPciCommand) & 0xFFFF;
   claim_device_dma(device.address);
   pci.write32(device.address, kPciCommand, command | (1u << 1) | (1u << 2));
   const uint64_t base = pci.memory_bar(device.address, 0);
   MmioRegion region;
-  if (!base || !mapper.map_registers(base, kRegisterBytes, &region)) return outcome_ = Outcome::BarUnmapped;
+  if (!base || !mapper.map_registers(base, kRegisterBytes, &region)) [[unlikely]] {
+    outcome_ = Outcome::BarUnmapped;
+    return false;
+  }
   mmio_ = UniquePointer<MmioTbRegisters>::make(allocator_, region);
-  if (!mmio_) return outcome_ = Outcome::OutOfMemory;
+  if (!mmio_) [[unlikely]] {
+    outcome_ = Outcome::OutOfMemory;
+    return false;
+  }
   attach_power(pci, device.address);
   // the controller's own registers through the switch's upstream port, if it has them
   PciAddress upstream;
-  if (intel && tb_find_upstream_port(pci, device, &upstream)) {
+  if (intel_ && tb_find_upstream_port(pci, device, &upstream)) {
     upstream_config_ = UniquePointer<PciFunctionConfig>::make(allocator_, pci, upstream);
     const uint16_t capability = upstream_config_ ? tb_find_vendor_capability(*upstream_config_) : 0;
     if (capability != 0) cio_ = UniquePointer<TbPcie2Cio>::make(allocator_, *upstream_config_, capability);
   }
   nhi_config_ = UniquePointer<PciFunctionConfig>::make(allocator_, pci, device.address);
-  return start_device(*mmio_, cio_.get(), model_->generation, intel ? nhi_config_.get() : nullptr);   // (no Intel power registers on others)
+  return true;
+}
+
+ThunderboltDriver::Outcome ThunderboltDriver::bring_up() {
+  if (!mmio_ || !model_) [[unlikely]] return outcome_;   // (attach() did not succeed)
+  return start_device(*mmio_, cio_.get(), model_->generation, intel_ ? nhi_config_.get() : nullptr);   // (no Intel power registers on others)
 }
 
 ThunderboltDriver::Outcome ThunderboltDriver::start_device(ITbRegisters& registers, TbPcie2Cio* cio, TbGeneration generation, ITbConfigSpace* nhi_config) {

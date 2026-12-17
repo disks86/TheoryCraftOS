@@ -191,11 +191,14 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool render_picture(PagePicture* out, font::FontSet& fonts);
   // The fonts script geometry (offsetWidth, getBoundingClientRect, ...) is measured with. With them, reading the size of an element after the page changed lays
   // the page out again first, as a browser does; without them (or before the first picture) a script sees the sizes of the last picture. Must outlive the page.
-  void set_layout_fonts(font::FontSet* fonts) { layout_fonts_ = fonts; }
+  void set_layout_fonts(font::FontSet* fonts) {
+    layout_fonts_ = fonts;
+    objects_.set_lazy_images(scripts_enabled_ && fonts != nullptr);
+  }
   // Has the tree changed, or the display (set_media()), since the last render()?
-  bool changed() const;
-  // True while pictures and frames with loading="lazy" have come near the window and are to be loaded when the page is drawn next.
-  bool frames_due() const;
+  bool changed();
+  // True while frames or pictures with loading="lazy" have come near the window and are to be loaded when the page is drawn next.
+  bool lazy_due();
   // How often the boxes of this page were laid out for a picture (a picture that only shows something new in its frames needs no layout).
   uint64_t layouts() const { return layouts_; }
   // Did something visible change that is not in the tree (a canvas drawn on, a video frame)? Then the view only needs painting again.
@@ -525,13 +528,9 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   class FrameEnv;
   friend class FrameEnv;
   bool sync_frames();   // true when a frame was loaded
-  // loading="lazy": finds the pictures and frames, here and in the pages in frames, that wait and have come near what the window shows. They load when the page is
-  // drawn next.
-  void look_for_lazy_parts();
-  bool near_window(uint32_t serial);
-  bool pictures_due_ = false;                                        // ... since then
-  bool picture_due(const dom::Node* img) override;
-  void sync_objects();      // fetches the pictures and videos of the page
+  // loading="lazy": finds the frames and pictures, here and in the pages in frames, that wait and have come near what the window shows. They load when the page is drawn next.
+  void look_for_lazy();
+  bool near_window(uint32_t element);
   bool has_inline_scripts() const;
   // What a page that is in a frame does when it was loaded or changed, whether it is drawn or not: its style sheets, frames and pictures are fetched.
   void settle();
@@ -835,7 +834,6 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool shows(const dom::Node* n);
   uint32_t reveal_node_ = 0;          // the control the Tab key went to: shown, if it is not
   uint32_t scroll_node_ = 0;   // an element scrollIntoView() was called on: its place is worked out when the page is drawn
-  List<uint32_t> lazy_waiting_{allocator_}, lazy_due_{allocator_};   // the pictures that wait, as of the last sync_objects(), and those that came near
   ColorPanel colors_{allocator_};
   DatePicker picker_;                                                 // forms: the open calendar or clock
   struct Resizing {                                                   // the element whose handle is held, and where it and the pointer were then

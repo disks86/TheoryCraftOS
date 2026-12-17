@@ -134,7 +134,7 @@ bool decode_data_url(allocators::IAllocator& allocator, StringView url, ByteBuff
 
 class PageObjects final : public IObjectSource, public IObjectPainter {
  public:
-  static constexpr uint32_t kMaxImages = 64, kMaxVideos = 8;
+  static constexpr uint32_t kMaxImages = 64, kMaxVideos = 8, kMaxLazyImages = 4096;
   static constexpr uint64_t kMaxImageBytes = 24u << 20, kMaxVideoBytes = 96u << 20, kMaxImagePixels = 16u << 20, kMaxTotalImagePixels = 24u << 20, kMaxCanvasPixels = 96u << 20;
 
   explicit PageObjects(allocators::IAllocator& allocator);
@@ -160,6 +160,13 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   // --- The page's side
   // Looks through the document for pictures, videos and canvases: fetches what has not been fetched (relative to `base`), opens videos, forgets what is gone.
   void sync(dom::Document& doc, IObjectEnvironment& env, StringView base, const MediaEnvironment& media, ISvgStyles* styles = nullptr);
+  // --- <img loading="lazy">: its picture is not fetched by sync() until the page has said that it is near what the window shows. (Not while this is off, as it is for
+  // a page without scripts, which would tell the server how far somebody reads, and for one whose elements have no places.)
+  void set_lazy_images(bool on) { lazy_images_ = on; }
+  // The serials of the elements that wait and are not due yet. False if memory ran out.
+  [[nodiscard]] bool waiting_images(List<uint32_t>* out);
+  void image_due(uint32_t serial);   // the next sync() loads it
+  bool images_due();
   struct Event {
     uint32_t serial = 0;
     const char* type = "";
@@ -213,7 +220,7 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
     String current_source;
     explicit ImageState(allocators::IAllocator& a) : current_source(a) {}
   };
-  void image_state(uint32_t serial, ImageState* out);
+  void image_state(const dom::Node* img, ImageState* out);
   // The picture to draw from (the frame showing now for an animation). False if the element has none. Valid until the next sync().
   bool image_pixels(uint32_t serial, ImageSource* out);
   // The current picture of a video, for drawImage() (valid until the next call). False if there is none.
@@ -300,9 +307,11 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
     uint64_t started_ms = 0;
   };
   struct ImageSlot {
-    explicit ImageSlot(allocators::IAllocator& a) : url(a) {}
+    explicit ImageSlot(allocators::IAllocator& a) : url(a), source(a), next(a) {}
     uint32_t serial = 0;
-    String url;
+    String url;                  // of the picture that is shown
+    String source, next;         // the address the page gave last, as written and resolved: that of `url`, or of the picture that is to take its place
+    bool waiting = false, due = false;   // loading="lazy": `next` is not loaded yet; but is to be
     int32_t cache = -1;
     uint8_t state = 0;           // 0 nothing to show yet, 1 loaded, 2 failed
     bool announced = false, seen = false;
@@ -380,7 +389,8 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   bool svg_picture(const dom::Node* element, StringView address, IObjectEnvironment& env, StringView base, ImageSource* out);
   CanvasSlot* find_canvas_slot(uint32_t serial);
   CssImage* find_css_image(StringView url);
-  int32_t load_image_url(IObjectEnvironment& env, StringView url, bool* failed);
+  int32_t load_image_url(IObjectEnvironment& env, StringView url, bool* failed, bool lazy = false);
+  bool has_picture(StringView url) const;   // one that was loaded and decoded is kept for this address
   void sync_image(dom::Node* n, IObjectEnvironment& env, StringView base, const MediaEnvironment& media, uint32_t* fetched);
   void sync_video(dom::Node* n, IObjectEnvironment& env, StringView base, const MediaEnvironment& media, uint32_t* fetched);
   // The media element algorithms; the script side and the control bar both go through them, so the events are the same.
@@ -436,7 +446,9 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   static constexpr uint64_t kMaxBlobBytes = 128u << 20;
   bool fetch_blob(StringView url, ByteBuffer* out);   // (a blob: address)
   uint64_t canvas_pixels_ = 0, now_ms_ = 0;
-  uint32_t fetched_images_ = 0;
+  uint32_t fetched_images_ = 0, lazy_fetches_ = 0;
+  bool lazy_images_ = false;
+  MediaEnvironment media_;     // of the last sync()
   uint64_t image_pixels_ = 0;   // the decoded pixels of the pictures kept (frames counted): a page of many photos stays under kMaxTotalImagePixels
   ICanvasFonts* fonts_ = nullptr;
   bool dirty_ = false, accelerated_ = false;   // (dirty_: everything is to be drawn again)

@@ -7387,43 +7387,6 @@ static void test_inline_handlers() {
   CHECK(a.live == 0);
 }
 
-// <img loading=lazy>: fetched when it is near what the window shows.
-static void test_lazy_pictures() {
-  TestAllocator a;
-  MediaEnvironment media;
-  media.width = 400;
-  media.height = 300;
-  {
-    font::FontSet fonts(a);
-    fonts.add_bundled_fonts();
-    const char* const kBody = "<!doctype html><body style='margin:0' onload=\"document.title = 'loaded'\"><img src=one loading=lazy width=10 height=10><img src=eager width=10 height=10>"
-                              "<div style='height:4000px'></div><img src=two loading=LAZY width=10 height=10><img id=three loading=lazy width=10 height=10 src='data:image/png;base64,iVBORw0KGgo='>";
-    const auto asked = [](const FakeEnvironment& env, const char* name) { return std::count(env.fetched.begin(), env.fetched.end(), std::string("http://example.com/") + name); };
-    for (const bool scripts : {true, false}) {
-      FakeEnvironment env(a);
-      Page page(a, env, "http://example.com/", media, scripts);
-      page.set_layout_fonts(&fonts);
-      page.load(kBody);
-      PagePicture picture(a);
-      for (int i = 0; i < 8 && (i == 0 || page.changed() || page.frames_due()); ++i) CHECK(page.render_picture(&picture, fonts));
-      CHECK(asked(env, "one") == 1 && asked(env, "eager") == 1 && asked(env, "two") == (scripts ? 0 : 1));
-      String title(a);
-      if (!scripts) continue;
-      page.set_scroll({0, 2000});
-      for (int i = 0; i < 4 && page.frames_due(); ++i) CHECK(page.render_picture(&picture, fonts));
-      CHECK(asked(env, "two") == 0);
-      page.set_scroll({0, 2800});                   // (1250 pixels before it is seen)
-      CHECK(page.frames_due());
-      CHECK(page.render_picture(&picture, fonts));
-      CHECK(asked(env, "two") == 1 && !page.frames_due());
-      page.set_scroll({0, 0});
-      CHECK(page.render_picture(&picture, fonts));
-      CHECK(asked(env, "two") == 1);
-    }
-  }
-  CHECK(a.live == 0);
-}
-
 namespace {
 // A page that is laid out, pressed and typed on.
 struct TypingPage {
@@ -7808,8 +7771,8 @@ static void test_lazy_frames_with(TestAllocator& a) {
     Case c(a, media, fonts, "<iframe id=n src=one loading=lazy onload='on(event)'></iframe>" + below + "<iframe id=f src=two loading=LAZY onload='on(event)'></iframe><iframe id=e src=three onload='on(event)'></iframe>");
     CHECK(c.asked("one") == 0 && c.asked("two") == 0 && c.asked("three") == 1);   // (nothing is laid out yet: nobody knows what is near)
     CHECK(c.run("console.log(told.join(), f.contentDocument.URL, f.loading, f.src)") == "window,e about:blank lazy http://example.com/two\n");   // (`load` of the window did not wait)
-    CHECK(c.page.render_picture(&c.picture, fonts) && c.page.frames_due() && c.page.changed());
-    CHECK(c.draw() && c.asked("one") == 1 && c.asked("two") == 0 && !c.page.frames_due());
+    CHECK(c.page.render_picture(&c.picture, fonts) && c.page.lazy_due() && c.page.changed());
+    CHECK(c.draw() && c.asked("one") == 1 && c.asked("two") == 0 && !c.page.lazy_due());
     CHECK(c.run("console.log(told.join(), n.contentDocument.title)") == "window,e,n one\n");
     CHECK(c.draw());
     c.page.set_scroll({0, 1300});   // (its top is 1460 below the window's)
@@ -7876,11 +7839,134 @@ static void test_lazy_frames_with(TestAllocator& a) {
   }
 }
 
-static void test_sideways_and_lazy_frames() {
+static void test_lazy_pictures_with(TestAllocator& a) {
+  MediaEnvironment media;
+  media.width = 400;
+  media.height = 300;
+  font::FontSet fonts(a);
+  fonts.add_bundled_fonts();
+  struct Case {
+    Case(TestAllocator& a, const MediaEnvironment& media, font::FontSet& fonts, const std::string& body, bool scripts = true, bool geometry = true)
+        : env(a), page(a, env, "http://example.com/", media, scripts), picture(a), fonts(fonts) {
+      env.blobs["http://example.com/one"] = make_picture(a, 40, 20, 0xFFFF0000u);
+      env.blobs["http://example.com/two"] = make_picture(a, 60, 30, 0xFF00FF00u);
+      env.blobs["http://example.com/three"] = make_picture(a, 10, 10, 0xFF0000FFu);
+      env.blobs["http://example.com/bad"] = "this is no picture";
+      env.files["http://example.com/holder"] = "<!doctype html><body style='margin:0'><div style='height:2000px'></div><img src=one loading=lazy><script>1</script>";
+      if (geometry) page.set_layout_fonts(&fonts);
+      page.load(("<!doctype html><style>body{margin:0} img{display:block} iframe{border:0;display:block;width:100px;height:60px}</style>" + std::string(kRunner) +
+                 "<script>var told = []; function on(e) { told.push((e.target.id || 'window') + ':' + e.type) } addEventListener('load', on); document.addEventListener('load', on, true); document.addEventListener('error', on, true)</script>" + body).c_str());
+    }
+    bool draw() {
+      for (int i = 0; i < 12; ++i) {
+        if (!page.render_picture(&picture, fonts)) return false;
+        if (!page.changed()) return true;
+      }
+      return false;
+    }
+    bool to(int32_t x, int32_t y) {
+      page.set_scroll({x, y});
+      return draw();
+    }
+    size_t asked(const char* name) const { return static_cast<size_t>(std::count(env.fetched.begin(), env.fetched.end(), std::string("http://example.com/") + name)); }
+    std::string run(const char* code) { return PageTalk{page}.run(code); }
+    FakeEnvironment env;
+    Page page;
+    PagePicture picture;
+    font::FontSet& fonts;
+  };
+  const std::string below = "<div style='height:3000px'></div>";
+  {
+    Case c(a, media, fonts, "<img id=n src=one loading=lazy>" + below + "<img id=f src=two loading=LAZY alt='far away'><img id=e src=three><p id=p>x</p>");
+    CHECK(c.page.render_picture(&c.picture, fonts) && c.asked("one") == 0 && c.asked("two") == 0 && c.asked("three") == 1 && c.page.lazy_due() && c.page.changed());
+    CHECK(c.draw() && c.asked("one") == 1 && c.asked("two") == 0 && !c.page.lazy_due());
+    CHECK(c.run("console.log(told.join(), n.complete, n.naturalWidth, n.offsetHeight)") == "window:load,e:load,n:load true 40 20\n");
+    CHECK(c.run("console.log(f.complete, f.naturalWidth, f.offsetWidth, f.offsetHeight, f.currentSrc, f.loading)") == "false 0 0 0 http://example.com/two lazy\n");   // (no alternative text)
+    (void)c.run("window.was = p.getBoundingClientRect().top; f.decode().then(function () { told.push('decoded') })");
+    CHECK(c.to(0, 1400) && c.asked("two") == 0);   // (its top is 1320 below the window's bottom)
+    c.page.set_scroll({0, 1500});
+    CHECK(c.page.changed() && c.draw() && c.asked("two") == 1);
+    CHECK(c.run("console.log(told.slice(3).join(), f.complete, f.naturalWidth, p.getBoundingClientRect().top + scrollY - was)") == "f:load,decoded true 60 30\n");
+    CHECK(c.to(0, 0) && c.to(0, 2700) && c.asked("one") == 1 && c.asked("two") == 1);
+    CHECK(WindowPixels(a, c.picture, fonts, &c.page.object_painter(), 400, 300, 2900).at(5, 125) == 0x00FF00);
+    // another address far away: the old picture stays; the one it had before costs nothing, nor does one that another element shows
+    CHECK(c.to(0, 0));
+    CHECK(c.run("f.src = 'bad'; console.log(1)") == "1\n" && c.draw() && c.asked("bad") == 0);
+    CHECK(c.run("console.log(f.complete, f.naturalWidth, f.currentSrc)") == "false 60 http://example.com/two\n");
+    (void)c.run("f.src = 'two'");
+    CHECK(c.draw() && c.run("console.log(f.complete)") == "true\n");
+    (void)c.run("told = []; f.src = 'one'");
+    CHECK(c.draw() && c.asked("one") == 1 && c.run("console.log(told.join(), f.naturalWidth)") == "f:load 40\n");
+    CHECK(c.run("e.src = 'one'; console.log(e.complete); e.src = 'three'; console.log(e.complete)") == "false\ntrue\n");   // (the old picture is not the one that is asked about)
+    // one that cannot be had says so once, when it is near
+    (void)c.run("told = []; f.src = 'bad'; window.why = ''; f.decode().catch(function (e) { why = e.name })");
+    CHECK(c.draw() && c.run("console.log(told.join())") == "\n");
+    CHECK(c.to(0, 2700) && c.draw() && c.asked("bad") == 1 && c.run("console.log(told.join(), f.complete, f.naturalWidth, why)") == "f:error true 0 EncodingError\n");
+  }
+  {   // no longer lazy; not displayed; not in the document; without an address; the address is the one the page had when it was given
+    Case c(a, media, fonts, below + "<img id=x src=one loading=lazy><img id=y src=two loading=lazy><div id=h style='display:none'><img id=d src=three loading=lazy></div><img id=z loading=lazy>");
+    CHECK(c.draw() && c.asked("one") == 0);
+    (void)c.run("x.loading = 'eager'");
+    CHECK(c.draw() && c.asked("one") == 1 && c.asked("two") == 0);
+    (void)c.run("y.removeAttribute('loading')");
+    CHECK(c.draw() && c.asked("two") == 1);
+    CHECK(c.to(0, 2800) && c.asked("three") == 0 && c.run("console.log(z.complete, d.complete)") == "true false\n");
+    (void)c.run("h.style.display = ''");
+    CHECK(c.draw() && c.asked("three") == 1);
+    CHECK(c.to(0, 0));
+    c.env.blobs["http://example.com/late"] = c.env.blobs["http://example.com/one"];
+    (void)c.run("window.i = new Image(); i.id = 'i'; i.loading = 'lazy'; i.onload = on; i.src = 'late'");
+    CHECK(c.draw() && c.draw() && c.asked("late") == 0);
+    (void)c.run("document.body.appendChild(i); var b = document.createElement('base'); b.href = 'http://elsewhere.example/'; document.head.appendChild(b)");
+    CHECK(c.draw() && c.asked("late") == 0 && c.to(0, 2800) && c.asked("late") == 1 && c.run("console.log(i.naturalWidth)") == "40\n");
+  }
+  {   // srcset and <picture>; in a box that scrolls, in one that cuts off, sideways
+    Case c(a, media, fonts, "<div id=s style='height:100px;overflow:auto'>" + below + "<picture><source srcset='one 300w, two 900w'><img id=q src=three loading=lazy></picture></div>"
+                            "<div id=h style='height:50px;overflow:hidden;position:relative'><img src=three loading=lazy style='position:absolute;left:-150px'></div>"
+                            "<img id=w srcset='one 1x' loading=lazy style='position:absolute;left:3000px;top:0'>");
+    CHECK(c.draw() && c.asked("one") == 0 && c.asked("two") == 0 && c.asked("three") == 0);
+    (void)c.run("s.scrollTop = 2500");
+    CHECK(c.draw() && c.asked("one") + c.asked("two") == 1 && c.run("console.log(q.currentSrc !== '', q.complete)") == "true true\n");
+    (void)c.run("h.style.overflow = 'visible'");
+    CHECK(c.draw() && c.asked("three") == 1);
+    CHECK(c.to(1600, 0) && c.asked("one") == 1 && c.run("console.log(w.naturalWidth)") == "40\n");
+  }
+  {   // in a frame
+    Case c(a, media, fonts, "<iframe src=holder style='height:2100px'></iframe>");
+    CHECK(c.draw() && c.asked("one") == 0);
+    CHECK(c.to(0, 900) && c.asked("one") == 1);
+  }
+  {   // the space of a picture with both attributes is kept from the start
+    Case c(a, media, fonts, "<style>img{max-width:100%;height:auto}</style>" + below + "<img id=i src=one loading=lazy width=800 height=400><p id=p>x</p>");
+    CHECK(c.draw() && c.asked("one") == 0 && c.run("console.log(i.offsetWidth, i.offsetHeight)") == "400 200\n");
+    CHECK(c.to(0, 2800) && c.asked("one") == 1 && c.run("console.log(i.offsetWidth, i.offsetHeight)") == "400 200\n");
+  }
+  {   // many of them: more than a page may load at once
+    std::string many;
+    for (int i = 0; i < 200; ++i) many += "<img src='m" + std::to_string(i) + "' loading=lazy height=100 width=100>";
+    Case c(a, media, fonts, many);
+    for (int i = 0; i < 200; ++i) c.env.blobs["http://example.com/m" + std::to_string(i)] = make_picture(a, 8, 8, 0xFF000000u + static_cast<uint32_t>(i));
+    CHECK(c.draw());
+    CHECK(c.env.fetched.size() == 16);   // (those whose top is up to 1550)
+    for (int32_t y = 0; y <= 19700; y += 700) CHECK(c.to(0, y));
+    CHECK(c.env.fetched.size() == 200 && c.run("console.log(Array.from(document.images).every(function (i) { return i.complete && i.naturalWidth === 8 }))") == "true\n");
+  }
+  {   // without scripts, and where pages are not laid out, they load at once
+    Case c(a, media, fonts, below + "<img src=one loading=lazy>", false);
+    CHECK(c.draw() && c.asked("one") == 1);
+    Case t(a, media, fonts, below + "<img src=one loading=lazy>", true, false);
+    HtmlDocument text(a);
+    CHECK(t.page.render(&text) && t.asked("one") == 1);
+  }
+}
+
+static void test_sideways_and_lazy() {
   TestAllocator a;
   test_sideways_with(a);
   CHECK(a.live == 0);
   test_lazy_frames_with(a);
+  CHECK(a.live == 0);
+  test_lazy_pictures_with(a);
   CHECK(a.live == 0);
 }
 
@@ -10787,7 +10873,7 @@ int main(int argc, char** argv) {
     test_frame_pictures();
     test_transformed_geometry();
     test_kept_layout();
-    test_sideways_and_lazy_frames();
+    test_sideways_and_lazy();
     test_many_frames();
     printf(g_failed ? "%d check(s) failed\n" : "sticky, wheel and direction tests passed\n", g_failed);
     return g_failed ? 1 : 0;
@@ -10854,9 +10940,8 @@ int main(int argc, char** argv) {
   RUN(test_frame_pictures);
   RUN(test_transformed_geometry);
   RUN(test_kept_layout);
-  RUN(test_sideways_and_lazy_frames);
+  RUN(test_sideways_and_lazy);
   RUN(test_inline_handlers);
-  RUN(test_lazy_pictures);
   RUN(test_caret_by_pointer);
   RUN(test_date_parts);
   RUN(test_color_panel);

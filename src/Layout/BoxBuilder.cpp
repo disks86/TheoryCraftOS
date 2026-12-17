@@ -629,7 +629,7 @@ class Builder final : public browser::IContainerSizes {
         shape_only = info.shape_only;
       } else if (n->is_tag("img")) {   // a picture that is not there: its alternative text, if it has some and the page gives it no size (one it does keeps its box: YouTube
         StringView alt;                 // measures its thumbnails' before it picks which picture to load)
-        if (s.width.is_auto() && s.height.is_auto() && dom::get_attribute(n, "alt", &alt) && !alt.empty()) {
+        if (!info.pending && s.width.is_auto() && s.height.is_auto() && dom::get_attribute(n, "alt", &alt) && !alt.empty()) {
           const BoxId id = tree_.create(BoxKind::Inline, n->serial, s);
           if (id == kNoBox) { failed_ = true; return true; }
           const BoxId text = tree_.create(BoxKind::Text, 0, s.inherit());
@@ -672,10 +672,19 @@ class Builder final : public browser::IContainerSizes {
     b.has_natural_width = has_w;
     b.has_natural_height = has_h;
     b.fill_width = shape_only;
-    // the width and height attributes say what the style does not
-    int64_t attr = 0;
-    if (b.style.width.is_auto() && pixel_attribute(n, "width", &attr)) b.style.width = Length::px(static_cast<int32_t>(attr > 100000 ? 100000 : attr) * 100);
-    if (b.style.height.is_auto() && pixel_attribute(n, "height", &attr)) b.style.height = Length::px(static_cast<int32_t>(attr > 100000 ? 100000 : attr) * 100);
+    // The width and height attributes say what the style does not. Both together are also the shape of a picture that is not there yet, so that the page does not
+    // move when it comes (HTML: they map to `aspect-ratio: auto width / height`).
+    int64_t attr_w = 0, attr_h = 0;
+    const bool with_w = pixel_attribute(n, "width", &attr_w), with_h = pixel_attribute(n, "height", &attr_h);
+    attr_w = attr_w > 100000 ? 100000 : attr_w, attr_h = attr_h > 100000 ? 100000 : attr_h;
+    if (!b.style.width_said && b.style.width.is_auto() && with_w) b.style.width = Length::px(static_cast<int32_t>(attr_w) * 100);
+    if (!b.style.height_said && b.style.height.is_auto() && with_h) b.style.height = Length::px(static_cast<int32_t>(attr_h) * 100);
+    if (attr_w > 0 && attr_h > 0 && tag_in(n, {"img", "video", "canvas"}) && b.style.aspect_ratio_x1000 == 0) {
+      b.style.aspect_auto = true;
+      b.style.aspect_w_x1000 = static_cast<uint32_t>(attr_w) * 1000, b.style.aspect_h_x1000 = static_cast<uint32_t>(attr_h) * 1000;
+      const int64_t shape = attr_w * 1000 / attr_h;
+      b.style.aspect_ratio_x1000 = static_cast<uint32_t>(shape > 0 ? shape : 1);
+    }
     failed_ |= !tree_.append(parent, id);
     return true;
   }
