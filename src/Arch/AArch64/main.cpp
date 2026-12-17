@@ -24,6 +24,7 @@
 #include "Arch/AArch64/Psci.hpp"
 #include "Arch/AArch64/Gic.hpp"
 #include "Arch/AArch64/Spcr.hpp"
+#include "Arch/DeviceProtection.hpp"
 #include "BootLog.hpp"
 #include "Hardware/Acpi/AcpiTables.hpp"
 #include "Kernel/Numa.hpp"
@@ -302,6 +303,10 @@ extern "C" efi::Status efi_main(efi::Handle image, efi::SystemTable* st) {
     Entry(Level::Warning, "GIC").text("not found; running without interrupts");
   }
 
+  // Before any driver of ours gives a device an address: devices reach only the memory meant for them.
+  arch::DeviceProtection device_protection(st, acpi, ram, allocator, cpu);
+  if (acpi_ok) device_protection.start();
+
   hardware::GpuContext context{st, nullptr, {}, &allocator};
   hardware::UefiGopGpu gpu(context);
   hardware::IGraphicsProcessingUnit* display = nullptr;
@@ -319,5 +324,11 @@ extern "C" efi::Status efi_main(efi::Handle image, efi::SystemTable* st) {
   if (acpi_ok && hardware::acpi_says_raspberry_pi(acpi)) raspberry_pi_bringup(pi, allocator, ram, display);
 
   Entry(Level::Ok, "Boot").text("AArch64 platform is up (").dec(bootlog::warnings()).text(" warnings)");
-  for (;;) __asm__ volatile("wfi");
+  for (uint64_t looked = 0;;) {
+    if (const uint64_t now = hardware::uptime_us(); now - looked >= 1000000) {
+      looked = now;
+      device_protection.report_faults();
+    }
+    __asm__ volatile("wfi");
+  }
 }

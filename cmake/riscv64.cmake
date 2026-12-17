@@ -43,12 +43,30 @@ add_executable(BOOTRISCV64
   src/Hardware/TextConsole.cpp
   src/Hardware/RandomAccessMemory/UefiRandomAccessMemory.cpp
   src/Hardware/Acpi/AcpiTables.cpp
+  src/Arch/DeviceProtection.cpp
+  src/Arch/RiscV64/AddressMapping.cpp
+  src/Hardware/Bus/Pci/FirmwareDriverDetach.cpp
+  src/Hardware/Bus/Pcie/EcamPcieBus.cpp
+  src/Hardware/Iommu/AmdViUnit.cpp
+  src/Hardware/Iommu/DmaProtection.cpp
+  src/Hardware/Iommu/DmaRemapping.cpp
+  src/Hardware/Iommu/IommuDeviceTable.cpp
+  src/Hardware/Iommu/IommuPageTable.cpp
+  src/Hardware/Iommu/IommuStreamTable.cpp
+  src/Hardware/Iommu/IommuTopology.cpp
+  src/Hardware/Iommu/RiscvIommuUnit.cpp
+  src/Hardware/Iommu/SmmuV3Unit.cpp
+  src/Hardware/Iommu/VtdUnit.cpp
   src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp
   src/Hardware/GraphicsProcessingUnit/Font8x16.cpp
   src/Hardware/GraphicsProcessingUnit/UEFI/UefiGopGpu.cpp
   ${TCOS_JIT_PORTABLE_SOURCES}
 )
 target_include_directories(BOOTRISCV64 PRIVATE src)
+option(TCOS_IOMMU "Use the IOMMU (RISC-V IOMMU) to keep PCI devices out of memory that is not meant for them (docs/Iommu.md); OFF turns it off, so devices reach all memory" ON)
+if(TCOS_IOMMU)
+  target_compile_definitions(BOOTRISCV64 PRIVATE TCOS_IOMMU)
+endif()
 set_target_properties(BOOTRISCV64 PROPERTIES SUFFIX ".efi" LINKER_LANGUAGE CXX)
 # rv64imac without F/D: no kernel code touches floating-point state, so a trap frame holds integer registers only.
 # -mno-relax keeps the code free of gp-relative addressing (the image is relocated at load time).

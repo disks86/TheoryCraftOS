@@ -45,6 +45,20 @@ add_executable(BOOTAA64
   src/Hardware/TextConsole.cpp
   src/Hardware/RandomAccessMemory/UefiRandomAccessMemory.cpp
   src/Hardware/Acpi/AcpiTables.cpp
+  src/Arch/DeviceProtection.cpp
+  src/Arch/AArch64/AddressMapping.cpp
+  src/Hardware/Bus/Pci/FirmwareDriverDetach.cpp
+  src/Hardware/Bus/Pcie/EcamPcieBus.cpp
+  src/Hardware/Iommu/AmdViUnit.cpp
+  src/Hardware/Iommu/DmaProtection.cpp
+  src/Hardware/Iommu/DmaRemapping.cpp
+  src/Hardware/Iommu/IommuDeviceTable.cpp
+  src/Hardware/Iommu/IommuPageTable.cpp
+  src/Hardware/Iommu/IommuStreamTable.cpp
+  src/Hardware/Iommu/IommuTopology.cpp
+  src/Hardware/Iommu/RiscvIommuUnit.cpp
+  src/Hardware/Iommu/SmmuV3Unit.cpp
+  src/Hardware/Iommu/VtdUnit.cpp
   src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp
   src/Hardware/GraphicsProcessingUnit/Font8x16.cpp
   src/Hardware/GraphicsProcessingUnit/UEFI/UefiGopGpu.cpp
@@ -70,6 +84,10 @@ add_executable(BOOTAA64
   ${TCOS_JIT_PORTABLE_SOURCES}
 )
 target_include_directories(BOOTAA64 PRIVATE src)
+option(TCOS_IOMMU "Use the IOMMU (ARM SMMUv3) to keep PCI devices out of memory that is not meant for them (docs/Iommu.md); OFF turns it off, so devices reach all memory" ON)
+if(TCOS_IOMMU)
+  target_compile_definitions(BOOTAA64 PRIVATE TCOS_IOMMU)
+endif()
 set_target_properties(BOOTAA64 PROPERTIES SUFFIX ".efi" LINKER_LANGUAGE CXX)
 target_compile_options(BOOTAA64 PRIVATE
   ${TCOS_AARCH64_INCLUDES}

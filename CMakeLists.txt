@@ -83,7 +83,16 @@ add_executable(BOOTX64
   src/Hardware/Bus/Pci/PciBar.cpp
   src/Kernel/ThreadScheduler.cpp
   src/Hardware/Acpi/Srat.cpp
+  src/Hardware/Iommu/AmdViUnit.cpp
+  src/Hardware/Iommu/DmaProtection.cpp
   src/Hardware/Iommu/DmaRemapping.cpp
+  src/Hardware/Iommu/IommuDeviceTable.cpp
+  src/Hardware/Iommu/IommuPageTable.cpp
+  src/Hardware/Iommu/IommuStreamTable.cpp
+  src/Hardware/Iommu/IommuTopology.cpp
+  src/Hardware/Iommu/RiscvIommuUnit.cpp
+  src/Hardware/Iommu/SmmuV3Unit.cpp
+  src/Hardware/Iommu/VtdUnit.cpp
   src/Kernel/Numa.cpp
   src/CPUScheduler/IoAffinity.cpp
   src/Kernel/Sync.cpp
@@ -2347,6 +2356,10 @@ endif()
 option(TCOS_WIFI_CHIPS "Start the chip drivers of the Wi-Fi adapters found (Intel 7000/8000/AX200/AX210/BE200, Realtek, MediaTek, Qualcomm, Broadcom): identification, firmware from /firmware as far as each family goes; they do not join networks; not yet run on real adapters" ON)
 if(TCOS_WIFI_CHIPS)
   target_compile_definitions(BOOTX64 PRIVATE TCOS_WIFI_CHIPS)
+endif()
+option(TCOS_IOMMU "Use the IOMMU (AMD-Vi, VT-d) to keep devices out of memory that is not meant for them (docs/Iommu.md); OFF turns it off, so devices reach all memory" ON)
+if(TCOS_IOMMU)
+  target_compile_definitions(BOOTX64 PRIVATE TCOS_IOMMU)
 endif()
 option(TCOS_AMD_NPU "Start an AMD NPU (Ryzen AI) with the firmware the system comes with, or one in /Linux/lib/firmware/amdnpu; on XDNA 2 (Ryzen AI 300 and Max) the assistant's matrices are then multiplied on it (docs/AmdNpu.md); not yet run on a real NPU" ON)
 if(TCOS_AMD_NPU)

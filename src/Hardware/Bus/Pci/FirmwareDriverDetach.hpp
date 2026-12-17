@@ -28,6 +28,9 @@ namespace hardware {
 // bound to the function (including when none ever was).
 bool detach_firmware_drivers(efi::SystemTable* st, PciAddress address);
 
+// Does a driver of the firmware have this PCI function? (It may start to use it at any moment, such as its network stack.)
+bool firmware_drives(efi::SystemTable* st, PciAddress address);
+
 // Lets the firmware bind its drivers to the function again (e.g. so its USB
 // keyboard works for firmware console input once the OS is done with the
 // controller). The device must be idle and reset.

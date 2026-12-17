@@ -23,6 +23,7 @@
 #include "Arch/RiscV64/Cpu.hpp"
 #include "Arch/RiscV64/Sbi.hpp"
 #include "Arch/RiscV64/Timer.hpp"
+#include "Arch/DeviceProtection.hpp"
 #include "BootLog.hpp"
 #include "Hardware/Acpi/AcpiTables.hpp"
 #include "Hardware/DebugConsole.hpp"
@@ -251,6 +252,10 @@ extern "C" efi::Status efi_main(efi::Handle image, efi::SystemTable* st) {
     Entry(Level::Warning, "Timer").text("no SBI timer; running without interrupts");
   }
 
+  // Before any driver of ours gives a device an address: devices reach only the memory meant for them.
+  arch::DeviceProtection device_protection(st, acpi, ram, allocator, cpu);
+  if (acpi_ok) device_protection.start();
+
   hardware::GpuContext context{st, nullptr, {}, &allocator};
   hardware::UefiGopGpu gpu(context);
   if (gpu.initialize()) {
@@ -263,5 +268,11 @@ extern "C" efi::Status efi_main(efi::Handle image, efi::SystemTable* st) {
   }
 
   Entry(Level::Ok, "Boot").text("RISC-V platform is up (").dec(bootlog::warnings()).text(" warnings)");
-  for (;;) __asm__ volatile("wfi");
+  for (uint64_t looked = 0;;) {
+    if (const uint64_t now = hardware::uptime_us(); now - looked >= 1000000) {
+      looked = now;
+      device_protection.report_faults();
+    }
+    __asm__ volatile("wfi");
+  }
 }

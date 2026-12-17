@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/NeuralProcessingUnit/SystemNeuralProcessingUnit.hpp"
+#include "Hardware/Iommu/DmaOwnership.hpp"
 #include <new>
 #include "Hardware/NeuralProcessingUnit/AMD/AmdXdnaNpu.hpp"
 #include "Hardware/NeuralProcessingUnit/Intel/IntelNpu.hpp"
@@ -162,6 +163,7 @@ IntelNpuDeviceError SystemNeuralProcessingUnit::start_intel_device(const IPciBus
   config.revision = static_cast<uint8_t>(pci.read32(intel_device_.address, kPciRevision) & 0xFF);
   config.pci_bus = intel_device_.address.bus;
   config.snoop = false;   // flush shared memory: the NPU is not assumed to snoop the CPU caches
+  claim_device_dma(intel_device_.address);
   UniquePointer<IntelNpuDevice> device = UniquePointer<IntelNpuDevice>::make(allocator, config);
   if (!device) [[unlikely]] return IntelNpuDeviceError::Memory;
   IntelNpuDeviceError error = device->load_firmware(firmware);
@@ -228,6 +230,7 @@ AmdXdnaError SystemNeuralProcessingUnit::start_amd_device(const IPciBus& pci, IR
   }
   // The PSP reads the firmware from host memory (and the firmware later reaches host buffers): bus mastering on, as pci_set_master() in aie2_hw_start.
   // Writing the command register's low half also writes the status half, whose bits are write-one-to-clear: write zeros there.
+  claim_device_dma(amd_device_.address);
   if (!(command & kBusMaster)) pci.write32(amd_device_.address, kPciCommand, (command & 0xFFFF) | kBusMaster);
   UniquePointer<AmdXdnaDevice> device = UniquePointer<AmdXdnaDevice>::make(allocator, layout, bars, clock);
   if (!device) [[unlikely]] return AmdXdnaError::NoMemory;

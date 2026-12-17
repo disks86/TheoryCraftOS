@@ -104,6 +104,13 @@ struct SimpleTextInput {
   void* wait_for_key;
 };
 
+// EFI_OPEN_PROTOCOL_INFORMATION_ENTRY: who uses a protocol of a handle.
+struct OpenProtocolInformationEntry {
+  Handle agent, controller;
+  uint32_t attributes, open_count;
+};
+constexpr uint32_t kOpenProtocolByDriver = 0x10;
+
 struct BootServices {
   TableHeader hdr;
   void* raise_tpl;
@@ -142,7 +149,7 @@ struct BootServices {
   Status (*disconnect_controller)(Handle controller, Handle driver_image, Handle child);
   void* open_protocol;
   void* close_protocol;
-  void* open_protocol_information;
+  Status (*open_protocol_information)(Handle, const Guid* protocol, OpenProtocolInformationEntry** entries, Uintn* count);   // (free with free_pool)
   void* protocols_per_handle;
   Status (*locate_handle_buffer)(LocateSearchType, const Guid* protocol, void* key,
                                  Uintn* handle_count, Handle** buffer);
@@ -200,6 +207,21 @@ struct SystemTable {
   uint64_t number_of_table_entries;
   ConfigurationTable* configuration_table;
 };
+
+// The services of the firmware's driver phase (UEFI PI specification, volume 2, 7.2), which are there as long as the boot services are. Found in the
+// configuration table. Only what is used here has a type.
+struct DxeServices {
+  TableHeader hdr;
+  Status (*add_memory_space)(uint32_t type, uint64_t base, uint64_t length, uint64_t capabilities);
+  void* allocate_memory_space;
+  void* free_memory_space;
+  void* remove_memory_space;
+  void* get_memory_space_descriptor;
+  Status (*set_memory_space_attributes)(uint64_t base, uint64_t length, uint64_t attributes);   // (maps the range, too)
+};
+constexpr Guid kDxeServicesTableGuid = {0x05ad34ba, 0x6f02, 0x4214, {0x95, 0x2e, 0x4d, 0xa0, 0x39, 0x8e, 0x2b, 0xb9}};
+constexpr uint32_t kGcdMemoryTypeRegisters = 3;
+constexpr uint64_t kMemoryUncached = 1;
 
 struct LoadedImage {
   uint32_t revision;

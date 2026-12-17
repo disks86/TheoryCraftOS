@@ -68,4 +68,4 @@ It prints the PCI ID, the NPU firmware's version, and one line per multiplicatio
 
 - XDNA (Phoenix, Hawk Point) has other tiles and needs another program; AIE4 parts too. Intel's NPUs have nothing in common with this: see [IntelNpu.md](IntelNpu.md).
 - Only 8-bit products. Activations, normalization and floating point stay on the CPU.
-- One context, polled, without an IOMMU, and no power management while idle.
+- One context, polled, without PASIDs of its own ([Iommu.md](Iommu.md)), and no power management while idle.
