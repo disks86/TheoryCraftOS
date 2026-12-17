@@ -45,6 +45,11 @@ static font::FontSet* g_fonts = nullptr;   // the bundled fonts (made in main)
 // Every <img> is 100x50 and ready.
 struct FakeObjects final : browser::IObjectSource {
   bool object_info(const dom::Node* element, browser::ObjectInfo* out) override {
+    if (element->is_tag("img") && dom::has_attribute(element, "data-lazy")) {   // (one that waits until it is near the window)
+      out->kind = browser::ObjectKind::Image;
+      out->pending = true;
+      return true;
+    }
     if (!element->is_tag("img") || dom::has_attribute(element, "data-missing")) return false;   // (data-missing: a picture not there yet)
     out->kind = browser::ObjectKind::Image;
     out->width = 100;
@@ -771,6 +776,47 @@ static void test_collapsed_text() {
   CHECK(checked > 3000);
 }
 
+// The sizes of pictures from styles, attributes, limits and shapes; those of pictures that are not there yet are the same where the page says enough.
+static void test_picture_shapes() {
+  const auto is = [](const char* img, int w, int h, const char* css = "") {
+    const Laid p(page((std::string("<div style='width:400px'>") + img + "</div>").c_str(), css).c_str());
+    const bool same = p.ok && p.box("i") != kNoBox && px(p.at("i").width) == w && px(p.at("i").height) == h;
+    if (!same && p.box("i") != kNoBox) printf("  %s {%s}: %d x %d\n", img, css, px(p.at("i").width), px(p.at("i").height));
+    return same;
+  };
+  for (const std::string kind : {"<img id=i ", "<img id=i data-lazy alt=x ", "<img id=i data-missing "}) {
+    const auto img = [&](const char* attributes) { return kind + attributes + ">"; };
+    const bool there = kind == "<img id=i ";
+    CHECK(is(img("width=200 height=80").c_str(), 200, 80));
+    // `auto` in a style sheet takes the place of an attribute: what is there has its own shape, what is not that of the attributes
+    CHECK(is(img("width=800 height=400").c_str(), 400, 200, "img{max-width:100%;height:auto}"));
+    CHECK(is(img("width=800 height=200").c_str(), 400, there ? 200 : 100, "img{max-width:100%;height:auto}"));
+    CHECK(is(img("width=800 height=400").c_str(), 300, 150, "img{width:300px;height:auto}"));
+    CHECK(is(img("width=800 height=400").c_str(), 120, 60, "img{height:60px;width:auto}"));
+    CHECK(is(img("width=800 height=400").c_str(), 400, 400, "img{max-width:100%}"));
+    CHECK(is(img("width=800 height=400").c_str(), there ? 100 : 0, there ? 50 : 0, "img{width:auto;height:auto}"));
+    CHECK(is(img("").c_str(), 160, 90, "img{width:160px;aspect-ratio:16/9}"));
+    CHECK(is(img("").c_str(), 160, 100, "img{width:160px;aspect-ratio:1.6;box-sizing:border-box;padding:10px}"));
+    CHECK(is(img("").c_str(), 160, there ? 80 : 90, "img{width:160px;aspect-ratio:auto 16/9}"));
+    CHECK(is(img("width=100 height=0").c_str(), 100, 0));
+  }
+  // limits keep the shape (CSS 2.1, 10.4): the picture is 100 x 50
+  CHECK(is("<img id=i>", 100, 50));
+  CHECK(is("<img id=i>", 40, 20, "img{max-width:40px}"));
+  CHECK(is("<img id=i>", 20, 10, "img{max-height:10px}"));
+  CHECK(is("<img id=i>", 20, 10, "img{max-width:40px;max-height:10px}"));
+  CHECK(is("<img id=i>", 40, 20, "img{max-width:40px;max-height:30px}"));
+  CHECK(is("<img id=i>", 300, 150, "img{min-width:300px}"));
+  CHECK(is("<img id=i>", 300, 150, "img{min-width:200px;min-height:150px}"));
+  CHECK(is("<img id=i>", 40, 70, "img{max-width:40px;min-height:70px}"));
+  CHECK(is("<img id=i>", 300, 20, "img{min-width:300px;max-height:20px}"));
+  CHECK(is("<img id=i>", 40, 30, "img{max-width:40px;min-height:30px}"));
+  CHECK(is("<img id=i style='width:300px'>", 80, 40, "img{max-width:80px}"));
+  // the alternative text is for a picture that does not come, not for one that waits
+  const Laid alt(page("<img id=a data-missing alt=text><img id=b data-lazy alt=text>").c_str());
+  CHECK(alt.at("a").kind == BoxKind::Inline && alt.at("b").kind == BoxKind::Replaced && px(alt.at("b").width) == 0);
+}
+
 int main() {
   {
   font::FontSet fonts(g_alloc);
@@ -793,6 +839,7 @@ int main() {
   test_arabic_joins_in_lines();
   test_random_directions();
   test_collapsed_text();
+  test_picture_shapes();
   test_robustness();
   g_fonts = nullptr;
   }

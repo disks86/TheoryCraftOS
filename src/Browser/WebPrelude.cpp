@@ -13508,11 +13508,37 @@ const char kFinishPrelude[] = R"JSPRELUDE((function (g) {
     relocate(from, 'stepUp stepDown', 'HTMLInputElement');
     relocate(from, 'show showModal close', 'HTMLDialogElement');
     relocate(from, 'popoverTargetElement', 'HTMLButtonElement HTMLInputElement');
-    relocate(from, 'decode', 'HTMLImageElement');
     relocate(from, 'getElementsByName', 'Document');
     relocate(from, 'ontouchstart ontouchend ontouchmove ontouchcancel', '');   // (a device with a touch screen has these; this one says it has none)
   });
   relocate('Document', 'ontouchstart ontouchend ontouchmove ontouchcancel', '');
+  // img.decode(): done when the picture is there (one with loading="lazy" comes when it is near the window), refused if it cannot be had or is to be another one by then.
+  (function () {
+    var P = g.HTMLImageElement && g.HTMLImageElement.prototype;
+    if (!P || typeof Promise !== 'function') return;
+    var names = function (img) { return img.getAttribute('src') + '\n' + img.getAttribute('srcset'); };
+    Object.defineProperty(P, 'decode', {
+      value: function decode() {
+        var img = this;
+        return new Promise(function (resolve, reject) {
+          if (!(img instanceof g.HTMLImageElement)) throw new TypeError("Failed to execute 'decode' on 'HTMLImageElement': Illegal invocation");
+          var asked = names(img);
+          var refuse = function (text) { reject(new DOMException(text, 'EncodingError')); };
+          var settle = function () {
+            img.removeEventListener('load', settle);
+            img.removeEventListener('error', settle);
+            if (names(img) !== asked) refuse('Invalid image request.');
+            else if (img.complete && img.naturalWidth > 0) resolve();
+            else refuse('The source image cannot be decoded.');
+          };
+          if (img.complete) { settle(); return; }
+          img.addEventListener('load', settle);
+          img.addEventListener('error', settle);
+        });
+      },
+      writable: true, enumerable: true, configurable: true
+    });
+  })();
   // The value of a date or time field as a Date (null for the other types, and while the field has none).
   (function () {
     var types = ['date', 'month', 'week', 'time'], P = g.HTMLInputElement.prototype;

@@ -1587,7 +1587,7 @@ void WebBrowser::settle() {
       __atomic_store_n(&refresh_deferred_, false, __ATOMIC_RELEASE);
       const uint64_t started_ms = hardware::uptime_us() / 1000;
       refresh(true);
-      if (live_->frames_due()) __atomic_store_n(&refresh_deferred_, true, __ATOMIC_RELEASE);   // (lazy frames came near: tick comes back to load them)
+      if (live_->lazy_due()) __atomic_store_n(&refresh_deferred_, true, __ATOMIC_RELEASE);   // (lazy frames came near: tick comes back to load them)
       // (the drawing of a big page takes a few hundred milliseconds: the timers that keep changing it get their share before the next one)
       __atomic_store_n(&next_refresh_ms_, next_refresh_after(started_ms, hardware::uptime_us() / 1000, kMinRefreshGapMs, kMaxRefreshWaitMs), __ATOMIC_RELEASE);
     }

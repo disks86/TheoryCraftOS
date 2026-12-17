@@ -114,8 +114,9 @@ LayoutUnit LayoutContext::clamp_content_height(const Box& b, LayoutUnit height) 
   return max(height, LayoutUnit());
 }
 
-// The content size of a replaced element (CSS 2.1 section 10.3.2 and 10.6.2): what the style says, else what follows from the natural
-// size and its shape, else the natural size; a picture that has no natural size and is given none is empty.
+// The content size of a replaced element (CSS 2.1 section 10.3.2, 10.4 and 10.6.2): what the style says, else what follows from the other side and the shape, else
+// the natural size; a picture that has no natural size and is given none is empty. Its shape is that of `aspect-ratio`, or its own where that is `auto`. The side that
+// follows from the other one does so after min-width, max-width ... have had their say.
 void LayoutContext::size_replaced(const Box& b, LayoutUnit* width, LayoutUnit* height) const {
   const Style& s = b.style;
   const LayoutUnit h_edges = s.sizing == BoxSizing::BorderBox ? b.border.horizontal() + b.padding.horizontal() : LayoutUnit();
@@ -123,23 +124,51 @@ void LayoutContext::size_replaced(const Box& b, LayoutUnit* width, LayoutUnit* h
   LayoutUnit w, h;
   const bool has_w = resolve_in(s.width, b, false, &w), has_h = resolve_in(s.height, b, true, &h);
   // (a form control or an iframe has a size of its own but no aspect ratio: an input given only a width keeps its height)
-  const bool ratio = b.object_kind != 0 && b.has_natural_width && b.has_natural_height && b.natural_width > LayoutUnit() && b.natural_height > LayoutUnit();
+  const bool natural_shape = b.object_kind != 0 && b.has_natural_width && b.has_natural_height && b.natural_width > LayoutUnit() && b.natural_height > LayoutUnit();
+  const bool styled_shape = s.aspect_ratio_x1000 > 0 && !(s.aspect_auto && natural_shape);
+  const bool ratio = natural_shape || styled_shape;
+  int32_t shape_w = b.natural_width.raw(), shape_h = b.natural_height.raw();
+  if (styled_shape) {
+    constexpr uint32_t kMost = INT32_MAX;
+    const bool written = s.aspect_w_x1000 > 0 && s.aspect_h_x1000 > 0 && s.aspect_w_x1000 <= kMost && s.aspect_h_x1000 <= kMost;
+    shape_w = static_cast<int32_t>(written ? s.aspect_w_x1000 : (s.aspect_ratio_x1000 < kMost ? s.aspect_ratio_x1000 : kMost));
+    shape_h = written ? static_cast<int32_t>(s.aspect_h_x1000) : 1000;
+  }
+  // (the shape of `aspect-ratio` is that of the box that `width` is the width of; a natural one that of the content)
+  const bool of_box = styled_shape && !s.aspect_auto;
+  const LayoutUnit across = of_box ? h_edges : LayoutUnit(), down = of_box ? v_edges : LayoutUnit();
+  const auto height_for = [&](LayoutUnit v) { return max((v + across).scaled(shape_h, shape_w) - down, LayoutUnit()); };
+  const auto width_for = [&](LayoutUnit v) { return max((v + down).scaled(shape_w, shape_h) - across, LayoutUnit()); };
   w = has_w ? max(w - h_edges, LayoutUnit()) : LayoutUnit();
   h = has_h ? max(h - v_edges, LayoutUnit()) : LayoutUnit();
-  if (has_w && has_h) {
-  } else if (has_w) {
-    h = ratio ? w.scaled(b.natural_height.raw(), b.natural_width.raw()) : b.has_natural_height ? b.natural_height : LayoutUnit();
+  const bool filled = !has_w && !has_h && b.fill_width && ratio && b.cb_width_known;   // (only a shape, no size: as wide as the containing block, as tall as the shape says)
+  if (filled) w = max(b.cb_width - b.margin.horizontal() - b.border.horizontal() - b.padding.horizontal(), LayoutUnit());
+  if (has_w || filled) {
+    w = clamp_content_width(b, w);
+    if (!has_h) h = ratio ? height_for(w) : b.has_natural_height ? b.natural_height : LayoutUnit();
+    h = clamp_content_height(b, h);
   } else if (has_h) {
-    w = ratio ? h.scaled(b.natural_width.raw(), b.natural_height.raw()) : b.has_natural_width ? b.natural_width : LayoutUnit();
-  } else if (b.fill_width && ratio && b.cb_width_known) {   // (only a shape, no size: as wide as the containing block, as tall as the shape says)
-    w = max(b.cb_width - b.margin.horizontal() - b.border.horizontal() - b.padding.horizontal(), LayoutUnit());
-    h = w.scaled(b.natural_height.raw(), b.natural_width.raw());
+    h = clamp_content_height(b, h);
+    w = clamp_content_width(b, ratio ? width_for(h) : b.has_natural_width ? b.natural_width : LayoutUnit());
   } else {
     w = b.has_natural_width ? b.natural_width : LayoutUnit();
-    h = b.has_natural_height ? b.natural_height : LayoutUnit();
+    h = styled_shape && b.has_natural_width ? height_for(w) : b.has_natural_height ? b.natural_height : LayoutUnit();
+    const LayoutUnit fit_w = clamp_content_width(b, w), fit_h = clamp_content_height(b, h);
+    if (!ratio || (fit_w == w && fit_h == h) || w <= LayoutUnit() || h <= LayoutUnit()) {
+      w = fit_w, h = fit_h;
+    } else {   // (the table in 10.4: what is too large or too small on one side keeps its shape; on both, the side that is further off leads)
+      const bool wide = fit_w < w, narrow = fit_w > w, tall = fit_h < h, low = fit_h > h;
+      bool by_width = fit_w != w;
+      const int64_t lead_w = int64_t{fit_w.raw()} * h.raw(), lead_h = int64_t{fit_h.raw()} * w.raw();   // (fit_w / w against fit_h / h)
+      if (wide && tall) by_width = lead_w <= lead_h;
+      else if (narrow && low) by_width = lead_w > lead_h;
+      if ((narrow && tall) || (wide && low)) w = fit_w, h = fit_h;
+      else if (by_width) w = fit_w, h = clamp_content_height(b, height_for(w));
+      else h = fit_h, w = clamp_content_width(b, width_for(h));
+    }
   }
-  *width = clamp_content_width(b, w);
-  *height = clamp_content_height(b, h);
+  *width = w;
+  *height = h;
 }
 
 BlockOutcome LayoutContext::layout_block(BoxId id, LayoutUnit cb_width, const WidthRequest& request) {
