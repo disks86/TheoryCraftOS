@@ -22,14 +22,18 @@
 #include "Dom/Dom.hpp"
 #include "Font/WebFonts.hpp"
 #include "Layout/Box.hpp"
+#include "ObjectContainer/List.hpp"
 #include "Paint/DisplayList.hpp"
+#include "Paint/HitTest.hpp"
 #include "Paint/Scrolling.hpp"
+#include "Utility/SharedPointer.hpp"
+#include "Utility/String.hpp"
 
 namespace browser {
 
 class PagePicture {
  public:
-  explicit PagePicture(allocators::IAllocator& allocator) : tree(allocator), list(allocator), scroll_areas(allocator) {}
+  explicit PagePicture(allocators::IAllocator& allocator) : tree(allocator), list(allocator), scroll_areas(allocator), frames(allocator) {}
   PagePicture(const PagePicture&) = delete;
   PagePicture& operator=(const PagePicture&) = delete;
 
@@ -38,6 +42,15 @@ class PagePicture {
   SharedPointer<const font::WebFontList> fonts;   // the fonts the page brings: who measures or paints the list has its font set use them (FontSet::use_web_fonts)
   List<paint::ScrollArea> scroll_areas;      // the boxes on the page that scroll by themselves, one inside another after it
   const dom::Document* document = nullptr;   // the page's tree (finds the element a text belongs to, and links); valid while the page is
+  // The pages shown in its <iframe>s, and in theirs. The serials of their elements in `list` and `scroll_areas` have the number of the page in the top byte.
+  struct Frame {
+    explicit Frame(allocators::IAllocator& allocator) : address(allocator) {}
+    uint32_t tag = 0;       // that number (1 to 255)
+    uint32_t iframe = 0;    // the <iframe> it is in: the serial in the page around it, with that one's number
+    SharedPointer<const dom::Document> document;   // (kept for as long as the picture is: the page may go to another one before that)
+    String address;         // what its links are relative to
+  };
+  List<Frame> frames;
   int32_t viewport_width = 0;                // the width the page was laid out for, in CSS pixels
   uint32_t zoom = 100;                       // how large the list is, in percent of CSS pixels (the tree stays in CSS pixels)
 
@@ -46,6 +59,39 @@ class PagePicture {
     list.zoom(percent);
     for (paint::ScrollArea& a : scroll_areas) a.zoom(percent);
     zoom = percent;
+  }
+
+  const Frame* frame_of(uint32_t serial) const {
+    for (const Frame& f : frames)
+      if (f.tag == serial >> 24) return &f;
+    return nullptr;
+  }
+  // The tree an element is in, the element, and whether it is inside of another one (or that one itself), also through the frames around it.
+  const dom::Document* document_of(uint32_t serial) const {
+    if (serial >> 24 == 0) return document;
+    const Frame* f = frame_of(serial);
+    return f ? f->document.get() : nullptr;
+  }
+  const dom::Node* node(uint32_t serial) const {
+    const dom::Document* d = document_of(serial);
+    return d ? d->by_serial(serial & 0xFFFFFF) : nullptr;
+  }
+  bool inside(uint32_t serial, uint32_t ancestor) const {
+    for (uint32_t depth = 0; serial != 0 && depth < 16; ++depth) {
+      if (serial >> 24 == ancestor >> 24) {
+        for (const dom::Node* n = node(serial); n; n = n->parent)
+          if (n->serial == (ancestor & 0xFFFFFF)) return true;
+      }
+      const Frame* f = serial >> 24 ? frame_of(serial) : nullptr;
+      serial = f ? f->iframe : 0;
+    }
+    return false;
+  }
+  // What is at a place of the list while the page is scrolled to `window_y`: an element of the page or of one in a frame.
+  bool hit(int32_t x, int32_t y, int32_t window_y, paint::HitResult* out) const {
+    if (!paint::hit_test(list, nullptr, x, y, out, window_y)) return false;
+    paint::find_element(document_of(out->node), out);
+    return true;
   }
 
   int32_t width() const { return list.width(); }

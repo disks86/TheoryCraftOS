@@ -191,8 +191,8 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   // --- IObjectSource, IObjectPainter
   bool object_info(const dom::Node* element, ObjectInfo* out) override;
   void paint_object(graphics::IRenderer2D& r, uint32_t node, ObjectKind kind, int32_t x, int32_t y, uint32_t w, uint32_t h, const Rect2D& clip) override;
-  bool background_image_size(StringView url, int32_t* width, int32_t* height) override;
-  void paint_background_image(graphics::IRenderer2D& r, StringView url, int32_t x, int32_t y, uint32_t w, uint32_t h, const Rect2D& clip) override;
+  bool background_image_size(uint32_t node, StringView url, int32_t* width, int32_t* height) override;
+  void paint_background_image(graphics::IRenderer2D& r, uint32_t node, StringView url, int32_t x, int32_t y, uint32_t w, uint32_t h, const Rect2D& clip) override;
   // --- CSS pictures (the url() layers of background-image and mask-image): the page names those its display list uses (the address as the style wrote it),
   // then has the ones not tried yet fetched (relative to `base`) before the list is painted. One that cannot be had is not drawn (a mask of it hides its box).
   void want_css_image(StringView url);

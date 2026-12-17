@@ -53,7 +53,29 @@ The view (`gui::PageView`) scrolls a finished picture by itself, so scrolling do
 - A page that can prevent scrolling - a `wheel` listener that is not passive, or an `onwheel` handler - is asked first. One notch is a `deltaY` of 100 pixels. As in other browsers,
   listeners on the window, the document and the body are passive unless they say otherwise, and `mousewheel` listeners hear of it where no `wheel` listener does.
 
-Not there: `position: fixed` boxes stay where they are on the unscrolled page, and the wheel only scrolls vertically.
+Boxes with `position: fixed` need neither. They are laid out in the coordinates of the window, and the display list keeps them in groups of their own
+(`PushTransform` with `kWindowTransform`) that the painter, hit testing and the selection of text put where the window is. What is in window coordinates says so:
+`BoxRect::window`, `ScrollArea::fixed`, `PageElement::fixed`. A fixed box inside an element with a `transform` belongs to that element and scrolls with the page.
+
+Not there: the wheel only scrolls vertically, and `getBoundingClientRect()` measures the layout, without the `transform` of an element or of those around it.
+
+## Frames
+
+Each `<iframe>` has a `Page` of its own, as large as the box it is shown in. `Page::render_picture` draws those pages first (a script in one may change the page around
+it), and once more when the layout gives a frame another size. The painter then puts a frame's display list into that of the page (`DisplayList::append`), moved to the
+box, cut to it and scrolled. A frame without a background shows the page behind it.
+
+- The top byte of an element's serial says which frame it is in (0: none), in display lists, scroll areas and everything the view tells the page.
+  `PagePicture::node()`, `inside()` and `hit()` understand such serials. The numbers stay a frame's own for as long as the frame is there.
+- A picture keeps the documents of its frames, so the view can look up what was under the pointer after a frame has gone to another page.
+- Pictures, videos and canvases are drawn through `Page::object_painter()`, which finds the frame by that byte, and web fonts are only found by the page that declared them
+  (`WebFontList::scopes`).
+- Clicks and pointer events reach the frame in its own coordinates, also when it is scrolled, fixed or transformed. A button pressed in a frame is let go in it. Tab goes through
+  the controls of a frame where the frame is in the page, and the wheel goes on to the page when the frame is at its end.
+
+`Page::render`, the text engine, still draws the pages in frames as text.
+
+Not there: a change in a frame lays out the page around it again as well; more than eight frames on a page, or frames more than three deep, stay empty.
 
 ## Canvas text
 

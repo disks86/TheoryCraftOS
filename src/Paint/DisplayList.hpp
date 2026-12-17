@@ -123,6 +123,9 @@ struct Affine {
   bool is_translation() const { return axis_aligned() && a > 1 - 1e-9 && a < 1 + 1e-9 && d > 1 - 1e-9 && d < 1 + 1e-9; }
 };
 
+// The `data` of a PushTransform whose content is placed in the window and not on the page (position: fixed): it is drawn as far down the page as the page is scrolled.
+constexpr uint32_t kWindowTransform = UINT32_MAX;
+
 // One step of a filter chain (the filter property's functions).
 struct FilterStep {
   enum Kind : uint8_t { Blur, Brightness, Contrast, Grayscale, HueRotate, Invert, Opacity, Saturate, Sepia, DropShadow };
@@ -179,7 +182,8 @@ struct Op {
   IRect rect;                            // where it draws (Text: the content area of the run, for hit testing and culling)
   uint32_t color = 0;                    // FillRect, Text: 0xAARRGGBB
   graphics::CornerRadii radii;           // FillRect, Border, Gradient, PushClip
-  uint32_t node = 0;                     // Text and Object: the serial of the element it belongs to (0: none)
+  uint32_t node = 0;                     // Text, Object and Hit: the serial of the element it belongs to (0: none); the top byte says which frame it is in (0: none, the page
+                                         // itself). Image, PushMask: only that byte means something. PushTransform: the <iframe> whose page is in it (0: it is no frame)
   uint32_t data = 0;                     // PushTransform, PushFilter, PushClipPath, Shadow, Image, PushMask: an index into the list's table of that kind
 
   // Border
@@ -247,6 +251,19 @@ struct FontSpec {
   uint16_t stretch = 100;
   font::Fixed size = 16 * font::kFixedOne;
   font::GenericFamily default_generic = font::GenericFamily::Serif;
+  uint8_t scope = 0;   // the page whose web fonts it can be (the top byte of the serials of its elements)
+
+  font::FontQuery query() const {
+    font::FontQuery q;
+    q.families = families.view();
+    q.weight = weight;
+    q.style = style;
+    q.stretch = stretch;
+    q.size = size;
+    q.default_generic = default_generic;
+    q.scope = scope;
+    return q;
+  }
 };
 
 class DisplayList {
@@ -275,7 +292,8 @@ class DisplayList {
   StringView text(const Op& op) const { return text_.view().substr(op.text_offset, op.text_length); }
   const GradientData& gradient(uint32_t index) const { return gradients_[index]; }
   uint64_t gradient_count() const { return gradients_.count(); }
-  const Affine& transform(uint32_t index) const { return transforms_[index]; }
+  // The matrix of a PushTransform. `window_y`: how far the page is scrolled (in the pixels of the list), which is where kWindowTransform puts its content.
+  Affine transform(uint32_t index, int32_t window_y) const { return index == kWindowTransform ? Affine::translation(0, window_y) : transforms_[index]; }
   const FilterData& filter(uint32_t index) const { return filters_[index]; }
   const ShadowData& shadow(uint32_t index) const { return shadows_[index]; }
   const ClipShape& shape(uint32_t index) const { return shapes_[index]; }
@@ -318,7 +336,7 @@ class DisplayList {
     // (the fonts of a page are few: look at the last ones first, where a repeat usually is)
     for (uint64_t i = fonts_.count(); i > 0 && fonts_.count() - i < 16; --i) {
       const FontSpec& f = fonts_[i - 1];
-      if (f.weight == query.weight && f.style == query.style && f.stretch == query.stretch && f.size == query.size && f.default_generic == query.default_generic &&
+      if (f.weight == query.weight && f.style == query.style && f.stretch == query.stretch && f.size == query.size && f.default_generic == query.default_generic && f.scope == query.scope &&
           f.families.view().equals(query.families)) {
         *index = static_cast<uint32_t>(i - 1);
         return true;
@@ -330,6 +348,7 @@ class DisplayList {
     spec.stretch = query.stretch;
     spec.size = query.size;
     spec.default_generic = query.default_generic;
+    spec.scope = query.scope;
     if (!spec.families.assign(query.families)) [[unlikely]] return false;
     *index = static_cast<uint32_t>(fonts_.count());
     return fonts_.push_back(util::move(spec));
@@ -367,7 +386,58 @@ class DisplayList {
     return images_.push_back(image);
   }
 
+  // Appends the entries of `other`, the page of a frame of this one. `node_of` gives the number an element of it has in this list (never 0 for one that is not);
+  // the top byte of that also tells its fonts and its pictures from this page's. What is fixed to the window of that page goes where it is while it is
+  // scrolled to `window_y`. False if memory ran out.
+  template <class NodeOf>
+  [[nodiscard]] bool append(const DisplayList& other, int32_t window_y, NodeOf&& node_of) {
+    if (other.text_.size() > UINT32_MAX - text_.size()) [[unlikely]] return false;
+    const uint32_t texts = static_cast<uint32_t>(text_.size()), gradients = static_cast<uint32_t>(gradients_.count()), transforms = static_cast<uint32_t>(transforms_.count()),
+                   filters = static_cast<uint32_t>(filters_.count()), shadows = static_cast<uint32_t>(shadows_.count()), shapes = static_cast<uint32_t>(shapes_.count()),
+                   images = static_cast<uint32_t>(images_.count());
+    bool ok = text_.append(other.text_.view());
+    List<uint32_t> fonts(allocator_);
+    for (const FontSpec& f : other.fonts_) {
+      font::FontQuery q = f.query();
+      q.scope = static_cast<uint8_t>(node_of(uint32_t{f.scope} << 24 | 1) >> 24);
+      uint32_t index = 0;
+      ok = ok && add_font(q, &index) && fonts.push_back(index);
+    }
+    ok = ok && append_all(gradients_, other.gradients_) && append_all(transforms_, other.transforms_) && append_all(filters_, other.filters_) && append_all(shadows_, other.shadows_) &&
+         append_all(shapes_, other.shapes_) && append_all(images_, other.images_);
+    uint32_t window = 0;
+    if (!ok || !add_transform(Affine::translation(0, window_y), &window)) [[unlikely]] return false;
+    for (const Op& from : other.ops_) {
+      Op op = from;
+      op.text_offset += texts;
+      op.gradient += gradients;
+      op.font = op.font < fonts.count() ? fonts[op.font] : 0;
+      if (op.node) op.node = node_of(op.node);
+      switch (op.kind) {
+        case OpKind::PushTransform: op.data = op.data == kWindowTransform ? window : op.data + transforms; break;
+        case OpKind::PushFilter: op.data += filters; break;
+        case OpKind::PushClipPath: op.data += shapes; break;
+        case OpKind::Shadow: op.data += shadows; break;
+        case OpKind::Image:
+        case OpKind::PushMask:
+          op.data += images;
+          if (!from.node) op.node = node_of(1);   // (whose picture it is)
+          break;
+        default: break;
+      }
+      if (!ops_.push_back(op)) [[unlikely]] return false;
+    }
+    return true;
+  }
+
  private:
+  template <class T>
+  [[nodiscard]] static bool append_all(List<T>& to, const List<T>& from) {
+    for (const T& each : from)
+      if (!to.push_back(each)) [[unlikely]] return false;
+    return true;
+  }
+
   allocators::IAllocator& allocator_;
   List<Op> ops_;
   String text_;

@@ -18,8 +18,9 @@
 
 // Boxes with content larger than they are (overflow: auto, scroll or hidden): how far each can scroll, and the box tree as it looks when they are scrolled.
 // Layout puts everything where it is unscrolled; apply_scrolling() then moves what is inside the scrolled boxes, so the painter, the hit test and what scripts
-// measure all see it in its place. An absolutely positioned box whose containing block is outside of a scrolled box, and a fixed one, stay where they are; a
-// sticky one is held at the edge it asks for.
+// measure all see it in its place. A box out of the flow whose containing block is outside of a scrolled box stays where it is; a sticky one is held at
+// the edge it asks for. What is fixed to the window keeps its place in the window, as if the page were at its top: the display list says so (kWindowTransform), so
+// that the page need not be laid out again when it scrolls.
 #pragma once
 #include "Layout/Box.hpp"
 #include "ObjectContainer/Dictionary.hpp"
@@ -44,6 +45,7 @@ struct ScrollArea {
   bool user_x = false, user_y = false; // the wheel, the keys and a scroll bar move it there (overflow: hidden only moves for scripts)
   bool has_bar_x() const { return user_x && max_x > 0; }
   bool has_bar_y() const { return user_y && max_y > 0; }
+  bool fixed = false;                  // it is in a box that is fixed to the window: `view` and `visible` are places in the window, not on the page
   // The scroll bars lie over the end of the box, `thickness` wide: the strip, and the part of it that shows where the box is.
   IRect track(bool vertical, int32_t thickness) const;
   IRect thumb(bool vertical, int32_t thickness) const;
@@ -52,6 +54,9 @@ struct ScrollArea {
   void zoom(uint32_t percent);
 };
 constexpr int32_t kScrollBarThickness = 10;
+
+// How the page of the <iframe> with that serial scrolls: it is shown in `view`, and is `height` pixels high.
+ScrollArea frame_scroll_area(uint32_t iframe, const IRect& view, int32_t height, int32_t scroll_y, bool user_scroll);
 
 // Finds the boxes of `tree` (laid out, in page order: one inside another comes after it) and moves their content by `offsets`, which are held to what there is
 // (a box that is not there any more keeps its entry: it can come back). overflow on <html> and <body> belongs to the window, which scrolls the page: they are

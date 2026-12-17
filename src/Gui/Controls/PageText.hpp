@@ -43,6 +43,8 @@ class PageText {
   void clear();
   // Reads `list` (what is clipped away or only a shadow is left out). False if memory ran out: there is no text then.
   [[nodiscard]] bool build(const paint::DisplayList& list);
+  // The page is scrolled to `y`: the text that is fixed to the window is there now.
+  void set_window(int32_t y);
   StringView text() const { return text_.view(); }
   uint32_t size() const { return static_cast<uint32_t>(text_.size()); }
 
@@ -79,6 +81,7 @@ class PageText {
   struct Run {
     uint32_t op = 0, from = 0, length = 0;      // the operation, and where its characters are in the text
     paint::IRect area;                          // on the page
+    bool fixed = false;                         // it is fixed to the window
   };
   static bool right_to_left(const paint::DisplayList& list, const Run& run) { return list.op(run.op).order == font::TextOrder::RightToLeft; }
   uint64_t run_at(uint32_t position) const;      // the first run that ends behind it
@@ -91,6 +94,8 @@ class PageText {
   // For finding: the characters in small letters without accents, and where each one is in the text. Made when something is looked for.
   List<uint32_t> folded_, places_;
   bool is_folded_ = false;
+  bool any_fixed_ = false;
+  int32_t window_y_ = 0;
   font::GlyphRun shaped_;
 };
 

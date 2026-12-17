@@ -46,6 +46,7 @@ add_executable(BOOTAA64
   src/Hardware/RandomAccessMemory/UefiRandomAccessMemory.cpp
   src/Hardware/Acpi/AcpiTables.cpp
   src/Arch/DeviceProtection.cpp
+  src/Arch/DeviceProtectionCheck.cpp
   src/Arch/AArch64/AddressMapping.cpp
   src/Hardware/Bus/Pci/FirmwareDriverDetach.cpp
   src/Hardware/Bus/Pcie/EcamPcieBus.cpp
@@ -87,6 +88,10 @@ target_include_directories(BOOTAA64 PRIVATE src)
 option(TCOS_IOMMU "Use the IOMMU (ARM SMMUv3) to keep PCI devices out of memory that is not meant for them (docs/Iommu.md); OFF turns it off, so devices reach all memory" ON)
 if(TCOS_IOMMU)
   target_compile_definitions(BOOTAA64 PRIVATE TCOS_IOMMU)
+endif()
+option(TCOS_IOMMU_CHECK "At boot, have QEMU's edu device (-device edu,dma_mask=0xffffffff) try to reach memory that is not its own" OFF)
+if(TCOS_IOMMU_CHECK)
+  target_compile_definitions(BOOTAA64 PRIVATE TCOS_IOMMU_CHECK)
 endif()
 set_target_properties(BOOTAA64 PROPERTIES SUFFIX ".efi" LINKER_LANGUAGE CXX)
 target_compile_options(BOOTAA64 PRIVATE

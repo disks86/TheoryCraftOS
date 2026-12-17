@@ -398,6 +398,7 @@ class DomBindings {
   void set_hidden(bool hidden);
   // The page was scrolled (by the user or a script) to this vertical position: window.scrollY follows.
   void set_scroll(int32_t y);
+  int32_t scroll_y() const;
   void update_window_metrics();
   // Looks at the media queries that matchMedia gave out: those whose answer changed get their change listeners called. Returns how many changed.
   uint32_t media_changed();

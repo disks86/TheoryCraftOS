@@ -37,8 +37,9 @@
 namespace gui {
 
 // Where the Object entries of the elements `nodes` are drawn when page position (0, 0) is at (dx, dy): the union of their rectangles (an object under a
-// transform or a filter counts with the bounds of the outermost one, which is where it can show), inside `bounds`. False if none of them shows there.
-bool changed_objects_area(const paint::DisplayList& list, ArrayView<const uint32_t> nodes, int32_t dx, int32_t dy, const graphics::Rect2D& bounds,
+// transform counts with the box around it, one in a filter with the bounds of the outermost one, which is where it can show), inside `bounds`. `window_y` is how far the page is
+// scrolled (what is fixed to the window is there). False if none of them shows there.
+bool changed_objects_area(const paint::DisplayList& list, ArrayView<const uint32_t> nodes, int32_t dx, int32_t dy, int32_t window_y, const graphics::Rect2D& bounds,
                           graphics::Rect2D* area);
 
 class PageRasterizer {

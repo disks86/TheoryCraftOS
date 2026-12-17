@@ -58,7 +58,6 @@ uint32_t with_alpha(uint32_t color, uint32_t alpha_scale_255) {
 struct ClipRef {
   BoxId id = kNoBox;
   LayoutUnit ax, ay;
-  bool positioned = false;   // (a clip of a positioned box also holds absolutely positioned descendants)
 };
 constexpr uint32_t kMaxClipRefs = 6;
 struct ClipChain {
@@ -85,7 +84,12 @@ class Builder {
     if (root == kNoBox) return false;
     find_page_background(root);
     paint_context(root, LayoutUnit(), LayoutUnit());
+    const uint64_t popup_op = popup_in_window_ ? push_window() : kNoOp;
     paint_popup();
+    if (popup_op != kNoOp) {
+      pop_window(popup_op);
+      popup_bottom_ = 0;   // (the page cannot be scrolled to it)
+    }
     const Box& r = tree_.box(root);
     out_.set_extent(r.width.ceil(), r.height.ceil() > popup_bottom_ ? r.height.ceil() : popup_bottom_);
     return !failed_;
@@ -126,10 +130,10 @@ class Builder {
   }
 
   // --- stacking contexts
-  // Does the box make a stacking context? An integer z-index on a positioned box does; opacity below 1 and transforms do.
+  // Does the box make a stacking context? An integer z-index on a positioned box does; opacity below 1 and transforms do, and fixed and sticky boxes always.
   static bool makes_context(const Box& b) {
     const Style& s = b.style;
-    return (s.position != browser::Position::Static && !s.z_index_auto) || s.opacity_x1000 < 1000 || !s.transform_value.empty() || !s.translate.empty() || !s.rotate.empty() ||
+    return (s.position != browser::Position::Static && !s.z_index_auto) || s.position == browser::Position::Fixed || s.position == browser::Position::Sticky || b.holds_fixed || s.opacity_x1000 < 1000 || !s.transform_value.empty() || !s.translate.empty() || !s.rotate.empty() ||
            !s.scale.empty() || !s.filter.empty() || !s.clip_path.empty() || !s.mask_image.empty();
   }
   // Is it painted in the positioned layer of its stacking context (as a unit)? Every positioned box is, and so is every context.
@@ -156,7 +160,6 @@ class Builder {
         inside.refs[inside.count].id = cid;
         inside.refs[inside.count].ax = cx;
         inside.refs[inside.count].ay = cy;
-        inside.refs[inside.count].positioned = c.style.position != browser::Position::Static || !c.style.transform_value.empty();
         ++inside.count;
       }
       if (is_context(c)) {
@@ -166,11 +169,9 @@ class Builder {
         e.ay = cy;
         e.z = c.style.z_index;
         e.order = order_++;
-        // the clips of the boxes between: they hold everything but a fixed box and an absolute one whose containing block is outside the clipping box
-        if (c.style.position != browser::Position::Fixed) {
-          for (uint32_t k = 0; k < chain.count; ++k)
-            if (c.style.position != browser::Position::Absolute || chain.refs[k].positioned) e.clips.refs[e.clips.count++] = chain.refs[k];
-        }
+        // the clips of the boxes between: they hold everything but a box out of the flow whose containing block is outside the clipping box
+        for (uint32_t k = 0; k < chain.count; ++k)
+          if (tree_.holds(chain.refs[k].id, cid)) e.clips.refs[e.clips.count++] = chain.refs[k];
         failed_ |= !out->push_back(e);
         // a positioned box without a z-index does not make a stacking context: the positioned boxes inside it belong to this one, too. They are held by what holds
         // it and by its own clip, not by the clips it escapes (an absolute box in a body of height 0 with overflow: auto).
@@ -211,8 +212,13 @@ class Builder {
   // A context found below `clips`: painted inside them.
   void paint_entry(const Entry& e) {
     for (uint32_t k = 0; k < e.clips.count; ++k) push_clip(tree_.box(e.clips.refs[k].id), e.clips.refs[k].ax, e.clips.refs[k].ay);
-    if (e.bars) paint_scroll_bars(e.id);
-    else paint_context(e.id, e.ax, e.ay);
+    if (e.bars) {
+      paint_scroll_bars(e.id);
+    } else {
+      const uint64_t window_op = open_window(e.id);
+      paint_context(e.id, e.ax, e.ay);
+      close_window(window_op);
+    }
     for (uint32_t k = 0; k < e.clips.count; ++k) pop_clip();
   }
 
@@ -222,6 +228,7 @@ class Builder {
     ++depth_;
     const Effects effects = open_effects(b, ax, ay);   // transform, clip-path and filter: the groups around the box and what is in it
     const bool layer = b.style.opacity_x1000 < 1000 && b.kind != BoxKind::Root;
+    const uint64_t layer_op = out_.count();
     if (layer) {
       Op op;
       op.kind = OpKind::PushLayer;
@@ -243,19 +250,28 @@ class Builder {
         contexts[j - 1] = t;
       }
     }
-    for (uint64_t i = 0; i < contexts.count(); ++i)
-      if (contexts[i].z < 0) paint_entry(contexts[i]);
+    // (a box out of the flow that is placed against something further out is not clipped by this one)
+    const auto paint_in_clip = [&](const Entry& e) {
+      const bool escapes = clipped && !tree_.holds(id, e.id);
+      if (escapes) pop_clip();
+      paint_entry(e);
+      if (escapes) push_clip(b, ax, ay);
+    };
+    for (const Entry& e : contexts)
+      if (e.z < 0) paint_in_clip(e);
     walk(id, ax, ay, 0);   // the backgrounds and borders of blocks
     walk(id, ax, ay, 1);   // floats
     walk(id, ax, ay, 2);   // inline content
-    for (uint64_t i = 0; i < contexts.count(); ++i)
-      if (contexts[i].z >= 0) paint_entry(contexts[i]);
+    for (const Entry& e : contexts)
+      if (e.z >= 0) paint_in_clip(e);
 
     if (b.look == layout::ControlLook::Field || b.look == layout::ControlLook::Area) paint_caret(id, ax, ay);
     if (clipped && whole) paint_scroll_bars(id);   // (the context around a box that only is positioned paints them: add_bars)
     if (clipped) pop_clip();
     paint_outline(id, ax, ay);
-    if (layer) {
+    if (layer && !failed_) {
+      Op& open = out_.mutable_op(layer_op);   // (what is in it can reach further than the box)
+      open.rect = union_of(open.rect, content_bounds(layer_op + 1));
       Op op;
       op.kind = OpKind::PopLayer;
       add(op);
@@ -264,8 +280,35 @@ class Builder {
     --depth_;
   }
 
-  // --- transforms, filters and clip-path: groups around a stacking context
+  // --- what is fixed to the window: a group whose place follows the scrolling (kWindowTransform)
   static constexpr uint64_t kNoOp = ~uint64_t{0};
+  uint64_t open_window(BoxId id) {
+    if (!tree_.box(id).fixed_to_window || in_window_) return kNoOp;
+    in_window_ = true;
+    return push_window();
+  }
+  void close_window(uint64_t at) {
+    if (at == kNoOp) return;
+    pop_window(at);
+    in_window_ = false;
+  }
+  uint64_t push_window() {
+    Op op;
+    op.kind = OpKind::PushTransform;
+    op.data = kWindowTransform;
+    add(op);
+    return out_.count() - 1;
+  }
+  void pop_window(uint64_t at) {
+    if (failed_) [[unlikely]] return;
+    out_.mutable_op(at).rect = content_bounds(at + 1);
+    Op op;
+    op.kind = OpKind::PopTransform;
+    add(op);
+  }
+  static constexpr IRect kEverywhere{-(1 << 28), -(1 << 28), 1 << 29, 1 << 29};
+
+  // --- transforms, filters and clip-path: groups around a stacking context
   struct Effects {
     uint64_t transform_op = kNoOp, filter_op = kNoOp;
     bool clip_path = false, mask = false;
@@ -291,7 +334,8 @@ class Builder {
       const Op& op = out_.op(i);
       switch (op.kind) {
         case OpKind::PushTransform: {
-          bounds = union_of(bounds, transformed_bounds(out_.transform(op.data), op.rect));
+          // (what is fixed to the window can be anywhere on the page)
+          bounds = union_of(bounds, op.data == kWindowTransform ? kEverywhere : transformed_bounds(out_.transform(op.data, 0), op.rect));
           const uint64_t close = out_.group_end(i);
           i = close < end ? close : end;
           break;
@@ -577,6 +621,19 @@ class Builder {
     return r;
   }
 
+  // The corners of what is inside of the border (or the border and the padding), that much of each side.
+  graphics::CornerRadii inner_radii(const Box& b, LayoutUnit top, LayoutUnit right, LayoutUnit bottom, LayoutUnit left) const {
+    graphics::CornerRadii r = radii_of(b);
+    const auto px = [](LayoutUnit u) { return static_cast<float>(u.to_px100()) / 100.0f; };
+    const auto less = [](float v, float d) { return v > d ? v - d : 0.0f; };
+    const float t = px(top), rr = px(right), bb = px(bottom), l = px(left);
+    r.tl_x = less(r.tl_x, l); r.tl_y = less(r.tl_y, t);
+    r.tr_x = less(r.tr_x, rr); r.tr_y = less(r.tr_y, t);
+    r.br_x = less(r.br_x, rr); r.br_y = less(r.br_y, bb);
+    r.bl_x = less(r.bl_x, l); r.bl_y = less(r.bl_y, bb);
+    return r;
+  }
+
   static bool has_radius(const graphics::CornerRadii& r) {
     return r.tl_x > 0 || r.tl_y > 0 || r.tr_x > 0 || r.tr_y > 0 || r.br_x > 0 || r.br_y > 0 || r.bl_x > 0 || r.bl_y > 0;
   }
@@ -586,16 +643,7 @@ class Builder {
     Op op;
     op.kind = OpKind::PushClip;
     op.rect = snap(ax + b.border.left, ay + b.border.top, b.width - b.border.horizontal(), b.height - b.border.vertical());
-    graphics::CornerRadii r = radii_of(b);
-    // the padding edge: the outer radii less the border widths
-    const float bl = static_cast<float>(b.border.left.to_px100()) / 100.0f, br = static_cast<float>(b.border.right.to_px100()) / 100.0f;
-    const float bt = static_cast<float>(b.border.top.to_px100()) / 100.0f, bb = static_cast<float>(b.border.bottom.to_px100()) / 100.0f;
-    auto less = [](float v, float d) { return v > d ? v - d : 0.0f; };
-    r.tl_x = less(r.tl_x, bl); r.tl_y = less(r.tl_y, bt);
-    r.tr_x = less(r.tr_x, br); r.tr_y = less(r.tr_y, bt);
-    r.br_x = less(r.br_x, br); r.br_y = less(r.br_y, bb);
-    r.bl_x = less(r.bl_x, bl); r.bl_y = less(r.bl_y, bb);
-    op.radii = r;
+    op.radii = inner_radii(b, b.border.top, b.border.right, b.border.bottom, b.border.left);
     if (b.look == layout::ControlLook::Menu || b.look == layout::ControlLook::Field) {   // (the text in it stays off the arrow, and off the edge)
       const IRect inner = snap(ax + b.content_left(), ay, b.content_width(), b.height);
       op.rect.x = inner.x;
@@ -608,16 +656,17 @@ class Builder {
 
   // The scroll bars lie over the content at the right and the bottom: the strip, and the part that shows where the box is (grey on grey: seen on light and dark).
   void paint_scroll_bars(BoxId id) {
-    const ScrollArea* area = area_of(id);
-    if (!area) return;
+    if (const ScrollArea* area = area_of(id)) paint_scroll_bars(*area);
+  }
+  void paint_scroll_bars(const ScrollArea& area) {
     for (const bool vertical : kBothWays) {
-      if (vertical ? !area->has_bar_y() : !area->has_bar_x()) continue;
+      if (vertical ? !area.has_bar_y() : !area.has_bar_x()) continue;
       Op op;
       op.kind = OpKind::FillRect;
-      op.rect = area->track(vertical, kScrollBarThickness);
+      op.rect = area.track(vertical, kScrollBarThickness);
       op.color = 0x30808080u;
       add(op);
-      op.rect = area->thumb(vertical, kScrollBarThickness);
+      op.rect = area.thumb(vertical, kScrollBarThickness);
       op.rect.x += 2, op.rect.y += 2, op.rect.width -= 4, op.rect.height -= 4;
       op.color = 0xE0707070u;
       const float round = static_cast<float>(kScrollBarThickness - 4) / 2.0f;
@@ -1250,12 +1299,41 @@ class Builder {
     frame(rect, faded(kControlLine, disabled), radius);
   }
 
-  // The controls that are drawn as a whole (and frames, as a box).
+  // The page of an <iframe>, as its own list has it: moved to the box and cut to it. Where the page has no background, what is behind the frame shows.
+  void paint_frame(const Box& b, uint32_t iframe, const IRect& content) {
+    FramePicture page;
+    if (!options_.frames || content.empty() || !options_.frames->frame_picture(iframe, &page) || !page.list) return;
+    Op clip;
+    clip.kind = OpKind::PushClip;
+    clip.rect = content;
+    clip.radii = inner_radii(b, b.border.top + b.padding.top, b.border.right + b.padding.right, b.border.bottom + b.padding.bottom, b.border.left + b.padding.left);
+    add(clip);
+    if (page.list->background()) fill(content, page.list->background());
+    Op under;
+    under.kind = OpKind::Hit;
+    under.rect = content;
+    under.node = options_.frames->frame_node(iframe, page.root);
+    add(under);
+    Op move;
+    move.kind = OpKind::PushTransform;
+    move.node = iframe;
+    move.rect = {0, page.scroll_y, content.width, content.height};
+    failed_ |= !out_.add_transform(Affine::translation(content.x, content.y - page.scroll_y), &move.data);
+    add(move);
+    failed_ |= !out_.append(*page.list, page.scroll_y, [&](uint32_t node) { return options_.frames->frame_node(iframe, node); });
+    Op back;
+    back.kind = OpKind::PopTransform;
+    add(back);
+    paint_scroll_bars(frame_scroll_area(iframe, content, page.list->height(), page.scroll_y, page.user_scroll));
+    pop_clip();
+  }
+
+  // The controls that are drawn as a whole (and frames).
   void paint_control(const Box& b, const IRect& content) {
     using layout::ControlLook;
     const dom::Node* n = control_of(b);
     if (!n) return;
-    if (n->is_tag("iframe")) return fill(content, 0xFFFFFFFFu);
+    if (n->is_tag("iframe")) return paint_frame(b, n->serial, content);
     const bool disabled = dom::is_disabled(n);
     const uint32_t accent = faded(b.style.accent_color_argb ? b.style.accent_color_argb : kAccent, disabled);
     const uint32_t line = faded(kControlLine, disabled);
@@ -1355,7 +1433,7 @@ class Builder {
   // The arrow of a list that opens, and the place of the list itself.
   void paint_menu(BoxId id, LayoutUnit ax, LayoutUnit ay) {
     const Box& b = tree_.box(id);
-    if (b.node == options_.open_select) popup_of_ = id, popup_x_ = ax, popup_y_ = ay;
+    if (b.node == options_.open_select) popup_of_ = id, popup_x_ = ax, popup_y_ = ay, popup_in_window_ = in_window_;
     if (options_.sheet && options_.sheet->text(b.style.appearance).equals_ignore_case("none")) return;
     const IRect rect = snap(ax, ay, b.width, b.height);
     const bool rtl = b.style.direction == browser::Direction::Rtl;
@@ -1478,6 +1556,8 @@ class Builder {
   BoxId popup_of_ = kNoBox;
   LayoutUnit popup_x_, popup_y_;
   int32_t popup_bottom_ = 0;
+  bool popup_in_window_ = false;   // (the list of a select in a box that is fixed to the window)
+  bool in_window_ = false;         // inside of a box that is fixed to the window
 
   const BoxTree& tree_;
   const PaintOptions& options_;

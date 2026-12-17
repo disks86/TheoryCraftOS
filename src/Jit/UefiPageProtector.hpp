@@ -22,15 +22,17 @@
 namespace jit {
 
 // IPageProtector through the firmware's EFI_MEMORY_ATTRIBUTE_PROTOCOL (UEFI 2.10), which changes the read-only / no-execute attributes in the firmware's own
-// page tables. Not enforced if the firmware lacks the protocol. Firmware calls go through kernel::firmware(): on the boot core, one at a time.
+// page tables. ARM firmwares may hide the protocol (Debian's does, for old boot loaders) and still map memory as not executable, so there the firmware's
+// CPU driver (EFI_CPU_ARCH_PROTOCOL) does it instead. Not enforced if the firmware has neither. Firmware calls go through kernel::firmware(): on the boot core, one at a time.
 class UefiPageProtector final : public IPageProtector {
  public:
   explicit UefiPageProtector(efi::SystemTable* system_table);
-  bool enforced() const override { return protocol_ != nullptr; }
+  bool enforced() const override { return protocol_ != nullptr || cpu_ != nullptr; }
   bool protect(uint64_t base, uint64_t length, PageAccess access) override;
 
  private:
   efi::MemoryAttributeProtocol* protocol_ = nullptr;
+  efi::CpuArchProtocol* cpu_ = nullptr;   // used only without protocol_
 };
 
 }  // namespace jit

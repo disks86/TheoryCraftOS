@@ -51,6 +51,8 @@ class DeviceProtection {
   void start();
   // What the units refused since the last call, a line each; a device that goes on and on gets its first ones only.
   void report_faults();
+  // The build option TCOS_IOMMU_CHECK: tries it with QEMU's "edu" device (-device edu,dma_mask=0xffffffff). Needs threads. In DeviceProtectionCheck.cpp.
+  void check();
 
  private:
   bool find_devices();

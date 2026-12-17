@@ -39,7 +39,7 @@ bool is_dark(uint32_t color) {
 }  // namespace
 
 PageView::PageView(allocators::IAllocator& allocator)
-    : Control(allocator), layout_(allocator), scroll_bar_(allocator, Orientation::Vertical), clicked_link_(allocator), hovered_link_(allocator),
+    : Control(allocator), layout_(allocator), scroll_bar_(allocator, Orientation::Vertical), clicked_link_(allocator), hovered_link_(allocator), hovered_base_(allocator),
       raster_(allocator), text_(allocator), find_words_(allocator), fallback_(allocator), found_(allocator), areas_(allocator), area_requests_(allocator) {
   scroll_bar_.on_value_changed(Handler::immediate(&PageView::scroll_changed, this));
   add(&scroll_bar_);
@@ -99,6 +99,7 @@ void PageView::set_picture(UniquePointer<browser::PagePicture> picture, bool kee
   hover_ = -1;
   hovered_link_node_ = 0;
   hovered_link_.clear();
+  hovered_base_.clear();
   // (the same page drawn again - the press itself changed how it looks, as :active does - keeps the press: its node serials still mean the same, and the click is
   // decided when the button comes up)
   if (!keep_scroll) press_link_ = -1, press_node_ = 0, pressed_text_ = selecting_ = false;
@@ -146,17 +147,20 @@ void PageView::scroll_to_row(int32_t y) {
 
 bool PageView::hit(int32_t x, int32_t y, paint::HitResult* result) const {
   if (!picture_ || x < 0 || x >= viewport_w_ || y < 0) return false;
-  return paint::hit_test(picture_->list, picture_->document, x, y + scroll_y_, result);
+  return picture_->hit(x, y + scroll_y_, scroll_y_, result);
 }
 
 void PageView::set_hover_node(uint32_t link_node) {
   if (link_node == hovered_link_node_) return;
   hovered_link_node_ = link_node;
   hovered_link_.clear();
-  if (link_node && picture_ && picture_->document) {
-    const dom::Node* n = picture_->document->by_serial(link_node);
+  hovered_base_.clear();
+  if (link_node && picture_) {
+    const dom::Node* n = picture_->node(link_node);
+    const browser::PagePicture::Frame* frame = picture_->frame_of(link_node);
     StringView href;
     if (n && dom::get_attribute(n, "href", &href)) hovered_link_.assign(href);
+    if (frame) hovered_base_.assign(frame->address.view());
   }
   fire(hover_handler_);
   invalidate();
@@ -399,24 +403,21 @@ paint::ScrollArea* PageView::area_of(uint32_t node) {
 }
 
 bool PageView::is_in_area(uint32_t node, uint32_t area) const {
-  const dom::Document* doc = picture_ ? picture_->document : nullptr;
-  for (const dom::Node* n = doc ? doc->by_serial(node) : nullptr; n; n = n->parent)
-    if (n->serial == area) return true;
-  return false;
+  return picture_ && picture_->inside(node, area);
 }
 
 paint::ScrollArea* PageView::area_at(int32_t x, int32_t y, bool bar, bool* vertical) {
   if (!picture_mode_ || areas_.count() == 0) return nullptr;
-  const int32_t page_y = y + scroll_y_;
   const uint32_t under = node_at(x, y);
   for (uint64_t i = areas_.count(); i > 0; --i) {   // (the inner ones come last)
     paint::ScrollArea& a = areas_[i - 1];
-    if (!a.visible.contains(x, page_y) || !(a.has_bar_x() || a.has_bar_y())) continue;
+    const int32_t at_y = y + origin_of(a);
+    if (!a.visible.contains(x, at_y) || !(a.has_bar_x() || a.has_bar_y())) continue;
     if (under != 0 && !is_in_area(under, a.node)) continue;   // (something else lies over it)
     if (!bar) return &a;
     static constexpr bool kBothWays[] = {true, false};
     for (const bool down : kBothWays) {
-      if (!(down ? a.has_bar_y() : a.has_bar_x()) || !a.track(down, area_bar()).contains(x, page_y)) continue;
+      if (!(down ? a.has_bar_y() : a.has_bar_x()) || !a.track(down, area_bar()).contains(x, at_y)) continue;
       *vertical = down;
       return &a;
     }
@@ -487,7 +488,7 @@ bool PageView::press_area_bar(int32_t x, int32_t y) {
   paint::ScrollArea* a = area_at(x, y, true, &vertical);
   if (!a) return false;
   const paint::IRect thumb = a->thumb(vertical, area_bar());
-  const int32_t at = vertical ? y + scroll_y_ : x, start = vertical ? thumb.y : thumb.x, end = vertical ? thumb.bottom() : thumb.right();
+  const int32_t at = vertical ? y + origin_of(*a) : x, start = vertical ? thumb.y : thumb.x, end = vertical ? thumb.bottom() : thumb.right();
   key_area_ = a->node;
   if (at >= start && at < end) {
     drag_area_ = a->node;
@@ -506,7 +507,7 @@ void PageView::drag_area_bar(int32_t x, int32_t y) {
     drag_area_ = 0;
     return;
   }
-  const int32_t to = a->offset_for_thumb(drag_vertical_, area_bar(), (drag_vertical_ ? y + scroll_y_ : x) - drag_grab_);
+  const int32_t to = a->offset_for_thumb(drag_vertical_, area_bar(), (drag_vertical_ ? y + origin_of(*a) : x) - drag_grab_);
   move_area(a, drag_vertical_ ? a->x : to, drag_vertical_ ? to : a->y);
 }
 
@@ -622,8 +623,8 @@ void PageView::on_mouse_up(const MouseArgs& args) {
     if (picture_mode_) {
       if (hit(args.x, args.y, &found) && found.object) {
         clicked_object_ = 1;
-        clicked_local_x_ = to_css(args.x - found.rect.x, zoom);
-        clicked_local_y_ = to_css(args.y + scroll_y_ - found.rect.y, zoom);
+        clicked_local_x_ = to_css(found.local_x, zoom);
+        clicked_local_y_ = to_css(found.local_y, zoom);
         clicked_w_ = static_cast<uint32_t>(to_css(found.rect.width, zoom));
         clicked_h_ = static_cast<uint32_t>(to_css(found.rect.height, zoom));
       }
@@ -664,6 +665,7 @@ CursorShape PageView::cursor_shape(int32_t x, int32_t y) const {
 PageText* PageView::page_text() {
   if (!picture_mode_ || !picture_ || !fonts_) return nullptr;
   if (!text_made_) text_made_ = text_.build(picture_->list);
+  text_.set_window(scroll_y_);
   return text_made_ && text_.size() ? &text_ : nullptr;
 }
 
@@ -707,7 +709,7 @@ bool PageView::selects_at(int32_t x, int32_t y) const {
   paint::HitResult r;
   if (!hit(x, y, &r)) return true;
   if (r.object) return false;
-  const dom::Node* n = picture_->document ? picture_->document->by_serial(r.node) : nullptr;
+  const dom::Node* n = picture_->node(r.node);
   for (; n; n = n->parent)
     if (n->is_tag("button") || n->is_tag("input") || n->is_tag("textarea") || n->is_tag("select")) return false;
   return true;
@@ -923,7 +925,7 @@ bool PageView::update_layer(graphics::IRenderer2D& r, const graphics::Rect2D& la
   graphics::Rect2D area = layer;
   if (!full) {
     const bool any = changed_object_count_ != 0 &&
-                     changed_objects_area(picture_->list, ArrayView<const uint32_t>(changed_objects_, changed_object_count_), left, top - scroll_y_, layer, &area);
+                     changed_objects_area(picture_->list, ArrayView<const uint32_t>(changed_objects_, changed_object_count_), left, top - scroll_y_, scroll_y_, layer, &area);
     changed_object_count_ = 0;
     if (!any) return true;   // (nothing to draw again: the layer as it is)
   }
@@ -933,7 +935,7 @@ bool PageView::update_layer(graphics::IRenderer2D& r, const graphics::Rect2D& la
   r.set_blend(graphics::BlendMode::Alpha);
   r.fill_rect(area, paper);
   paint::DisplayPainter page_painter(allocator(), *fonts_, objects_);
-  page_painter.paint(r, picture_->list, left, top - scroll_y_, area);
+  page_painter.paint(r, picture_->list, left, top - scroll_y_, area, scroll_y_);
   r.end_retained();
   if (full || fresh) {
     drawn_version_ = content_version_;
@@ -1025,7 +1027,7 @@ void PageView::paint(Painter& painter) {
     if (laid) return paint_marks(r, painter, left, top, opaque_paper);
     graphics::Rect2D view{x0, y0, static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)};
     paint::DisplayPainter page_painter(allocator(), *fonts_, objects_);
-    page_painter.paint(r, picture_->list, left, top - scroll_y_, view);
+    page_painter.paint(r, picture_->list, left, top - scroll_y_, view, scroll_y_);
     paint_marks(r, painter, left, top, opaque_paper);
     return;
   }
@@ -1084,8 +1086,8 @@ void PageView::paint(Painter& painter) {
 // --- What is on the page, for a program that works it ------------------------------------------------------
 
 // The element around a node (or itself) that does something when it is clicked or typed in (its serial; 0: none).
-static uint32_t acting_element(const dom::Document* document, uint32_t serial, StringView* kind = nullptr, const dom::Node** element = nullptr) {
-  const dom::Node* n = document ? document->by_serial(serial) : nullptr;
+static uint32_t acting_element(const browser::PagePicture& picture, uint32_t serial, StringView* kind = nullptr, const dom::Node** element = nullptr) {
+  const dom::Node* n = picture.node(serial);
   for (; n; n = n->parent) {
     StringView what, type;
     if (n->is_tag("a") && dom::has_attribute(n, "href")) what = "link";
@@ -1100,7 +1102,7 @@ static uint32_t acting_element(const dom::Document* document, uint32_t serial, S
     if (what.empty()) continue;
     if (kind) *kind = what;
     if (element) *element = n;
-    return n->serial;
+    return (serial & 0xFF000000u) | n->serial;
   }
   return 0;
 }
@@ -1110,6 +1112,7 @@ bool PageView::page_elements(List<PageElement>* elements, String* text) const {
   if (!picture_) return true;
   const paint::DisplayList& list = picture_->list;
   paint::Affine open[32];      // the transforms around what is being read
+  uint32_t window_depth = 0;   // the level from which on all is fixed to the window (0: none)
   uint32_t depth = 0;
   uint64_t last = ~uint64_t{0};
   uint32_t last_node = 0;
@@ -1118,11 +1121,13 @@ bool PageView::page_elements(List<PageElement>* elements, String* text) const {
     const paint::Op& op = list.op(i);
     if (op.kind == paint::OpKind::PushTransform) {
       const paint::Affine around = depth && depth <= 32 ? open[depth - 1] : paint::Affine();
-      if (depth < 32) open[depth] = around * list.transform(op.data);
+      if (depth < 32) open[depth] = around * list.transform(op.data, scroll_y_);
       ++depth;
+      if (op.data == paint::kWindowTransform && window_depth == 0) window_depth = depth;
       continue;
     }
     if (op.kind == paint::OpKind::PopTransform) {
+      if (depth == window_depth) window_depth = 0;
       depth -= depth > 0;
       continue;
     }
@@ -1146,7 +1151,7 @@ bool PageView::page_elements(List<PageElement>* elements, String* text) const {
     if (!op.node) continue;
     StringView kind;
     const dom::Node* element = nullptr;
-    const uint32_t node = last_node == op.node && last < elements->count() ? (*elements)[last].node : acting_element(picture_->document, op.node, &kind, &element);
+    const uint32_t node = last_node == op.node && last < elements->count() ? (*elements)[last].node : acting_element(*picture_, op.node, &kind, &element);
     if (!node) continue;
     if (last >= elements->count() || (*elements)[last].node != node) {
       last = elements->count();
@@ -1160,6 +1165,7 @@ bool PageView::page_elements(List<PageElement>* elements, String* text) const {
         made.node = node;
         made.kind = kind;
         made.area = area;
+        made.fixed = window_depth != 0;
         // What it is called when its text does not say it (or is what was typed into it).
         StringView name;
         const bool typed = kind == "text box" || kind == "drop-down list" || kind == "check box" || kind == "radio button";
@@ -1188,7 +1194,7 @@ void PageView::reveal_part(uint32_t key) {
   String text(allocator());
   if (!picture_mode_ || !page_elements(&elements, &text)) return;
   for (const PageElement& e : elements)
-    if (e.node == key) scroll_to_row(e.area.y + e.area.height / 2 - viewport_h_ / 2);
+    if (e.node == key && !e.fixed) scroll_to_row(e.area.y + e.area.height / 2 - viewport_h_ / 2);
 }
 
 void PageView::describe(ControlDescription* out) const {
@@ -1224,7 +1230,7 @@ void PageView::describe(ControlDescription* out) const {
     const int64_t y = int64_t{e.area.y} - scroll_y_;
     if (y < viewport_h_ && y + e.area.height > 0) area = intersect({e.area.x, static_cast<int32_t>(y), static_cast<uint32_t>(e.area.width), static_cast<uint32_t>(e.area.height)}, {0, 0, static_cast<uint32_t>(viewport_w_), static_cast<uint32_t>(viewport_h_)});
     paint::HitResult found;
-    const bool there = area.width && area.height && hit(area.x + static_cast<int32_t>(area.width / 2), area.y + static_cast<int32_t>(area.height / 2), &found) && acting_element(picture_->document, found.node) == e.node;
+    const bool there = area.width && area.height && hit(area.x + static_cast<int32_t>(area.width / 2), area.y + static_cast<int32_t>(area.height / 2), &found) && acting_element(*picture_, found.node) == e.node;
     ControlDescription::Part* p = out->add(e.name.empty() ? e.text : e.name, there ? area : Rect2D{}, e.node, StringView(), e.kind);
     if (!p) continue;
     if (!e.name.empty() && !e.text.empty()) (void)(p->text.append(": ") && p->text.append(e.text));

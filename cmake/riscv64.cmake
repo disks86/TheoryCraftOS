@@ -44,6 +44,7 @@ add_executable(BOOTRISCV64
   src/Hardware/RandomAccessMemory/UefiRandomAccessMemory.cpp
   src/Hardware/Acpi/AcpiTables.cpp
   src/Arch/DeviceProtection.cpp
+  src/Arch/DeviceProtectionCheck.cpp
   src/Arch/RiscV64/AddressMapping.cpp
   src/Hardware/Bus/Pci/FirmwareDriverDetach.cpp
   src/Hardware/Bus/Pcie/EcamPcieBus.cpp
@@ -66,6 +67,10 @@ target_include_directories(BOOTRISCV64 PRIVATE src)
 option(TCOS_IOMMU "Use the IOMMU (RISC-V IOMMU) to keep PCI devices out of memory that is not meant for them (docs/Iommu.md); OFF turns it off, so devices reach all memory" ON)
 if(TCOS_IOMMU)
   target_compile_definitions(BOOTRISCV64 PRIVATE TCOS_IOMMU)
+endif()
+option(TCOS_IOMMU_CHECK "At boot, have QEMU's edu device (-device edu,dma_mask=0xffffffff) try to reach memory that is not its own" OFF)
+if(TCOS_IOMMU_CHECK)
+  target_compile_definitions(BOOTRISCV64 PRIVATE TCOS_IOMMU_CHECK)
 endif()
 set_target_properties(BOOTRISCV64 PROPERTIES SUFFIX ".efi" LINKER_LANGUAGE CXX)
 # rv64imac without F/D: no kernel code touches floating-point state, so a trap frame holds integer registers only.

@@ -936,7 +936,8 @@ void WebBrowser::follow_link(StringView link) {
 void WebBrowser::on_page_menu_opening(void* self, Control&) {
   auto* b = static_cast<WebBrowser*>(self);
   UiGuard lock(b);
-  b->menu_link_.assign(b->page_.hovered_link());
+  const StringView base = b->page_.hovered_link_base();   // (a link in a frame leads from the address of the frame)
+  if (base.empty() || !browser::resolve_reference(b->allocator(), base, b->page_.hovered_link(), &b->menu_link_)) b->menu_link_.assign(b->page_.hovered_link());
   if (b->link_item_) b->link_item_->set_enabled(!b->menu_link_.empty());
   b->update_commands();
 }
@@ -1403,7 +1404,7 @@ void WebBrowser::show(Fetched& page) {
     if (scripts) say("Reading the page and running its scripts...");
     else say("Reading the page...");
     ok = live_->load(html) && live_->render_picture(picture.get(), layout_fonts());
-    if (ok) page_.set_object_painter(&live_->objects());
+    if (ok) page_.set_object_painter(&live_->object_painter());
     if (ok && scripts) {   // where the time went, for a page that feels slow
       String timing(allocator());
       live_->timing_summary(&timing);

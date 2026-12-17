@@ -54,21 +54,14 @@ font::FontHandle DisplayPainter::font_of(const DisplayList& list, uint32_t index
     have_.push_back(0);
   }
   if (!have_[index]) {
-    const FontSpec& spec = list.font_spec(index);
-    font::FontQuery q;
-    q.families = spec.families.view();
-    q.weight = spec.weight;
-    q.style = spec.style;
-    q.stretch = spec.stretch;
-    q.size = spec.size;
-    q.default_generic = spec.default_generic;
-    resolved_[index] = fonts_.match(q);
+    resolved_[index] = fonts_.match(list.font_spec(index).query());
     have_[index] = 1;
   }
   return resolved_[index];
 }
 
-bool DisplayPainter::paint(graphics::IRenderer2D& r, const DisplayList& list, int32_t dx, int32_t dy, const graphics::Rect2D& view) {
+bool DisplayPainter::paint(graphics::IRenderer2D& r, const DisplayList& list, int32_t dx, int32_t dy, const graphics::Rect2D& view, int32_t window_y) {
+  window_y_ = window_y;
   resolved_.clear();   // (the font table belongs to this list: match its fonts again)
   have_.clear();
   r.set_blend(graphics::BlendMode::Alpha);

@@ -55,8 +55,11 @@ struct WebFontFace {
 };
 
 struct WebFontList {
-  explicit WebFontList(allocators::IAllocator& allocator) : faces(allocator) {}
+  explicit WebFontList(allocators::IAllocator& allocator) : faces(allocator), scopes(allocator) {}
   List<SharedPointer<const WebFontFace>> faces;
+  // A page that shows others in its frames has their fonts in its list too. Each page draws with its own only: the scope of each face, matched with
+  // FontQuery::scope (empty: all are of scope 0, the page itself).
+  List<uint8_t> scopes;
 };
 
 // Unpacks and checks a downloaded font (what FontSet::add_web_font takes); null if it is not a font this system can use or is larger than `max_bytes` unpacked.

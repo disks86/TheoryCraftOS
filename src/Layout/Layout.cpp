@@ -304,7 +304,7 @@ BlockOutcome LayoutContext::layout_block(BoxId id, LayoutUnit cb_width, const Wi
   outcome.self_collapsing = !replaced && can_collapse_top && can_collapse_bottom && children.empty && content_height.is_zero() && b.kind != BoxKind::Root;
   if (b.kind == BoxKind::Block && b.style.display == browser::Display::ListItem) place_marker(id);
   // the boxes positioned against this one can be placed now that its size is known
-  if (b.style.position != browser::Position::Static || b.kind == BoxKind::Root) layout_absolutes(id);
+  if (b.holds_absolutes) layout_absolutes(id);
   return outcome;
 }
 

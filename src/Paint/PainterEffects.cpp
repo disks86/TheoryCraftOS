@@ -487,7 +487,7 @@ bool DisplayPainter::paint_group(graphics::IRenderer2D& r, const DisplayList& li
   Affine t;
   if (op.kind == OpKind::PushTransform) {
     // (page coordinates to target coordinates: the group's matrix works on page positions, the offset is applied around it)
-    t = Affine::translation(dx, dy) * list.transform(op.data) * Affine::translation(-dx, -dy);
+    t = Affine::translation(dx, dy) * list.transform(op.data, window_y_) * Affine::translation(-dx, -dy);
     if (t.is_translation()) {
       const double ix = t.e < 0 ? t.e - 0.5 : t.e + 0.5, iy = t.f < 0 ? t.f - 0.5 : t.f + 0.5;
       const double tx = static_cast<double>(static_cast<int64_t>(ix > 1e8 ? 1e8 : ix < -1e8 ? -1e8 : ix)), ty = static_cast<double>(static_cast<int64_t>(iy > 1e8 ? 1e8 : iy < -1e8 ? -1e8 : iy));
@@ -1056,7 +1056,7 @@ void DisplayPainter::draw_image_layer(graphics::IRenderer2D& r, const DisplayLis
   const IRect origin = shifted(d.origin, dx, dy), clip = shifted(d.clip, dx, dy).intersection(visible);
   if (clip.empty() || origin.empty()) return;
   int32_t nw = 0, nh = 0;
-  const bool known = objects_->background_image_size(url, &nw, &nh) && nw > 0 && nh > 0;
+  const bool known = objects_->background_image_size(op.node, url, &nw, &nh) && nw > 0 && nh > 0;
   if (known && d.scale != 1.0f) {
     nw = iround(static_cast<float>(nw) * d.scale), nh = iround(static_cast<float>(nh) * d.scale);
     nw = nw < 1 ? 1 : nw, nh = nh < 1 ? 1 : nh;
@@ -1095,7 +1095,7 @@ void DisplayPainter::draw_image_layer(graphics::IRenderer2D& r, const DisplayLis
       {
         graphics::SoftwareRenderer2D inner(tile.surface(), nullptr, &allocator_);
         inner.set_blend(graphics::BlendMode::Alpha);
-        objects_->paint_background_image(inner, url, 0, 0, static_cast<uint32_t>(tw), static_cast<uint32_t>(th), graphics::Rect2D{0, 0, static_cast<uint32_t>(tw), static_cast<uint32_t>(th)});
+        objects_->paint_background_image(inner, op.node, url, 0, 0, static_cast<uint32_t>(tw), static_cast<uint32_t>(th), graphics::Rect2D{0, 0, static_cast<uint32_t>(tw), static_cast<uint32_t>(th)});
       }
       // Tiles side by side (no `space`): the renderer repeats the one tile over the area the copies cover (the GPU's sampler does it).
       if (ax.pitch == ax.size && ay.pitch == ay.size) {
@@ -1133,7 +1133,7 @@ void DisplayPainter::draw_image_layer(graphics::IRenderer2D& r, const DisplayLis
       const IRect tile{ax.first + i * ax.pitch, ay.first + j * ay.pitch, ax.size, ay.size};
       const IRect shown = tile.intersection(clip);
       if (shown.empty()) continue;
-      objects_->paint_background_image(r, url, tile.x, tile.y, static_cast<uint32_t>(tile.width), static_cast<uint32_t>(tile.height), to_rect(shown));
+      objects_->paint_background_image(r, op.node, url, tile.x, tile.y, static_cast<uint32_t>(tile.width), static_cast<uint32_t>(tile.height), to_rect(shown));
     }
   }
   if (rounded) r.pop_clip();

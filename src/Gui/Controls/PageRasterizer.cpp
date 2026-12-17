@@ -19,30 +19,52 @@
 #include "Gui/Controls/PageRasterizer.hpp"
 #include "Graphics/Graphics2D/Software/SoftwareRenderer2D.hpp"
 #include "Paint/DisplayPainter.hpp"
+#include "Paint/Raster.hpp"
 
 namespace gui {
 
-bool changed_objects_area(const paint::DisplayList& list, ArrayView<const uint32_t> nodes, int32_t dx, int32_t dy, const graphics::Rect2D& bounds,
+bool changed_objects_area(const paint::DisplayList& list, ArrayView<const uint32_t> nodes, int32_t dx, int32_t dy, int32_t window_y, const graphics::Rect2D& bounds,
                           graphics::Rect2D* area) {
+  // The groups open around an entry: how they move it, and the bounds of the outermost filter (which is where anything in it can show).
+  struct Around {
+    paint::Affine matrix;
+    bool filtered = false;
+    paint::IRect shown;
+  };
+  constexpr uint32_t kMaxOpen = 64;
+  Around open[kMaxOpen];
+  uint32_t depth = 0, skipped = 0;   // (skipped: groups inside the deepest one that is kept)
   int64_t ax0 = 0, ay0 = 0, ax1 = 0, ay1 = 0;
   bool any = false;
-  uint32_t nesting = 0;   // open transforms and filters
-  paint::IRect outer;     // the outermost one's bounds
   for (uint64_t i = 0; i < list.count(); ++i) {
     const paint::Op& op = list.op(i);
     if (op.kind == paint::OpKind::PushTransform || op.kind == paint::OpKind::PushFilter) {
-      if (nesting++ == 0) outer = op.rect;
+      if (depth + 1 >= kMaxOpen) {
+        ++skipped;
+        continue;
+      }
+      Around next = open[depth];
+      if (op.kind == paint::OpKind::PushTransform) {
+        next.matrix = next.matrix * list.transform(op.data, window_y);
+      } else if (!next.filtered) {
+        next.filtered = true;
+        next.shown = transformed_bounds(next.matrix, op.rect);
+      }
+      open[++depth] = next;
       continue;
     }
     if (op.kind == paint::OpKind::PopTransform || op.kind == paint::OpKind::PopFilter) {
-      if (nesting) --nesting;
+      if (skipped) --skipped;
+      else depth -= depth > 0;
       continue;
     }
     if (op.kind != paint::OpKind::Object) continue;
     bool wanted = false;
     for (const uint32_t node : nodes) wanted = wanted || node == op.node;
     if (!wanted) continue;
-    const paint::IRect& rect = nesting ? outer : op.rect;
+    const Around& around = open[depth];
+    const paint::IRect rect = skipped ? paint::IRect{bounds.x - dx, bounds.y - dy, static_cast<int32_t>(bounds.width), static_cast<int32_t>(bounds.height)}
+                              : around.filtered ? around.shown : depth ? transformed_bounds(around.matrix, op.rect) : op.rect;
     if (rect.empty()) continue;
     const int64_t x0 = int64_t{dx} + rect.x, y0 = int64_t{dy} + rect.y;
     const int64_t x1 = x0 + rect.width, y1 = y0 + rect.height;
@@ -214,7 +236,7 @@ bool PageRasterizer::draw(const Request& r) {
   const Rect2D whole{0, 0, r.width, r.height};
   Rect2D area = whole;
   const bool full = !drawn_any_ || r.version != drawn_version_ || r.scroll_y != drawn_scroll_ || r.all_nodes;
-  if (!full && !changed_objects_area(r.picture->list, ArrayView<const uint32_t>(r.nodes, r.node_count), 0, -r.scroll_y, whole, &area)) return false;   // (nothing shown changed)
+  if (!full && !changed_objects_area(r.picture->list, ArrayView<const uint32_t>(r.nodes, r.node_count), 0, -r.scroll_y, r.scroll_y, whole, &area)) return false;   // (nothing shown changed)
   {
     kernel::ScopedMutex guard(paint_mutex_);
     graphics::SoftwareRenderer2D renderer(back_, nullptr, &allocator_);
@@ -223,7 +245,7 @@ bool PageRasterizer::draw(const Request& r) {
     renderer.fill_rect(area, r.paper);
     fonts_->use_web_fonts(r.picture->fonts);   // (without the memory for them the text is drawn in the system's fonts)
     paint::DisplayPainter painter(allocator_, *fonts_, objects_);
-    painter.paint(renderer, r.picture->list, 0, -r.scroll_y, area);
+    painter.paint(renderer, r.picture->list, 0, -r.scroll_y, area, r.scroll_y);
   }
   {
     kernel::ScopedMutex guard(mutex_);
