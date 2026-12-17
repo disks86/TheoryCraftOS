@@ -72,7 +72,9 @@ The runner makes a 2 GB image as the installer would, uploads all of it, attache
 | 5 | not started | The kernel never connected and left no log, or the run could not begin |
 
 `<build>/hil/` has `log.txt`, `screen.jpg` (the screen when the run was decided), `screen-shutdown.jpg` (if the system then failed to shut
-down) and, with `--snapshot-every`, `screen-NNN.jpg`.
+down) and, with `--snapshot-every`, `screen-NNN.jpg`. When the KVM has no picture, the runner sends the command "picture" and the kernel answers with
+its own, read back from the screen's memory, on a second connection: then the file ends in `.png`. It shows what the kernel drew, not whether the
+monitor gets a signal. It does not need the desktop to be alive, but it does need the network.
 
 Afterwards the system is told to shut down, the drive is taken away, the image is deleted from the KVM, whatever was attached before is
 attached again, and the machine restarts into its own system. A run that fails before it restarted the machine leaves the machine alone.
@@ -145,4 +147,4 @@ hardware's start uses `--until 'Boot: (hardware ready|[0-9]+ failures)'`.
   addresses are picked off the stack, so a name may be a leftover of an earlier call.
 - Seen on a Framework Desktop (Ryzen AI Max+ 395) in December 2026: the kernel reaches the desktop with its own drivers for NVMe, USB and the
   RTL8126A, finds the KVM's keyboard and mouse, and shuts down in order. The GLKVM's video capture sometimes sticks (the API shows a
-  `real_resolution` but no signal, and pictures are refused with 503) until the KVM itself is restarted; the log does not need it.
+  `real_resolution` but no signal, and pictures are refused with 503) until the KVM itself is restarted; neither the log nor the kernel's own pictures need it.

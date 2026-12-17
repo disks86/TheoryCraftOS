@@ -48,7 +48,7 @@ struct Request {
 [[nodiscard]] Optional<network::Ipv4Address> parse_dotted_quad(StringView text);
 
 // What the runner may tell the machine over the log's connection, one word a line.
-enum class HostCommand : uint8_t { None, Restart, PowerOff };
+enum class HostCommand : uint8_t { None, Restart, PowerOff, Picture };
 
 // Puts the runner's bytes together into commands. A line that is no command, or is too long to be one, is dropped.
 class HostCommandReader {

@@ -134,6 +134,7 @@ class FakeKvm(http.server.ThreadingHTTPServer):
         self.atx_asked = 0
         self.deaf_presses = 0               # (so many presses of the power button do not switch the machine on)
         self.gl_board = True                 # (False: a PiKVM's power board)
+        self.blind = False                   # (True: the capture is stuck, no pictures)
         self.tokens = set()
         self.images = {}                  # (name: complete)
         self.drive = {"image": None, "connected": False, "cdrom": False, "rw": False}
@@ -368,7 +369,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.answer({"ocr": {"enabled": True, "langs": {"default": [], "available": []}}})
 
     def get_streamer_snapshot(self):
-        if not self.server.watchers or not self.server.machine.on():
+        if not self.server.watchers or not self.server.machine.on() or self.server.blind:
             raise Refused(503, "UnavailableError", "Service Unavailable")
         if "ocr" in self.query:
             # (what the kernel printed stands in for what a reader would make of the screen)

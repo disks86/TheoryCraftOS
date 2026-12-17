@@ -40,7 +40,7 @@ The run ends at the first of:
   --timeout SECONDS the whole run after the restart                          -> timed out
 
 Exit status, as scripts/qemu-run.py: 0 passed, 1 failed, 2 timed out, 3 hung, 4 crashed, 5 not started. The log goes to <build>/hil/log.txt and the
-last picture of the screen to <build>/hil/screen.jpg. Afterwards the machine is restarted without the drive, which is how it was before.
+last picture of the screen to <build>/hil/screen.jpg (screen.png: sent by the kernel, because the KVM had none). Afterwards the machine is restarted without the drive, which is how it was before.
 """
 
 import argparse
@@ -89,6 +89,7 @@ CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 ESP_START, ESP_BYTES = 1 << 20, 512 << 20
 ATTACH = "attach"                               # (in the boot menu's keys: plug the USB drive in now, not before the restart)
 REBOOT_GRACE = 5                               # (seconds from the end of the connection to the drive being taken away: the last writes)
+MAX_PICTURE = 64 << 20                         # (bytes of a picture that the machine sends)
 POWER_ON_WAIT = 15            # seconds for the power board to say that the machine is on (about 7 were seen)
 
 
@@ -526,6 +527,8 @@ class LogReceiver:
         self.restarted = False                   # (a second boot: the log began again)
         self.closed = False                      # (the machine closed the connection itself, as it does when it shuts down)
         self.last_sign = self.last_growth = time.monotonic()
+        self.pictures = []                       # (connections that bring a picture of the screen: [socket, bytes, size])
+        self.picture = None                      # (the last one that came whole; empty if the machine has none to give)
         self.longest_silence = 0.0                   # (seconds between two signs of life of one connection)
 
     def poll(self):
@@ -544,6 +547,8 @@ class LogReceiver:
                 self.waiting.append([sock, b"", now + 10])
         for entry in list(self.waiting):
             self.greet(entry, now)
+        for entry in list(self.pictures):
+            self.take_picture(entry)
         if self.machine:
             try:
                 while data := self.machine.recv(65536):
@@ -575,8 +580,12 @@ class LogReceiver:
         self.waiting.remove(entry)
         greeting, _, rest = data.partition(b"\n")
         words = greeting.split(b" ")
-        if len(words) != 4 or words[:2] != [b"TCOS-HARDWARE-TEST", b"1"] or not secrets.compare_digest(words[2], self.token.encode()) or not words[3].isdigit():
+        if len(words) != 4 or words[0] not in (b"TCOS-HARDWARE-TEST", b"TCOS-HARDWARE-PICTURE") or words[1] != b"1" or not secrets.compare_digest(words[2], self.token.encode()) or not words[3].isdigit():
             sock.close()                         # (not the machine this run started)
+            return
+        if words[0] == b"TCOS-HARDWARE-PICTURE":
+            self.pictures.append([sock, rest, min(int(words[3]), MAX_PICTURE)])
+            self.take_picture(self.pictures[-1])
             return
         if self.machine:
             self.end_connection(closed=False)
@@ -591,6 +600,34 @@ class LogReceiver:
             self.position = start
         self.skip = max(0, self.position - start)
         self.take(rest)
+
+    def take_picture(self, entry):
+        sock, data, size = entry
+        try:
+            while len(data) < size:
+                chunk = sock.recv(65536)
+                if not chunk:
+                    raise OSError("cut short")
+                data += chunk
+                entry[1] = data
+            self.picture = data[:size]
+        except BlockingIOError:
+            return
+        except OSError:
+            pass
+        self.pictures.remove(entry)
+        sock.close()
+
+    def ask_picture(self, seconds=10):
+        """The screen as the machine itself sees it, a PNG file read back from its video memory; None if it does not answer or cannot."""
+        self.picture = None
+        if not self.command("picture"):
+            return None
+        give_up = time.monotonic() + seconds
+        while self.picture is None and self.machine and time.monotonic() < give_up:
+            self.receive()
+            time.sleep(0.02)
+        return self.picture if self.picture and self.picture.startswith(b"\x89PNG") else None
 
     def take(self, data):
         data = data.replace(b"\0", b"")          # (the signs of life)
@@ -626,7 +663,7 @@ class LogReceiver:
             self.partial = b""
 
     def close(self):
-        for sock in [self.listener, self.machine] + [entry[0] for entry in self.waiting]:
+        for sock in [self.listener, self.machine] + [entry[0] for entry in self.waiting + self.pictures]:
             if sock:
                 sock.close()
         self.file.close()
@@ -657,6 +694,19 @@ class Judge:
 
     def shut_down(self):
         return (FAILED, "the machine shut down before the expected line") if self.until else (PASSED, "the machine shut down in order")
+
+
+def save_picture(screen, receiver, path, tries=4):
+    """The screen to `path` (.jpg) from the KVM, or, when that has no picture, from the machine itself (.png). (the file or None, an error text or None)"""
+    error = screen.save(path, tries) if screen else "no video"
+    if not error:
+        return path, None
+    if not (data := receiver.ask_picture()):
+        return None, error
+    path = os.path.splitext(path)[0] + ".png"
+    with open(path, "wb") as f:
+        f.write(data)
+    return path, None
 
 
 def watch(args, receiver, judge, screen, folder, started):
@@ -692,7 +742,7 @@ def watch(args, receiver, judge, screen, folder, started):
         if now - started > args.timeout:
             return TIMED_OUT, f"no decision in {args.timeout:.0f} s"
         if next_picture and now >= next_picture:
-            screen.save(os.path.join(folder, f"screen-{pictures:03}.jpg"), tries=1)
+            save_picture(screen, receiver, os.path.join(folder, f"screen-{pictures:03}.jpg"), tries=1)
             pictures += 1
             next_picture = time.monotonic() + args.snapshot_every
         time.sleep(0.05)
@@ -871,7 +921,7 @@ def command_run(args):
     log_path = os.path.join(folder, "log.txt")
     receiver = LogReceiver(listen, args.port or settings.get("port", DEFAULT_PORT), token, log_path)
     name = f"{IMAGE_PREFIX}{token[:8]}.img"
-    screen = None
+    screen = picture = None
     touched = False                              # (the drive is ours: put it back at the end)
     ours = False                                 # (the machine too: until this run restarts it, it is somebody else's and is never reset)
     outcome, reason, started = NOT_STARTED, "", time.monotonic()
@@ -904,9 +954,14 @@ def command_run(args):
                 time.sleep(0.4)
             press(kvm, boot_menu)
         outcome, reason = watch(args, receiver, judge, screen, folder, started)
-        if not os.path.exists(os.path.join(folder, "screen.jpg")):
-            if error := screen.save(os.path.join(folder, "screen.jpg")):
+        if os.path.exists(os.path.join(folder, "screen.jpg")):
+            picture = os.path.join(folder, "screen.jpg")
+        else:
+            picture, error = save_picture(screen, receiver, os.path.join(folder, "screen.jpg"))
+            if error:
                 say(f"no picture of the screen: {error}")
+            elif picture.endswith(".png"):
+                say("the KVM has no picture of the screen: the machine sent its own")
     except KeyboardInterrupt:
         outcome, reason = FAILED, "interrupted"
     finally:
@@ -927,7 +982,7 @@ def command_run(args):
     if args.quiet:
         return outcome
     print(f"hil-run: log {log_path} ({len(receiver.lines)} lines)" +
-          (f", screen {os.path.join(folder, 'screen.jpg')}" if os.path.exists(os.path.join(folder, "screen.jpg")) else ""))
+          (f", screen {picture}" if picture else ""))
     if receiver.longest_silence > 5:
         print(f"hil-run: the machine was silent for {receiver.longest_silence:.0f} s at the longest (a heartbeat comes every second)")
     for line in receiver.lines:
