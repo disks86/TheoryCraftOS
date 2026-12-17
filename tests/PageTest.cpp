@@ -5916,6 +5916,51 @@ static void test_inner_scrolling() {
   CHECK(a.live == 0);
 }
 
+// Scripts that measure while the page is still being read: sizes of what is there so far, as it is styled by then.
+static void test_early_layout_with(TestAllocator& a) {
+  MediaEnvironment media;
+  media.width = 300;
+  media.height = 200;
+  font::FontSet fonts(a);
+  fonts.add_bundled_fonts();
+  FakeEnvironment env(a);
+  env.files["http://example.com/s.css"] = ".late{width:77px;height:5px}";
+  env.blobs["http://example.com/dot.png"] = make_picture(a, 4, 4, 0xFFFF0000u);
+  Page page(a, env, "http://example.com/", media, true);
+  page.set_layout_fonts(&fonts);
+  page.load("<!doctype html><style>body{margin:0} div{height:20px} #scroll{overflow:auto;height:30px} #scroll p{height:100px;margin:0}</style><link rel=stylesheet href=s.css><div id=a>one</div>"
+            "<script>function h(id) { return document.getElementById(id).offsetHeight; } function box(id) { var r = document.getElementById(id).getBoundingClientRect(); return [r.x, r.y, r.width, r.height].join(); }"
+            "console.log(h('a'), box('a'), document.body.offsetHeight, document.documentElement.scrollHeight, document.getElementById('b'));</script>"
+            "<div id=b class=late>two</div><script>console.log(box('b'), document.body.offsetHeight, document.getElementById('b').offsetTop, document.getElementById('b').clientWidth);"
+            "document.getElementById('a').style.height = '50px'; console.log(box('b'), getComputedStyle(document.getElementById('b')).width);</script>"
+            "<span id=s>text</span><div id=scroll><p>x</p></div><script>console.log(box('s').split(',')[2] > 10, document.getElementById('s').getClientRects().length, document.getElementById('scroll').scrollHeight);"
+            "document.getElementById('scroll').scrollTop = 15; console.log(document.getElementById('scroll').scrollTop, document.querySelector('p').getBoundingClientRect().y - document.getElementById('scroll').getBoundingClientRect().y);</script>"
+            "<div style='width:60px'><b id=lines>word word word</b></div><script>var l = document.getElementById('lines').getClientRects(); console.log(l.length, l[0].y < l.item(1).y, l[2].height > 5, document.createElement('p').getClientRects().length);</script>"
+            "<style>#a{height:7px !important}</style><script>console.log(h('a'));</script><script defer src='data:text/javascript,console.log(1)'></script>"
+            "<img id=pic src=dot.png><script>document.addEventListener('DOMContentLoaded', function () { console.log('ready', h('scroll'), box('b')); });"
+            "addEventListener('load', function () { var i = document.getElementById('pic'); console.log('load', i.offsetWidth === i.naturalWidth && i.offsetWidth > 0, document.createElement('div').offsetHeight); });</script>"
+            "<iframe srcdoc=\"<style>body{margin:0}</style><p id=p style='width:40px;height:30px'></p><script>var r = document.getElementById('p').getBoundingClientRect(); parent.console.log('frame', r.width, r.height)</script>\"></iframe>");
+  const std::string log(page.log().data(), page.log().size());
+  const std::string wanted =
+      "20 0,0,300,20 20 200 null\n0,20,77,5 25 20 77\n0,50,77,5 77px\ntrue 1 100\n15 -15\n3 true true 0\n7\n";
+  CHECK(log.find(wanted) == 0 && log.find("ready 30 0,7,77,5\nload true 0\n") != std::string::npos);
+  if (log.find(wanted) != 0 || log.find("load true 0") == std::string::npos) printf("%s\n", log.c_str());
+  PagePicture picture(a);
+  CHECK(page.render_picture(&picture, fonts));
+  const std::string after(page.log().data(), page.log().size());
+  CHECK(after.find("frame 40 30\n") != std::string::npos);
+  if (after.find("frame 40 30") == std::string::npos) printf("%s\n", after.c_str());
+  // without fonts to lay out with there is nothing to measure
+  Page blind(a, env, "http://example.com/", media, true);
+  blind.load("<div id=a style='height:20px'></div><script>console.log(document.getElementById('a').offsetHeight)</script>");
+  CHECK(std::string(blind.log().data(), blind.log().size()) == "0\n");
+}
+static void test_early_layout() {
+  TestAllocator a;
+  test_early_layout_with(a);
+  CHECK(a.live == 0);
+}
+
 // The Tab key steps through links, controls and what has a tabindex; Enter follows a link; the ring is drawn for the keyboard only.
 static void test_keyboard_focus_with(TestAllocator& a) {
   MediaEnvironment media;
@@ -8502,6 +8547,11 @@ int main(int argc, char** argv) {
     printf(g_failed ? "%d check(s) failed\n" : "page font tests passed\n", g_failed);
     return g_failed ? 1 : 0;
   }
+  if (getenv("ONLY_LAYOUT")) {   // (just measuring while the page loads)
+    test_early_layout();
+    printf(g_failed ? "%d check(s) failed\n" : "measuring tests passed\n", g_failed);
+    return g_failed ? 1 : 0;
+  }
   if (getenv("ONLY_SVG")) {   // (just the filters and the text of drawings)
     test_styled_svg();
     test_svg_filters_and_text();
@@ -8549,6 +8599,7 @@ int main(int argc, char** argv) {
   test_script_fonts();
   test_inner_scrolling();
   test_keyboard_focus();
+  test_early_layout();
   test_styled_svg();
   test_svg_filters_and_text();
   test_canvas_fonts();

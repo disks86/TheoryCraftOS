@@ -338,10 +338,11 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool scroll_box(dom::Node* node, ScrollBox* out) override;
   void scroll_box_to(dom::Node* node, int32_t x, int32_t y) override;
   bool node_rect(dom::Node* node, double* rect8) override;
+  bool node_boxes(dom::Node* node, List<NodeBox>* out) override;
   int node_clips(dom::Node* node) override;
   bool elements_at_point(double x, double y, List<dom::Node*>* out) override;
   bool fetch_classic_script(StringView address, String* text) override { return fetch_text_via_sw(address, "script", kMaxScriptBytes, text); }
-  bool layout_ready() override { return geometry_ready_; }
+  bool layout_ready() override { return pictured_; }
   bool confirm(StringView text) override { return env_.confirm(text); }
   void scroll_to(int32_t y) override;
   bool pip_supported() override { return env_.pip_supported(); }
@@ -591,6 +592,11 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   uint32_t computed_cache_focus_ = 0;
   static constexpr uint64_t kMaxComputedStyles = 32768;   // (YouTube reads the style of more than 4096 elements over and over: a smaller cache is cleared all the time)
   Dictionary<uint32_t, BoxRect> geometry_;   // node serial -> its box on the page as the last picture laid it out
+  struct InlinePiece {
+    uint32_t node = 0;
+    NodeBox box;
+  };
+  List<InlinePiece> inline_pieces_;          // where the inline elements are on each line
   paint::HitMap hit_map_;                    // what the last picture says is under each point (elementFromPoint)
   bool geometry_ready_ = false;
   font::FontSet* layout_fonts_ = nullptr;   // (set_layout_fonts)
@@ -600,6 +606,11 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   uint64_t geometry_done_us_ = 0;
   bool geometry_busy_ = false;
   void refresh_geometry(bool force = false);
+  bool ensure_geometry();
+  bool pictured_ = false;            // there was a picture
+  bool load_told_ = false;           // `load` was fired, or is about to be
+  bool objects_early_ = false;       // ... and the pictures fetched, before that, because a script measured
+  uint64_t early_layout_us_ = 0;     // the time layouts took before the first picture
   int32_t scroll_y_ = 0;
   void record_geometry(const layout::BoxTree& tree);
   void record_inline_boxes(const layout::BoxTree& tree, const layout::Box& container, int64_t x100, int64_t y100);

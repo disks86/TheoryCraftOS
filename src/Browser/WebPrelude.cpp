@@ -8358,7 +8358,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     if (plainRect) {
       method(EP, 'getBoundingClientRect', function () { var r = plainRect.call(this); return new DOMRect(r.x, r.y, r.width, r.height); });
       var plainRects = EP.getClientRects;
-      if (plainRects) method(EP, 'getClientRects', function () { var l = plainRects.call(this); var out = []; for (var i = 0; i < l.length; i++) out.push(new DOMRect(l[i].x, l[i].y, l[i].width, l[i].height)); return out; });
+      if (plainRects) method(EP, 'getClientRects', function () { var l = plainRects.call(this); var out = []; for (var i = 0; i < l.length; i++) out.push(new DOMRect(l[i].x, l[i].y, l[i].width, l[i].height)); Object.defineProperty(out, 'item', { value: function (i) { return out[i >>> 0] || null; } }); return out; });
     }
   }());
 

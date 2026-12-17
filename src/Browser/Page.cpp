@@ -144,7 +144,7 @@ Page::Page(allocators::IAllocator& allocator, IPageEnvironment& environment, Str
       workers_(allocator),
       computed_cache_(allocator),
       geometry_(allocator),
-      hit_map_(allocator),
+      inline_pieces_(allocator), hit_map_(allocator),
       scroll_offsets_(allocator),
       scroll_areas_(allocator),
       scrolled_(allocator) {
@@ -531,6 +531,7 @@ bool Page::load_document(StringView html) {
     EventInit bubbling;
     bubbling.cancelable = false;
     bindings_->dispatch(doc_.root(), "DOMContentLoaded", bubbling);
+    load_told_ = true;
     bindings_->set_ready_state("complete");
     EventInit plain;
     plain.cancelable = false;
@@ -873,7 +874,9 @@ bool Page::render(HtmlDocument* out) {
   rendered_version_ = doc_.version();
   caret_dirty_ = false;
   rendered_media_ = media_;
+  pictured_ = true;
   deliver_object_events();
+  if (layout_fonts_) tell_font_news();
   return ok;
 }
 
@@ -944,6 +947,7 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
   scroll_dirty_ = false;
   fonts_dirty_ = false;
   rendered_media_ = media_;
+  pictured_ = true;
   deliver_object_events();
   fire_scroll_events();
   tell_font_news();
@@ -1478,6 +1482,7 @@ void Page::scroll_node_into_view(dom::Node* node) {
 // their parent's border box, so the offsets of the ancestors are added on the way down).
 void Page::record_geometry(const layout::BoxTree& tree) {
   geometry_.clear();
+  inline_pieces_.clear();
   geometry_ready_ = true;
   geometry_version_ = doc_.version();
   geometry_serials_ = doc_.node_count();
@@ -1515,6 +1520,24 @@ void Page::record_geometry(const layout::BoxTree& tree) {
     }
     for (uint64_t i = 0; i < b.children.count(); ++i) stack.push_back({b.children[i], x, y});
   }
+}
+
+// What scripts measure comes from the last layout. Before the first picture there is none: a script that runs while the page is still being read makes one of what
+// has been read so far, and again when more of it is there, so that the sizes it gets are right. (Up to kMostEarlyLayout for the whole page: a page that measures
+// in hundreds of scripts must come up at some point, and then the sizes are as old as refresh_geometry() lets them be.)
+bool Page::ensure_geometry() {
+  if (pictured_) {
+    if (geometry_version_ != doc_.version()) refresh_geometry();
+  } else if (!geometry_ready_ || geometry_version_ != doc_.version() || (load_told_ && !objects_early_)) {
+    constexpr uint64_t kMostEarlyLayout = 2000000;
+    if (load_told_) {   // (who waited for `load` finds the pictures of the page in place, at their sizes)
+      objects_early_ = true;
+      objects_.sync(doc_, object_environment(), address_.view(), media_, this);
+    }
+    refresh_geometry(!geometry_ready_ || early_layout_us_ < kMostEarlyLayout);
+    early_layout_us_ += geometry_cost_us_;
+  }
+  return geometry_ready_;
 }
 
 // A script asks for a size after the page changed: the boxes are made and laid out again (not painted), so that what it measures is what is there now. A page
@@ -1558,8 +1581,10 @@ void Page::record_inline_boxes(const layout::BoxTree& tree, const layout::Box& c
     piece.y = static_cast<double>(y100 + f.y.to_px100()) / 100.0;
     piece.width = static_cast<double>(f.width.to_px100()) / 100.0;
     piece.height = static_cast<double>(f.height.to_px100()) / 100.0;
-    if (const BoxRect* known = geometry_.find(b.node)) {
-      if (!known->pieces) continue;
+    const BoxRect* known = geometry_.find(b.node);
+    if (known && !known->pieces) continue;
+    if (!inline_pieces_.push_back({b.node, {piece.x, piece.y, piece.width, piece.height}})) [[unlikely]] note_error("Out of memory keeping where the lines are");
+    if (known) {
       const double right = known->x + known->width > piece.x + piece.width ? known->x + known->width : piece.x + piece.width;
       const double bottom = known->y + known->height > piece.y + piece.height ? known->y + known->height : piece.y + piece.height;
       piece.x = known->x < piece.x ? known->x : piece.x;
@@ -1583,8 +1608,7 @@ bool Page::settle_scrolling(layout::BoxTree& tree) {
 }
 
 bool Page::scroll_box(dom::Node* node, ScrollBox* out) {
-  if (!node || !geometry_ready_) return false;
-  if (geometry_version_ != doc_.version()) refresh_geometry();
+  if (!node || !ensure_geometry()) return false;
   for (const paint::ScrollArea& a : scroll_areas_) {
     if (a.node != node->serial) continue;
     *out = {a.x, a.y, a.max_x, a.max_y, a.view.width, a.view.height};
@@ -1633,8 +1657,7 @@ void Page::fire_scroll_events() {
 }
 
 bool Page::node_rect(dom::Node* node, double* rect8) {
-  if (!node || !geometry_ready_ || !dom::is_connected(node)) return false;
-  if (geometry_version_ != doc_.version()) refresh_geometry();
+  if (!node || !dom::is_connected(node) || !ensure_geometry()) return false;
   if (geometry_scrolled_ || geometry_fonts_) refresh_geometry(true);   // (a script scrolled a box, or loaded a font, and asks where things are now)
   const BoxRect* r = geometry_.find(node->serial);
   if (!r && node->serial > geometry_serials_) {   // (an element made since the last layout has no box in it yet: the budget would make it 0 x 0, and
@@ -1653,8 +1676,19 @@ bool Page::node_rect(dom::Node* node, double* rect8) {
   return true;
 }
 
+bool Page::node_boxes(dom::Node* node, List<NodeBox>* out) {
+  double r[8];
+  out->clear();
+  if (!node_rect(node, r)) return false;
+  const BoxRect* box = geometry_.find(node->serial);
+  if (!box || !box->pieces) return out->push_back({r[0], r[1], r[2], r[3]});
+  for (const InlinePiece& piece : inline_pieces_.view())
+    if (piece.node == node->serial && !out->push_back(piece.box)) [[unlikely]] return false;
+  return true;
+}
+
 int Page::node_clips(dom::Node* node) {
-  if (!node || !geometry_ready_) return -1;
+  if (!node || !ensure_geometry()) return -1;
   const BoxRect* r = geometry_.find(node->serial);
   return r ? (r->clips ? 1 : 0) : -1;
 }
@@ -3220,6 +3254,7 @@ bool Page::sync_frames() {
     f->page = UniquePointer<Page>::make(allocator_, allocator_, f->env, address.view(), frame_media, scripts_enabled_ && !sandboxed);
     if (!f->page) continue;
     f->page->set_script_limits(instruction_limit_, memory_limit_);
+    f->page->set_layout_fonts(layout_fonts_);
     f->page->set_parent(this, n->serial, depth_ + 1);
     f->page->set_visible(!hidden_);
     f->page->set_character_set(frame_charset);
