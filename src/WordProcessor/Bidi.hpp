@@ -22,6 +22,7 @@
 // to right, odd runs right to left. Splitting a line by its levels (L1, L2) is DocumentLayout's.
 #pragma once
 #include "Allocators/IAllocator.hpp"
+#include "Font/MarkPlace.hpp"
 #include "ObjectContainer/List.hpp"
 #include "Utility/ArrayView.hpp"
 #include "Utility/StringView.hpp"
@@ -39,8 +40,8 @@ namespace wordprocessor {
 bool is_combining_mark(uint32_t code_point);
 
 // Where a Hebrew mark sits on its letter.
-enum class MarkPlace : uint8_t { None, Centre, Right, Left, Above, Below };
-MarkPlace hebrew_mark_place(uint32_t code_point);
+using font::MarkPlace;
+using font::hebrew_mark_place;
 
 // The character a right-to-left run shows instead of this one: brackets open the other way round. The same one if it has no mirror.
 // A mirrored character takes as many bytes of UTF-8 as the original.

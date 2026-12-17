@@ -29,9 +29,11 @@ constexpr StringView kMonoName = "TCOS Mono";
 constexpr StringView kFallbackName = "TCOS Fallback";
 constexpr StringView kScriptureName = "TCOS Scripture";
 constexpr StringView kSymbolsName = "TCOS Symbols";
+constexpr StringView kArabicName = "TCOS Arabic";
 constexpr uint32_t kFallbackInstance = 0xFFFFFFFFu;
 constexpr uint32_t kSpecialFaceKey = 0x3FFFFE;  // glyph cache face ids of the console font (+1: the tofu box)
 constexpr uint32_t kMaxFamilies = 16;
+constexpr uint32_t kGsubTag = 0x47535542;  // "GSUB"
 
 char lower(char c) { return c >= 'A' && c <= 'Z' ? static_cast<char>(c + 32) : c; }
 
@@ -247,11 +249,11 @@ bool parse_unicode_range(StringView css, List<CodepointRange>* out) {
 }
 
 namespace {
-uint64_t g_next_serial = 0;   // (sets are made one at a time, at start-up of a page or the system)
+uint64_t g_next_serial = 0;
 }
 
 FontSet::FontSet(allocators::IAllocator& allocator, GlyphCacheLimits cache_limits)
-    : serial_(++g_next_serial), allocator_(allocator), faces_(allocator), instances_(allocator), instance_index_(allocator), cache_(allocator, cache_limits), fallback_(allocator) {}
+    : serial_(__atomic_add_fetch(&g_next_serial, 1, __ATOMIC_RELAXED)), allocator_(allocator), faces_(allocator), instances_(allocator), instance_index_(allocator), cache_(allocator, cache_limits), fallback_(allocator), asked_(allocator), complex_(allocator) {}
 
 bool FontSet::add_face(UniquePointer<Face>&& face) {
   if (!face || faces_.count() >= kMaxFaces) return false;
@@ -265,7 +267,7 @@ void FontSet::add_bundled_family(ArrayView<const BundledFontInfo> infos) {
     UniquePointer<Face> face = UniquePointer<Face>::make(allocator_, allocator_);
     if (!face) return;
     face->family.assign(info.family);
-    face->weight = info.weight;
+    face->weight = face->weight_max = info.weight;
     face->style = info.italic ? FontStyle::Italic : FontStyle::Normal;
     face->stretch = 100;
     face->bundled = true;
@@ -283,6 +285,7 @@ bool FontSet::add_bundled_fonts() {
   add_bundled_family(bundled_fallback_faces());
   add_bundled_family(bundled_scripture_faces());
   add_bundled_family(bundled_symbols_faces());
+  add_bundled_family(bundled_arabic_faces());
   return faces_.count() != 0;
 }
 
@@ -293,12 +296,13 @@ bool FontSet::add_web_font(const WebFontDescriptor& d, ConstByteView data, uint3
   const uint64_t room = kMaxWebFontBytes - web_font_bytes_;
   if (!font_to_sfnt(data, &loaded->storage, room < kMaxSingleFontBytes ? room : kMaxSingleFontBytes)) return false;
   if (!loaded->font.parse(loaded->storage.view())) return false;
+  loaded->forms.parse(loaded->font.table(kGsubTag));
   UniquePointer<Face> face = UniquePointer<Face>::make(allocator_, allocator_);
   if (!face || !face->family.assign(d.family)) [[unlikely]] return false;
   const FaceMetrics& fm = loaded->font.metrics();
-  face->weight = d.weight ? d.weight : fm.weight;
+  face->weight = face->weight_max = d.weight ? d.weight : fm.weight;
   face->style = d.style_from_file ? (fm.italic ? FontStyle::Italic : FontStyle::Normal) : d.style;
-  face->stretch = d.stretch ? d.stretch : fm.stretch;
+  face->stretch = face->stretch_max = d.stretch ? d.stretch : fm.stretch;
   for (const CodepointRange& r : d.ranges)
     if (!face->ranges.push_back(r)) [[unlikely]] return false;
   web_font_bytes_ += loaded->storage.size();
@@ -313,12 +317,14 @@ TrueTypeFont* FontSet::load(uint32_t face_id) {
   if (face_id >= faces_.count()) return nullptr;
   Face& f = *faces_[face_id];
   if (f.broken) return nullptr;
+  if (f.pending) return nullptr;
   if (!f.loaded) {
     UniquePointer<LoadedFont> loaded = UniquePointer<LoadedFont>::make(allocator_, allocator_);
     if (!loaded || !f.bundled || !font_to_sfnt(f.bundled_data, &loaded->storage, kMaxSingleFontBytes) || !loaded->font.parse(loaded->storage.view())) {
       f.broken = true;
       return nullptr;
     }
+    loaded->forms.parse(loaded->font.table(kGsubTag));
     f.loaded = static_cast<UniquePointer<LoadedFont>&&>(loaded);
   }
   return &f.loaded->font;
@@ -326,7 +332,7 @@ TrueTypeFont* FontSet::load(uint32_t face_id) {
 
 const TrueTypeFont* FontSet::font_of(uint32_t face) { return load(face); }
 
-ConstByteView FontSet::sfnt_of(uint32_t face) { return load(face) ? faces_[face]->loaded->storage.view() : ConstByteView(); }
+ConstByteView FontSet::sfnt_of(uint32_t face) { return load(face) ? faces_[face]->loaded->sfnt() : ConstByteView(); }
 
 bool FontSet::face_info(uint32_t face, FaceInfo* out) const {
   if (face >= faces_.count()) return false;
@@ -348,7 +354,9 @@ bool FontSet::covers(const Face& face, uint32_t codepoint) const {
 
 // CSS Fonts 4 section 5.2 as a sort key (smaller is better): stretch distance first, then style, then weight.
 uint64_t FontSet::rank(const Face& face, const Instance& instance) const {
-  const uint32_t d = instance.stretch, s = face.stretch;
+  // (a face with a range has the value that is asked for if it lies in it, or the nearest end)
+  const auto nearest = [](uint32_t want, uint32_t low, uint32_t high) { return want < low ? low : want > high ? high : want; };
+  const uint32_t d = instance.stretch, s = nearest(d, face.stretch, face.stretch_max);
   const uint32_t stretch_key = d <= 100 ? (s <= d ? d - s : 1000 + (s - d)) : (s >= d ? s - d : 1000 + (d - s));
   uint32_t style_key;
   switch (instance.style) {
@@ -356,7 +364,7 @@ uint64_t FontSet::rank(const Face& face, const Instance& instance) const {
     case FontStyle::Oblique: style_key = face.style == FontStyle::Oblique ? 0 : face.style == FontStyle::Italic ? 1 : 2; break;
     default: style_key = face.style == FontStyle::Normal ? 0 : face.style == FontStyle::Oblique ? 1 : 2; break;
   }
-  const uint32_t wd = instance.weight, w = face.weight;
+  const uint32_t wd = instance.weight, w = nearest(wd, face.weight, face.weight_max);
   uint32_t weight_key;
   if (wd >= 400 && wd <= 500) {
     if (w >= wd && w <= 500) weight_key = w - wd;
@@ -409,6 +417,7 @@ void FontSet::rebuild_groups(Instance& instance) {
   append_family_faces(instance, kFallbackName);
   append_family_faces(instance, kScriptureName);
   append_family_faces(instance, kSymbolsName);
+  append_family_faces(instance, kArabicName);
   instance.ascii_face.clear();
   instance.ascii_glyph.clear();
   for (uint32_t i = 0; i < 128; ++i) {
@@ -416,6 +425,83 @@ void FontSet::rebuild_groups(Instance& instance) {
     instance.ascii_glyph.push_back(0);
   }
   instance.generation = generation_;
+}
+
+bool FontSet::use_web_fonts(const SharedPointer<const WebFontList>& list) {
+  if (list.get() == web_fonts_.get()) return true;
+  while (faces_.count() != 0 && faces_[faces_.count() - 1]->web_index != kNone) faces_.remove_at(faces_.count() - 1);   // (they were added last)
+  web_fonts_ = list;
+  pending_faces_ = 0;
+  asked_.clear();
+  ++generation_;
+  // (face numbers are given out anew: glyphs kept under the old ones, here and wherever the serial tells sets apart, are not theirs)
+  cache_.clear();
+  serial_ = __atomic_add_fetch(&g_next_serial, 1, __ATOMIC_RELAXED);
+  if (!list) return true;
+  bool ok = true;
+  for (uint32_t i = 0; i < list->faces.count(); ++i) {
+    const WebFontFace& web = *list->faces[i];
+    if (web.failed) continue;
+    UniquePointer<Face> face = UniquePointer<Face>::make(allocator_, allocator_);
+    if (!face || !face->family.assign(web.family.view())) [[unlikely]] return false;
+    face->weight = web.weight_min;
+    face->weight_max = web.weight_max;
+    face->style = web.style;
+    face->stretch = web.stretch_min;
+    face->stretch_max = web.stretch_max;
+    face->web_index = i;
+    for (const CodepointRange& r : web.ranges.view()) ok = face->ranges.push_back(r) && ok;
+    if (web.file) {
+      face->loaded = UniquePointer<LoadedFont>::make(allocator_, allocator_);
+      if (!face->loaded) [[unlikely]] return false;
+      face->loaded->file = web.file;
+      if (!face->loaded->font.parse(web.file->sfnt.view())) [[unlikely]] continue;
+    } else {
+      face->pending = true;
+      ++pending_faces_;
+    }
+    ok = add_face(static_cast<UniquePointer<Face>&&>(face)) && ok;
+  }
+  return ok;
+}
+
+bool FontSet::find_wanted(FontHandle font, StringView utf8, List<uint32_t>* wanted) {
+  if (pending_faces_ == 0) return true;
+  Instance& instance = *instance_at(font.instance);
+  const uint32_t groups = static_cast<uint32_t>(instance.group_starts.count());
+  uint64_t at = 0;
+  while (at < utf8.size()) {
+    const uint32_t cp = decode_utf8(utf8, &at);
+    const uint64_t key = uint64_t{font.instance} << 32 | cp;
+    if (asked_.contains(key)) continue;
+    if (!asked_.put(key, 1)) [[unlikely]] return false;
+    // Family after family, as when a glyph is looked for; in a family the faces from the best match on, until one is not loaded or has the character.
+    bool settled = false;
+    for (uint32_t g = 0; g < groups && !settled; ++g) {
+      const uint32_t begin = instance.group_starts[g];
+      const uint32_t end = g + 1 < groups ? instance.group_starts[g + 1] : static_cast<uint32_t>(instance.group_faces.count());
+      uint32_t glyph = 0;
+      const uint32_t real = pick(instance, begin, end, cp, &glyph);
+      const uint64_t real_rank = real == kUnresolved ? UINT64_MAX : rank(*faces_[real], instance);
+      uint32_t best = kUnresolved;
+      uint64_t best_rank = real_rank;
+      for (uint32_t i = begin; i < end; ++i) {
+        const Face& f = *faces_[instance.group_faces[i]];
+        if (!f.pending || !covers(f, cp)) continue;
+        const uint64_t r = rank(f, instance);
+        if (r > best_rank || (r == best_rank && best == kUnresolved && instance.group_faces[i] < real)) continue;   // (of faces that match as well, the last rule wins)
+        best = f.web_index;
+        best_rank = r;
+      }
+      if (best != kUnresolved) {
+        bool known = false;
+        for (const uint32_t w : wanted->view()) known = known || w == best;
+        if (!known && !wanted->push_back(best)) [[unlikely]] return false;
+      }
+      settled = best != kUnresolved || real != kUnresolved;
+    }
+  }
+  return true;
 }
 
 FontHandle FontSet::match(const FontQuery& q) {
@@ -465,7 +551,7 @@ uint32_t FontSet::pick(const Instance& instance, uint32_t begin, uint32_t end, u
     const Face& f = *faces_[id];
     if (f.broken || !covers(f, codepoint)) continue;
     const uint64_t r = rank(f, instance);
-    if (best != kUnresolved && r >= best_rank) continue;
+    if (best != kUnresolved && (f.web_index == kNone ? r >= best_rank : r > best_rank)) continue;   // (of web fonts that match as well, the last rule wins)
     const TrueTypeFont* tt = load(id);
     if (!tt) continue;
     const uint32_t g = tt->glyph_for_codepoint(codepoint);
@@ -518,7 +604,7 @@ uint32_t FontSet::primary_face(Instance& instance) {
       const Face& f = *faces_[id];
       if (f.broken || !covers(f, ' ')) continue;
       const uint64_t r = rank(f, instance);
-      if (best != kUnresolved && r >= best_rank) continue;
+      if (best != kUnresolved && (f.web_index == kNone ? r >= best_rank : r > best_rank)) continue;   // (of web fonts that match as well, the last rule wins)
       if (!load(id)) continue;
       best = id;
       best_rank = r;

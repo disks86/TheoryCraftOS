@@ -834,39 +834,10 @@ HostClass::Set ctx_set(Vm& vm, JsObject* o, JsString* key, const Value& value) {
       uint32_t color;
       if (parse_color(t, &color)) s.shadow_color = color;
     } else {   // font: "italic bold 16px/20px Arial, sans-serif"
-      double size = 0;
-      bool bold = false, have_size = false;
-      uint64_t i = 0;
-      while (i < t.size()) {
-        while (i < t.size() && (t[i] == ' ' || t[i] == '\t')) ++i;
-        const uint64_t start = i;
-        while (i < t.size() && t[i] != ' ' && t[i] != '\t') ++i;
-        const StringView word = t.substr(start, i - start);
-        if (word.empty()) break;
-        if (word.equals_ignore_case("bold") || word.equals_ignore_case("bolder") || word.equals("600") || word.equals("700") || word.equals("800") || word.equals("900")) bold = true;
-        else if (!have_size) {
-          StringView num = word;
-          const uint64_t slash = num.find('/');
-          if (slash != StringView::npos) num = num.first(slash);
-          double v = 0;
-          uint64_t j = 0;
-          bool any = false;
-          while (j < num.size() && num[j] >= '0' && num[j] <= '9') { v = v * 10 + (num[j++] - '0'); any = true; }
-          if (j < num.size() && num[j] == '.') {
-            ++j;
-            double scale = 0.1;
-            while (j < num.size() && num[j] >= '0' && num[j] <= '9') { v += (num[j++] - '0') * scale; scale /= 10; any = true; }
-          }
-          const StringView unit = num.substr(j);
-          if (any && (unit.equals("px") || unit.equals("pt") || unit.equals("em") || unit.equals("rem") || unit.equals("%") || unit.empty() == false)) {
-            size = unit.equals("pt") ? v * 4 / 3 : unit.equals("em") || unit.equals("rem") ? v * 16 : unit.equals("%") ? v * 16 / 100 : v;
-            have_size = true;
-          }
-        }
-      }
-      if (have_size && size > 0) {
-        s.font_size = size;
-        s.font_bold = bold;
+      CanvasFontSpec spec;
+      if (parse_canvas_font(t, 16, &spec) && spec.size > 0) {
+        s.font_size = spec.size;
+        s.font_bold = spec.weight >= 600;
         const uint64_t n = t.size() < sizeof s.font_text ? t.size() : sizeof s.font_text;
         for (uint64_t k = 0; k < n; ++k) s.font_text[k] = t[k];
         s.font_text_length = static_cast<uint8_t>(n);
@@ -1636,7 +1607,9 @@ bool text_call(Vm& vm, const Value& self, const Value* args, uint32_t argc, bool
   double max_width = 1e300;
   if (argc > 3 && !args[3].is_undefined() && !vm.to_number(args[3], &max_width)) return false;
   if (!finite(x) || !finite(y)) return true;
-  if (stroke) bm->stroke_text(text.view(), x, y, max_width);
+  CanvasFont font;
+  if (objects.canvas_font(bm->state(), text, &font)) (void)draw_canvas_text(*bm, vm.allocator(), font, text, x, y, max_width, stroke);
+  else if (stroke) bm->stroke_text(text.view(), x, y, max_width);
   else bm->fill_text(text.view(), x, y, max_width);
   objects.mark_dirty();
   return true;
@@ -1648,18 +1621,21 @@ NATIVE(ctx_measure_text) {
   CTX();
   String text(vm.allocator());
   if (!arg_text(vm, arg_at(args, argc, 0), &text)) return false;
-  const double w = bm->measure_text(text.view());
-  const double fs = bm->state().font_size;
+  const double size = bm->state().font_size;
+  CanvasTextMetrics t;
+  CanvasFont font;
+  if (!objects.canvas_font(bm->state(), text, &font) || !measure_canvas_text(vm.allocator(), font, text, bm->state().text_align, bm->state().text_baseline, &t)) {
+    t.width = t.right = bm->measure_text(text.view());
+    t.ascent = t.font_ascent = size * 0.75, t.descent = t.font_descent = size * 0.25;
+  }
+  const struct {
+    const char* name;
+    double value;
+  } values[] = {{"width", t.width}, {"actualBoundingBoxLeft", t.left}, {"actualBoundingBoxRight", t.right}, {"actualBoundingBoxAscent", t.ascent},
+                {"actualBoundingBoxDescent", t.descent}, {"fontBoundingBoxAscent", t.font_ascent}, {"fontBoundingBoxDescent", t.font_descent}, {"emHeightAscent", t.font_ascent},
+                {"emHeightDescent", t.font_descent}};
   JsObject* m = vm.new_object(impl(vm).text_metrics_proto);
-  vm.define_named(m, "width", num_value(w));
-  vm.define_named(m, "actualBoundingBoxLeft", num_value(0));
-  vm.define_named(m, "actualBoundingBoxRight", num_value(w));
-  vm.define_named(m, "actualBoundingBoxAscent", num_value(fs * 12.0 / 16.0));
-  vm.define_named(m, "actualBoundingBoxDescent", num_value(fs * 4.0 / 16.0));
-  vm.define_named(m, "fontBoundingBoxAscent", num_value(fs * 12.0 / 16.0));
-  vm.define_named(m, "fontBoundingBoxDescent", num_value(fs * 4.0 / 16.0));
-  vm.define_named(m, "emHeightAscent", num_value(fs * 12.0 / 16.0));
-  vm.define_named(m, "emHeightDescent", num_value(fs * 4.0 / 16.0));
+  for (const auto& v : values) vm.define_named(m, v.name, num_value(v.value));
   vm.define_named(m, "alphabeticBaseline", num_value(0));
   *result = Value::make_object(m);
   return true;

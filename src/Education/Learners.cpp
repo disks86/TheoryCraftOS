@@ -71,19 +71,16 @@ void Study::used(uint32_t more) {
   reach(seconds, kEnoughMinutes * 60, kEnoughMinutes * 60);
 }
 
-bool Learner::rename(StringView name) {
-  name = name.trimmed();
-  if (name.size() > kMaxName) {
-    uint64_t end = kMaxName;
-    while (end > 0 && (static_cast<uint8_t>(name[end]) & 0xC0) == 0x80) --end;
-    name = name.first(end).trimmed();
-  }
-  return !name.empty() && name_.assign(name);
-}
+bool Learner::rename(StringView name) { return assign_name(name, kMaxName, &name_); }
 
 Study* Learner::study(const Id& content) {
   if (Study* s = studies_.find(content)) return s;
   return studies_.count() < kMaxStudies && studies_.put(content, Study()) ? studies_.find(content) : nullptr;
+}
+
+QuizTry* Learner::quiz(const Id& id) {
+  if (QuizTry* t = quizzes_.find(id)) return t;
+  return quizzes_.count() < kMaxQuizzes && quizzes_.put(id, QuizTry()) ? quizzes_.find(id) : nullptr;
 }
 
 bool Learner::path_of(const Id& id, String* out) { return out->assign(layout::kEducationLearners) && out->push_back('/') && append_id(id, out) && out->append(kEnding); }
@@ -105,7 +102,18 @@ bool Learner::write(String* text) const {
     }
     if (!list.push(one)) [[unlikely]] return false;
   }
-  return all.set_text("name", name_) && all.set("studies", list) && ai::write_json(all, ai::JsonStyle{}, text);
+  ai::Value quizzes = ai::Value::array(allocator_);
+  for (const auto& e : quizzes_) {      // "answers": "1-0", one for each question up to the last that has one: right, none, wrong
+    const QuizTry& t = e.value;
+    ai::Value one = ai::Value::object(allocator_);
+    String marks(allocator_);
+    digits.clear();
+    for (uint32_t i = 0; i < QuizTry::kMaxQuestions && t.answered >> i; ++i)
+      if (!marks.push_back(!(t.answered >> i & 1) ? '-' : t.right >> i & 1 ? '1' : '0')) [[unlikely]] return false;
+    if (!append_id(e.key, &digits) || !one.set_text("quiz", digits) || !one.set_text("answers", marks) || !one.set("begun", ai::Value::integer(static_cast<int64_t>(t.begun))) ||
+        !one.set("finished", ai::Value::integer(static_cast<int64_t>(t.finished))) || !one.set("handedIn", ai::Value::boolean(t.handed_in)) || !quizzes.push(one)) [[unlikely]] return false;
+  }
+  return all.set_text("name", name_) && all.set("studies", list) && all.set("quizzes", quizzes) && ai::write_json(all, ai::JsonStyle{}, text);
 }
 
 bool Learner::load(filesystem::IFileSystem& files) {
@@ -132,6 +140,23 @@ bool Learner::load(filesystem::IFileSystem& files) {
     Study* kept = study(content);
     if (!kept) [[unlikely]] return false;
     *kept = s;
+  }
+  const ai::Value& quizzes = all.get("quizzes");
+  for (uint64_t i = 0; quizzes.is_array() && i < quizzes.size(); ++i) {
+    const ai::Value& one = quizzes.at(i);
+    Id id;
+    if (!parse_id(one.get("quiz").as_text(), &id)) continue;
+    QuizTry* t = quiz(id);
+    if (!t) [[unlikely]] return false;
+    *t = QuizTry();
+    const StringView marks = one.get("answers").as_text();
+    for (uint32_t q = 0; q < marks.size() && q < QuizTry::kMaxQuestions; ++q) {
+      t->answered |= uint64_t{marks[q] == '0' || marks[q] == '1'} << q;
+      t->right |= uint64_t{marks[q] == '1'} << q;
+    }
+    const int64_t begun = one.get("begun").as_int(), finished = one.get("finished").as_int();
+    t->begun = begun > 0 ? static_cast<uint64_t>(begun) : 0, t->finished = finished > 0 ? static_cast<uint64_t>(finished) : 0;
+    t->handed_in = one.get("handedIn").as_bool();
   }
   return true;
 }

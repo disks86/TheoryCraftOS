@@ -52,6 +52,7 @@ class MapText {
   struct Glyph {
     uint32_t face, glyph;
     float x, y, advance;
+    float right, up;   // how far from there it is drawn (the marks of Arabic and Hebrew)
   };
   List<Glyph> glyphs_;
   font::GlyphRun run_;

@@ -16,6 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "Education/Channel.hpp"
+#include "Education/H5p.hpp"
 #include "Ai/Value.hpp"
 #include "Utility/Move.hpp"
 
@@ -35,7 +36,7 @@ struct TypeNames {
 };
 constexpr TypeNames kTypes[] = {
     {FileType::Mp4, "mp4", "video/mp4"}, {FileType::Webm, "webm", "video/webm"}, {FileType::Mp3, "mp3", "audio/mpeg"}, {FileType::Pdf, "pdf", "application/pdf"},
-    {FileType::Epub, "epub", "application/epub+zip"}, {FileType::Zip, "zip", "application/zip"}, {FileType::Perseus, "perseus", "application/zip"}, {FileType::Vtt, "vtt", "text/vtt"},
+    {FileType::Epub, "epub", "application/epub+zip"}, {FileType::Zip, "zip", "application/zip"}, {FileType::Perseus, "perseus", "application/zip"}, {FileType::H5p, "h5p", "application/zip"}, {FileType::Vtt, "vtt", "text/vtt"},
     {FileType::Png, "png", "image/png"}, {FileType::Jpg, "jpg", "image/jpeg"}, {FileType::Gif, "gif", "image/gif"}, {FileType::Json, "json", "application/json"},
 };
 
@@ -71,6 +72,8 @@ bool same_language(StringView a, StringView b) {
 }
 
 }  // namespace
+
+bool can_show(Kind kind) { return kind != Kind::Topic && kind != Kind::Other && (kind != Kind::H5p || !h5p_core().empty()); }
 
 bool parse_id(StringView text, Id* out) {
   uint64_t part[2] = {};

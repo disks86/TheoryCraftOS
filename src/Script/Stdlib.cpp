@@ -51,11 +51,11 @@ const char kStdlib[] = R"JSLIB((function (g) {
     for (var j = 0; j < count; j++) this[to + j] = copy[j];
     return this;
   });
-  def(AP, 'toReversed', function () { return this.slice().reverse(); });
-  def(AP, 'toSorted', function (compare) { return this.slice().sort(compare); });
-  def(AP, 'toSpliced', function () { var copy = this.slice(); copy.splice.apply(copy, arguments); return copy; });
+  def(AP, 'toReversed', function () { return AP.slice.call(this).reverse(); });
+  def(AP, 'toSorted', function (compare) { return AP.slice.call(this).sort(compare); });
+  def(AP, 'toSpliced', function () { var copy = AP.slice.call(this); copy.splice.apply(copy, arguments); return copy; });
   def(AP, 'with', function (index, value) {
-    var copy = this.slice(); index = toInt(index); if (index < 0) index += copy.length;
+    var copy = AP.slice.call(this); index = toInt(index); if (index < 0) index += copy.length;
     if (index < 0 || index >= copy.length) throw new RangeError('Invalid index : ' + index);
     copy[index] = value; return copy;
   });

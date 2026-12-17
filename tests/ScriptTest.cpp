@@ -251,9 +251,37 @@ static void test_objects() {
 }
 
 static void test_arrays_and_strings() {
+  // Those that change an array change an array-like as well (jQuery pushes into its objects); what they read, read and answer is as in other engines.
+  {
+    const auto after = [&](const char* call, const char* expected) {
+      const std::string text = std::string("(function () { var A = Array.prototype, o = {0: 'b', 1: 'a', 2: 'c', length: 3}, r = ") + call + "; return (r === o ? 'same' : JSON.stringify(r)) + ' ' + JSON.stringify(o) })()";
+      if (!is(text.c_str(), expected)) printf("  %s\n", call);
+      CHECK(is(text.c_str(), expected));
+    };
+    after("A.push.call(o, 'z', 'y')", R"(5 {"0":"b","1":"a","2":"c","3":"z","4":"y","length":5})");
+    after("A.push.apply(o, [])", R"(3 {"0":"b","1":"a","2":"c","length":3})");
+    after("A.pop.call(o)", R"("c" {"0":"b","1":"a","length":2})");
+    after("A.shift.call(o)", R"("b" {"0":"a","1":"c","length":2})");
+    after("A.unshift.call(o, 'z')", R"(4 {"0":"z","1":"b","2":"a","3":"c","length":4})");
+    after("A.splice.call(o, 1, 1, 'q', 'r')", R"(["a"] {"0":"b","1":"q","2":"r","3":"c","length":4})");
+    after("A.splice.call(o, 0, 2)", R"(["b","a"] {"0":"c","length":1})");
+    after("A.reverse.call(o)", R"(same {"0":"c","1":"a","2":"b","length":3})");
+    after("A.sort.call(o)", R"(same {"0":"a","1":"b","2":"c","length":3})");
+    after("A.sort.call(o, function (x, y) { return x < y ? 1 : -1 })", R"(same {"0":"c","1":"b","2":"a","length":3})");
+    after("A.fill.call(o, 'f', 1)", R"(same {"0":"b","1":"f","2":"f","length":3})");
+    after("A.toSorted.call(o)", R"(["a","b","c"] {"0":"b","1":"a","2":"c","length":3})");
+    after("A.toReversed.call(o)", R"(["c","a","b"] {"0":"b","1":"a","2":"c","length":3})");
+    after("A.with.call(o, 1, 'w')", R"(["b","w","c"] {"0":"b","1":"a","2":"c","length":3})");
+    after("A.toSpliced.call(o, 0, 1)", R"(["a","c"] {"0":"b","1":"a","2":"c","length":3})");
+    after("A.toString.call(o)", R"("[object Object]" {"0":"b","1":"a","2":"c","length":3})");
+    CHECK(is("(function () { var o = {}; Array.prototype.push.call(o, 'x'); var e = {}; Array.prototype.pop.call(e); return JSON.stringify(o) + JSON.stringify(e) })()", R"({"0":"x","length":1}{"length":0})"));
+    CHECK(is("Array.prototype.map.call('abc', function (c) { return c + c }).join() + Array.prototype.slice.call('xy').length + Array.prototype.slice.call({length: '2', 1: 'k'}).join('-') + Array.prototype.join.call({})", "aa,bb,cc2-k"));
+    CHECK(is("(function () { function F() {} F.prototype = {length: 0, push: [].push}; var f = new F(); f.push(1, 2); return f.length + ' ' + F.prototype.length })()", "2 0"));
+    CHECK(is("(function () { var o = {1: 'x', length: 3}; Array.prototype.reverse.call(o); return Object.keys(o).join() })()", "1,length"));
+  }
   // Array.prototype methods work on array-likes (a NodeList is one): the copy of the elements is what they read
   CHECK(is("var al = {length: 3, 0: 'a', 1: 'b', 2: 'c'}; Array.prototype.map.call(al, function (x) { return x + x; }).join() + ':' + Array.prototype.slice.call(al, 1).join('') + ':' + Array.prototype.indexOf.call(al, 'c')", "aa,bb,cc:bc:2"));
-  CHECK(is("var ok = 0; try { Array.prototype.map.call(5, function () {}); } catch (e) { ok = e instanceof TypeError; } String(ok)", "true"));
+  CHECK(is("var ok = 0; try { Array.prototype.map.call(null, function () {}); } catch (e) { ok = e instanceof TypeError; } String(ok && Array.prototype.map.call(5, function () {}).length === 0)", "true"));
   // a global that is a getter on the window is read by its bare name too (YouTube defines Polymer that way), and `typeof` sees it
   CHECK(is("var store = {x: 7}; Object.defineProperty(this, 'Acc', {get: function () { return store; }, set: function (v) { store = v; }, configurable: true}); Acc.x + ':' + typeof Acc + ':' + typeof NoSuchGlobal", "7:object:undefined"));
   // a \u escape inside a name (Angular writes q.id.ɵprov): the name is the decoded text, in a property name, a variable and a declaration

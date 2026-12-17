@@ -18,11 +18,14 @@
 #pragma once
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
+#include "Font/Bidi.hpp"
 #include "Font/BundledFonts.hpp"
 #include "Font/FontTypes.hpp"
 #include "Font/GlyphCache.hpp"
+#include "Font/JoiningForms.hpp"
 #include "Font/Shaper.hpp"
 #include "Font/TrueType.hpp"
+#include "Font/WebFonts.hpp"
 #include "ObjectContainer/Dictionary.hpp"
 #include "ObjectContainer/List.hpp"
 #include "Utility/ByteBuffer.hpp"
@@ -60,11 +63,6 @@ namespace font {
 
 enum class GenericFamily : uint8_t { Serif, SansSerif, Monospace };
 
-// An inclusive code point interval, as in @font-face unicode-range.
-struct CodepointRange {
-  uint32_t first = 0;
-  uint32_t last = 0;
-};
 // Parses a CSS unicode-range value ("U+0000-00FF, U+0131, U+4??") and appends the intervals. False on a syntax
 // error (what was parsed so far stays in `out`) or if memory ran out.
 bool parse_unicode_range(StringView css, List<CodepointRange>* out);
@@ -105,6 +103,7 @@ class FontSet {
  public:
   static constexpr uint32_t kFaceBitmap = 0xFFFFFFFEu;  // ShapedGlyph::face for the Font8x16 console font
   static constexpr uint32_t kFaceTofu = 0xFFFFFFFFu;    // ... for the "no glyph" box
+  static constexpr uint32_t kFaceNone = 0xFFFFFFFCu;    // ... for a character that another glyph shows (the alef of a lam-alef): nothing to draw
   static constexpr uint32_t kMaxFaces = 4096;
   static constexpr uint64_t kMaxWebFontBytes = 32ull * 1024 * 1024;  // all web fonts together (decoded)
   static constexpr uint64_t kMaxSingleFontBytes = 8ull * 1024 * 1024;
@@ -125,6 +124,14 @@ class FontSet {
   // or limits are hit, in which case the @font-face should be treated as failed. Names and styles match
   // case-insensitively. Handles from match() stay valid and pick up the new face on their next use.
   bool add_web_font(const WebFontDescriptor& descriptor, ConstByteView data, uint32_t* face_id = nullptr);
+
+  // The fonts of the page that is measured or painted: they take the place of the ones of the last call (null: none). The same list again costs nothing. A face whose
+  // file is not loaded yet, or could not be, draws nothing: the next family of the list stands in. Handles stay valid. Not for a set that add_web_font() is used on.
+  // False if memory ran out (some of the fonts are then missing).
+  bool use_web_fonts(const SharedPointer<const WebFontList>& list);
+  // The faces of that list which `utf8` in this font would be drawn with, and which are not loaded yet: their numbers are added to `wanted` (each once).
+  // False if memory ran out.
+  bool find_wanted(FontHandle font, StringView utf8, List<uint32_t>* wanted);
 
   // Resolves a CSS font request to a handle. Never fails; if too many distinct requests were made, the oldest
   // shared handle (plain sans-serif) is returned. Matching is cached.
@@ -153,18 +160,25 @@ class FontSet {
   GlyphCache& glyph_cache() { return cache_; }
 
  private:
+  static constexpr uint32_t kUnresolved = 0xFFFFFFFDu;
+  static constexpr uint32_t kNone = 0xFFFFFFFFu;
   struct LoadedFont {
     explicit LoadedFont(allocators::IAllocator& a) : storage(a), font(a) {}
-    ByteBuffer storage;  // the sfnt; `font` views into it
+    ByteBuffer storage;                     // the sfnt; `font` views into it ...
+    SharedPointer<const WebFontFile> file;  // ... or the page's file it is in
+    ConstByteView sfnt() const { return file ? file->sfnt.view() : storage.view(); }
     TrueTypeFont font;
+    JoiningForms forms;  // (views into `storage` too)
   };
   struct Face {
     explicit Face(allocators::IAllocator& a) : family(a), ranges(a) {}
     String family;
-    uint16_t weight = 400;
+    uint16_t weight = 400, weight_max = 400;    // (a web font can serve a range of weights and widths; the others: both the same)
     FontStyle style = FontStyle::Normal;
-    uint16_t stretch = 100;
+    uint16_t stretch = 100, stretch_max = 100;
     bool bundled = false;
+    bool pending = false;        // declared by the page, its file not loaded: passed over when a glyph is looked for
+    uint32_t web_index = kNone;  // its place in the list of use_web_fonts()
     ConstByteView bundled_data;
     List<CodepointRange> ranges;
     UniquePointer<LoadedFont> loaded;
@@ -184,7 +198,6 @@ class FontSet {
     List<uint32_t> ascii_glyph;
   };
 
-  static constexpr uint32_t kUnresolved = 0xFFFFFFFDu;
 
   bool add_face(UniquePointer<Face>&& face);
   void add_bundled_family(ArrayView<const BundledFontInfo> faces);
@@ -198,8 +211,30 @@ class FontSet {
   uint32_t pick(const Instance& instance, uint32_t begin, uint32_t end, uint32_t codepoint, uint32_t* glyph);
   uint32_t primary_face(Instance& instance);
   uint32_t resolve(Instance& instance, uint32_t codepoint, uint32_t* glyph);
-  Fixed shape_into(FontHandle font, StringView utf8, const ShapeOptions& options, GlyphRun* run, bool* ok);
+  enum class Shaped : uint8_t { Done, OutOfMemory, Complex };   // (Complex: it has text that runs from right to left, which is shape_complex()'s)
+  Fixed shape_into(FontHandle font, StringView utf8, const ShapeOptions& options, GlyphRun* run, Shaped* outcome);
   Fixed advance_of(uint32_t face, uint32_t glyph, Fixed size);
+  // Text that joins or runs from right to left (ComplexShaper.cpp).
+  struct Item {
+    uint32_t codepoint, cluster;
+  };
+  struct ComplexText {   // kept between calls, so that shaping a word does not allocate
+    explicit ComplexText(allocators::IAllocator& a) : items(a), codepoints(a), links(a), levels(a), piece_starts(a), piece_levels(a), piece_order(a), paragraph(a), piece(a), scratch(a) {}
+    List<Item> items;
+    List<uint32_t> codepoints;
+    List<uint8_t> links, levels;
+    List<uint32_t> piece_starts;
+    List<uint8_t> piece_levels;
+    List<uint32_t> piece_order;
+    bidi::Paragraph paragraph;
+    List<ShapedGlyph> piece;
+    GlyphRun scratch;
+  };
+  [[nodiscard]] bool shape_complex(FontHandle font, StringView utf8, const ShapeOptions& options, GlyphRun* run);
+  [[nodiscard]] bool shape_piece(Instance& instance, Fixed size, uint64_t begin, uint64_t end, bool rtl, const ShapeOptions& options);
+  uint32_t joined_glyph(uint32_t face, uint32_t glyph, uint32_t codepoint, uint8_t links);
+  uint32_t lam_alef_glyph(uint32_t face, uint32_t lam_glyph, uint32_t alef_glyph, uint32_t alef, bool joins_previous);
+  void place_marks(Fixed size, ArrayView<ShapedGlyph> cell);
   const GlyphBitmap* special_bitmap(const GlyphKey& key, uint32_t codepoint, Fixed size);
 
   allocators::IAllocator& allocator_;
@@ -208,9 +243,13 @@ class FontSet {
   Dictionary<uint64_t, uint32_t> instance_index_;
   GlyphCache cache_;
   Instance fallback_;  // plain sans-serif: the handle of a request that could not get an instance of its own
+  ComplexText complex_;
   uint64_t serial_ = 0;
   uint32_t generation_ = 0;
   uint64_t web_font_bytes_ = 0;
+  SharedPointer<const WebFontList> web_fonts_;   // (use_web_fonts)
+  uint32_t pending_faces_ = 0;
+  Dictionary<uint64_t, uint8_t> asked_;          // instance << 32 | code point that find_wanted() has looked at since the faces changed
   bool bundled_added_ = false;
 };
 

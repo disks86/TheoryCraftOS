@@ -471,6 +471,7 @@ WebBrowser::WebBrowser(allocators::IAllocator& allocator)
   mouse_handler_ = {&WebBrowser::on_mouse, this};
   resize_handler_ = {&WebBrowser::on_view_resized, this};
   scroll_handler_ = {&WebBrowser::on_view_scrolled, this};
+  area_handler_ = {&WebBrowser::on_area_scrolled, this};
   timer_handler_ = {&WebBrowser::on_timers, this};
   caret_handler_ = {&WebBrowser::on_caret, this};
   visibility_handler_ = {&WebBrowser::on_visibility, this};
@@ -481,6 +482,7 @@ WebBrowser::WebBrowser(allocators::IAllocator& allocator)
   page_.on_key_pressed(Handler::immediate(&WebBrowser::route_key, this));
   page_.on_resized(Handler::immediate(&WebBrowser::route_resize, this));
   page_.on_scrolled(Handler::immediate(&WebBrowser::route_scroll, this));
+  page_.on_area_scrolled(Handler::immediate(&WebBrowser::route_area_scroll, this));
   page_.on_selection_changed(Handler::immediate(&WebBrowser::on_selection, this));
   page_.set_clock(&uptime_ms_);
 
@@ -1646,6 +1648,11 @@ void WebBrowser::on_form_key(void* self, Control&) {
     bool taken;
     if (k == Key::Character && (character < 32 || character > 126)) taken = false;
     else taken = b->live_->key(k, character, mods);
+    if (!taken && k == Key::Tab && !control) {      // past the last thing on the page (or before the first): on to the next control of the window
+      UiGuard lock(&b->page_);
+      if (b->page_.focused() && b->window()) b->window()->focus_next(!(args.modifiers & hardware::modifier::kShift));
+      continue;
+    }
     if (!taken && !b->view_key(args)) b->page_.scroll_key(args);
   }
   b->settle();
@@ -1821,6 +1828,16 @@ void WebBrowser::on_node_click(void* self, Control&) {
 
 // The window changed size (or the colour scheme was switched): the page is told the new viewport.
 void WebBrowser::on_view_resized(void* self, Control&) { static_cast<WebBrowser*>(self)->update_media(); }
+
+void WebBrowser::on_area_scrolled(void* self, Control&) {
+  auto* b = static_cast<WebBrowser*>(self);
+  uint32_t node;
+  int32_t x, y;
+  bool any = false;
+  while (b->page_.take_area_scroll(&node, &x, &y))
+    if (b->live_) b->live_->scroll_area_to(node, x, y), any = true;
+  if (any) b->settle();
+}
 
 void WebBrowser::on_view_scrolled(void* self, Control&) {
   auto* b = static_cast<WebBrowser*>(self);

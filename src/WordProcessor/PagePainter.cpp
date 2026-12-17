@@ -71,13 +71,20 @@ void PagePainter::draw_text(IPageSink& sink, font::FontHandle font, StringView t
     const uint8_t first = glyph.cluster < text.size() ? static_cast<uint8_t>(text[glyph.cluster]) : 0;
     // Tabs and soft line breaks are places, not pictures.
     const bool blank = first == '\t' || (first == 0xE2 && text.size() - glyph.cluster >= 3 && text.substr(glyph.cluster, 3).equals(kLineBreak));
-    if (!blank) {
+    if (!blank && glyph.face != font::FontSet::kFaceNone) {
+      // (Hebrew marks have their place from the layout; those of Arabic have it from the font, as the letters that are one shape with the next one do)
+      const bool offset = (glyph.flags & font::ShapedGlyph::kMark) && font::hebrew_mark_place(glyph.codepoint) == font::MarkPlace::None;
+      if ((glyph.flags & font::ShapedGlyph::kLigature) && first_of_cluster) {
+        uint64_t next = index + 1;
+        while (next < glyphs.size() && glyphs[next].face != font::FontSet::kFaceNone) ++next;
+        if (next < glyphs.size() && glyphs[next].cluster < xs.size() && xs[glyphs[next].cluster] < pen) pen = xs[glyphs[next].cluster];
+      }
       PageGlyph placed;
       placed.font = font;
       placed.face = glyph.face;
       placed.glyph = glyph.glyph;
-      placed.x = pen;
-      placed.baseline = baseline;
+      placed.x = pen + (offset ? glyph.x_offset : 0);
+      placed.baseline = baseline - (offset ? font::fixed_round(glyph.y_offset) : 0);
       const bool selected = (glyph.cluster >= selected_from) & (glyph.cluster < selected_to);
       placed.color = selected ? selected_color : color;
       if (first_of_cluster && glyph.cluster < text.size()) {

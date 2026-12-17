@@ -196,12 +196,19 @@ struct School {
   std::string channel = id('c', 1), maths = id('1', 1), reading = id('1', 2);
   std::string video = id('2', 1), exercise = id('2', 2), app = id('2', 3), book = id('2', 4), slides = id('2', 5), paper = id('2', 6), coach = id('2', 7), activity = id('2', 8), sound = id('2', 9), copy = id('2', 10);
   std::string film = std::string(2500000, 'F') + "film", small_film = std::string(90000, 'S') + "small", english = "WEBVTT\n\n00:00.000 --> 00:01.000\nHello\n", french = "WEBVTT\n\n00:00.000 --> 00:01.000\nBonjour\n";
-  std::string questions, program, epub, pdf = "%PDF-1.4 made up", advice = "%PDF-1.4 for teachers", h5p = "PK made up", slide1 = "\x89PNG one", slide2 = "\x89PNG two", mp3 = std::string(40000, 'M');
+  std::string questions, program, epub, pdf = "%PDF-1.4 made up", advice = "%PDF-1.4 for teachers", h5p, slide1 = "\x89PNG one", slide2 = "\x89PNG two", mp3 = std::string(40000, 'M');
 
   explicit School(allocators::IAllocator& a) {
     questions = zip(a, {{"exercise.json", R"({"all_assessment_items": ["q1", "q2", "gone"], "mastery_model": "m_of_n", "m": 2, "n": 3, "randomize": true})"},
                         {"q1.json", R"({"question": {"content": "2 + 2", "widgets": {}}})"}, {"q2.json", R"({"question": {"content": "3 + 3", "widgets": {}}})"}, {"images/a.svg", "<svg/>"}});
     program = zip(a, {{"index.html", "<!DOCTYPE html><title>App</title><script src=\"code/run.js\"></script>"}, {"code/run.js", "1"}, {"a b.png", "picture"}});
+    // The main program needs two others, one of which needs the other (and, by mistake, the main one), and the other is in a folder with its full version.
+    h5p = zip(a, {{"h5p.json", R"({"title": "x", "mainLibrary": "H5P.Quiz", "preloadedDependencies": [{"machineName": "H5P.Quiz", "majorVersion": "1", "minorVersion": 2}, {"machineName": "Base", "majorVersion": 3, "minorVersion": 1}, {"machineName": "Gone", "majorVersion": 1, "minorVersion": 0}]})"},
+                  {"content/content.json", R"({"text": "</script>2 + 2"})"}, {"content/images/a b.png", "picture"},
+                  {"H5P.Quiz-1.2/library.json", R"({"preloadedJs": [{"path": "quiz.js"}], "preloadedCss": [{"path": "quiz.css"}], "preloadedDependencies": [{"machineName": "Helper", "majorVersion": 1, "minorVersion": 1}]})"},
+                  {"H5P.Quiz-1.2/quiz.js", "quiz"}, {"H5P.Quiz-1.2/quiz.css", "style"}, {"H5P.Quiz-1.20/library.json", "{}"},
+                  {"Helper-1.1/library.json", R"({"preloadedJs": [{"path": "help/me.js"}], "preloadedDependencies": [{"machineName": "Base", "majorVersion": 3, "minorVersion": 1}, {"machineName": "H5P.Quiz", "majorVersion": 1, "minorVersion": 2}]})"},
+                  {"Helper-1.1/help/me.js", "helper"}, {"Base-3.1.7/library.json", R"({"preloadedJs": [{"path": "base.js"}]})"}, {"Base-3.1.7/base.js", "base"}});
     epub = zip(a, {{"mimetype", "application/epub+zip"},
                    {"META-INF/container.xml", R"(<?xml version="1.0"?><container xmlns="urn:oasis:names:tc:opendocument:xmlns:container"><rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>)"},
                    {"OEBPS/content.opf", R"(<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf"><manifest><item id="b" href="text/two%20b.xhtml"/><item id="a" href="text/one.xhtml"/></manifest><spine><itemref idref="a"/><itemref idref="b"/></spine></package>)"},
@@ -241,7 +248,7 @@ struct School {
   }
   void serve(allocators::IAllocator& a, FakeStudio* s) const {
     s->channel(channel, index(a));
-    for (const auto& f : {std::pair<std::string, std::string>{film, "mp4"}, {small_film, "mp4"}, {english, "vtt"}, {french, "vtt"}, {questions, "perseus"}, {program, "zip"}, {epub, "epub"}, {pdf, "pdf"}, {advice, "pdf"}, {slide1, "png"}, {slide2, "png"}, {mp3, "mp3"}})
+    for (const auto& f : {std::pair<std::string, std::string>{film, "mp4"}, {small_film, "mp4"}, {english, "vtt"}, {french, "vtt"}, {questions, "perseus"}, {program, "zip"}, {epub, "epub"}, {h5p, "h5p"}, {pdf, "pdf"}, {advice, "pdf"}, {slide1, "png"}, {slide2, "png"}, {mp3, "mp3"}})
       s->file(f.first, f.second);
   }
 };

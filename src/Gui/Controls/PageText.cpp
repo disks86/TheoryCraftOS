@@ -49,7 +49,7 @@ constexpr bool is_space(uint32_t c) { return c == ' ' || (c >= '\t' && c <= '\r'
 constexpr bool is_invisible(uint32_t c) { return c == 0xAD || (c >= 0x200B && c <= 0x200F) || (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) || c == 0xFEFF; }
 constexpr bool in_word(uint32_t c) {
   if (c < 0x80) return c - '0' < 10 || (c | 0x20) - 'a' < 26 || c == '_';
-  return !is_space(c) && c >= 0xAA && c != 0xAB && c != 0xBB && c != 0xB7 && c != 0xBF && !(c >= 0x2010 && c <= 0x206F) && !(c >= 0x3001 && c <= 0x3020);
+  return !is_space(c) && c >= 0xAA && c != 0xAB && c != 0xBB && c != 0xB7 && c != 0xBF && c != 0x60C && c != 0x61B && c != 0x61F && c != 0x6D4 && !(c >= 0x2010 && c <= 0x206F) && !(c >= 0x3001 && c <= 0x3020);
 }
 
 uint32_t lower(uint32_t c) {
@@ -130,7 +130,7 @@ bool PageText::build(const paint::DisplayList& list) {
     const StringView words = list.text(op);
     if (text_.size() + words.size() >= UINT32_MAX / 2) break;
     if (last) {
-      const bool same_row = op.baseline - last_baseline < 3 && last_baseline - op.baseline < 3 && r.area.x >= last->area.right();
+      const bool same_row = op.baseline - last_baseline < 3 && last_baseline - op.baseline < 3 && (r.area.x >= last->area.right() || r.area.right() <= last->area.x);
       StringView between = "\n";
       if (op.joint == paint::TextJoint::Same) between = StringView();
       else if (op.joint == paint::TextJoint::Space) between = text_.view().ends_with(" ") || words.starts_with(" ") ? StringView() : StringView(" ");
@@ -221,16 +221,12 @@ bool PageText::shape(const paint::DisplayList& list, font::FontSet& fonts, const
     q.size = spec.size;
     q.default_generic = spec.default_generic;
   }
-  font::ShapeOptions options;
-  options.letter_spacing = op.letter_spacing64;
-  options.word_spacing = op.word_spacing64;
-  return fonts.shape(fonts.match(q), list.text(op), options, &shaped_) && shaped_.width > 0;
+  return fonts.shape(fonts.match(q), list.text(op), op.shape_options(), &shaped_) && shaped_.width > 0;
 }
 
 int32_t PageText::offset_in(const paint::DisplayList& list, font::FontSet& fonts, const Run& run, uint32_t bytes) {
   if (!shape(list, fonts, list.op(run.op))) return 0;
-  int64_t x = 0;
-  for (const font::ShapedGlyph& g : shaped_.glyphs) x += g.cluster < bytes ? g.advance : 0;
+  const int64_t x = font::caret_position(shaped_, bytes);
   return static_cast<int32_t>(x * run.area.width / shaped_.width);      // (the area may be larger or smaller than the run: it can be under a transform)
 }
 
@@ -253,19 +249,17 @@ bool PageText::position_at(const paint::DisplayList& list, font::FontSet& fonts,
     best = &r, best_row = row, best_column = column;
   }
   if (!best) return false;
-  *position = best->from + (x >= best->area.right() ? best->length : 0);
+  const bool behind = right_to_left(list, *best) ? x <= best->area.x : x >= best->area.right();
+  *position = best->from + (behind ? best->length : 0);
   if (x <= best->area.x || x >= best->area.right() || !shape(list, fonts, list.op(best->op))) return true;
   const int64_t wanted = int64_t{x - best->area.x} * shaped_.width / best->area.width;
-  int64_t at = 0;
-  for (const font::ShapedGlyph& g : shaped_.glyphs) {
-    if (wanted < at + g.advance / 2) {
-      *position = best->from + (g.cluster < best->length ? g.cluster : best->length);
-      return true;
-    }
-    at += g.advance;
-  }
-  *position = best->from + best->length;
+  *position = best->from + static_cast<uint32_t>(font::offset_at(shaped_, static_cast<font::Fixed>(wanted), best->length));
   return true;
+}
+
+bool PageText::runs_left(const paint::DisplayList& list, uint32_t position) const {
+  const uint64_t at = run_at(position);
+  return at < runs_.count() ? runs_[at].from <= position && right_to_left(list, runs_[at]) : runs_.count() > 0 && right_to_left(list, runs_[runs_.count() - 1]);
 }
 
 uint32_t PageText::step(uint32_t position, bool forward, bool word) const {

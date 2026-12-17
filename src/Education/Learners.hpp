@@ -22,6 +22,7 @@
 #pragma once
 #include <stdint.h>
 #include "Education/Channel.hpp"
+#include "Education/Classroom.hpp"
 #include "FileSystem/IFileSystem.hpp"
 #include "ObjectContainer/Dictionary.hpp"
 #include "Utility/UniquePointer.hpp"
@@ -57,8 +58,8 @@ struct Study {
 
 class Learner {
  public:
-  static constexpr uint32_t kMaxName = 60, kMaxStudies = 200000;
-  Learner(allocators::IAllocator& a, const Id& id) : allocator_(a), id_(id), name_(a), studies_(a) {}
+  static constexpr uint32_t kMaxName = 60, kMaxStudies = 200000, kMaxQuizzes = 20000;
+  Learner(allocators::IAllocator& a, const Id& id) : allocator_(a), id_(id), name_(a), studies_(a), quizzes_(a) {}
   const Id& id() const { return id_; }
   StringView name() const { return name_; }
   // Without blanks around it, and not longer than kMaxName. False if nothing is left.
@@ -74,6 +75,13 @@ class Learner {
   }
   void forget(const Id& content) { (void)studies_.remove(content); }
 
+  // The quizzes of a teacher's, by their numbers.
+  const QuizTry* find_quiz(const Id& quiz) const { return quizzes_.find(quiz); }
+  // A new one if there is none; null if memory ran out or there are too many.
+  QuizTry* quiz(const Id& id);
+  // Whether there was one.
+  bool forget_quiz(const Id& quiz) { return quizzes_.find(quiz) && quizzes_.remove(quiz); }
+
   // What is written into its file.
   [[nodiscard]] bool write(String* text) const;
   [[nodiscard]] bool load(filesystem::IFileSystem& files);
@@ -84,6 +92,7 @@ class Learner {
   Id id_;
   String name_;
   Dictionary<Id, Study, IdHash> studies_;
+  Dictionary<Id, QuizTry, IdHash> quizzes_;
 };
 
 // The numbers of all learners that have a file.

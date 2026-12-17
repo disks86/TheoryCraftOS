@@ -2,8 +2,9 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: th
 // Copyright (C) 2026 Christopher Schaefer. GNU Affero General Public License, version 3 or later.
 //
 // Each widget is a function (host element, options, ctx) that fills the element and returns {score(), lock(yes), unsupported}. score() gives
-// {kind: 'right' | 'wrong' | 'unfinished' | 'none', message}; 'none' is a widget without an answer. ctx: {marks, image(url, alt), changed(), fill(host, content),
-// random(), reveal}.
+// {kind: 'right' | 'wrong' | 'unfinished' | 'none', message}; 'none' is a widget without an answer, and one with `unchecked` has an answer that no program can
+// check. `unsupported` is a widget that counts and cannot be shown. ctx: {marks, image(url, alt), file(url), changed(), fill(host, content, changed, more), random(),
+// counts (is this widget graded?), shared: {parts (what was made so far, by name), and the `more` of fill() for the widgets inside}}.
 'use strict';
 (function (root) {
   const esc = root.Tex.escape, G = root.Graphs, A = root.Algebra;
@@ -130,6 +131,7 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: th
     select.appendChild(new Option(o.placeholder || 'Choose', ''));
     (o.choices || []).forEach((c, i) => { const p = element('div', '', line(String(c.content || ''), ctx)); select.appendChild(new Option(p.textContent, String(i))); });
     select.addEventListener('change', ctx.changed);
+    if (o.visibleLabel) host.appendChild(element('span', 'before', line(o.visibleLabel, ctx)));
     host.appendChild(select);
     return { lock: lockAll(host), score: () => (select.value === '' ? unfinished() : verdict(Boolean(o.choices[Number(select.value)].correct))) };
   }
@@ -196,35 +198,36 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: th
     box.setAttribute('aria-label', o.label);
     host.appendChild(box);
     let cards = [], locked = false;
-    const self = { moved: false, box, cards: () => cards.map((c) => c.text), lock(yes) { locked = yes; cards.forEach((c) => c.box.setAttribute('aria-disabled', yes ? 'true' : 'false')); } };
-    const number_ = () => cards.forEach((c, i) => c.box.setAttribute('aria-label', c.plain + ', ' + (i + 1) + ' of ' + cards.length));
+    const self = { moved: false, box, cards: () => cards.map((c) => c.text), lock(yes) { locked = yes; cards.forEach((c) => c.grip.setAttribute('aria-disabled', yes ? 'true' : 'false')); } };
+    const number_ = () => cards.forEach((c, i) => c.grip.setAttribute('aria-label', c.plain + ', ' + (i + 1) + ' of ' + cards.length));
     const move = (card, to) => {
       const from = cards.indexOf(card);
       if (to < 0 || to >= cards.length || to === from) return;
       cards.splice(from, 1);
       cards.splice(to, 0, card);
-      box.insertBefore(card.box, to + 1 < cards.length ? cards[to + 1].box : null);
+      for (let i = 0; i < cards.length; ++i) if (box.children[i] !== cards[i].box && cards[i] !== card) box.insertBefore(cards[i].box, i < to ? card.box : null);      // (the card itself stays in the tree: it has the pointer and the focus)
       self.moved = true;
       number_();
       ctx.changed();
     };
     self.add = (text) => {
-      const card = { text, box: element('div', 'card', '<span class="card-text">' + line(text, ctx) + '</span>') };
-      card.plain = card.box.textContent || 'picture';
-      card.box.tabIndex = 0;
+      const card = { text, box: element('div', 'card-slot'), grip: element('button', 'card', '<span class="card-text">' + line(text, ctx) + '</span>') };      // (a button takes the keys in every browser)
+      card.plain = card.grip.textContent || 'picture';
+      card.grip.type = 'button';
       card.box.setAttribute('role', 'listitem');
-      card.box.title = 'Drag it, or move it with the arrow keys';
-      const remove = () => { if (locked) return; cards.splice(cards.indexOf(card), 1); card.box.remove(); number_(); self.moved = true; ctx.changed(); const next = cards[cards.length - 1]; if (next) next.box.focus(); };
+      card.grip.title = 'Drag it, or move it with the arrow keys';
+      card.box.appendChild(card.grip);
+      const remove = () => { if (locked) return; cards.splice(cards.indexOf(card), 1); card.box.remove(); number_(); self.moved = true; ctx.changed(); const next = cards[cards.length - 1]; if (next) next.grip.focus(); };
       if (o.removable) { const x = element('button', 'card-x', '×'); x.type = 'button'; x.title = 'Remove'; x.setAttribute('aria-label', 'Remove ' + card.plain); x.addEventListener('click', remove); card.box.appendChild(x); }
-      card.box.addEventListener('keydown', (e) => {
+      card.grip.addEventListener('keydown', (e) => {
         const d = { ArrowUp: -1, ArrowLeft: -1, ArrowDown: 1, ArrowRight: 1 }[e.key];
         if (locked) return;
-        if (d) { e.preventDefault(); move(card, cards.indexOf(card) + d); card.box.focus(); }
+        if (d) { e.preventDefault(); move(card, cards.indexOf(card) + d); card.grip.focus(); }
         else if (o.removable && (e.key === 'Delete' || e.key === 'Backspace')) { e.preventDefault(); remove(); }
       });
       let held = false;
-      card.box.addEventListener('pointerdown', (e) => { if (locked || e.button || (e.target.closest && e.target.closest('.card-x'))) return; held = true; card.box.setPointerCapture(e.pointerId); card.box.classList.add('held'); card.box.focus(); e.preventDefault(); });
-      card.box.addEventListener('pointermove', (e) => {
+      card.grip.addEventListener('pointerdown', (e) => { if (locked || e.button) return; held = true; card.grip.setPointerCapture(e.pointerId); card.grip.classList.add('held'); card.grip.focus(); e.preventDefault(); });
+      card.grip.addEventListener('pointermove', (e) => {
         if (!held) return;
         for (const other of cards) {
           if (other === card) continue;
@@ -237,9 +240,9 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: th
           break;
         }
       });
-      const drop = () => { held = false; card.box.classList.remove('held'); };
-      card.box.addEventListener('pointerup', drop);
-      card.box.addEventListener('pointercancel', drop);
+      const drop = () => { held = false; card.grip.classList.remove('held'); };
+      card.grip.addEventListener('pointerup', drop);
+      card.grip.addEventListener('pointercancel', drop);
       cards.push(card);
       box.appendChild(card.box);
       number_();
@@ -254,7 +257,10 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: th
     return list.slice();
   }
   function sorter(host, o, ctx) {
-    const right = o.correct || [], list = cardList(host, mixed(right, ctx), ctx, { label: 'Cards to put in order', across: o.layout !== 'vertical' });
+    const right = o.correct || [], g = o.legend, ends = g && (g.startLabel || g.endLabel) ? element('div', 'legend', '<span>' + line(g.startLabel || '', ctx) + '</span><span>' + line(g.endLabel || '', ctx) + '</span>') : null;
+    if (ends && g.position !== 'below') host.appendChild(ends);
+    const list = cardList(host, mixed(right, ctx), ctx, { label: 'Cards to put in order', across: o.layout !== 'vertical' });
+    if (ends && g.position === 'below') host.appendChild(ends);
     return { lock: list.lock, score: () => (list.moved ? verdict(sameOrder(list.cards(), right)) : unfinished('Move the cards into order.')) };
   }
   function matcher(host, o, ctx) {
@@ -361,17 +367,6 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: th
   }
   const explanation = (host, o, ctx) => fold(host, o.showPrompt || 'Explain', o.hidePrompt || 'Hide explanation', { content: o.explanation, widgets: o.widgets }, ctx);
   const definition = (host, o, ctx) => fold(host, o.togglePrompt || 'Definition', o.togglePrompt || 'Definition', { content: o.definition, widgets: o.widgets }, ctx, true);
-  function passage(host, o, ctx) {
-    const box = element('div', 'passage');
-    if (o.passageTitle) box.appendChild(element('div', 'title', line(o.passageTitle, ctx)));
-    const body = element('div');      // ({{ }} and [[1]] are marks that other parts refer to)
-    ctx.fill(body, { content: String(o.passageText || '').replace(/\{\{|\}\}/g, '').replace(/\[\[(\d+)\]\]/g, '[$1] ').replace(/\[([A-Z])\]/g, '**[$1]**') });
-    box.appendChild(body);
-    if (o.footnotes) { const f = element('div', 'note'); ctx.fill(f, { content: o.footnotes }); box.appendChild(f); }
-    host.appendChild(box);
-    return still;
-  }
-  function passageRef(host, o) { host.appendChild(element('span', '', esc(o.summaryText ? '“' + o.summaryText + '”' : 'the marked part of the text'))); return still; }
   // A group is a question within the question: its answers count. A graded group has a button of its own, and counts for nothing outside.
   function group(host, o, ctx) { const box = element('div', 'group'); host.appendChild(box); return ctx.fill(box, o); }
   function gradedGroup(host, o, ctx) {
@@ -381,58 +376,78 @@ R"PLAYER(// TheoryCraftOS - the exercise player of the Education application: th
     button.type = 'button';
     said.setAttribute('role', 'status');
     const inner = ctx.fill(body, o, () => { said.textContent = ''; });
+    if (inner.unsupported) { button.disabled = true; said.textContent = 'This part cannot be checked here.'; }      // (the rest of the question does not depend on it)
     button.addEventListener('click', () => { const s = inner.score(); said.className = 'said ' + s.kind; said.textContent = s.kind === 'right' ? 'Correct!' : s.kind === 'wrong' ? 'Not quite. Try again.' : s.message || 'Answer this part first.'; });
     if (o.hint && o.hint.content) { const h = element('div'); box.appendChild(h); fold(h, 'Explain', 'Hide explanation', o.hint, ctx); }
     host.appendChild(box);
-    return { lock() {}, score: () => NONE, unsupported: inner.unsupported };
+    return still;
   }
   function gradedGroups(host, o, ctx) { (o.gradedGroups || []).forEach((g) => gradedGroup(host, g, ctx)); return still; }
+  // Something to measure with over a box of w x h: dragged and turned with the pointer, or with the arrow keys. Both its body and its round handle are buttons.
+  const ink = '" stroke="#1b1b1b" stroke-width="1"/>';
+  function tool(box, w, h, name, tw, th, drawing, cx, cy) {
+    const t = element('div', 'measure'), body = element('button', 'measure-body', '<svg width="' + tw + '" height="' + th + '" viewBox="0 0 ' + tw + ' ' + th + '">' + drawing + '</svg>'), turn = element('button', 'measure-turn');
+    let x = (w - tw) / 2, y = h - th - 10, angle = 0, held = null;
+    body.type = turn.type = 'button';
+    body.style.width = tw + 'px';
+    body.style.height = th + 'px';
+    t.style.transformOrigin = cx + 'px ' + cy + 'px';
+    const place = () => {
+      t.style.left = Math.round(x) + 'px'; t.style.top = Math.round(y) + 'px'; t.style.transform = 'rotate(' + angle + 'deg)';
+      body.setAttribute('aria-label', name + '. Arrow keys move it.');
+      turn.setAttribute('aria-label', name + ', turned by ' + Math.round(angle) + ' degrees. Arrow keys turn it.');
+    };
+    body.title = 'Drag to move it, or use the arrow keys.';
+    turn.title = 'Drag to turn it, or use the arrow keys.';
+    turn.style.left = tw - 8 + 'px';
+    turn.style.top = cy - 8 + 'px';
+    t.append(body, turn);
+    [body, turn].forEach((part) => {
+      part.addEventListener('pointerdown', (e) => { if (e.button) return; const b = box.getBoundingClientRect(); held = part === turn ? { turn: true } : { x: e.clientX - b.left - x, y: e.clientY - b.top - y }; part.setPointerCapture(e.pointerId); part.focus(); e.preventDefault(); });
+      part.addEventListener('pointermove', (e) => { if (!held) return; const b = box.getBoundingClientRect(), px = e.clientX - b.left, py = e.clientY - b.top; if (held.turn) angle = (Math.atan2(py - y - cy, px - x - cx) * 180) / Math.PI; else { x = px - held.x; y = py - held.y; } place(); });
+      const drop = () => { held = null; };
+      part.addEventListener('pointerup', drop);
+      part.addEventListener('pointercancel', drop);
+      part.addEventListener('keydown', (e) => {
+        const s = e.shiftKey ? 10 : 1, d = { ArrowLeft: [-s, 0], ArrowRight: [s, 0], ArrowUp: [0, -s], ArrowDown: [0, s] }[e.key];
+        if (!d) return;
+        e.preventDefault();
+        if (part === turn) angle += d[0] + d[1]; else { x += d[0]; y += d[1]; }
+        place();
+      });
+    });
+    place();
+    box.insertBefore(t, box.querySelector('.handle'));      // (under the points of a graph)
+  }
+  function protractor(box, w, h) {
+    let d = '<path d="M10 180A170 170 0 0 1 350 180Z" fill="#bcd6f2" fill-opacity=".45" stroke="#1b1b1b"/>', words = '';
+    for (let a = 0; a <= 180; a += 5) { const c = Math.cos((a * Math.PI) / 180), s = Math.sin((a * Math.PI) / 180), k = a % 10 ? 162 : 155; d += '<line x1="' + (180 + 170 * c).toFixed(1) + '" y1="' + (180 - 170 * s).toFixed(1) + '" x2="' + (180 + k * c).toFixed(1) + '" y2="' + (180 - k * s).toFixed(1) + ink; if (a % 20 === 0 && a && a < 180) words += '<text x="' + (180 + 140 * c).toFixed(1) + '" y="' + (184 - 140 * s).toFixed(1) + '" font-size="11" text-anchor="middle">' + a + '</text>'; }
+    tool(box, w, h, 'Protractor', 360, 184, d + '<line x1="180" y1="180" x2="180" y2="168' + ink + words, 180, 180);
+  }
   // A picture with a protractor and a ruler that are moved over it and turned.
   function measurer(host, o, ctx) {
     const size = o.box || [480, 480], w = Math.min(560, number(size[0], 480)), h = Math.min(560, number(size[1], 480)), box = element('div', 'measurer', o.image && o.image.url ? ctx.image(o.image.url, '') : '');
     box.style.width = w + 'px';
     box.style.height = h + 'px';
-    const tool = (name, tw, th, drawing, cx, cy) => {
-      const t = element('div', 'measure', '<svg width="' + tw + '" height="' + th + '" viewBox="0 0 ' + tw + ' ' + th + '">' + drawing + '</svg>');
-      let x = (w - tw) / 2, y = h - th - 10, angle = 0, held = null;
-      t.tabIndex = 0;
-      t.setAttribute('role', 'group');
-      const place = () => { t.style.left = Math.round(x) + 'px'; t.style.top = Math.round(y) + 'px'; t.style.transformOrigin = cx + 'px ' + cy + 'px'; t.style.transform = 'rotate(' + angle + 'deg)'; t.setAttribute('aria-label', name + ', turned by ' + Math.round(angle) + ' degrees. Arrow keys move it, Page Up and Page Down turn it.'); };
-      t.title = 'Drag to move it. Turn it with the round handle, or with Page Up and Page Down.';
-      const turn = element('div', 'measure-turn');
-      turn.style.left = tw - 8 + 'px';
-      turn.style.top = cy - 8 + 'px';
-      t.appendChild(turn);
-      t.addEventListener('pointerdown', (e) => { if (e.button) return; const b = box.getBoundingClientRect(); held = e.target === turn ? { turn: true } : { x: e.clientX - b.left - x, y: e.clientY - b.top - y }; t.setPointerCapture(e.pointerId); t.focus(); e.preventDefault(); });
-      t.addEventListener('pointermove', (e) => { if (!held) return; const b = box.getBoundingClientRect(), px = e.clientX - b.left, py = e.clientY - b.top; if (held.turn) angle = (Math.atan2(py - y - cy, px - x - cx) * 180) / Math.PI; else { x = px - held.x; y = py - held.y; } place(); });
-      const drop = () => { held = null; };
-      t.addEventListener('pointerup', drop);
-      t.addEventListener('pointercancel', drop);
-      t.addEventListener('keydown', (e) => { const s = e.shiftKey ? 10 : 1, d = { ArrowLeft: [-s, 0, 0], ArrowRight: [s, 0, 0], ArrowUp: [0, -s, 0], ArrowDown: [0, s, 0], PageUp: [0, 0, -s], PageDown: [0, 0, s] }[e.key]; if (!d) return; e.preventDefault(); x += d[0]; y += d[1]; angle += d[2]; place(); });
-      place();
-      box.appendChild(t);
-    };
-    const ink = '" stroke="#1b1b1b" stroke-width="1"/>';
-    if (o.showProtractor !== false) {
-      let d = '<path d="M10 180A170 170 0 0 1 350 180Z" fill="#bcd6f2" fill-opacity=".45" stroke="#1b1b1b"/>', words = '';
-      for (let a = 0; a <= 180; a += 5) { const c = Math.cos((a * Math.PI) / 180), s = Math.sin((a * Math.PI) / 180), k = a % 10 ? 162 : 155; d += '<line x1="' + (180 + 170 * c).toFixed(1) + '" y1="' + (180 - 170 * s).toFixed(1) + '" x2="' + (180 + k * c).toFixed(1) + '" y2="' + (180 - k * s).toFixed(1) + ink; if (a % 20 === 0 && a && a < 180) words += '<text x="' + (180 + 140 * c).toFixed(1) + '" y="' + (184 - 140 * s).toFixed(1) + '" font-size="11" text-anchor="middle">' + a + '</text>'; }
-      tool('Protractor', 360, 184, d + '<line x1="180" y1="180" x2="180" y2="168' + ink + words, 180, 180);
-    }
+    if (o.showProtractor !== false) protractor(box, w, h);
     if (o.showRuler) {
       const per = number(o.rulerPixels, 40), n = Math.max(1, number(o.rulerLength, 10)), ticks = Math.max(1, number(o.rulerTicks, 10));
       let d = '<rect x=".5" y=".5" width="' + per * n + '" height="39" fill="#f5e3a8" fill-opacity=".7" stroke="#1b1b1b"/>';
       for (let i = 0; i <= n * ticks; ++i) { const x = (i * per) / ticks; d += '<line x1="' + x.toFixed(1) + '" y1="0" x2="' + x.toFixed(1) + '" y2="' + (i % ticks ? 7 : 14) + ink; if (i % ticks === 0 && i) d += '<text x="' + (x - 3).toFixed(1) + '" y="27" font-size="11" text-anchor="end">' + i / ticks + '</text>'; }
-      tool('Ruler' + (o.rulerLabel ? ' in ' + o.rulerLabel : ''), per * n + 10, 40, d, 0, 0);
+      tool(box, w, h, 'Ruler' + (o.rulerLabel ? ' in ' + o.rulerLabel : ''), per * n + 10, 40, d, 0, 0);
     }
     host.appendChild(box);
     return still;
   }
 
   const KINDS = {
-    'input-number': inputNumber, 'numeric-input': numericInput, expression, radio, dropdown, categorizer, 'label-image': labelImage, sorter, matcher, orderer, matrix, table: tableOf, image, explanation, definition, passage, 'passage-ref': passageRef, group, 'graded-group': gradedGroup,
+    'input-number': inputNumber, 'numeric-input': numericInput, expression, radio, dropdown, categorizer, 'label-image': labelImage, sorter, matcher, orderer, matrix, table: tableOf, image, explanation, definition, group, 'graded-group': gradedGroup,
     'graded-group-set': gradedGroups, measurer, grapher: G.grapher, 'interactive-graph': G.interactiveGraph, plotter: G.plotter, 'number-line': G.numberLine, interaction: G.interaction,
   };
-  const WIDE = ['input-number', 'numeric-input', 'dropdown', 'definition', 'passage-ref', 'matrix'];      // (those that stand within a line of text; all others are blocks)
-  root.Widgets = { kinds: KINDS, inline: WIDE };
+  const WIDE = ['input-number', 'numeric-input', 'dropdown', 'definition', 'matrix'];      // (those that stand within a line of text; all others are blocks)
+  root.Widgets = { kinds: KINDS, inline: WIDE, element, shuffle, textBox, lockAll, verdict, unfinished, number, line, still, NONE, protractor };
 })(typeof globalThis !== 'undefined' ? globalThis : window);
 )PLAYER"
+// (The rest of the widgets goes on in the same script.)
+#include "Education/Player/TextWidgetScript.inc"
+#include "Education/Player/ScienceWidgetScript.inc"

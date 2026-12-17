@@ -38,8 +38,7 @@ class DisplayPainter {
   bool paint(graphics::IRenderer2D& renderer, const DisplayList& list, int32_t dx, int32_t dy, const graphics::Rect2D& view);
 
   // Draws a run of text (used by paint(), and by controls that draw their own): the pen starts at x64 (1/64 px) on `baseline`.
-  void draw_text(graphics::IRenderer2D& renderer, font::FontHandle font, StringView text, int32_t x64, int32_t baseline, uint32_t color, int32_t letter_spacing64,
-                 int32_t word_spacing64);
+  void draw_text(graphics::IRenderer2D& renderer, font::FontHandle font, StringView text, int32_t x64, int32_t baseline, uint32_t color, const font::ShapeOptions& options);
 
  private:
   // The operations [begin, end) of the list drawn at offset (dx, dy), culled against `view`. `groups` counts the offscreen groups around this call.
