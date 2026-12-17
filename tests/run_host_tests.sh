@@ -192,7 +192,7 @@ for t in "${WANTED[@]}"; do
     CmdBatchTest) build_and_run CmdBatchTest tests/CmdBatchTest.cpp ;;
     RefreshPacingTest) build_and_run RefreshPacingTest tests/RefreshPacingTest.cpp ;;
     FramebufferBlitTest) build_and_run FramebufferBlitTest tests/FramebufferBlitTest.cpp src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp ;;
-    GraphicsConsoleTest) build_and_run GraphicsConsoleTest tests/GraphicsConsoleTest.cpp src/GraphicsConsole.cpp ;;
+    GraphicsConsoleTest) build_and_run GraphicsConsoleTest tests/GraphicsConsoleTest.cpp tests/KernelStubs.cpp src/GraphicsConsole.cpp ;;
     BidiTest) build_and_run BidiTest tests/BidiTest.cpp tests/KernelStubs.cpp src/Font/Bidi.cpp ;;
     FontTest) build_and_run FontTest tests/FontTest.cpp tests/KernelStubs.cpp src/Font/*.cpp src/Media/Brotli*.cpp src/Media/Zlib.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/FileSystem/Ram/*.cpp src/FileSystem/ChangeWatch.cpp src/FileSystem/FileSystemTypes.cpp src/Kernel/Sync.cpp ;;
     DashTest) build_and_run DashTest tests/DashTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp $media \

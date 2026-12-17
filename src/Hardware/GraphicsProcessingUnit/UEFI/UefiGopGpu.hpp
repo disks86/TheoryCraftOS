@@ -35,7 +35,7 @@ class UefiGopGpu : public FramebufferGpu, public IMonitorSource {
  public:
   static constexpr uint32_t kMaxModes = 64;
 
-  explicit UefiGopGpu(const GpuContext& context) : st_(context.st), device_(context.device) {}
+  explicit UefiGopGpu(const GpuContext& context) : st_(context.st), device_(context.device), mapper_(context.registers) {}
 
   const char* name() const override { return "UEFI framebuffer"; }
   // The PCI function the context named (a zeroed context, no PCI display device, has none).
@@ -52,6 +52,7 @@ class UefiGopGpu : public FramebufferGpu, public IMonitorSource {
   uint32_t current_mode() const override { return current_; }
   bool set_mode(uint32_t index) override;
   IMonitorSource* monitor_source() override { return this; }
+  void present() override { __atomic_thread_fence(__ATOMIC_SEQ_CST); }   // (writes the CPU still combines go out to the screen)
 
   uint32_t connector_count() const override { return 1; }
   bool connector_info(uint32_t connector, ConnectorInfo* out) const override;
@@ -67,6 +68,8 @@ class UefiGopGpu : public FramebufferGpu, public IMonitorSource {
  private:
   efi::SystemTable* st_;
   PciDeviceInfo device_;
+  IRegisterMapper* mapper_;
+  uint64_t combined_base_ = 0, combined_bytes_ = 0;   // the framebuffer that combine_writes() was last called for
   efi::GraphicsOutput* gop_ = nullptr;
   uint32_t gop_mode_[kMaxModes] = {};  // our index -> GOP mode number
   DisplayMode size_[kMaxModes] = {};

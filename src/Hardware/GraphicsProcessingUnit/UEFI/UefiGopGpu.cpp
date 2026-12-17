@@ -52,6 +52,11 @@ bool UefiGopGpu::initialize() {
 bool UefiGopGpu::apply_current_mode() {
   const efi::GraphicsMode* mode = gop_->mode;
   if (!usable(*mode->info) || mode->frame_buffer_base == 0) return false;
+  if (mapper_ && (mode->frame_buffer_base != combined_base_ || mode->frame_buffer_size > combined_bytes_)) {
+    (void)mapper_->combine_writes(mode->frame_buffer_base, mode->frame_buffer_size);   // (works without it, only slower)
+    combined_base_ = mode->frame_buffer_base;
+    combined_bytes_ = mode->frame_buffer_size;
+  }
   set_framebuffer(ByteView(reinterpret_cast<uint8_t*>(mode->frame_buffer_base), mode->frame_buffer_size),
                   mode->info->horizontal_resolution, mode->info->vertical_resolution,
                   mode->info->pixels_per_scan_line * 4,

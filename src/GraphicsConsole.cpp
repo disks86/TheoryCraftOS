@@ -29,6 +29,8 @@ void GraphicsConsole::attach(hardware::IGraphicsProcessingUnit* gpu) {
     gpu_ = nullptr;
     return;
   }
+  remembered_ = uint64_t{cols_} * rows_ <= kMaxCells;
+  clear_cells();
   gpu_->clear(kBackground);
   pending_ = true;
 }
@@ -38,6 +40,7 @@ void GraphicsConsole::show_banner(ArrayView<const uint32_t> pixels, uint32_t wid
   const uint32_t gh = gpu_->glyph_height();
   const uint32_t banner_rows = (height + gh - 1) / gh + 1;   // a row of air under it
   if (banner_rows >= rows_ || width > gpu_->width()) return;   // no room for text beside it: leave the screen as it is
+  clear_cells();
   gpu_->clear(kBackground);
   gpu_->blit(0, 0, width, height, pixels.data(), width);
   top_row_ = row_ = banner_rows;
@@ -48,7 +51,31 @@ void GraphicsConsole::show_banner(ArrayView<const uint32_t> pixels, uint32_t wid
 void GraphicsConsole::new_line() {
   col_ = 0;
   if (++row_ < rows_) return;
-  row_ = rows_ - 1;  // scroll up by one text row, below the banner
+  row_ = rows_ - 1;
+  scroll();
+}
+
+void GraphicsConsole::draw_cell(uint32_t col, uint32_t row, uint32_t cell) {
+  const char c = cell ? char(cell & 0xFF) : ' ';
+  gpu_->draw_char(col * gpu_->glyph_width(), row * gpu_->glyph_height(), c, cell >> 8, kBackground);
+  pending_ = true;
+}
+
+// Moves the text below the banner up by one row.
+void GraphicsConsole::scroll() {
+  if (remembered_) {
+    for (uint32_t row = top_row_; row < rows_; ++row) {
+      const ArrayView<uint32_t> shown = cell_row(row);
+      const ArrayView<uint32_t> below = row + 1 < rows_ ? cell_row(row + 1) : ArrayView<uint32_t>();
+      for (uint32_t col = 0; col < cols_; ++col) {
+        const uint32_t cell = below.empty() ? 0 : below[col];
+        if (shown[col] == cell) continue;
+        shown[col] = cell;
+        draw_cell(col, row, cell);
+      }
+    }
+    return;
+  }
   const uint32_t gh = gpu_->glyph_height();
   gpu_->copy_rect(0, (top_row_ + 1) * gh, 0, top_row_ * gh, gpu_->width(), (rows_ - 1 - top_row_) * gh);
   gpu_->fill_rect(0, (rows_ - 1) * gh, gpu_->width(), gh, kBackground);
@@ -63,8 +90,9 @@ void GraphicsConsole::put(char c) {
     return;
   }
   if (col_ == cols_) new_line();
-  gpu_->draw_char(col_ * gpu_->glyph_width(), row_ * gpu_->glyph_height(), c, foreground_,
-                  kBackground);
+  const uint32_t color = (foreground_ ? foreground_ : kForeground) & 0xFFFFFF;
+  const uint32_t cell = c == ' ' ? 0 : color << 8 | uint8_t(c);
+  draw_cell(col_, row_, cell);
+  if (remembered_) cell_row(row_)[col_] = cell;
   ++col_;
-  pending_ = true;
 }

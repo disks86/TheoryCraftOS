@@ -27,6 +27,9 @@ namespace hardware {
 class IRegisterMapper {
  public:
   virtual bool map_registers(uint64_t physical, uint64_t length, MmioRegion* region) = 0;
+  // Makes the CPU combine its writes to a screen's memory [physical, physical + length), mapped 1:1 already: each one by itself is slow. False if it
+  // stays as it was mapped, which only costs time.
+  virtual bool combine_writes(uint64_t physical, uint64_t length) { (void)physical; (void)length; return false; }
 
  protected:
   constexpr IRegisterMapper() = default;

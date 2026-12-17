@@ -72,7 +72,8 @@ The runner makes a 2 GB image as the installer would, uploads all of it, attache
 | 5 | not started | The kernel never connected and left no log, or the run could not begin |
 
 `<build>/hil/` has `log.txt`, `screen.jpg` (the screen when the run was decided), `screen-shutdown.jpg` (if the system then failed to shut
-down) and, with `--snapshot-every`, `screen-NNN.jpg`. When the KVM has no picture, the runner sends the command "picture" and the kernel answers with
+down) and, with `--snapshot-every`, `screen-NNN.jpg`. `log-times.txt` is the log with the seconds from the restart to each line's arrival (the lines
+from before the network was up all come at once). When the KVM has no picture, the runner sends the command "picture" and the kernel answers with
 its own, read back from the screen's memory, on a second connection: then the file ends in `.png`. It shows what the kernel drew, not whether the
 monitor gets a signal. It does not need the desktop to be alive, but it does need the network.
 
@@ -142,6 +143,9 @@ hardware's start uses `--until 'Boot: (hardware ready|[0-9]+ failures)'`.
 - Devices refuse USB requests they do not know (STALL). The endpoint then has to be restarted, or every later request to the device times out.
 - USB devices need 100 ms and more to show up again after the controller was reset (`UsbBus::take_up_devices`).
 - A USB controller that does not start has a line "USB: controller at PCI ..." with the reason, and its devices stay with the firmware.
+- Reading the screen's memory is slow beyond anything QEMU shows: the boot console used to scroll by moving the picture, which took 2.7 seconds a line
+  on a Framework Desktop, and the desktop appeared after 210 seconds. The console now draws the characters that change, and the framebuffer is mapped
+  write-combining ("GPU: screen memory: ..."): 42 seconds, about 25 of them the firmware's. Compare `log-times.txt` of two runs after such a change.
 - The kernel may stop where QEMU never does. When neither the log nor the desktop's loop moves for 15 seconds, the log gets the main thread's
   call stack ("Main thread: quiet for 15 s, ...", five times at most), and the runner prints it with the names of the functions. Return
   addresses are picked off the stack, so a name may be a leftover of an earlier call.

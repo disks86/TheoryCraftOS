@@ -522,6 +522,7 @@ class LogReceiver:
         self.skip = 0                            # (bytes the machine sends a second time)
         self.partial = b""
         self.lines = []
+        self.times = []                          # (when each line was complete, time.monotonic())
         self.handed_out = 0                      # (how many of them poll() returned)
         self.connections = 0
         self.restarted = False                   # (a second boot: the log began again)
@@ -643,6 +644,7 @@ class LogReceiver:
         pieces = (self.partial + data).split(b"\n")
         self.partial = pieces.pop()
         self.lines += [CONTROL.sub("", piece.decode("utf-8", errors="replace")) for piece in pieces]
+        self.times += [self.last_growth] * len(pieces)
 
     def end_connection(self, closed):
         self.machine.close()
@@ -977,6 +979,9 @@ def command_run(args):
             screen.close()
         receiver.finish()
         receiver.close()
+
+    with open(os.path.join(folder, "log-times.txt"), "w") as f:
+        f.writelines(f"{at - started:8.2f}  {line}\n" for at, line in zip(receiver.times, receiver.lines))
 
     print(f"hil-run: {NAMES[outcome]} after {elapsed:.1f} s: {reason}")
     if args.quiet:

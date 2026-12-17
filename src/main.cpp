@@ -1052,9 +1052,23 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   }
   struct MmioRegisterMapper final : hardware::IRegisterMapper {
     hardware::MmioMapper& mapper;
-    explicit MmioRegisterMapper(hardware::MmioMapper& m) : mapper(m) {}
+    const kernel::PageTables& tables;
+    MmioRegisterMapper(hardware::MmioMapper& m, const kernel::PageTables& t) : mapper(m), tables(t) {}
     bool map_registers(uint64_t physical, uint64_t length, hardware::MmioRegion* region) override { return mapper.ensure_mapped(physical, length, region); }
-  } register_mapper(mmio);
+    bool combine_writes(uint64_t physical, uint64_t length) override {
+      kernel::PageMapping before, after;
+      hardware::MmioRegion region;
+      (void)tables.query(physical, &before);
+      const bool ok = mapper.map(physical, length, hardware::MmioKind::FrameBuffer, &region) && tables.query(physical, &after) &&
+                      after.attributes.cache == kernel::CacheMode::WriteCombining;
+      static constexpr const char* kTypes[] = {"write-back", "write-through", "uncached", "write-combining"};
+      static_assert(uint32_t(kernel::CacheMode::WriteBack) == 0 && uint32_t(kernel::CacheMode::WriteThrough) == 1 && uint32_t(kernel::CacheMode::Uncached) == 2 &&
+                    uint32_t(kernel::CacheMode::WriteCombining) == 3);
+      Entry(Level::Info, "GPU").text("screen memory: ").text(ok ? "write-combining" : "left as it was mapped")
+          .text(" (the firmware's mapping: ").text(before.present ? kTypes[uint32_t(before.attributes.cache) & 3] : "none").text(")");
+      return ok;
+    }
+  } register_mapper(mmio, paging);
   // Before any driver gives a device an address: the IOMMU, which lets devices reach only the memory meant for them (docs/Iommu.md). Without the option,
   // or where it cannot be set up, it is off: one that the firmware left translating would stop every driver.
   hardware::DmaProtection dma_protection(shared_allocator, cpu);
