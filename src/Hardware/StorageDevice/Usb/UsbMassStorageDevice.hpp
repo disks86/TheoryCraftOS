@@ -85,7 +85,7 @@ class UsbMassStorageDevice final : public StorageDeviceBase {
   bool write_same_refused_ = false;   // atomic: the unit turned WRITE SAME down once; write_zeroes fails at once from then on
   bool shut_down_ = false;
   bool ejected_ = false;
-  uint8_t last_sense_key_ = 0;   // of the last command that failed with CHECK CONDITION (0: none, or it has not failed since)
+  scsi::Sense last_sense_;   // of the last command that failed with CHECK CONDITION (key 0: none, or it has not failed since)
   ByteView wire_;  // command and status wrappers, sense and identify data: one 64 KiB-aligned page
   uint32_t tag_ = 1;
   bool optical_ = false;

@@ -168,17 +168,16 @@ bool UsbMassStorageDevice::run(ConstByteView cdb, ByteView data, bool data_in) {
   for (int attempt = 0; attempt < 4 && present(); ++attempt) {
     const Result r = command(cdb, data, data_in);
     if (r == Result::Good) {
-      last_sense_key_ = 0;
+      last_sense_ = scsi::Sense{};
       return true;
     }
     if (r == Result::Error) return false;
     const uint8_t sense_cdb[6] = {kRequestSense, 0, 0, 0, 18, 0};
     const ByteView sense = wire_.subview(kSenseOffset, 18);
     if (command(ConstByteView(sense_cdb), sense, true) != Result::Good) return false;
-    const uint8_t key = sense[2] & 0x0F;
-    last_sense_key_ = key;
-    if (key == 0x02) wait_for(st_, 50, [] { return false; });  // NOT READY: give it a moment
-    else if (key != 0x06) return false;                          // anything but UNIT ATTENTION is final
+    last_sense_ = scsi::parse_sense(sense);
+    if (!last_sense_.retry()) return false;
+    if (last_sense_.key == scsi::kSenseNotReady) wait_for(st_, 50, [] { return false; });  // starting up: give it a moment
   }
   return false;
 }
@@ -206,7 +205,8 @@ bool UsbMassStorageDevice::initialize() {
   copy_device_string(ArrayView<char>(info_.model), unit.vendor_and_product, false);
 
   const uint8_t ready[6] = {scsi::kTestUnitReady};
-  for (int i = 0; i < 10 && !run(ConstByteView(ready), ByteView(), false); ++i) {}
+  for (int i = 0; i < 10 && !run(ConstByteView(ready), ByteView(), false); ++i)
+    if (last_sense_.no_medium()) return false;   // an empty drive or card reader: there is nothing to wait for
   const uint8_t capacity10[10] = {scsi::kReadCapacity10};
   uint64_t last = 0;
   if (!run(ConstByteView(capacity10), data.first(8), true) || !scsi::parse_capacity10(data, &last, &info_.block_size))
@@ -276,7 +276,7 @@ bool UsbMassStorageDevice::eject() {
   kernel::ScopedMutex guard(mutex_);   // a request still running on another thread is over first
   if (!present() || wire_.empty()) return false;
   // Write out what the device holds. A stick that does not know SYNCHRONIZE CACHE (ILLEGAL REQUEST) has nothing to write out.
-  if (!info_.read_only && !optical_ && !flush_cache() && last_sense_key_ != 0x05) return false;
+  if (!info_.read_only && !optical_ && !flush_cache() && last_sense_.key != scsi::kSenseIllegalRequest) return false;
   const uint8_t allow[6] = {0x1E, 0, 0, 0, 0, 0};          // PREVENT ALLOW MEDIUM REMOVAL: allow
   run(ConstByteView(allow), ByteView(), false);
   const uint8_t stop[6] = {0x1B, 0, 0, 0, static_cast<uint8_t>(optical_ ? 0x02 : 0x00), 0};   // START STOP UNIT: stop (and eject the tray)

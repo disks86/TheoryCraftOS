@@ -28,7 +28,6 @@ constexpr uint32_t kCommandBytes = 64, kStatusBytes = 1024, kSmallStride = 2048;
 constexpr uint64_t kTimeoutUs = 10000000;           // a command that has not ended in 10 s is given up
 constexpr uint64_t kDataAfterStatusUs = 200000;     // the data stage of a command whose status is in, before it is taken back
 constexpr uint32_t kStatus = 0, kData = 1, kCommand = 2;
-constexpr uint8_t kSenseUnitAttention = 0x06, kSenseNotReady = 0x02;
 
 void pause() {
   if (kernel::running()) kernel::yield();
@@ -93,7 +92,9 @@ bool UasStorageDevice::initialize() {
   info_.media = StorageMedia::Removable;
   copy_device_string(ArrayView<char>(info_.model), unit.vendor_and_product, false);
   const uint8_t ready[6] = {scsi::kTestUnitReady};
-  for (int i = 0; i < 10 && !run(ConstByteView(ready), ByteView(), false); ++i) {}
+  scsi::Sense sense;
+  for (int i = 0; i < 10 && !run(ConstByteView(ready), ByteView(), false, &sense); ++i)
+    if (sense.no_medium()) return false;   // an empty card reader: there is nothing to wait for
   const uint8_t capacity10[10] = {scsi::kReadCapacity10};
   uint64_t last = 0;
   if (!run(ConstByteView(capacity10), ByteView(data).first(8), true) || !scsi::parse_capacity10(ConstByteView(data), &last, &info_.block_size)) return false;
@@ -201,7 +202,7 @@ UasStorageDevice::Result UasStorageDevice::interpret(uint32_t t) {
   if (!uas::parse_status_iu(g.status, &iu) || iu.tag != t + 1 || iu.id != uas::kIuSense) [[unlikely]] return Result::Error;
   if (iu.status == scsi::kStatusGood) return Result::Good;
   if (iu.status != scsi::kStatusCheckCondition) [[unlikely]] return Result::Error;
-  g.sense_key = iu.sense.size() > 2 ? iu.sense[2] & 0x0F : 0;   // (fixed format sense data)
+  g.sense = scsi::parse_sense(iu.sense);
   return Result::CheckCondition;
 }
 
@@ -253,9 +254,10 @@ UasStorageDevice::Result UasStorageDevice::command(uint32_t t, ConstByteView cdb
   return r;
 }
 
-bool UasStorageDevice::run(ConstByteView cdb, ByteView data, bool data_in) {
+bool UasStorageDevice::run(ConstByteView cdb, ByteView data, bool data_in, scsi::Sense* sense) {
   const uint32_t t = pool_.acquire();
   bool ok = false;
+  scsi::Sense last;
   for (int attempt = 0; attempt < 4; ++attempt) {
     const Result r = command(t, cdb, data, data_in);
     if (r == Result::Good) {
@@ -263,10 +265,11 @@ bool UasStorageDevice::run(ConstByteView cdb, ByteView data, bool data_in) {
       break;
     }
     if (r == Result::Error) break;
-    const uint8_t key = tags_[t].sense_key;   // (UAS sends the sense data with the status: no REQUEST SENSE)
-    if (key == kSenseNotReady) wait_for(st_, 50, [] { return false; });
-    else if (key != kSenseUnitAttention) break;
+    last = tags_[t].sense;   // (UAS sends the sense data with the status: no REQUEST SENSE)
+    if (!last.retry()) break;
+    if (last.key == scsi::kSenseNotReady) wait_for(st_, 50, [] { return false; });
   }
+  if (sense) *sense = ok ? scsi::Sense{} : last;
   pool_.release(t);
   return ok;
 }
@@ -297,7 +300,7 @@ bool UasStorageDevice::run_blocks(bool write, uint64_t lba, ByteView into, Const
   };
   const bool ok = run_chunks(slots, got, count, max_blocks, send, [&](uint32_t t, uint64_t first, uint32_t n) {
     Result r = collect(t);
-    for (int attempt = 0; attempt < 3 && r == Result::CheckCondition && tags_[t].sense_key == kSenseUnitAttention; ++attempt)
+    for (int attempt = 0; attempt < 3 && r == Result::CheckCondition && tags_[t].sense.key == scsi::kSenseUnitAttention; ++attempt)
       r = send(t, first, n) ? collect(t) : Result::Error;   // (a unit attention after a reset: once more)
     if (r != Result::Good) return false;
     if (!write) into.subview(first * bs, uint64_t{n} * bs).copy_from(tags_[t].data.first(uint64_t{n} * bs));

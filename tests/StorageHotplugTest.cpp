@@ -16,6 +16,8 @@
 #include "Hardware/StorageDevice/Sd/SdStorageDevice.hpp"
 #include "Hardware/StorageDevice/SystemStorageDevices.hpp"
 #include "Hardware/StorageDevice/Usb/UsbMassStorageDevice.hpp"
+#include "Hardware/StorageDevice/Scsi/ScsiCommands.hpp"
+#include "Hardware/StorageDevice/WaitFor.hpp"
 #include "Install/DiskLayout.hpp"
 #include "SystemFileSystem.hpp"
 
@@ -25,6 +27,10 @@ using namespace filesystem;
 static int g_failed = 0;
 #define CHECK(...) do { if (!(__VA_ARGS__)) { printf("FAILED line %d: %s\n", __LINE__, #__VA_ARGS__); ++g_failed; } } while (0)
 #define CHECK_STATUS(expr, want) do { Status got_ = (expr); if (got_ != (want)) { printf("FAILED line %d: %s -> %s, want %s\n", __LINE__, #expr, status_name(got_), status_name(want)); ++g_failed; } } while (0)
+
+// The clock: stands still unless a test makes it run, by so much at every look (the delays of these tests take no time).
+static uint64_t g_clock_us = 0, g_clock_step_us = 0;
+namespace hardware { uint64_t uptime_us() { return g_clock_us += g_clock_step_us; } }
 
 // ------------------------------------------------------------------------------------------------ helpers
 
@@ -591,7 +597,65 @@ static void test_sd_slot() {
   storage.shutdown();
 }
 
+// An empty drive says so at once and is left alone at once; a drive that is starting up is waited for.
+static void test_empty_drive() {
+  TestAllocator alloc;
+  {
+    FakeStickHost host;
+    List<UniquePointer<IStorageDevice>> found(alloc);
+    FakeStickHost::Stick empty = make_stick(stick_with_files());
+    empty.no_medium = true;
+    host.plug(0, &empty);
+    UsbMassStorageDevice::discover_port(host, 0, alloc, nullptr, found);
+    CHECK(found.count() == 0);
+    CHECK(empty.opcodes == std::vector<uint8_t>{0x12, 0x00, 0x03});   // INQUIRY, one TEST UNIT READY, why not
+
+    FakeStickHost::Stick slow = make_stick(stick_with_files());
+    slow.starting = 9;   // (more than one command is tried for)
+    host.plug(1, &slow);
+    UsbMassStorageDevice::discover_port(host, 1, alloc, nullptr, found);
+    CHECK(found.count() == 1 && slow.starting == 0);
+    for (uint64_t i = 0; i < found.count(); ++i) found[i]->shutdown();
+  }
+  CHECK(alloc.live == 0);
+}
+
+static void test_sense() {
+  const uint8_t fixed[18] = {0xF0, 0, 0x22, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0x3A, 0x01};   // (the valid bit and ILI set)
+  const uint8_t descriptor[8] = {0x72, 0x02, 0x3A, 0x02};
+  const uint8_t starting[18] = {0x70, 0, 0x02, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0x04, 0x01};
+  const uint8_t attention[18] = {0x70, 0, 0x06, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0x28};
+  const uint8_t no_code[18] = {0x70, 0, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x3A};         // (byte 12 is not part of the answer)
+  scsi::Sense s = scsi::parse_sense(ConstByteView(fixed));
+  CHECK(s.key == 2 && s.code == 0x3A && s.qualifier == 1 && s.no_medium() && !s.retry());
+  s = scsi::parse_sense(ConstByteView(descriptor));
+  CHECK(s.key == 2 && s.code == 0x3A && s.qualifier == 2 && s.no_medium() && !s.retry());
+  s = scsi::parse_sense(ConstByteView(starting));
+  CHECK(!s.no_medium() && s.retry());
+  CHECK(scsi::parse_sense(ConstByteView(attention)).retry());
+  s = scsi::parse_sense(ConstByteView(no_code));
+  CHECK(s.key == 2 && s.code == 0 && s.retry());
+  for (uint64_t n = 0; n < sizeof fixed; ++n) CHECK(scsi::parse_sense(ConstByteView(fixed).first(n)).no_medium() == (n > 12));
+  CHECK(scsi::parse_sense(ConstByteView()).key == 0);
+}
+
+// A wait ends when its time has passed by the clock, however long its sleeps took; and by their sum where there is no clock.
+static void test_wait_for() {
+  uint32_t looks = 0;
+  g_clock_step_us = 1000;   // every sleep of 200 us takes 1 ms
+  CHECK(!wait_for(nullptr, 50, [&] { ++looks; return false; }));
+  CHECK(looks >= 49 && looks <= 52);
+  looks = 0;
+  CHECK(wait_for(nullptr, 50, [&] { return ++looks == 3; }) && looks == 3);
+  g_clock_step_us = 0;
+  looks = 0;
+  CHECK(!wait_for(nullptr, 50, [&] { ++looks; return false; }) && looks > 50);
+}
+
 int main() {
+  test_sense();
+  test_wait_for();
+  test_empty_drive();
   test_sd_slot();
   test_storage_hotplug();
   test_yank_in_the_middle();

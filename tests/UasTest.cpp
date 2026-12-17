@@ -227,6 +227,16 @@ void test_no_start() {
   CHECK(found.count() == 0 && host.alternate == 0 && host.set_interfaces >= 2);
 }
 
+// An empty card reader is asked once whether it is ready, over UAS, and left alone.
+void test_no_medium() {
+  TestAllocator a;
+  FakeUasHost host;
+  host.no_medium = true;
+  List<UniquePointer<IStorageDevice>> found(a);
+  UsbMassStorageDevice::discover_port(host, 0, a, nullptr, found);
+  CHECK(found.count() == 0 && host.ready_asked == 1);
+}
+
 }  // namespace
 
 int main() {
@@ -234,6 +244,7 @@ int main() {
   test_streams();
   test_without_streams();
   test_no_start();
+  test_no_medium();
   if (g_failed) {
     printf("UasTest: %d FAILED\n", g_failed.load());
     return 1;

@@ -177,6 +177,7 @@ int main() {
     // SCSI and device strings
     std::vector<uint8_t> s(rnd() % 50); for (auto& b : s) b = (uint8_t)rnd();
     scsi::InquiryInfo inquiry; uint64_t last; uint32_t block;
+    (void)scsi::parse_sense(ConstByteView(s.data(), s.size()));
     (void)scsi::parse_inquiry(ConstByteView(s.data(), s.size()), &inquiry);
     (void)scsi::parse_capacity10(ConstByteView(s.data(), s.size()), &last, &block);
     (void)scsi::parse_capacity16(ConstByteView(s.data(), s.size()), &last, &block);

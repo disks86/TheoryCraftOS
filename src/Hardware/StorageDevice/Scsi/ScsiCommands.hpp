@@ -28,6 +28,37 @@ constexpr uint8_t kTestUnitReady = 0x00, kInquiry = 0x12, kReadCapacity10 = 0x25
 constexpr uint8_t kReadCapacity16Action = 0x10;
 constexpr uint8_t kDeviceTypeDisk = 0x00, kDeviceTypeOptical = 0x05;
 constexpr uint8_t kStatusGood = 0x00, kStatusCheckCondition = 0x02;
+constexpr uint8_t kSenseNotReady = 0x02, kSenseIllegalRequest = 0x05, kSenseUnitAttention = 0x06;   // sense keys
+constexpr uint8_t kAscMediumNotPresent = 0x3A;                                                      // additional sense code
+
+// Why a command failed (CHECK CONDITION): the sense key and the additional sense code with its qualifier (0: none given).
+struct Sense {
+  uint8_t key = 0, code = 0, qualifier = 0;
+
+  // A drive without a disc or card. Waiting does not help, unlike with one that is still starting up (NOT READY with another code).
+  constexpr bool no_medium() const { return key == kSenseNotReady && code == kAscMediumNotPresent; }
+  // Worth sending the command again: the unit reports an event that this command only happened to meet, or it is becoming ready.
+  constexpr bool retry() const { return key == kSenseUnitAttention || (key == kSenseNotReady && !no_medium()); }
+};
+
+// Sense data in the fixed format (response code 70h, 71h) or the descriptor format (72h, 73h). Data that ends early gives what it has;
+// anything else gives no sense at all.
+inline Sense parse_sense(ConstByteView data) {
+  Sense sense;
+  const auto at = [&](uint64_t i) { return i < data.size() ? data[i] : uint8_t{0}; };
+  const uint8_t format = at(0) & 0x7F;
+  if (format == 0x70 || format == 0x71) {
+    sense.key = at(2) & 0x0F;
+    const uint64_t length = uint64_t{8} + at(7);   // (the additional length says how much of the rest the unit filled in)
+    if (length > 12) sense.code = at(12);
+    if (length > 13) sense.qualifier = at(13);
+  } else if (format == 0x72 || format == 0x73) {
+    sense.key = at(1) & 0x0F;
+    sense.code = at(2);
+    sense.qualifier = at(3);
+  }
+  return sense;
+}
 
 // Fills `cdb` (at least 16 bytes, zeroed first) with a READ or WRITE of `blocks`
 // blocks at `lba`; returns the number of bytes the command occupies (10 or 16).

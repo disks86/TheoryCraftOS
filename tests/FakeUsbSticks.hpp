@@ -139,6 +139,9 @@ struct FakeStickHost final : IUsbHostController {
     bool sync_unsupported = false;   // SYNCHRONIZE CACHE: ILLEGAL REQUEST
     bool sync_fails = false;         // SYNCHRONIZE CACHE: MEDIUM ERROR
     uint8_t sense_key = 0;           // reported by the next REQUEST SENSE
+    uint8_t sense_code = 0;          // its additional sense code
+    bool no_medium = false;          // an empty drive: NOT READY, medium not present
+    int starting = 0;                // TEST UNIT READY commands still answered with NOT READY, becoming ready
     bool stopped = false, tray_opened = false, removal_allowed = false;
     bool optical = false;            // answers INQUIRY as a CD/DVD drive
   };
@@ -291,7 +294,10 @@ struct FakeStickHost final : IUsbHostController {
         s.response[4] = 31;
         memcpy(&s.response[8], "TESTSTK Hot-plug stick  ", 24);
         break;
-      case 0x00: break;   // TEST UNIT READY
+      case 0x00:          // TEST UNIT READY
+        if (s.no_medium) { s.csw_status = 1; s.sense_key = 2; s.sense_code = 0x3A; }
+        else if (s.starting > 0) { --s.starting; s.csw_status = 1; s.sense_key = 2; s.sense_code = 0x04; }
+        break;
       case 0x25: {        // READ CAPACITY(10)
         s.response.assign(8, 0);
         const uint32_t last = static_cast<uint32_t>(s.image.size() / 512 - 1);
@@ -320,7 +326,9 @@ struct FakeStickHost final : IUsbHostController {
         s.response.assign(18, 0);
         s.response[0] = 0x70;
         s.response[2] = s.sense_key;
-        s.sense_key = 0;
+        s.response[7] = 10;
+        s.response[12] = s.sense_code;
+        s.sense_key = s.sense_code = 0;
         break;
       default: s.csw_status = 1; break;
     }
