@@ -145,7 +145,7 @@ hardware's start uses `--until 'Boot: (hardware ready|[0-9]+ failures)'`.
 - A USB controller that does not start has a line "USB: controller at PCI ..." with the reason, and its devices stay with the firmware.
 - Reading the screen's memory is slow beyond anything QEMU shows: the boot console used to scroll by moving the picture, which took 2.7 seconds a line
   on a Framework Desktop, and the desktop appeared after 210 seconds. The console now draws the characters that change, and the framebuffer is mapped
-  write-combining ("GPU: screen memory: ..."): 42 seconds, about 25 of them the firmware's. Compare `log-times.txt` of two runs after such a change.
+  write-combining ("GPU: screen memory: ..."): 42 seconds, 26 of them before the network is up (the firmware included). Compare `log-times.txt` of two runs after such a change.
 - The kernel may stop where QEMU never does. When neither the log nor the desktop's loop moves for 15 seconds, the log gets the main thread's
   call stack ("Main thread: quiet for 15 s, ...", five times at most), and the runner prints it with the names of the functions. Return
   addresses are picked off the stack, so a name may be a leftover of an earlier call.
