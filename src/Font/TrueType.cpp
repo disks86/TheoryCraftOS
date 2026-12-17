@@ -16,6 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "Font/TrueType.hpp"
+#include <initializer_list>
 #include "Utility/ByteBuffer.hpp"
 
 namespace font {
@@ -62,6 +63,75 @@ int32_t transform14(int32_t m1, int32_t x, int32_t m2, int32_t y) {
   return clamp_coordinate((sum + (sum >= 0 ? 0x2000 : -0x2000)) / 0x4000);
 }
 
+// Takes an outline of cubic curves down in quadratic ones, in font units. A piece of a cubic that is close enough to a quadratic is replaced by the one with the
+// same ends and directions there; how far off it is falls with the third power of the number of pieces.
+class QuadraticSink final : public ICurveSink {
+ public:
+  QuadraticSink(Outline& out, double scale) : out_(out), scale_(scale) {}
+
+  bool move_to(double x, double y) override {
+    start_ = static_cast<uint32_t>(out_.points.count());
+    return put(x, y, true);
+  }
+  bool line_to(double x, double y) override { return put(x, y, true); }
+  bool cubic_to(double x1, double y1, double x2, double y2, double x3, double y3) override {
+    const double x0 = x_, y0 = y_;
+    constexpr double kTolerance = 0.3;   // font units
+    const double ex = (x3 - 3 * x2 + 3 * x1 - x0) * scale_, ey = (y3 - 3 * y2 + 3 * y1 - y0) * scale_;
+    const double off = (ex * ex + ey * ey) * (3.0 / (36.0 * 36.0));   // (squared: sqrt(3)/36 of the third difference)
+    uint32_t pieces = 1;
+    while (pieces < 16 && off > kTolerance * kTolerance * static_cast<double>(pieces) * pieces * pieces * pieces * pieces * pieces) ++pieces;
+    const double step = 1.0 / pieces;
+    const auto point = [](double a, double b, double c, double d, double t) {
+      const double u = 1 - t;
+      return u * u * u * a + 3 * u * u * t * b + 3 * u * t * t * c + t * t * t * d;
+    };
+    const auto slope = [](double a, double b, double c, double d, double t) {
+      const double u = 1 - t;
+      return 3 * (u * u * (b - a) + 2 * u * t * (c - b) + t * t * (d - c));
+    };
+    for (uint32_t i = 0; i < pieces; ++i) {
+      const double t0 = i * step, t1 = i + 1 == pieces ? 1.0 : t0 + step;
+      // The middle of the two points the piece's own ends and tangents give.
+      const double ax = point(x0, x1, x2, x3, t0), bx = point(x0, x1, x2, x3, t1), ay = point(y0, y1, y2, y3, t0), by = point(y0, y1, y2, y3, t1);
+      const double cx = (ax + bx) / 2 + (slope(x0, x1, x2, x3, t0) - slope(x0, x1, x2, x3, t1)) * step / 4;
+      const double cy = (ay + by) / 2 + (slope(y0, y1, y2, y3, t0) - slope(y0, y1, y2, y3, t1)) * step / 4;
+      if (!put(cx, cy, false) || !put(bx, by, true)) [[unlikely]] return false;
+    }
+    return true;
+  }
+  bool close() override {
+    uint64_t end = out_.points.count();
+    // (the way back to the start is drawn anyway)
+    if (end > uint64_t{start_} + 1 && out_.points[end - 1].on_curve && out_.points[end - 1].x == out_.points[start_].x && out_.points[end - 1].y == out_.points[start_].y) --end;
+    if (end < uint64_t{start_} + 2) end = start_;   // (only a place, nothing drawn)
+    if (!out_.points.resize(end)) [[unlikely]] return false;
+    return end == start_ || out_.contour_ends.push_back(static_cast<uint32_t>(end - 1));
+  }
+
+ private:
+  static int32_t whole(double v) {
+    constexpr double kLimit = 1 << 26;   // (as clamp_coordinate; a damaged program can come to anything)
+    return v >= -kLimit && v <= kLimit ? static_cast<int32_t>(v + (v < 0 ? -0.5 : 0.5)) : 0;
+  }
+  bool put(double x, double y, bool on_curve) {
+    if (out_.points.count() >= TrueTypeFont::kMaxPoints) [[unlikely]] return false;
+    OutlinePoint p;
+    p.x = whole(x * scale_);
+    p.y = whole(y * scale_);
+    p.on_curve = on_curve;
+    if (on_curve) {
+      x_ = x;
+      y_ = y;
+    }
+    return out_.points.push_back(p);
+  }
+  Outline& out_;
+  double scale_;
+  double x_ = 0, y_ = 0;   // where the pen is, before rounding
+  uint32_t start_ = 0;     // of the contour
+};
+
 // Decodes a name record string: UTF-16BE (platform 0 and 3) or single bytes (Mac Roman, ASCII range kept).
 bool append_name_string(String* out, ConstByteView raw, bool utf16) {
   constexpr uint64_t kMaxChars = 256;
@@ -98,6 +168,8 @@ bool TrueTypeFont::parse(ConstByteView sfnt, uint32_t face_index, bool embedded)
   table_count_ = 0;
   kern_count_ = 0;
   num_glyphs_ = 0;
+  cff_ = UniquePointer<CffOutlines>();
+  loca_ = glyf_ = ConstByteView();
   family_.clear();
   style_.clear();
   full_.clear();
@@ -119,7 +191,7 @@ bool TrueTypeFont::parse(ConstByteView sfnt, uint32_t face_index, bool embedded)
   } else if (face_index != 0) {
     return false;
   }
-  if (version != 0x00010000 && version != tag('t', 'r', 'u', 'e')) return false;  // 'OTTO' (CFF) is not supported
+  if (version != 0x00010000 && version != tag('t', 'r', 'u', 'e') && version != tag('O', 'T', 'T', 'O')) return false;
   const uint32_t num_tables = r.be16();
   r.skip(6);
   if (!r.ok() || num_tables == 0 || num_tables > kMaxTables) return false;
@@ -143,8 +215,7 @@ bool TrueTypeFont::parse(ConstByteView sfnt, uint32_t face_index, bool embedded)
   hmtx_ = ConstByteView();
   const bool measured = find_table(tag('h', 'h', 'e', 'a'), &hhea) && find_table(tag('h', 'm', 't', 'x'), &hmtx_);
   const bool mapped = find_table(tag('c', 'm', 'a', 'p'), &cmap);
-  if (!find_table(tag('h', 'e', 'a', 'd'), &head) || !find_table(tag('m', 'a', 'x', 'p'), &maxp) || !find_table(tag('l', 'o', 'c', 'a'), &loca_) ||
-      !find_table(tag('g', 'l', 'y', 'f'), &glyf_) || (!embedded && (!measured || !mapped)))
+  if (!find_table(tag('h', 'e', 'a', 'd'), &head) || !find_table(tag('m', 'a', 'x', 'p'), &maxp) || (!embedded && (!measured || !mapped)))
     return false;
 
   bool ok = true;
@@ -162,8 +233,16 @@ bool TrueTypeFont::parse(ConstByteView sfnt, uint32_t face_index, bool embedded)
   num_glyphs_ = be16_at(maxp, 4, &ok);
   if (!ok || num_glyphs_ == 0) return false;
   // loca has numGlyphs + 1 offsets
-  const uint64_t loca_needed = (uint64_t{num_glyphs_} + 1) * (long_loca_ ? 4 : 2);
-  if (loca_.size() < loca_needed && !embedded) return false;
+  if (find_table(tag('l', 'o', 'c', 'a'), &loca_) && find_table(tag('g', 'l', 'y', 'f'), &glyf_)) {
+    const uint64_t loca_needed = (uint64_t{num_glyphs_} + 1) * (long_loca_ ? 4 : 2);
+    if (loca_.size() < loca_needed && !embedded) return false;
+  } else {
+    ConstByteView cff;
+    if (!find_table(tag('C', 'F', 'F', '2'), &cff) && !find_table(tag('C', 'F', 'F', ' '), &cff)) return false;
+    cff_ = UniquePointer<CffOutlines>::make(allocator_, allocator_);
+    if (!cff_ || !cff_->parse(cff, upem)) return false;
+    if (num_glyphs_ > cff_->glyph_count()) num_glyphs_ = cff_->glyph_count();
+  }
 
   num_hmetrics_ = 0;
   if (measured) {
@@ -432,6 +511,7 @@ bool TrueTypeFont::glyph_data(uint32_t glyph, ConstByteView* out) const {
 }
 
 bool TrueTypeFont::glyph_box(uint32_t glyph, GlyphBox* out) const {
+  if (cff_) return outline_box(glyph, out);
   ConstByteView data;
   if (!valid_ || !glyph_data(glyph, &data) || data.size() < 10) return false;
   bool ok = true;
@@ -442,9 +522,52 @@ bool TrueTypeFont::glyph_box(uint32_t glyph, GlyphBox* out) const {
   return ok;
 }
 
+// CFF keeps no boxes: it is found by drawing the glyph.
+bool TrueTypeFont::outline_box(uint32_t glyph, GlyphBox* out) const {
+  Outline outline(allocator_);
+  if (!load_outline(glyph, &outline) || outline.points.count() == 0) return false;
+  bool first = true;
+  const auto reach = [&](double x, double y) {
+    const int32_t left = static_cast<int32_t>(__builtin_floor(x)), right = static_cast<int32_t>(__builtin_ceil(x)), bottom = static_cast<int32_t>(__builtin_floor(y)), top = static_cast<int32_t>(__builtin_ceil(y));
+    out->left = first || left < out->left ? left : out->left;
+    out->right = first || right > out->right ? right : out->right;
+    out->bottom = first || bottom < out->bottom ? bottom : out->bottom;
+    out->top = first || top > out->top ? top : out->top;
+    first = false;
+  };
+  uint32_t start = 0;
+  for (const uint32_t end : outline.contour_ends.view()) {
+    const ArrayView<const OutlinePoint> points = ArrayView<const OutlinePoint>(outline.points.view()).subview(start, end - start + 1);
+    for (uint64_t i = 0; i < points.size(); ++i) {   // (QuadraticSink puts a point on the curve on both sides of every other)
+      const OutlinePoint& p = points[i];
+      if (p.on_curve) {
+        reach(p.x, p.y);
+        continue;
+      }
+      const OutlinePoint &a = points[i == 0 ? points.size() - 1 : i - 1], &b = points[i + 1 == points.size() ? 0 : i + 1];
+      const auto turn = [&](double from, double over, double to) {   // where the curve turns back, if it does between its ends
+        const double bend = from - 2 * over + to, t = bend != 0 ? (from - over) / bend : 0;
+        return t > 0 && t < 1 ? t : 0;
+      };
+      for (const double t : {turn(a.x, p.x, b.x), turn(a.y, p.y, b.y)}) {
+        const double u = 1 - t;
+        reach(u * u * a.x + 2 * u * t * p.x + t * t * b.x, u * u * a.y + 2 * u * t * p.y + t * t * b.y);
+      }
+    }
+    start = end + 1;
+  }
+  return !first;
+}
+
 bool TrueTypeFont::load_outline(uint32_t glyph, Outline* out) const {
   out->clear();
   if (!valid_) return false;
+  if (cff_) {
+    QuadraticSink sink(*out, metrics_.units_per_em);
+    if (glyph < num_glyphs_ && cff_->outline(glyph, sink)) return true;
+    out->clear();
+    return false;
+  }
   uint32_t budget = kMaxComponents;
   if (append_glyph(glyph, 0, &budget, out)) return true;
   out->clear();

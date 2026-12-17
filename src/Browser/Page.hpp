@@ -459,6 +459,12 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool start_engine();
   // (ISvgStyles)
   const StyleSheet& svg_sheet() override { return style_sheet(); }
+  bool font_face_set(uint32_t index, StringView family, StringView descriptors, StringView sources) override;
+  bool font_face_remove(uint32_t index) override;
+  int font_source_state(StringView source) override;
+  bool font_source_store(StringView source, ConstByteView bytes) override;
+  // Tells document.fonts which fonts the last picture loaded and which of its own faces it needs.
+  void tell_font_news();
   font::FontSet* canvas_fonts() override;
   void want_glyphs(font::FontHandle font, StringView text) override;
   bool svg_style(const dom::Node* element, Style* out) override { return computed_style(element, out); }
@@ -470,7 +476,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   void fire_scroll_events();
   // The url() pictures the display list draws (background and mask layers) are fetched before it is painted.
   void fetch_css_images(const paint::DisplayList& list);
-  // Loads the @font-face fonts that the text of the list would be drawn with and that are not loaded yet. True if some were looked for: the page is laid out again.
+  // Loads the @font-face fonts that the text of the list would be drawn with and that are not loaded yet. True if that changed them: the page is laid out again.
   bool load_wanted_fonts(const paint::DisplayList& list, font::FontSet& fonts);
   // Fires `copy`, `cut` or `paste` (a ClipboardEvent with clipboardData) at `target`; true if a listener called preventDefault() (it did the work itself).
   bool fire_clipboard(dom::Node* target, StringView type);
@@ -604,6 +610,9 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   List<uint32_t> scrolled_;
   bool scroll_dirty_ = false;         // one was moved since the last picture ...
   bool geometry_scrolled_ = false;    // ... and since geometry_ was recorded
+  bool fonts_dirty_ = false, geometry_fonts_ = false;   // the same for scripts having changed the fonts of the page
+  bool fonts_told_ = false;                             // document.fonts knows of a picture ...
+  SharedPointer<const font::WebFontList> fonts_news_;   // ... that was drawn with these
   uint32_t scroll_target_ = 0;        // what the picture being made is to show: the element scrollIntoView() or the fragment names
   bool scroll_target_top_ = false;    // (the fragment means the top of the page)
   bool keys_used_ = false;            // the last thing the user did was press a key, not the pointer: the focus is drawn (:focus-visible)

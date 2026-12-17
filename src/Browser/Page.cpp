@@ -538,6 +538,9 @@ bool Page::load_document(StringView html) {
     bindings_->dispatch(doc_.root(), "readystatechange", plain);
     bindings_->dispatch(nullptr, "load", plain);   // (load is the window's)
     bindings_->call_hook("__fire_pageshow", nullptr, 0);
+    // (with fonts of its own to lay text out with, document.fonts is ready after the first picture; if none comes, as for a page nobody looks at, soon)
+    const DomBindings::HookArg pending = DomBindings::HookArg::of(layout_fonts_ != nullptr && !fonts_told_ && web_fonts_.list());
+    bindings_->call_hook("__font_load_end", &pending, 1);
     if (bindings_->errors()) {
       String text(allocator_);
       bindings_->take_error(&text);
@@ -938,9 +941,11 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
   rendered_version_ = doc_.version();
   caret_dirty_ = false;
   scroll_dirty_ = false;
+  fonts_dirty_ = false;
   rendered_media_ = media_;
   deliver_object_events();
   fire_scroll_events();
+  tell_font_news();
   if (ok && bindings_) {   // (what is on screen has changed: intersection observers look again)
     bindings_->call_hook("__ro_run", nullptr, 0);   // (resize observers first, then intersection observers)
     lap(&phase_.observers);
@@ -1476,6 +1481,7 @@ void Page::record_geometry(const layout::BoxTree& tree) {
   geometry_version_ = doc_.version();
   geometry_serials_ = doc_.node_count();
   geometry_scrolled_ = false;
+  geometry_fonts_ = false;
   if (tree.empty()) return;
   struct Pending {
     layout::BoxId id;
@@ -1628,7 +1634,7 @@ void Page::fire_scroll_events() {
 bool Page::node_rect(dom::Node* node, double* rect8) {
   if (!node || !geometry_ready_ || !dom::is_connected(node)) return false;
   if (geometry_version_ != doc_.version()) refresh_geometry();
-  if (geometry_scrolled_) refresh_geometry(true);   // (a script scrolled a box and asks where things are now)
+  if (geometry_scrolled_ || geometry_fonts_) refresh_geometry(true);   // (a script scrolled a box, or loaded a font, and asks where things are now)
   const BoxRect* r = geometry_.find(node->serial);
   if (!r && node->serial > geometry_serials_) {   // (an element made since the last layout has no box in it yet: the budget would make it 0 x 0, and
     refresh_geometry(true);                      // YouTube's grid, reading its width as 0, then waits for a resize that never comes)
@@ -1737,11 +1743,60 @@ bool Page::load_wanted_fonts(const paint::DisplayList& list, font::FontSet& font
    private:
     Page& page_;
   } source(*this);
-  if (!ok || !web_fonts_.load(wanted.view(), source)) [[unlikely]] {
+  bool changed = false;
+  if (!ok || !web_fonts_.load(wanted.view(), source, &changed)) [[unlikely]] {
     note_error("Out of memory loading the page's fonts");
     return false;
   }
-  return wanted.count() != 0;
+  return changed;
+}
+
+bool Page::font_face_set(uint32_t index, StringView family, StringView descriptors, StringView sources) {
+  String css(allocator_);
+  StyleSheet sheet(allocator_);
+  FontFace face;
+  if (!css.append("@font-face{font-family:f;src:local(f);") || !css.append(descriptors) || !css.push_back('}') || !sheet.parse(css.view()) || !sheet.font_face(0, &face) ||
+      !web_fonts_.set_script_face(index, family, face, sources, address_.view())) [[unlikely]] return false;
+  fonts_dirty_ = geometry_fonts_ = true;
+  return true;
+}
+
+bool Page::font_face_remove(uint32_t index) {
+  if (!web_fonts_.remove_script_face(index)) [[unlikely]] return false;
+  fonts_dirty_ = geometry_fonts_ = true;
+  return true;
+}
+
+int Page::font_source_state(StringView source) {
+  String address(allocator_);
+  return PageFonts::absolute(allocator_, address_.view(), source, &address) ? static_cast<int>(web_fonts_.state(address.view())) : 2;
+}
+
+bool Page::font_source_store(StringView source, ConstByteView bytes) {
+  if (source.empty()) return static_cast<bool>(font::load_web_font(allocator_, bytes, PageFonts::kMaxFileBytes));
+  String address(allocator_);
+  if (!PageFonts::absolute(allocator_, address_.view(), source, &address)) return false;
+  const SharedPointer<const font::WebFontList> before = web_fonts_.list();
+  const bool usable = web_fonts_.store(address.view(), bytes);
+  if (web_fonts_.list().get() != before.get()) fonts_dirty_ = geometry_fonts_ = true;
+  return usable;
+}
+
+void Page::tell_font_news() {
+  List<uint32_t> asked(allocator_);
+  web_fonts_.take_asked(&asked);
+  if (fonts_told_ && asked.count() == 0 && fonts_news_.get() == web_fonts_.list().get()) return;
+  fonts_told_ = true;
+  fonts_news_ = web_fonts_.list();
+  if (!bindings_) return;
+  String numbers(allocator_);
+  for (const uint32_t index : asked.view()) {
+    if (!numbers.empty()) numbers.push_back(',');
+    numbers.append_uint(index);
+  }
+  const DomBindings::HookArg arg = DomBindings::HookArg::of(numbers.view());
+  bindings_->call_hook("__font_news", &arg, 1);
+  flush_errors();
 }
 
 // :target is the element the fragment of the address names.
@@ -2869,7 +2924,7 @@ bool Page::press_key(dom::Node* n, FormKey k, char ch, uint8_t modifiers) {
 // --- Frames ------------------------------------------------------------------------------------------------------------------------
 
 bool Page::changed() const {
-  if (doc_.version() != rendered_version_ || media_ != rendered_media_ || fragment_pending_ || scroll_node_ || reveal_node_ || scroll_dirty_ || caret_dirty_) return true;
+  if (doc_.version() != rendered_version_ || media_ != rendered_media_ || fragment_pending_ || scroll_node_ || reveal_node_ || scroll_dirty_ || fonts_dirty_ || caret_dirty_ || canvas_wanted_.count() != 0) return true;
   for (uint64_t i = 0; i < frames_.count(); ++i)
     if (frames_[i]->page && frames_[i]->page->changed()) return true;
   return false;

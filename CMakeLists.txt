@@ -855,7 +855,9 @@ add_executable(BOOTX64
   src/Hardware/Bus/Usb/Xhci/XhciRing.cpp
   src/Hardware/Bus/SystemPciBus.cpp
   src/Hardware/GraphicsProcessingUnit/Font8x16.cpp
+  src/Font/CffOutlines.cpp
   src/Font/TrueType.cpp
+  src/Font/Woff2Decode.cpp
   src/Font/WoffDecode.cpp
   src/Font/GlyphRaster.cpp
   src/Font/GlyphCache.cpp
@@ -1263,6 +1265,8 @@ add_executable(BOOTX64
   src/Gui/Controls/VideoPlayerControl.cpp
   src/Media/Image.cpp
   src/Media/ImageCodecs.cpp
+  src/Media/Brotli.cpp
+  src/Media/BrotliTables.cpp
   src/Media/Zlib.cpp
   src/Media/Zip.cpp
   src/Media/CompoundFile.cpp

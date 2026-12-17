@@ -5718,14 +5718,14 @@ static void test_page_fonts() {
     };
     CHECK(page.render_picture(&picture, fonts));
     CHECK(picture.fonts && picture.fonts->faces.count() == 3 && picture.fonts->faces[0]->file && !picture.fonts->faces[1]->file && picture.fonts->faces[2]->failed);
-    CHECK(count("lib/fonts/mine.woff") == 1 && count("broken.ttf") == 1 && count("lost.woff") == 1 && count("bold.woff") == 0 && count("eot") == 0 && count("woff2") == 0);
+    CHECK(count("lib/fonts/mine.woff") == 2 && count("broken.ttf") == 1 && count("lost.woff") == 1 && count("bold.woff") == 0 && count("eot") == 0 && count("woff2") == 1);
     CHECK(count("lib/pics/dot.png") == 1 && count("not/this") == 0);
     page.set_scroll(1);
     page.run_due_timers(1e12);
     CHECK(std::string(page.log().data(), page.log().size()) == "true true true\n");
     PagePicture again(a);
     CHECK(page.render_picture(&again, fonts));   // (the bold text shows now)
-    CHECK(count("bold.woff") == 1 && count("lib/fonts/mine.woff") == 1 && count("lost.woff") == 1 && again.fonts->faces[1]->file);
+    CHECK(count("bold.woff") == 1 && count("lib/fonts/mine.woff") == 2 && count("lost.woff") == 1 && again.fonts->faces[1]->file);
     Page plain(a, env, "https://app.example/", media, false);
     plain.load("<p>iiii");
     PagePicture none(a);
@@ -5777,6 +5777,69 @@ struct PageTalk {
   }
 };
 static const char kRunner[] = "<i id=run onclick=\"new Function(this.getAttribute('data-code'))()\"></i>";
+
+static std::string read_text_file(const char* path);
+// Fonts made by scripts are drawn with, in the page and on canvases, and document.fonts says what the engine loads by itself.
+static void test_script_fonts() {
+  TestAllocator a;
+  MediaEnvironment media;
+  media.width = 400;
+  media.height = 300;
+  // (shapes: 1000 units to the em; the letters A and B, made by scripts/gen_web_font_test_data.py)
+  const std::string shapes = read_text_file("tests/data/webfonts/shapes.woff2"), otf = read_text_file("tests/data/webfonts/shapes.otf");
+  CHECK(!shapes.empty() && !otf.empty());
+  {
+    FakeEnvironment env(a);
+    for (const char* name : {"one", "two"}) env.net.answers[std::string("GET https://app.example/f/") + name + ".woff2"] = {200, "Content-Type: font/woff2\r\n", shapes};
+    env.blobs["https://app.example/f/css.otf"] = otf;
+    font::FontSet fonts(a);
+    fonts.add_bundled_fonts();
+    Page page(a, env, "https://app.example/p/page.html", media, true);
+    page.set_layout_fonts(&fonts);
+    PageTalk talk{page};
+    page.load((std::string(kRunner) + "<style>@font-face { font-family: Css; src: url(/f/css.otf) } @font-face { font-family: Gone; src: local(No Such), url(/f/gone.woff) } @font-face { font-family: Idle; src: url(/f/idle.woff) }"
+              "@font-face { font-family: Here; src: local('Courier New Bold') } span { font-size: 40px }</style>"
+              "<span id=plain>AB</span> <span id=one style='font-family:One'>AB</span> <span id=two style='font-family:Two'>AB</span> <span id=css style='font-family:Css'>AB</span>"
+              "<span id=gone style='font-family:Gone'>AB</span> <span id=here style='font-family:Here'>AB</span> <span id=bold style='font-family:monospace;font-weight:bold'>AB</span><canvas id=c width=100 height=50></canvas>"
+              "<script>var w = function (id) { return Math.round(document.getElementById(id).getBoundingClientRect().width * 10) / 10; }, fonts = document.fonts;"
+              "var bytes = fetch('/f/one.woff2').then(function (r) { return r.arrayBuffer(); }), one, two, names = function (e) { return e.type + ' ' + e.fontfaces.map(function (f) { return f.family; }).join(); };"
+              "['loading', 'loadingdone', 'loadingerror'].forEach(function (n) { fonts.addEventListener(n, function (e) { console.log(names(e)); }); });"
+              "fonts.ready.then(function () { console.log('ready', Array.from(fonts).map(function (f) { return f.family + ' ' + f.status; }).join()); });</script>").c_str());
+    page.run_due_timers(1);
+    CHECK(talk.said() == "");
+    PagePicture picture(a);
+    CHECK(page.render_picture(&picture, fonts));
+    page.run_due_timers(2);
+    CHECK(talk.said() == "loading \nloadingdone Css,Here\nloadingerror Gone\nready Css loaded,Gone error,Idle unloaded,Here loaded\n");
+    CHECK(!page.changed());
+    CHECK(talk.run("console.log(w('css') !== w('plain'), w('gone') === w('plain'), w('here') === w('bold'), w('one') === w('plain'))") == "true true true true\n");
+    // from bytes: at once once it is loaded, on the page and on a canvas
+    talk.run("bytes.then(function (b) { one = new FontFace('One', b); console.log(one.status); fonts.add(one); return one.loaded; }).then(function (f) { console.log(f === one, one.status, w('one') === w('css'));"
+             "var x = document.getElementById('c').getContext('2d'); x.font = '40px One, serif'; console.log(Math.abs(x.measureText('AB').width - w('css')) < 0.1); })");
+    for (int i = 0; i < 4; ++i) page.run_due_timers(1e18);
+    const std::string log(page.log().data(), page.log().size());
+    CHECK(log.find("true loaded true\ntrue\n") != std::string::npos && log.find("loadingdone One\n") != std::string::npos);
+    if (log.find("true loaded true\ntrue\n") == std::string::npos) printf("%s\n", log.c_str());
+    CHECK(page.changed());
+    CHECK(page.render_picture(&picture, fonts) && picture.fonts->faces.count() == 5 && picture.fonts->faces[4]->file);
+    // from an address: loaded when text needs it, and the page is drawn again
+    CHECK(talk.run("two = new FontFace('Two', 'url(../f/two.woff2)'); fonts.add(two); console.log(two.status)") == "unloaded\n");
+    for (int i = 0; i < 6; ++i) {
+      if (page.changed()) CHECK(page.render_picture(&picture, fonts));
+      page.run_due_timers(1e18);
+    }
+    CHECK(!page.changed() && talk.run("console.log(two.status, w('two') === w('css'))") == "loaded true\n");
+    CHECK(picture.fonts->faces.count() == 6 && picture.fonts->faces[5]->file);
+    // another family, other characters, and out again
+    CHECK(talk.run("two.family = 'Zwei'; console.log(w('two') === w('plain')); two.family = '\"Two\"'; console.log(w('two') === w('css')); two.unicodeRange = 'U+61'; console.log(w('two') === w('plain'));"
+                   "two.unicodeRange = 'U+41-42'; console.log(w('two') === w('css'), fonts.delete(two), w('two') === w('plain'), fonts.size); fonts.clear(); console.log(w('one') === w('plain'), fonts.size);"
+                   "fonts.add(one); console.log(w('one') === w('css'))") == "true\ntrue\ntrue\ntrue true true 5\ntrue 4\ntrue\n");
+    CHECK(page.render_picture(&picture, fonts) && picture.fonts->faces.count() == 5 && picture.fonts->faces[4]->file);
+    // nobody asked for the font no text uses
+    for (const std::string& f : env.fetched) CHECK(f.find("idle") == std::string::npos);
+  }
+  CHECK(a.live == 0);
+}
 
 // Boxes on a page that scroll by themselves (overflow: auto and scroll), and what scripts and the painter see of them.
 static void test_inner_scrolling_with(TestAllocator& a) {
@@ -8231,6 +8294,13 @@ int main(int argc, char** argv) {
     printf(g_failed ? "%d check(s) failed\n" : "service worker tests passed\n", g_failed);
     return g_failed ? 1 : 0;
   }
+  if (getenv("ONLY_FONTS")) {   // (just the fonts of pages)
+    test_page_fonts();
+    test_script_fonts();
+    test_canvas_fonts();
+    printf(g_failed ? "%d check(s) failed\n" : "page font tests passed\n", g_failed);
+    return g_failed ? 1 : 0;
+  }
   if (argc > 1) {   // (a scratch: PageTest 'script' prints what the script logs, with timers run)
     printf("%s\n", run_async(argv[1], "https://app.example/dir/page.html", wpt_site, 4000).c_str());
     return 0;
@@ -8269,6 +8339,7 @@ int main(int argc, char** argv) {
   test_inserted_classic_scripts();
   test_images();
   test_page_fonts();
+  test_script_fonts();
   test_inner_scrolling();
   test_keyboard_focus();
   test_styled_svg();

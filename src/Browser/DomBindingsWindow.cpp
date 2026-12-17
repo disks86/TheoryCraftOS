@@ -510,6 +510,44 @@ NATIVE(layout_ready_native) {
   return true;
 }
 
+// --- document.fonts: __font_set(index, family, descriptors, sources), __font_remove(index), __font_state(source), __font_store(source, Uint8Array or null) -----------
+
+NATIVE(font_set) {
+  (void)self;
+  double index;
+  String family(vm.allocator()), descriptors(vm.allocator()), sources(vm.allocator());
+  if (!vm.to_number(arg_at(args, argc, 0), &index) || !arg_text(vm, arg_at(args, argc, 1), &family) || !arg_text(vm, arg_at(args, argc, 2), &descriptors) || !arg_text(vm, arg_at(args, argc, 3), &sources)) return false;
+  *result = bool_value(index >= 0 && index < 1e6 && impl(vm).host.font_face_set(static_cast<uint32_t>(index), family.view(), descriptors.view(), sources.view()));
+  return true;
+}
+
+NATIVE(font_remove) {
+  (void)self;
+  double index;
+  if (!vm.to_number(arg_at(args, argc, 0), &index)) return false;
+  *result = bool_value(index >= 0 && index < 1e6 && impl(vm).host.font_face_remove(static_cast<uint32_t>(index)));
+  return true;
+}
+
+NATIVE(font_state) {
+  (void)self;
+  String source(vm.allocator());
+  if (!arg_text(vm, arg_at(args, argc, 0), &source)) return false;
+  *result = num_value(impl(vm).host.font_source_state(source.view()));
+  return true;
+}
+
+NATIVE(font_store) {
+  (void)self;
+  String source(vm.allocator());
+  if (!arg_text(vm, arg_at(args, argc, 0), &source)) return false;
+  ArrayView<uint8_t> bytes;
+  const Value data = arg_at(args, argc, 1);
+  if (!data.is_nullish() && !typed_array_bytes(data, &bytes)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "The data of a font must be a Uint8Array");
+  *result = bool_value(impl(vm).host.font_source_store(source.view(), ConstByteView(bytes.data(), bytes.size())));
+  return true;
+}
+
 // --- navigation: what the Navigation API and window.open() need from the browser ----------------------------------------------------
 
 NATIVE(set_hidden) {
@@ -1337,6 +1375,10 @@ bool install_window(DomBindings::Impl& c) {
   vm.define_native(g, "__clips", node_clips_native, 1);
   vm.define_native(g, "__classic_script_source", classic_script_source, 1);
   vm.define_native(g, "__layout_ready", layout_ready_native, 0);
+  vm.define_native(g, "__font_set", font_set, 4);
+  vm.define_native(g, "__font_remove", font_remove, 1);
+  vm.define_native(g, "__font_state", font_state, 1);
+  vm.define_native(g, "__font_store", font_store, 2);
   vm.define_native(g, "__history_entries", history_entries, 0);
   vm.define_native(g, "__nav_state", nav_state, 1);
   vm.define_native(g, "__nav_go_key", nav_go_key, 1);
