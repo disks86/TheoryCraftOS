@@ -19,6 +19,7 @@
 #pragma once
 #include "Allocators/IAllocator.hpp"
 #include "Hardware/Bus/Pci/IPciBus.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdSoc21Probe.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/IntelRegisterBank.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/IntelVcsDriver.hpp"
 #include "Hardware/Mmio.hpp"
@@ -28,6 +29,7 @@
 #include "Utility/UniquePointer.hpp"
 
 namespace hardware {
+class AmdVcnVideoEngine;
 
 // Tells how big a memory BAR is (the GPU's video memory aperture, for the AMD probe). Sizing a BAR briefly switches the device's decoding off;
 // the OS has a routine for it (pci_read_bar), and a test hands out a number.
@@ -77,6 +79,9 @@ class SystemVideoCodecs {
   // Does a device decode `codec` on a video engine (not the CPU), at that size (0: any)?
   bool accelerated_decode(VideoCodec codec, uint32_t width, uint32_t height) const;
   uint32_t encode_codecs() const;
+  // A SOC21 Radeon (RDNA 3, 3.5) whose IP discovery table the video engine read: what its firmware left running, read without writing (AmdSoc21Probe).
+  // valid == false if there is none or its registers cannot be reached.
+  AmdSoc21State probe_amd_soc21() const;
 
   UniquePointer<IVideoDecoder> create_decoder(const DecoderConfig& config);
   UniquePointer<IVideoEncoder> create_encoder(const EncoderConfig& config);
@@ -95,6 +100,8 @@ class SystemVideoCodecs {
   allocators::IAllocator& allocator_;
   IRegisterMapper* mmio_ = nullptr;
   IBarSizer* bar_sizer_ = nullptr;
+  const AmdVcnVideoEngine* amd_vcn_ = nullptr;   // the first VCN engine added, and its GPU's PCI function (for probe_amd_soc21)
+  PciDeviceInfo amd_vcn_device_{};
   bool intel_hardware_ = true;
   bool amd_uvd6_ = false;
   bool amd_vce3_ = false;

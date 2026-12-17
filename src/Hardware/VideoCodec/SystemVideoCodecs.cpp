@@ -138,7 +138,23 @@ void SystemVideoCodecs::add_amd(const PciDeviceInfo& d) {
     device->shutdown();
     return;
   }
+  if (!amd_vcn_) {
+    amd_vcn_ = device.get();
+    amd_vcn_device_ = d;
+  }
   devices_.push_back(UniquePointer<IVideoCodecDevice>(util::move(device)));
+}
+
+AmdSoc21State SystemVideoCodecs::probe_amd_soc21() const {
+  if (!amd_vcn_ || !bar_sizer_ || !amd_vcn_->engine_status().discovery.valid) return AmdSoc21State();
+  const AmdIpDiscoveryInfo& discovery = amd_vcn_->engine_status().discovery;
+  if (discovery.gc.major != 11) return AmdSoc21State();   // (SOC21 only: the register numbers are graphics 11's)
+  uint64_t size = 0;
+  if (!bar_sizer_->bar_size(amd_vcn_device_.address, 5, &size) || size == 0) return AmdSoc21State();
+  const MmioRegion bar = amd_registers(amd_vcn_device_, size);
+  if (!bar.valid()) return AmdSoc21State();
+  MmioVcnRegisters registers(bar);
+  return amd_soc21_probe(discovery, registers, size / 4);
 }
 
 // What the engine driver needs of a Gen9.5 GPU, found from its PCI function: the first 2 MiB of the register BAR, the global GTT table (halfway into the 16 MiB BAR,

@@ -112,6 +112,7 @@ AmdIpDiscoveryInfo amd_parse_ip_discovery(ConstByteView table) {
       instance.present = true;
       if (!in.ok()) return info;   // an entry that runs past the table: not a table we can trust
       count(info, hw_id, version, instance);
+      if (info.block_count < kAmdMaxIpBlocks) info.blocks[info.block_count++] = AmdIpBlock{hw_id, version, instance};
       ++info.ip_count;
     }
   }

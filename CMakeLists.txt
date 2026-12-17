@@ -1612,6 +1612,7 @@ add_executable(BOOTX64
   src/Hardware/Bus/Pci/PciMsi.cpp
   src/Hardware/GraphicsProcessingUnit/AMD/AmdVbios.cpp
   src/Hardware/GraphicsProcessingUnit/AMD/AmdGpuProbe.cpp
+  src/Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdSoc21Probe.cpp
   src/Hardware/GraphicsProcessingUnit/AMD/AtomBios.cpp
   src/Hardware/GraphicsProcessingUnit/AMD/AtomConnectors.cpp
   src/Hardware/GraphicsProcessingUnit/AMD/AtomI2c.cpp
