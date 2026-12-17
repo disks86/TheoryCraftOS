@@ -85,6 +85,7 @@ IMAGE_PREFIX = "tcos-hil-"                     # (the only images on the KVM thi
 DEFAULT_PORT = 47110
 TEST_EXIT = re.compile(r"test-exit: (passed|failed)")
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
+TIME_STAMP = re.compile(rb"\x01([0-9a-f]{8}) ")                # (in front of each line the kernel logs: its milliseconds)
 # Where the installer puts the EFI system partition (src/Install/DiskLayout): 512 MiB at 1 MiB. Only so much is read back for the log's copy.
 ESP_START, ESP_BYTES = 1 << 20, 512 << 20
 ATTACH = "attach"                               # (in the boot menu's keys: plug the USB drive in now, not before the restart)
@@ -523,6 +524,7 @@ class LogReceiver:
         self.partial = b""
         self.lines = []
         self.times = []                          # (when each line was complete, time.monotonic())
+        self.stamps = []                         # (the kernel's own time of each line in seconds, None for a line without)
         self.handed_out = 0                      # (how many of them poll() returned)
         self.connections = 0
         self.restarted = False                   # (a second boot: the log began again)
@@ -639,12 +641,25 @@ class LogReceiver:
             return
         self.last_growth = time.monotonic()
         self.position += len(data)
-        self.file.write(data)
-        self.file.flush()
         pieces = (self.partial + data).split(b"\n")
         self.partial = pieces.pop()
-        self.lines += [CONTROL.sub("", piece.decode("utf-8", errors="replace")) for piece in pieces]
-        self.times += [self.last_growth] * len(pieces)
+        for piece in pieces:
+            self.add_line(piece, b"\n")
+        self.file.flush()
+
+    def add_line(self, piece, end):
+        """One line of the log, without the kernel's time in front of it (TimedWriter in src/HardwareTest/HardwareTestLog.hpp)."""
+        stamp = TIME_STAMP.match(piece)
+        text = piece[stamp.end():] if stamp else piece
+        self.file.write(text + end)
+        self.lines.append(CONTROL.sub("", text.decode("utf-8", errors="replace")))
+        self.times.append(self.last_growth)
+        self.stamps.append(int(stamp.group(1), 16) / 1000 if stamp else None)
+
+    def kernel_start(self):
+        """When the kernel's clock started, time.monotonic(): no line can come before it was written, and the quickest one took next to no time."""
+        starts = [at - stamp for at, stamp in zip(self.times, self.stamps) if stamp is not None]
+        return min(starts) if starts and self.connections and not self.restarted else None   # (a log read from the drive came long after)
 
     def end_connection(self, closed):
         self.machine.close()
@@ -661,7 +676,7 @@ class LogReceiver:
 
     def finish(self):
         if self.partial:
-            self.lines.append(CONTROL.sub("", self.partial.decode("utf-8", errors="replace")))
+            self.add_line(self.partial, b"")
             self.partial = b""
 
     def close(self):
@@ -927,6 +942,7 @@ def command_run(args):
     touched = False                              # (the drive is ours: put it back at the end)
     ours = False                                 # (the machine too: until this run restarts it, it is somebody else's and is never reset)
     outcome, reason, started = NOT_STARTED, "", time.monotonic()
+    chosen = None                                # (when the drive was chosen in the firmware's boot menu)
     try:
         request = "\n".join(["tcos-hardware-test 1", f"host={args.advertise or listen}", f"port={receiver.port}", f"token={token}", f"end={args.end}",
                              f"disks={'all' if args.internal_disks else 'boot'}", f"panic-restart={args.panic_restart}", ""])
@@ -955,6 +971,7 @@ def command_run(args):
                 receiver.receive()
                 time.sleep(0.4)
             press(kvm, boot_menu)
+            chosen = time.monotonic()
         outcome, reason = watch(args, receiver, judge, screen, folder, started)
         if os.path.exists(os.path.join(folder, "screen.jpg")):
             picture = os.path.join(folder, "screen.jpg")
@@ -981,7 +998,13 @@ def command_run(args):
         receiver.close()
 
     with open(os.path.join(folder, "log-times.txt"), "w") as f:
-        f.writelines(f"{at - started:8.2f}  {line}\n" for at, line in zip(receiver.times, receiver.lines))
+        kernel = receiver.kernel_start()
+        if kernel is not None:
+            f.write(f"# seconds from the restart, the kernel's own from its start at {kernel - started:.2f}" +
+                    (f"; the drive was chosen in the boot menu at {chosen - started:.2f}" if chosen else "") + "\n")
+        for at, stamp, line in zip(receiver.times, receiver.stamps, receiver.lines):
+            when = at if kernel is None or stamp is None else kernel + stamp
+            f.write(f"{when - started:8.2f} " + (f"{stamp:8.2f}" if stamp is not None else " " * 8) + f"  {line}\n")
 
     print(f"hil-run: {NAMES[outcome]} after {elapsed:.1f} s: {reason}")
     if args.quiet:

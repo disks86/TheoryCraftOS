@@ -18,6 +18,7 @@
 
 #pragma once
 #include <stdint.h>
+#include "Kernel/Delay.hpp"
 #include "Utility/ArrayView.hpp"
 
 namespace hardware_test {
@@ -75,8 +76,38 @@ class LogRing {
 inline constinit LogRing<1ull << 20> g_log;
 inline constinit bool g_capturing = false;
 
+// Writes a log into a ring with the time in front of each line: kTimeMark, the milliseconds since the kernel's clock started as 8 hexadecimal
+// digits, and a blank. The runner takes it off again (scripts/hil-run.py); the text of the log has no such byte.
+inline constexpr char kTimeMark = '\x01';
+
+template <class Ring>
+class TimedWriter {
+ public:
+  constexpr explicit TimedWriter(Ring& ring) : ring_(ring) {}
+
+  // `now_us()` gives the time; it is asked once a line.
+  template <class Clock>
+  void put(char c, Clock&& now_us) {
+    if (c == kTimeMark || c == '\0') return;
+    if (line_start_) {
+      const uint32_t ms = static_cast<uint32_t>(now_us() / 1000);
+      ring_.put(kTimeMark);
+      for (int shift = 28; shift >= 0; shift -= 4) ring_.put("0123456789abcdef"[(ms >> shift) & 15]);
+      ring_.put(' ');
+    }
+    ring_.put(c);
+    line_start_ = c == '\n';
+  }
+
+ private:
+  Ring& ring_;
+  bool line_start_ = true;
+};
+
+inline constinit TimedWriter<decltype(g_log)> g_log_writer(g_log);
+
 inline void capture(char c) {
-  if (__atomic_load_n(&g_capturing, __ATOMIC_RELAXED)) g_log.put(c);
+  if (__atomic_load_n(&g_capturing, __ATOMIC_RELAXED)) g_log_writer.put(c, hardware::uptime_us);
 }
 inline void start_capture() { __atomic_store_n(&g_capturing, true, __ATOMIC_RELAXED); }
 

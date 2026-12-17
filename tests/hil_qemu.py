@@ -184,6 +184,12 @@ def case_good():
         got = log.replace("\r", "").split("\n")
         start = next((i for i, line in enumerate(sent) if line == got[0]), None)
         check("the log is the debug console's, line for line", start is not None and len(got) > 50 and sent[start:start + len(got) - 1] == got[:-1])
+        check("the kernel's times are taken off the log", "\x01" not in log)
+        with open(os.path.join(BUILD, "hil", "log-times.txt"), errors="replace") as f:
+            header, *timed = f.read().splitlines()
+        stamps = [float(line[9:17]) for line in timed if line[9:17].strip()]
+        check("and kept beside it", "the kernel's own from its start at" in header and "boot menu at" in header and len(stamps) == len(timed) and
+              stamps == sorted(stamps) and stamps[-1] > stamps[0], header)
         until = time.monotonic() + 20     # (the log's connection closes before the disks and the USB controllers are released)
         while c.machine.on() and time.monotonic() < until:
             time.sleep(0.2)
