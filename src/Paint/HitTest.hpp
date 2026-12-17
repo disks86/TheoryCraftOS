@@ -31,12 +31,14 @@ struct HitResult {
   uint8_t cursor = 0;       // a browser::Cursor: what the element asks for (0 auto)
   bool text = false;        // the point is on text
   bool object = false;      // the point is on a picture, video or canvas
-  IRect rect;               // where the thing found is, in page pixels (for an object: its rectangle, to tell where in it the click was)
+  IRect rect;               // where the thing found is (inside a transform: before it moved)
+  int32_t local_x = 0, local_y = 0;   // where in that rectangle the point is
 };
 
 // Looks for what is at page position (x, y). `doc` finds the element a text belongs to and the link around it (nullptr: neither is looked for).
 // False if there is nothing there.
-bool hit_test(const DisplayList& list, const dom::Document* doc, int32_t x, int32_t y, HitResult* out);
+// `window_y`: how far the page is scrolled (where the content that is fixed to the window is).
+bool hit_test(const DisplayList& list, const dom::Document* doc, int32_t x, int32_t y, HitResult* out, int32_t window_y = 0);
 
 // What document.elementFromPoint() looks through: the part of a display list hit testing needs (the clips, the transforms and the ops elements answer for, in
 // paint order), kept after the list itself has gone to the window. A few dozen bytes per op instead of the whole list.
@@ -53,14 +55,14 @@ class HitMap {
 
   // The serials of the nodes whose ops are under page position (x, y), front to back (each once; a text answers with the serial of its text node, which the
   // caller maps to its element). Clips and transforms are honoured as for hit_test(). False if memory ran out.
-  [[nodiscard]] bool nodes_at(int32_t x, int32_t y, List<uint32_t>* out) const;
+  [[nodiscard]] bool nodes_at(int32_t x, int32_t y, List<uint32_t>* out, int32_t window_y = 0) const;
 
  private:
   struct Entry {
     OpKind kind = OpKind::Hit;
     IRect rect;
     uint32_t node = 0;
-    uint32_t data = 0;   // PushTransform: an index into transforms_; PushClipPath: into shapes_
+    uint32_t data = 0;   // PushTransform: an index into transforms_, or kWindowTransform; PushClipPath: into shapes_
   };
   friend struct HitMapSource;
   allocators::IAllocator& allocator_;

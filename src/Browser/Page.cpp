@@ -917,7 +917,7 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
       layout_options.viewport_height = layout::LayoutUnit::from_px(media_.height);
       layout_options.measurer = &measurer;
       layout_options.sheet = &style_cache_;
-      ok = layout::layout_tree(out->tree, layout_options) && settle_scrolling(out->tree, measurer);
+      ok = layout::layout_tree(out->tree, layout_options) && settle_scrolling(out->tree, measurer, scroll_y_);
     }
     lap(&phase_.layout);
     if (ok) {
@@ -1063,7 +1063,7 @@ bool Page::fire_pointer(dom::Node* target, const char* type, const EventInit& in
   if (box) {
     at.has_offset = true;
     at.offset_x = init.client_x - box->x;
-    at.offset_y = init.client_y + init.scroll_y - box->y;
+    at.offset_y = init.client_y + (box->window ? 0 : init.scroll_y) - box->y;
   }
   return bindings_->dispatch(target, type, at);
 }
@@ -1502,15 +1502,17 @@ void Page::record_geometry(const layout::BoxTree& tree) {
   struct Pending {
     layout::BoxId id;
     int64_t x100, y100;   // where the parent's border box is, in hundredths of a pixel
+    bool window;          // ... in the window: it is fixed to it
   };
   List<Pending> stack(allocator_);
-  stack.push_back({tree.root(), 0, 0});
+  stack.push_back({tree.root(), 0, 0, false});
   while (stack.count() > 0) {
     const Pending p = stack[stack.count() - 1];
     stack.remove_at(stack.count() - 1);
     const layout::Box& b = tree.box(p.id);
     const int64_t x = p.x100 + b.x.to_px100(), y = p.y100 + b.y.to_px100();
-    if (b.fragments.count() != 0) record_inline_boxes(tree, b, x, y);   // (before the inline boxes themselves come up)
+    const bool window = b.out_of_flow && b.containing_block == tree.root() ? b.fixed_to_window : p.window;
+    if (b.fragments.count() != 0) record_inline_boxes(tree, b, x, y, window);   // (before the inline boxes themselves come up)
     if (b.node != 0 && !geometry_.contains(b.node)) {
       BoxRect r;
       r.x = static_cast<double>(x) / 100.0;
@@ -1523,12 +1525,13 @@ void Page::record_geometry(const layout::BoxTree& tree) {
         r.content_width = cw < 0 ? 0 : cw;
         r.content_height = ch < 0 ? 0 : ch;
       }
+      r.window = window;
       r.padding_left = static_cast<double>(b.padding.left.to_px100()) / 100.0;
       r.padding_top = static_cast<double>(b.padding.top.to_px100()) / 100.0;
       r.clips = b.style.overflow_x != Overflow::Visible || b.style.overflow_y != Overflow::Visible;
       geometry_.put(b.node, r);
     }
-    for (uint64_t i = 0; i < b.children.count(); ++i) stack.push_back({b.children[i], x, y});
+    for (uint64_t i = 0; i < b.children.count(); ++i) stack.push_back({b.children[i], x, y, window});
   }
 }
 
@@ -1571,7 +1574,7 @@ void Page::refresh_geometry(bool force) {
     layout_options.viewport_height = layout::LayoutUnit::from_px(media_.height);
     layout_options.measurer = &measurer;
     layout_options.sheet = &style_cache_;
-    ok = layout::layout_tree(tree, layout_options) && settle_scrolling(tree, measurer);
+    ok = layout::layout_tree(tree, layout_options) && settle_scrolling(tree, measurer, window_y());
   }
   if (ok) record_geometry(tree);
   geometry_done_us_ = env_.monotonic_us();
@@ -1580,13 +1583,14 @@ void Page::refresh_geometry(bool force) {
 }
 
 // The inline boxes whose pieces are on the lines of `container`, whose border box is at (x100, y100) in hundredths of a pixel: each covers all its pieces.
-void Page::record_inline_boxes(const layout::BoxTree& tree, const layout::Box& container, int64_t x100, int64_t y100) {
+void Page::record_inline_boxes(const layout::BoxTree& tree, const layout::Box& container, int64_t x100, int64_t y100, bool window) {
   for (const layout::Fragment& f : container.fragments.view()) {
     if (f.box == layout::kNoBox) continue;
     const layout::Box& b = tree.box(f.box);
     if (b.kind != layout::BoxKind::Inline || b.node == 0) continue;
     BoxRect piece;
     piece.pieces = true;
+    piece.window = window;
     piece.x = static_cast<double>(x100 + f.x.to_px100()) / 100.0;
     piece.y = static_cast<double>(y100 + f.y.to_px100()) / 100.0;
     piece.width = static_cast<double>(f.width.to_px100()) / 100.0;
@@ -1608,7 +1612,7 @@ void Page::record_inline_boxes(const layout::BoxTree& tree, const layout::Box& c
 
 // --- Boxes that scroll ----------------------------------------------------------------------------------------------------------------
 
-bool Page::settle_scrolling(layout::BoxTree& tree, layout::FontMeasurer& measurer) {
+bool Page::settle_scrolling(layout::BoxTree& tree, layout::FontMeasurer& measurer, int32_t window_y) {
   const dom::Node* html = doc_.document_element();
   const dom::Node* body = doc_.body();
   bool ok = true;
@@ -1627,7 +1631,7 @@ bool Page::settle_scrolling(layout::BoxTree& tree, layout::FontMeasurer& measure
   if (ok && control && (caret_shown_in_ != serial || caret_shown_at_ != caret)) ok = paint::scroll_to_caret(tree, control, measurer, &scroll_offsets_);
   caret_shown_in_ = serial;
   caret_shown_at_ = caret;
-  return ok && paint::apply_scrolling(tree, html ? html->serial : 0, body ? body->serial : 0, &scroll_offsets_, &scroll_areas_, {0, scroll_y_, media_.width, media_.height}, &page_sticks_);
+  return ok && paint::apply_scrolling(tree, html ? html->serial : 0, body ? body->serial : 0, &scroll_offsets_, &scroll_areas_, {0, window_y, media_.width, media_.height}, &page_sticks_);
 }
 
 bool Page::scroll_box(dom::Node* node, ScrollBox* out) {
@@ -1689,7 +1693,7 @@ bool Page::node_rect(dom::Node* node, double* rect8) {
   }
   if (!r) return false;
   rect8[0] = r->x;
-  rect8[1] = r->y;
+  rect8[1] = r->y + (r->window ? window_y() : 0);
   rect8[2] = r->width;
   rect8[3] = r->height;
   rect8[4] = r->content_width;
@@ -1706,7 +1710,7 @@ bool Page::node_boxes(dom::Node* node, List<NodeBox>* out) {
   const BoxRect* box = geometry_.find(node->serial);
   if (!box || !box->pieces) return out->push_back({r[0], r[1], r[2], r[3]});
   for (const InlinePiece& piece : inline_pieces_.view())
-    if (piece.node == node->serial && !out->push_back(piece.box)) [[unlikely]] return false;
+    if (piece.node == node->serial && !out->push_back({piece.box.x, piece.box.y + (box->window ? window_y() : 0), piece.box.width, piece.box.height})) [[unlikely]] return false;
   return true;
 }
 
@@ -1720,7 +1724,7 @@ bool Page::elements_at_point(double x, double y, List<dom::Node*>* out) {
   out->clear();
   if (!geometry_ready_ || !(x >= 0) || !(y >= 0) || x >= media_.width || y >= media_.height) return false;   // (NaN is outside too)
   List<uint32_t> serials(allocator_);
-  if (!hit_map_.nodes_at(static_cast<int32_t>(x), static_cast<int32_t>(y) + scroll_y_, &serials)) return false;
+  if (!hit_map_.nodes_at(static_cast<int32_t>(x), static_cast<int32_t>(y) + window_y(), &serials, window_y())) return false;
   auto add = [&](dom::Node* n) {
     for (dom::Node* had : out->view())
       if (had == n) return true;
@@ -1914,8 +1918,8 @@ void Page::find_scroll_target() {
 void Page::resolve_scroll_target() {
   const BoxRect* r = scroll_target_ ? geometry_.find(scroll_target_) : nullptr;
   if (scroll_target_top_) scroll_request_ = 0;
-  else if (r) scroll_request_ = r->y < 0 ? 0 : r->y > 100000000 ? 100000000 : static_cast<int32_t>(r->y + 0.5);
-  if (const BoxRect* shown = reveal_node_ ? geometry_.find(reveal_node_) : nullptr) {   // (just far enough)
+  else if (r && !r->window) scroll_request_ = r->y < 0 ? 0 : r->y > 100000000 ? 100000000 : static_cast<int32_t>(r->y + 0.5);
+  if (const BoxRect* shown = reveal_node_ ? geometry_.find(reveal_node_) : nullptr; shown && !shown->window) {   // (just far enough)
     const double top = shown->y, bottom = shown->y + shown->height;
     if (top < scroll_y_ || shown->height > media_.height) scroll_request_ = top < 0 ? 0 : static_cast<int32_t>(top);
     else if (bottom > static_cast<double>(scroll_y_) + media_.height) scroll_request_ = static_cast<int32_t>(bottom - media_.height + 0.999);
@@ -2079,6 +2083,7 @@ bool Page::frame_allows_fullscreen(uint32_t frame_serial) {
 
 void Page::scroll_to(int32_t y) {
   scroll_request_ = y;
+  if (page_sticks_) geometry_scrolled_ = true;   // (what the script measures next has the sticky boxes where they will be)
   env_.scroll_to(y);
 }
 

@@ -34,8 +34,9 @@ class DisplayPainter {
 
   // Draws `list` so that page position (0, 0) is at (dx, dy) on the target, inside `view` (target coordinates; nothing outside it changes).
   // The canvas colour of the page is not drawn here: fill the view with DisplayList::background() (or the default paper) first.
+  // `window_y` is how far the page is scrolled: where the content that is fixed to the window goes.
   // Returns false if some clip or layer could not be done exactly (the picture is still drawn).
-  bool paint(graphics::IRenderer2D& renderer, const DisplayList& list, int32_t dx, int32_t dy, const graphics::Rect2D& view);
+  bool paint(graphics::IRenderer2D& renderer, const DisplayList& list, int32_t dx, int32_t dy, const graphics::Rect2D& view, int32_t window_y = 0);
 
   // Draws a run of text (used by paint(), and by controls that draw their own): the pen starts at x64 (1/64 px) on `baseline`.
   void draw_text(graphics::IRenderer2D& renderer, font::FontHandle font, StringView text, int32_t x64, int32_t baseline, uint32_t color, const font::ShapeOptions& options);
@@ -64,6 +65,7 @@ class DisplayPainter {
   allocators::IAllocator& allocator_;
   font::FontSet& fonts_;
   browser::IObjectPainter* objects_;
+  int32_t window_y_ = 0;   // (of the list being painted)
 };
 
 }  // namespace paint

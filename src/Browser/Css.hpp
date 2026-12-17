@@ -692,6 +692,11 @@ class StyleSheet {
   bool has_pseudo(const dom::Node* element, PseudoElement pseudo) const;
   // The text of a TextRef (valid for as long as the sheet is), and a place to keep text so that a Style can point to it.
   StringView text(TextRef ref) const;
+  // Does a box with this style hold the boxes in it that are positioned against an ancestor (CSS Positioned Layout 3, 2.1)? A fixed one is held by what would move or
+  // draw it as one with the box: a transform, a filter, containment, or the promise of one (will-change); an absolute one by a positioned box as well. For every
+  // box but the root element, which no filter makes one.
+  bool holds_fixed(const Style& style) const;
+  bool holds_absolutes(const Style& style) const { return style.position != Position::Static || holds_fixed(style); }
   // One custom property of a scope chain (Style::custom_scope): its name and value, and the scope that comes next (0 at the end); false for scope 0.
   bool custom_property_at(uint32_t scope, StringView* name, StringView* value, uint32_t* parent) const;
   TextRef keep_text(StringView s) const;

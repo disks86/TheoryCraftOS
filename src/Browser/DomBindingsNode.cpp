@@ -78,17 +78,24 @@ double border_px(const Style& s, int side) {
 }
 
 // element.offsetParent (CSSOM View): the nearest ancestor that is positioned - or, for an element that is not, a table cell or table - else the body. None for
-// the root, the body, an element without a box and one with position: fixed.
+// the root, the body, an element without a box and one that is fixed to the window. What holds the boxes in it as a positioned element does (one with a transform
+// ...) counts as one; for a fixed element nothing else does.
 dom::Node* offset_parent(DomBindings::Impl& c, dom::Node* n) {
   double box[8];
   Style style;
-  if (!n->is_element() || n == c.doc.document_element() || n == c.doc.body() || !c.host.node_rect(n, box) || !c.host.computed_style(n, &style) || style.position == Position::Fixed) return nullptr;
-  const bool positioned = style.position != Position::Static;
+  if (!n->is_element() || n == c.doc.document_element() || n == c.doc.body() || !c.host.node_rect(n, box) || !c.host.computed_style(n, &style)) return nullptr;
+  const bool positioned = style.position != Position::Static, fixed = style.position == Position::Fixed;
+  const StyleSheet* sheet = c.host.computed_style_sheet();
   for (dom::Node* a = n->parent ? n->parent : n->shadow_host; a; a = a->parent ? a->parent : a->shadow_host) {
     if (!a->is_element()) continue;   // (a shadow root: on to its host)
-    if (a == c.doc.body()) return a;
     Style above;
-    if (c.host.computed_style(a, &above) && above.position != Position::Static) return a;
+    const bool styled = c.host.computed_style(a, &above);
+    if (fixed) {
+      if (styled && sheet && sheet->holds_fixed(above)) return a;
+      continue;
+    }
+    if (a == c.doc.body()) return a;
+    if (styled && (sheet ? sheet->holds_absolutes(above) : above.position != Position::Static)) return a;
     if (!positioned && (a->is_tag("td") || a->is_tag("th") || a->is_tag("table"))) return a;
   }
   return nullptr;
@@ -942,6 +949,8 @@ bool node_get(Vm& vm, JsObject* o, JsString* key, Value* out) {
         if (parent == c.doc.body() && (!styled || style.position == Position::Static)) parent_box[0] = parent_box[1] = 0;
         x -= parent_box[0] + (styled ? border_px(style, 3) : 0);
         y -= parent_box[1] + (styled ? border_px(style, 0) : 0);
+      } else if (Style style; !parent && c.host.computed_style(n, &style) && style.position == Position::Fixed) {
+        y -= c.scroll_line;   // (from the top of the window)
       }
       const double v = IS("offsetLeft") ? x : y;
       *out = num_value(static_cast<double>(static_cast<int64_t>(v < 0 ? v - 0.5 : v + 0.5)));

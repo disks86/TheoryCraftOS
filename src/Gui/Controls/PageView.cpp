@@ -146,7 +146,7 @@ void PageView::scroll_to_row(int32_t y) {
 
 bool PageView::hit(int32_t x, int32_t y, paint::HitResult* result) const {
   if (!picture_ || x < 0 || x >= viewport_w_ || y < 0) return false;
-  return paint::hit_test(picture_->list, picture_->document, x, y + scroll_y_, result);
+  return paint::hit_test(picture_->list, picture_->document, x, y + scroll_y_, result, scroll_y_);
 }
 
 void PageView::set_hover_node(uint32_t link_node) {
@@ -407,16 +407,16 @@ bool PageView::is_in_area(uint32_t node, uint32_t area) const {
 
 paint::ScrollArea* PageView::area_at(int32_t x, int32_t y, bool bar, bool* vertical) {
   if (!picture_mode_ || areas_.count() == 0) return nullptr;
-  const int32_t page_y = y + scroll_y_;
   const uint32_t under = node_at(x, y);
   for (uint64_t i = areas_.count(); i > 0; --i) {   // (the inner ones come last)
     paint::ScrollArea& a = areas_[i - 1];
-    if (!a.visible.contains(x, page_y) || !(a.has_bar_x() || a.has_bar_y())) continue;
+    const int32_t at_y = y + origin_of(a);
+    if (!a.visible.contains(x, at_y) || !(a.has_bar_x() || a.has_bar_y())) continue;
     if (under != 0 && !is_in_area(under, a.node)) continue;   // (something else lies over it)
     if (!bar) return &a;
     static constexpr bool kBothWays[] = {true, false};
     for (const bool down : kBothWays) {
-      if (!(down ? a.has_bar_y() : a.has_bar_x()) || !a.track(down, area_bar()).contains(x, page_y)) continue;
+      if (!(down ? a.has_bar_y() : a.has_bar_x()) || !a.track(down, area_bar()).contains(x, at_y)) continue;
       *vertical = down;
       return &a;
     }
@@ -487,7 +487,7 @@ bool PageView::press_area_bar(int32_t x, int32_t y) {
   paint::ScrollArea* a = area_at(x, y, true, &vertical);
   if (!a) return false;
   const paint::IRect thumb = a->thumb(vertical, area_bar());
-  const int32_t at = vertical ? y + scroll_y_ : x, start = vertical ? thumb.y : thumb.x, end = vertical ? thumb.bottom() : thumb.right();
+  const int32_t at = vertical ? y + origin_of(*a) : x, start = vertical ? thumb.y : thumb.x, end = vertical ? thumb.bottom() : thumb.right();
   key_area_ = a->node;
   if (at >= start && at < end) {
     drag_area_ = a->node;
@@ -506,7 +506,7 @@ void PageView::drag_area_bar(int32_t x, int32_t y) {
     drag_area_ = 0;
     return;
   }
-  const int32_t to = a->offset_for_thumb(drag_vertical_, area_bar(), (drag_vertical_ ? y + scroll_y_ : x) - drag_grab_);
+  const int32_t to = a->offset_for_thumb(drag_vertical_, area_bar(), (drag_vertical_ ? y + origin_of(*a) : x) - drag_grab_);
   move_area(a, drag_vertical_ ? a->x : to, drag_vertical_ ? to : a->y);
 }
 
@@ -622,8 +622,8 @@ void PageView::on_mouse_up(const MouseArgs& args) {
     if (picture_mode_) {
       if (hit(args.x, args.y, &found) && found.object) {
         clicked_object_ = 1;
-        clicked_local_x_ = to_css(args.x - found.rect.x, zoom);
-        clicked_local_y_ = to_css(args.y + scroll_y_ - found.rect.y, zoom);
+        clicked_local_x_ = to_css(found.local_x, zoom);
+        clicked_local_y_ = to_css(found.local_y, zoom);
         clicked_w_ = static_cast<uint32_t>(to_css(found.rect.width, zoom));
         clicked_h_ = static_cast<uint32_t>(to_css(found.rect.height, zoom));
       }
@@ -664,6 +664,7 @@ CursorShape PageView::cursor_shape(int32_t x, int32_t y) const {
 PageText* PageView::page_text() {
   if (!picture_mode_ || !picture_ || !fonts_) return nullptr;
   if (!text_made_) text_made_ = text_.build(picture_->list);
+  text_.set_window(scroll_y_);
   return text_made_ && text_.size() ? &text_ : nullptr;
 }
 
@@ -923,7 +924,7 @@ bool PageView::update_layer(graphics::IRenderer2D& r, const graphics::Rect2D& la
   graphics::Rect2D area = layer;
   if (!full) {
     const bool any = changed_object_count_ != 0 &&
-                     changed_objects_area(picture_->list, ArrayView<const uint32_t>(changed_objects_, changed_object_count_), left, top - scroll_y_, layer, &area);
+                     changed_objects_area(picture_->list, ArrayView<const uint32_t>(changed_objects_, changed_object_count_), left, top - scroll_y_, scroll_y_, layer, &area);
     changed_object_count_ = 0;
     if (!any) return true;   // (nothing to draw again: the layer as it is)
   }
@@ -933,7 +934,7 @@ bool PageView::update_layer(graphics::IRenderer2D& r, const graphics::Rect2D& la
   r.set_blend(graphics::BlendMode::Alpha);
   r.fill_rect(area, paper);
   paint::DisplayPainter page_painter(allocator(), *fonts_, objects_);
-  page_painter.paint(r, picture_->list, left, top - scroll_y_, area);
+  page_painter.paint(r, picture_->list, left, top - scroll_y_, area, scroll_y_);
   r.end_retained();
   if (full || fresh) {
     drawn_version_ = content_version_;
@@ -1025,7 +1026,7 @@ void PageView::paint(Painter& painter) {
     if (laid) return paint_marks(r, painter, left, top, opaque_paper);
     graphics::Rect2D view{x0, y0, static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)};
     paint::DisplayPainter page_painter(allocator(), *fonts_, objects_);
-    page_painter.paint(r, picture_->list, left, top - scroll_y_, view);
+    page_painter.paint(r, picture_->list, left, top - scroll_y_, view, scroll_y_);
     paint_marks(r, painter, left, top, opaque_paper);
     return;
   }
@@ -1110,6 +1111,7 @@ bool PageView::page_elements(List<PageElement>* elements, String* text) const {
   if (!picture_) return true;
   const paint::DisplayList& list = picture_->list;
   paint::Affine open[32];      // the transforms around what is being read
+  uint32_t window_depth = 0;   // the level from which on all is fixed to the window (0: none)
   uint32_t depth = 0;
   uint64_t last = ~uint64_t{0};
   uint32_t last_node = 0;
@@ -1118,11 +1120,13 @@ bool PageView::page_elements(List<PageElement>* elements, String* text) const {
     const paint::Op& op = list.op(i);
     if (op.kind == paint::OpKind::PushTransform) {
       const paint::Affine around = depth && depth <= 32 ? open[depth - 1] : paint::Affine();
-      if (depth < 32) open[depth] = around * list.transform(op.data);
+      if (depth < 32) open[depth] = around * list.transform(op.data, scroll_y_);
       ++depth;
+      if (op.data == paint::kWindowTransform && window_depth == 0) window_depth = depth;
       continue;
     }
     if (op.kind == paint::OpKind::PopTransform) {
+      if (depth == window_depth) window_depth = 0;
       depth -= depth > 0;
       continue;
     }
@@ -1160,6 +1164,7 @@ bool PageView::page_elements(List<PageElement>* elements, String* text) const {
         made.node = node;
         made.kind = kind;
         made.area = area;
+        made.fixed = window_depth != 0;
         // What it is called when its text does not say it (or is what was typed into it).
         StringView name;
         const bool typed = kind == "text box" || kind == "drop-down list" || kind == "check box" || kind == "radio button";
@@ -1188,7 +1193,7 @@ void PageView::reveal_part(uint32_t key) {
   String text(allocator());
   if (!picture_mode_ || !page_elements(&elements, &text)) return;
   for (const PageElement& e : elements)
-    if (e.node == key) scroll_to_row(e.area.y + e.area.height / 2 - viewport_h_ / 2);
+    if (e.node == key && !e.fixed) scroll_to_row(e.area.y + e.area.height / 2 - viewport_h_ / 2);
 }
 
 void PageView::describe(ControlDescription* out) const {

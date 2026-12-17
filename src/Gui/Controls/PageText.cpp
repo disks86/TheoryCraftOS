@@ -77,7 +77,15 @@ void PageText::clear() {
   runs_.clear();
   folded_.clear();
   places_.clear();
-  is_folded_ = false;
+  is_folded_ = any_fixed_ = false;
+  window_y_ = 0;
+}
+
+void PageText::set_window(int32_t y) {
+  const int32_t by = y - window_y_;
+  window_y_ = y;
+  if (!any_fixed_ || by == 0) return;
+  for (Run& r : runs_) r.area.y += r.fixed ? by : 0;
 }
 
 bool PageText::build(const paint::DisplayList& list) {
@@ -86,7 +94,7 @@ bool PageText::build(const paint::DisplayList& list) {
   struct Around {
     paint::Affine matrix;
     IRect clip;
-    bool moved = false, clipped = false;
+    bool moved = false, clipped = false, fixed = false;
   };
   Around stack[kMaxNesting];
   uint32_t depth = 0, skipped = 0;      // (skipped: levels below the deepest one that is kept)
@@ -102,8 +110,9 @@ bool PageText::build(const paint::DisplayList& list) {
         }
         Around next = stack[depth];
         if (op.kind == OpKind::PushTransform) {
-          next.matrix = next.matrix * list.transform(op.data);
+          next.matrix = next.matrix * list.transform(op.data, 0);
           next.moved = true;
+          next.fixed = next.fixed || op.data == paint::kWindowTransform;
         } else if (op.kind == OpKind::PushClip) {
           IRect area = op.rect;
           if (next.moved && !transformed(next.matrix, op.rect, &area)) area = IRect();
@@ -137,6 +146,8 @@ bool PageText::build(const paint::DisplayList& list) {
       else if (same_row) between = "\t";      // (the next cell of a table)
       if (!text_.append(between)) [[unlikely]] return clear(), false;
     }
+    r.fixed = around.fixed;
+    any_fixed_ = any_fixed_ || r.fixed;
     r.from = size();
     r.length = static_cast<uint32_t>(words.size());
     if (!text_.append(words) || !runs_.push_back(r)) [[unlikely]] return clear(), false;

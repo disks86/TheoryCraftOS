@@ -106,6 +106,7 @@ struct Box {
   bool inline_content = false;       // a block container whose children are all inline-level: it lays them out in lines
   bool out_of_flow = false;          // position absolute or fixed
   bool floated = false;
+  bool holds_absolutes = false, holds_fixed = false;   // the absolutely positioned, the fixed boxes in it are placed against it (StyleSheet::holds_fixed; the root holds all)
   bool establishes_bfc = false;      // starts its own block formatting context (floats and overflow do not escape; margins do not collapse through)
   LayoutUnit natural_width, natural_height;   // Replaced: the size it has by itself (0 when it has none)
   bool has_natural_width = false, has_natural_height = false;
@@ -126,6 +127,9 @@ struct Box {
   bool cb_width_known = false, cb_height_known = false;
 
   // --- the result of layout
+  // What a box that is out of the flow was placed against (kNoBox: not laid out). A fixed box against the root stays where it is in the window when the page scrolls.
+  BoxId containing_block = kNoBox;
+  bool fixed_to_window = false;
   LayoutUnit x, y, width, height;    // the border box, relative to the parent's border box
   Edges margin, border, padding;
   List<LineInfo> lines;
@@ -163,6 +167,13 @@ class BoxTree {
   // The box with this id (an id that does not exist stops the OS like any bounds violation: ids come from the tree).
   Box& box(BoxId id) { return *boxes_[id]; }
   const Box& box(BoxId id) const { return *boxes_[id]; }
+
+  // Does what `outer` does to its content (a clip, a scroll offset) reach the box `id` in it? Not when `id`, or a box around it, is out of the flow and placed
+  // against something further out.
+  bool holds(BoxId outer, BoxId id) const {
+    while (id != kNoBox && id != outer) id = box(id).out_of_flow ? box(id).containing_block : box(id).parent;
+    return id == outer;
+  }
 
   // Makes a box that is not anyone's child yet; kNoBox if memory ran out.
   BoxId create(BoxKind kind, uint32_t node, const browser::Style& style) {

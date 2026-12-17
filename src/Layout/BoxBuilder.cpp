@@ -165,7 +165,22 @@ class Builder final : public browser::IContainerSizes {
     for (const BoxId id : tree_.box(root).children)
       if (tree_.box(id).node == html->serial) tree_.box(root).style.direction = tree_.box(id).style.direction;
     finalize(root);
+    find_holders(root, html->serial);
     return !failed_;
+  }
+
+  // Which boxes the positioned ones in them are placed against. (An inline box is none here: what is in it is placed against the box around it.)
+  void find_holders(BoxId root, uint32_t html) {
+    for (uint64_t i = 0; i < tree_.count(); ++i) {
+      Box& b = tree_.box(static_cast<BoxId>(i));
+      if (b.kind == BoxKind::Inline || b.kind == BoxKind::Text || b.kind == BoxKind::LineBreak || b.kind == BoxKind::Marker) continue;
+      const bool filtered = b.node == html && (!b.style.filter.empty() || !b.style.backdrop_filter.empty());
+      Style plain;   // (a filter on the root element is one on the canvas)
+      if (filtered) plain = b.style, plain.filter = plain.backdrop_filter = browser::TextRef();
+      b.holds_fixed = sheet_.holds_fixed(filtered ? plain : b.style);
+      b.holds_absolutes = b.holds_fixed || b.style.position != Position::Static;
+    }
+    tree_.box(root).holds_absolutes = tree_.box(root).holds_fixed = true;
   }
 
   // @container: the nearest container among the boxes the builder is in (the flat tree: a shadow host, a slot), from their styles; the page's own answer for an

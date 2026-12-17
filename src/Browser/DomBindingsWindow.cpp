@@ -1562,6 +1562,8 @@ void DomBindings::set_scroll(int32_t y) {
   bind::update_metrics(*impl_);
 }
 
+int32_t DomBindings::scroll_y() const { return impl_->scroll_line; }
+
 void DomBindings::update_window_metrics() { bind::update_metrics(*impl_); }
 
 uint32_t DomBindings::media_changed() { return bind::media_changed_impl(*impl_); }

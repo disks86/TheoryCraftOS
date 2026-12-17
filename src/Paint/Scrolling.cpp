@@ -28,6 +28,7 @@ using layout::Box;
 using layout::BoxId;
 using layout::BoxKind;
 using layout::BoxTree;
+using layout::kNoBox;
 using layout::LayoutUnit;
 
 constexpr uint32_t kMaxDepth = 2000;
@@ -39,10 +40,12 @@ bool clips(const Box& b) { return b.style.overflow_x != Overflow::Visible || b.s
 // (with one direction clipped, `visible` in the other one means auto)
 bool user_scrolls(Overflow way) { return way == Overflow::Auto || way == Overflow::Scroll || way == Overflow::Visible; }
 
-// Is `b` the containing block of the absolutely positioned boxes inside it?
-bool holds_absolutes(const Box& b) {
-  return b.style.position != Position::Static || !b.style.transform_value.empty() || !b.style.translate.empty() || !b.style.rotate.empty() || !b.style.scale.empty();
-}
+// Which of the boxes inside it that are out of the flow are placed against something inside the box that is looked at: the absolute, the fixed ones.
+struct Held {
+  bool absolutes = false, fixed = false;
+  Held with(const Box& b) const { return {absolutes || b.holds_absolutes, fixed || b.holds_fixed}; }
+  bool holds(const Box& c) const { return !c.out_of_flow || (c.style.position == Position::Fixed ? fixed : absolutes); }
+};
 
 // A box that has no place of its own: what is in it is placed against the box around it.
 bool placeless(const Box& b) { return b.kind == BoxKind::Inline || b.kind == BoxKind::Text || b.kind == BoxKind::LineBreak; }
@@ -61,9 +64,9 @@ struct Extent {
   LayoutUnit right, bottom;
 };
 
-// How far what is in `id` reaches, from the border box of the box that scrolls: `x` and `y` are where `id` is in it. Absolutely positioned boxes count when
-// their containing block is inside (`holds`).
-void extent(const BoxTree& tree, BoxId id, LayoutUnit x, LayoutUnit y, bool holds, uint32_t depth, Extent* out) {
+// How far what is in `id` reaches, from the border box of the box that scrolls: `x` and `y` are where `id` is in it. Boxes out of the flow count when their
+// containing block is inside (`held`).
+void extent(const BoxTree& tree, BoxId id, LayoutUnit x, LayoutUnit y, Held held, uint32_t depth, Extent* out) {
   const Box& b = tree.box(id);
   if (depth > kMaxDepth) [[unlikely]] return;
   for (const layout::LineInfo& line : b.lines.view()) {
@@ -73,15 +76,15 @@ void extent(const BoxTree& tree, BoxId id, LayoutUnit x, LayoutUnit y, bool hold
   for (const BoxId cid : b.children.view()) {
     const Box& c = tree.box(cid);
     if (placeless(c)) {
-      if (c.kind == BoxKind::Inline) extent(tree, cid, x, y, holds, depth + 1, out);
+      if (c.kind == BoxKind::Inline) extent(tree, cid, x, y, held, depth + 1, out);
       continue;
     }
-    if (c.style.position == Position::Fixed || (c.style.position == Position::Absolute && !holds)) continue;
+    if (!held.holds(c)) continue;
     const LayoutUnit cx = x + c.x, cy = y + c.y;
-    const bool flow = c.style.position != Position::Absolute;
+    const bool flow = !c.out_of_flow;
     out->right = layout::max(out->right, cx + c.width + (flow ? layout::max(c.margin.right, LayoutUnit()) : LayoutUnit()));   // (below 0: a box that is too wide)
     out->bottom = layout::max(out->bottom, cy + c.height + (flow && depth == 0 ? c.margin.bottom : LayoutUnit()));
-    if (!clips(c)) extent(tree, cid, cx, cy, holds || holds_absolutes(c), depth + 1, out);
+    if (!clips(c)) extent(tree, cid, cx, cy, held.with(c), depth + 1, out);
   }
 }
 
@@ -89,7 +92,7 @@ void extent(const BoxTree& tree, BoxId id, LayoutUnit x, LayoutUnit y, bool hold
 void reach_of(const BoxTree& tree, BoxId id, const IRect& view, int32_t* max_x, int32_t* max_y) {
   const Box& b = tree.box(id);
   Extent e;
-  extent(tree, id, LayoutUnit(), LayoutUnit(), holds_absolutes(b), 0, &e);
+  extent(tree, id, LayoutUnit(), LayoutUnit(), Held().with(b), 0, &e);
   const int32_t width = (e.right + b.padding.right - b.border.left).round(), height = (e.bottom + b.padding.bottom - b.border.top).round();
   *max_x = width > view.width && view.width > 0 ? width - view.width : 0;
   *max_y = height > view.height && view.height > 0 ? height - view.height : 0;
@@ -108,12 +111,15 @@ class Scroller {
     if (root == layout::kNoBox) return true;
     give_to_window(root, html, body);
     Extent all;
-    extent(tree_, root, LayoutUnit(), LayoutUnit(), true, 0, &all);
+    extent(tree_, root, LayoutUnit(), LayoutUnit(), {true, false}, 0, &all);   // (what is fixed to the window makes no page longer)
     Box& r = tree_.box(root);
     r.height = layout::max(r.height, all.bottom);   // (a page is as long as what is on it: <html> and <body> can be lower than their content)
-    if (!window.empty()) stick(root, window_of(window.x, window.y, window.right(), window.bottom()), LayoutUnit(), LayoutUnit(), 0);
+    if (!window.empty()) {
+      still_ = window_of(0, 0, window.width, window.height);
+      stick(root, window_of(window.x, window.y, window.right(), window.bottom()), LayoutUnit(), LayoutUnit(), Content::Page, 0);
+    }
     if (sticks) *sticks = stuck_;
-    walk(root, LayoutUnit(), LayoutUnit(), kEverywhere, 0);
+    walk(root, LayoutUnit(), LayoutUnit(), kEverywhere, false, 0);
     return !failed_;
   }
 
@@ -140,26 +146,28 @@ class Scroller {
     }
   }
 
-  void walk(BoxId id, LayoutUnit ax, LayoutUnit ay, const IRect& visible, uint32_t depth) {
+  // `fixed`: the box is in one that is fixed to the window.
+  void walk(BoxId id, LayoutUnit ax, LayoutUnit ay, const IRect& visible, bool fixed, uint32_t depth) {
     if (depth > kMaxDepth) [[unlikely]] return;
     Box& b = tree_.box(id);
     IRect inside = visible;
     if (!placeless(b) && b.kind != BoxKind::Root && clips(b)) {
       const IRect view = padding_rect(b, ax, ay);
       inside = view.intersection(visible);
-      if (scrolls(b)) scroll(id, b, view, inside);
+      if (scrolls(b)) scroll(id, b, view, inside, fixed);
     }
     for (uint64_t i = 0; i < tree_.box(id).children.count(); ++i) {
       const BoxId cid = tree_.box(id).children[i];
       const Box& c = tree_.box(cid);
       if (c.kind == BoxKind::Text || c.kind == BoxKind::LineBreak || c.kind == BoxKind::Marker) continue;
       const bool flat = c.kind == BoxKind::Inline;
-      walk(cid, flat ? ax : ax + c.x, flat ? ay : ay + c.y, c.style.position == Position::Fixed ? kEverywhere : inside, depth + 1);
+      walk(cid, flat ? ax : ax + c.x, flat ? ay : ay + c.y, c.fixed_to_window ? kEverywhere : inside, fixed || c.fixed_to_window, depth + 1);
     }
   }
 
-  void scroll(BoxId id, Box& b, const IRect& view, const IRect& visible) {
+  void scroll(BoxId id, Box& b, const IRect& view, const IRect& visible, bool fixed) {
     ScrollArea area;
+    area.fixed = fixed;
     area.node = b.node;
     area.box = id;
     area.view = view;
@@ -178,9 +186,9 @@ class Scroller {
       for (layout::LineInfo& line : b.lines) line.x = line.x - dx, line.y = line.y - dy;
       for (layout::Fragment& f : b.fragments) f.x = f.x - dx, f.y = f.y - dy;
       shift(id, dx, dy);
-      put_back(id, dx, dy, holds_absolutes(b), 0);
+      put_back(id, dx, dy, Held().with(b), 0);
     }
-    stick(id, {b.border.left, b.border.top, b.width - b.border.right, b.height - b.border.bottom}, LayoutUnit(), LayoutUnit(), 0);
+    stick(id, {b.border.left, b.border.top, b.width - b.border.right, b.height - b.border.bottom}, LayoutUnit(), LayoutUnit(), Content::Area, 0);
   }
 
   // The boxes placed against this one, with those in its inline boxes.
@@ -197,38 +205,43 @@ class Scroller {
   }
 
   // The boxes inside that are placed against something further out do not move.
-  void put_back(BoxId id, LayoutUnit dx, LayoutUnit dy, bool holds, uint32_t depth) {
+  void put_back(BoxId id, LayoutUnit dx, LayoutUnit dy, Held held, uint32_t depth) {
     if (depth > kMaxDepth) [[unlikely]] return;
     for (const BoxId cid : tree_.box(id).children.view()) {
       Box& c = tree_.box(cid);
-      if (!placeless(c) && (c.style.position == Position::Fixed || (c.style.position == Position::Absolute && !holds))) {
+      if (!placeless(c) && !held.holds(c)) {
         c.x = c.x + dx;
         c.y = c.y + dy;
         continue;
       }
-      put_back(cid, dx, dy, holds || (!placeless(c) && holds_absolutes(c)), depth + 1);
+      put_back(cid, dx, dy, held.with(c), depth + 1);
     }
   }
 
   // position: sticky: a box that would leave the area at an edge it names is held there, as long as the box around it is in view. (x, y) is where `id` is in the
-  // area's border box.
-  void stick(BoxId id, const Window& area, LayoutUnit x, LayoutUnit y, uint32_t depth) {
+  // area's border box. What is in a box fixed to the window does not move when the page scrolls: it sticks where it would with the page at its top.
+  enum class Content : uint8_t { Page, Area, FixedBox };
+  void stick(BoxId id, const Window& area, LayoutUnit x, LayoutUnit y, Content in, uint32_t depth) {
     if (depth > kMaxDepth) [[unlikely]] return;
     const Box& around = tree_.box(id);
     for (const BoxId cid : around.children.view()) {
       Box& c = tree_.box(cid);
       if (c.kind == BoxKind::Inline) {
-        stick(cid, area, x, y, depth + 1);
+        stick(cid, area, x, y, in, depth + 1);
         continue;
       }
-      if (placeless(c) || c.style.position == Position::Fixed) continue;
+      if (placeless(c)) continue;
+      if (c.fixed_to_window && in != Content::FixedBox) {
+        if (in == Content::Page && !clips(c)) stick(cid, still_, x + c.x, y + c.y, Content::FixedBox, depth + 1);
+        continue;
+      }
       if (c.style.position == Position::Sticky) {
         const browser::Length* inset = c.style.inset;
-        stuck_ = true;
+        stuck_ = stuck_ || in == Content::Page;
         c.x = held_at(c.x, c.width, x, area.left, area.right, inset[3], inset[1], around.content_left(), around.content_left() + around.content_width(), c.margin.left, c.margin.right);
         c.y = held_at(c.y, c.height, y, area.top, area.bottom, inset[0], inset[2], around.content_top(), around.content_top() + around.content_height(), c.margin.top, c.margin.bottom);
       }
-      if (!clips(c)) stick(cid, area, x + c.x, y + c.y, depth + 1);
+      if (!clips(c)) stick(cid, area, x + c.x, y + c.y, in, depth + 1);
     }
   }
 
@@ -251,6 +264,7 @@ class Scroller {
   BoxTree& tree_;
   ScrollOffsets& offsets_;
   List<ScrollArea>& areas_;
+  Window still_;         // the window with the page at its top
   bool failed_ = false;
   bool stuck_ = false;   // a sticky box was found
 };
@@ -320,11 +334,10 @@ bool scroll_into_view(const BoxTree& tree, uint32_t node, bool to_start, ScrollO
   const Box& target = tree.box(found);
   // (x, y) is where the target is in the border box of the box `at`, which is the next one further out at each step.
   LayoutUnit x = target.x, y = target.y, width = target.width, height = target.height;
-  Position position = target.style.position;
+  BoxId held_by = target.out_of_flow ? target.containing_block : kNoBox;   // (what it is in does not move it up to there)
   BoxId at = target.parent;
   if (placeless(target)) {   // an inline box is where its first piece is, in the block that has the line
     x = y = width = height = LayoutUnit();
-    position = Position::Static;
     while (at != layout::kNoBox && placeless(tree.box(at))) at = tree.box(at).parent;
     if (at == layout::kNoBox) return true;
     for (const layout::Fragment& f : tree.box(at).fragments.view()) {
@@ -339,8 +352,7 @@ bool scroll_into_view(const BoxTree& tree, uint32_t node, bool to_start, ScrollO
   for (; at != layout::kNoBox; at = tree.box(at).parent) {
     const Box& b = tree.box(at);
     if (placeless(b)) continue;
-    // (an absolutely positioned box moves only with its containing block and what that is in, a fixed one with nothing)
-    const bool moves = position != Position::Fixed && (position != Position::Absolute || holds_absolutes(b));
+    const bool moves = held_by == kNoBox || held_by == at;   // (a box out of the flow moves only with its containing block and what that is in)
     if (moves && scrolls(b)) {
       const IRect view = padding_rect(b, LayoutUnit(), LayoutUnit());
       const int32_t left = x.round() - view.x, top = y.round() - view.y;
@@ -355,7 +367,7 @@ bool scroll_into_view(const BoxTree& tree, uint32_t node, bool to_start, ScrollO
       x = x - LayoutUnit::from_px(now.x);
       y = y - LayoutUnit::from_px(now.y);
     }
-    if (moves) position = b.style.position;
+    if (moves) held_by = b.out_of_flow ? b.containing_block : kNoBox;
     x = x + b.x;
     y = y + b.y;
   }

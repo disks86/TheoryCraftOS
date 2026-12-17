@@ -212,6 +212,7 @@ class PageView : public Control {
  private:
   // Scroll areas, in pixels of the picture.
   int32_t area_bar() const { return paint::kScrollBarThickness * static_cast<int32_t>(picture_zoom()) / 100; }
+  int32_t origin_of(const paint::ScrollArea& a) const { return a.fixed ? 0 : scroll_y_; }      // the place in its coordinates of the top of the control
   paint::ScrollArea* area_of(uint32_t node);
   paint::ScrollArea* area_at(int32_t x, int32_t y, bool bar, bool* vertical);   // the innermost one (whose scroll bar is) at a place of the control
   bool is_in_area(uint32_t node, uint32_t area) const;                            // is that element inside that one?
@@ -257,6 +258,7 @@ class PageView : public Control {
     StringView kind;
     String name, text;
     paint::IRect area;         // page coordinates
+    bool fixed = false;        // it stays where it is in the window when the page scrolls
   };
   bool page_elements(List<PageElement>* elements, String* text) const;
   bool hit(int32_t x, int32_t y, paint::HitResult* result) const;   // the picture's thing at a point of this control

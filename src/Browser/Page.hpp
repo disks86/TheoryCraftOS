@@ -482,7 +482,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   void resolve_scroll_target();
   // Moves what is inside the boxes of `tree` (just laid out) that are scrolled (and scrolls the ones a target is in to it). Keeps where they are. False if memory
   // ran out.
-  bool settle_scrolling(layout::BoxTree& tree, layout::FontMeasurer& measurer);
+  bool settle_scrolling(layout::BoxTree& tree, layout::FontMeasurer& measurer, int32_t window_y);
   uint32_t caret_shown_in_ = 0, caret_shown_at_ = 0;   // the text control whose caret was last made to show, and where it was
   void fire_scroll_events();
   // The url() pictures the display list draws (background and mask layers) are fetched before it is painted.
@@ -586,6 +586,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
     double x = 0, y = 0, width = 0, height = 0, content_width = 0, content_height = 0, padding_left = 0, padding_top = 0;
     bool clips = false;   // overflow other than visible
     bool pieces = false;  // an inline box: what its pieces on the lines cover together
+    bool window = false;  // it is fixed to the window: (x, y) is a place in the window, not on the page
   };
   // The computed style of elements scripts asked for: getComputedStyle walks every ancestor, and each is a pass over all the rules. Kept while the style
   // sheet's rules, the media and the focus are as they were, and until a change could have altered it: an entry is good while its epoch is the document's,
@@ -603,7 +604,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   Dictionary<uint32_t, BoxRect> geometry_;   // node serial -> its box on the page as the last picture laid it out
   struct InlinePiece {
     uint32_t node = 0;
-    NodeBox box;
+    NodeBox box;          // (in the window, if the element's BoxRect is)
   };
   List<InlinePiece> inline_pieces_;          // where the inline elements are on each line
   paint::HitMap hit_map_;                    // what the last picture says is under each point (elementFromPoint)
@@ -623,7 +624,9 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   int32_t scroll_y_ = 0;
   bool page_sticks_ = false;   // a box of the page sticks to the window: where it is depends on scroll_y_
   void record_geometry(const layout::BoxTree& tree);
-  void record_inline_boxes(const layout::BoxTree& tree, const layout::Box& container, int64_t x100, int64_t y100);
+  void record_inline_boxes(const layout::BoxTree& tree, const layout::Box& container, int64_t x100, int64_t y100, bool window);
+  // How far the page is scrolled as its scripts see it (window.scrollTo() holds for them at once, before the window has followed).
+  int32_t window_y() const { return bindings_ ? bindings_->scroll_y() : scroll_y_; }
   void mark_target(dom::Node* target);
   uint32_t target_node_ = 0;   // the element the fragment of the address names (:target)
   // The boxes on the page that scroll: where each was scrolled to, what the last layout made of them, and the elements that are to hear of it (`scroll`).

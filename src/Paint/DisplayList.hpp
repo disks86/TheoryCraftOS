@@ -123,6 +123,9 @@ struct Affine {
   bool is_translation() const { return axis_aligned() && a > 1 - 1e-9 && a < 1 + 1e-9 && d > 1 - 1e-9 && d < 1 + 1e-9; }
 };
 
+// The `data` of a PushTransform whose content is placed in the window and not on the page (position: fixed): it is drawn as far down the page as the page is scrolled.
+constexpr uint32_t kWindowTransform = UINT32_MAX;
+
 // One step of a filter chain (the filter property's functions).
 struct FilterStep {
   enum Kind : uint8_t { Blur, Brightness, Contrast, Grayscale, HueRotate, Invert, Opacity, Saturate, Sepia, DropShadow };
@@ -275,7 +278,8 @@ class DisplayList {
   StringView text(const Op& op) const { return text_.view().substr(op.text_offset, op.text_length); }
   const GradientData& gradient(uint32_t index) const { return gradients_[index]; }
   uint64_t gradient_count() const { return gradients_.count(); }
-  const Affine& transform(uint32_t index) const { return transforms_[index]; }
+  // The matrix of a PushTransform. `window_y`: how far the page is scrolled (in the pixels of the list), which is where kWindowTransform puts its content.
+  Affine transform(uint32_t index, int32_t window_y) const { return index == kWindowTransform ? Affine::translation(0, window_y) : transforms_[index]; }
   const FilterData& filter(uint32_t index) const { return filters_[index]; }
   const ShadowData& shadow(uint32_t index) const { return shadows_[index]; }
   const ClipShape& shape(uint32_t index) const { return shapes_[index]; }

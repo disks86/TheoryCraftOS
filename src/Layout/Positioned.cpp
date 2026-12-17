@@ -18,7 +18,8 @@
 
 // Positioned boxes (CSS 2.1 section 9.3 and 10.3.7, 10.6.4). A relatively positioned box is laid out where it falls in the flow and then shifted;
 // the flow does not notice. An absolutely positioned box leaves the flow: it is remembered with the place it would have had, and when the nearest
-// positioned ancestor (its containing block; the viewport if there is none, and for fixed boxes always) has its size, the box is sized and placed
+// positioned ancestor (its containing block; the viewport if there is none; for a fixed box an ancestor
+// with a transform or the like, else the viewport) has its size, the box is sized and placed
 // against that block's padding box from its top/right/bottom/left, falling back to the remembered place for what is auto.
 #include "Layout/LayoutInternal.hpp"
 
@@ -52,14 +53,14 @@ void LayoutContext::register_absolute(BoxId id, BoxId container, LayoutUnit stat
   p.static_y = static_y;
   p.from_right = from_right;
   p.containing_block = tree_.root();
-  if (tree_.box(id).style.position != Position::Fixed) {
-    for (BoxId cur = container; cur != kNoBox; cur = tree_.box(cur).parent) {
-      if (tree_.box(cur).style.position != Position::Static && tree_.box(cur).kind != BoxKind::Inline) {
-        p.containing_block = cur;
-        break;
-      }
-    }
+  const bool fixed = tree_.box(id).style.position == Position::Fixed;
+  for (BoxId cur = container; cur != kNoBox; cur = tree_.box(cur).parent) {
+    if (!(fixed ? tree_.box(cur).holds_fixed : tree_.box(cur).holds_absolutes)) continue;
+    p.containing_block = cur;
+    break;
   }
+  tree_.box(id).containing_block = p.containing_block;
+  tree_.box(id).fixed_to_window = fixed && p.containing_block == tree_.root();
   failed_ |= !pending_abs_.push_back(p);
 }
 

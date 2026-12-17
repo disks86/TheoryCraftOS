@@ -33,18 +33,19 @@ int32_t floor_to_int(double v) {
 // Reads a display list for the walk below.
 struct ListSource {
   const DisplayList& list;
+  int32_t window_y;
   uint64_t count() const { return list.count(); }
   OpKind kind(uint64_t i) const { return list.op(i).kind; }
   const IRect& rect(uint64_t i) const { return list.op(i).rect; }
   uint32_t node(uint64_t i) const { return list.op(i).node; }
-  const Affine& transform(uint64_t i) const { return list.transform(list.op(i).data); }
+  Affine transform(uint64_t i) const { return list.transform(list.op(i).data, window_y); }
   const ClipShape& shape(uint64_t i) const { return list.shape(list.op(i).data); }
 };
 
 bool is_target(OpKind kind) { return kind == OpKind::Hit || kind == OpKind::Text || kind == OpKind::Object; }
 bool is_push(OpKind kind) { return kind == OpKind::PushClip || kind == OpKind::PushClipPath || kind == OpKind::PushMask || kind == OpKind::PushTransform; }
 
-// Calls `on_hit(i)` for every op that answers for an element and holds page position (x, y), back to front (paint order). Front to back is the order of the
+// Calls `on_hit(i, px, py)` for every op that answers for an element and holds page position (x, y), which is (px, py) where the op is, back to front (paint order). Front to back is the order of the
 // list read from the end, but whether a clip holds the point is known where the clip starts: so the walk goes forward and skips what a clip hides. A transform
 // maps the point back into the space of what it holds (through the inverse of its matrix) for as long as it is open. Returns false if `on_hit` did.
 template <typename Source, typename OnHit>
@@ -98,7 +99,7 @@ bool walk(const Source& source, int32_t x, int32_t y, OnHit&& on_hit) {
     }
     if (!is_target(kind)) continue;
     if (failing > 0 || !source.node(i) || !source.rect(i).contains(floor_to_int(px), floor_to_int(py))) continue;
-    if (!on_hit(i)) return false;
+    if (!on_hit(i, floor_to_int(px), floor_to_int(py))) return false;
   }
   return true;
 }
@@ -108,19 +109,25 @@ bool walk(const Source& source, int32_t x, int32_t y, OnHit&& on_hit) {
 // Reads a hit map for the walk.
 struct HitMapSource {
   const HitMap& map;
+  int32_t window_y;
   uint64_t count() const { return map.entries_.count(); }
   OpKind kind(uint64_t i) const { return map.entries_[i].kind; }
   const IRect& rect(uint64_t i) const { return map.entries_[i].rect; }
   uint32_t node(uint64_t i) const { return map.entries_[i].node; }
-  const Affine& transform(uint64_t i) const { return map.transforms_[map.entries_[i].data]; }
+  Affine transform(uint64_t i) const {
+    const uint32_t index = map.entries_[i].data;
+    return index == kWindowTransform ? Affine::translation(0, window_y) : map.transforms_[index];
+  }
   const ClipShape& shape(uint64_t i) const { return map.shapes_[map.entries_[i].data]; }
 };
 
-bool hit_test(const DisplayList& list, const dom::Document* doc, int32_t x, int32_t y, HitResult* out) {
+bool hit_test(const DisplayList& list, const dom::Document* doc, int32_t x, int32_t y, HitResult* out, int32_t window_y) {
   uint64_t best = 0;
+  int32_t at_x = 0, at_y = 0;
   bool found = false;
-  (void)walk(ListSource{list}, x, y, [&](uint64_t i) {
+  (void)walk(ListSource{list, window_y}, x, y, [&](uint64_t i, int32_t px, int32_t py) {
     best = i;
+    at_x = px, at_y = py;
     found = true;
     return true;
   });
@@ -132,6 +139,8 @@ bool hit_test(const DisplayList& list, const dom::Document* doc, int32_t x, int3
     out->object = op.kind == OpKind::Object;
     out->cursor = op.cursor;
     out->rect = op.rect;
+    out->local_x = at_x - op.rect.x;
+    out->local_y = at_y - op.rect.y;
     out->link = 0;
     if (doc) {
       const dom::Node* n = doc->by_serial(op.node);
@@ -167,9 +176,11 @@ bool HitMap::build(const DisplayList& list) {
     e.rect = op.rect;
     e.node = op.node;
     bool ok = true;
-    if (op.kind == OpKind::PushTransform) {
+    if (op.kind == OpKind::PushTransform && op.data == kWindowTransform) {
+      e.data = kWindowTransform;
+    } else if (op.kind == OpKind::PushTransform) {
       e.data = static_cast<uint32_t>(transforms_.count());
-      ok = transforms_.push_back(list.transform(op.data));
+      ok = transforms_.push_back(list.transform(op.data, 0));
     } else if (op.kind == OpKind::PushClipPath) {
       e.data = static_cast<uint32_t>(shapes_.count());
       ok = shapes_.push_back(list.shape(op.data));
@@ -182,10 +193,10 @@ bool HitMap::build(const DisplayList& list) {
   return true;
 }
 
-bool HitMap::nodes_at(int32_t x, int32_t y, List<uint32_t>* out) const {
+bool HitMap::nodes_at(int32_t x, int32_t y, List<uint32_t>* out, int32_t window_y) const {
   out->clear();
   List<uint32_t> back_to_front(allocator_);
-  if (!walk(HitMapSource{*this}, x, y, [&](uint64_t i) { return back_to_front.push_back(entries_[i].node); })) return false;
+  if (!walk(HitMapSource{*this, window_y}, x, y, [&](uint64_t i, int32_t, int32_t) { return back_to_front.push_back(entries_[i].node); })) return false;
   for (uint64_t i = back_to_front.count(); i > 0; --i) {   // (reverse walk: the index itself is needed)
     const uint32_t node = back_to_front[i - 1];
     bool seen = false;

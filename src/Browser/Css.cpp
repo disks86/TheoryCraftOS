@@ -5260,6 +5260,21 @@ void StyleSheet::clear() {
   anonymous_layers_ = 0;
 }
 
+bool StyleSheet::holds_fixed(const Style& style) const {
+  if (!style.transform_value.empty() || !style.translate.empty() || !style.rotate.empty() || !style.scale.empty() || !style.filter.empty() || !style.backdrop_filter.empty()) return true;
+  if (style.contain.empty() && style.will_change.empty()) return false;
+  const auto names_one = [&](TextRef ref, char separator, ArrayView<const StringView> names) {
+    StringView rest = text(ref), word;
+    while (rest.next_token(separator, &word))
+      for (const StringView name : names)
+        if (word.trimmed().equals_ignore_case(name)) return true;
+    return false;
+  };
+  static constexpr StringView kContained[] = {"strict", "content", "layout", "paint"};
+  static constexpr StringView kPromised[] = {"transform", "translate", "rotate", "scale", "perspective", "filter", "backdrop-filter", "contain"};
+  return names_one(style.contain, ' ', ArrayView<const StringView>(kContained, 4)) || names_one(style.will_change, ',', ArrayView<const StringView>(kPromised, 8));
+}
+
 StringView StyleSheet::text(TextRef ref) const {
   if (ref.length == 0) return StringView();
   if (ref.offset & 0x80000000u) {
