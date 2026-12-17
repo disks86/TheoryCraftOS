@@ -48,7 +48,13 @@ class XhciController final : public IXhciController, private IUsbHubHost {
       : pci_(pci), device_(device), allocator_(allocator), st_(st) {}
 
   const char* name() const override { return "xHCI controller"; }
+  // Takes the controller over and starts it. What is plugged in needs some time to appear after that (see UsbBus::initialize()), then enumerate_ports()
+  // takes the devices up, and settle_hubs() those behind hubs.
   bool initialize() override;
+  uint64_t connected_ports() const;       // bit n: something is plugged into root port n
+  void enumerate_ports();
+  void settle_hubs();
+  const char* failure() const { return failure_; }   // why initialize() failed
   void shutdown() override;
 
   uint16_t interface_version() const override { return version_; }
@@ -233,15 +239,16 @@ class XhciController final : public IXhciController, private IUsbHubHost {
   PendingBulk pending_[kMaxPendingBulk];
 
   uint64_t* dcbaa_ = nullptr;
-  uint64_t* scratchpad_table_ = nullptr;
+  ArrayView<uint64_t> scratchpad_table_;   // the addresses of the pages
   uint32_t scratchpad_count_ = 0;
-  uint8_t* scratchpad_pages_[32] = {};
   xhci::ProducerRing command_ring_;
   xhci::EventRing event_ring_;
   ByteView buffer_;  // 4 KiB bounce buffer for control transfers
   mutable kernel::Mutex lock_;  // one thread in the controller at a time
   bool running_ = false;
   bool ac64_ = false;
+  const char* failure_ = "it has no registers";
+  bool fail(const char* why) { failure_ = why; return false; }
   bool owns_controller_ = false;  // firmware drivers are detached
 
   Device devices_[kMaxHandles];

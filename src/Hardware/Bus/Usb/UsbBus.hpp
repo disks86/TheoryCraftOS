@@ -28,6 +28,8 @@
 
 namespace hardware {
 
+class XhciController;
+
 // USB host controllers discovered on a PCI bus. every controller type gets a
 // driver (XhciController, EhciController, UhciController, OhciController) that
 // enumerates the devices on its root ports. Companion UHCI/OHCI controllers are
@@ -48,14 +50,21 @@ class UsbBus final : public IUsbBus {
   bool port_info(uint32_t controller, uint32_t port, UsbPortInfo* out) const override;
   bool device_descriptor(uint32_t controller, uint32_t port, UsbDeviceDescriptor* out) const override;
   bool service_hotplug() override;
+  // Why the controller has no running driver, or nullptr if it has one.
+  const char* controller_failure(uint32_t controller) const { return controller < controllers_.count() ? controllers_[controller].failure : nullptr; }
+  PciAddress controller_address(uint32_t controller) const { return controller < controllers_.count() ? controllers_[controller].address : PciAddress{}; }
   IUsbHostController* host_controller(uint32_t controller) override {
     return controller < controllers_.count() ? controllers_[controller].host.get() : nullptr;
   }
 
  private:
+  void take_up_devices(ArrayView<XhciController*> started);
+
   struct Controller {
     UsbControllerKind kind;
     UniquePointer<IUsbHostController> host;  // null when there is no driver (or it failed)
+    PciAddress address{};
+    const char* failure = nullptr;
   };
 
   const IPciBus& pci_;

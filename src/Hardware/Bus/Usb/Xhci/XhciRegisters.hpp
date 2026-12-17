@@ -48,6 +48,7 @@ constexpr uint32_t kHccContextSize64 = 1u << 2;
 // --- Operational registers (at BAR + CAPLENGTH).
 constexpr uint32_t kOpUsbCmd = 0x00;
 constexpr uint32_t kOpUsbSts = 0x04;
+constexpr uint32_t kOpPageSize = 0x08;  // bit n: pages of 2^(n + 12) bytes
 constexpr uint32_t kOpCrcr = 0x18;
 constexpr uint32_t kOpDcbaap = 0x30;
 constexpr uint32_t kOpConfig = 0x38;
@@ -56,6 +57,7 @@ constexpr uint32_t kPortStride = 0x10;
 constexpr uint32_t kCmdRun = 1u << 0;
 constexpr uint32_t kCmdReset = 1u << 1;
 constexpr uint32_t kStsHalted = 1u << 0;
+constexpr uint32_t kStsHostError = 1u << 2;
 constexpr uint32_t kStsNotReady = 1u << 11;
 
 // --- Port status and control. Writing 1 to the change bits (17-23) and to
@@ -63,6 +65,7 @@ constexpr uint32_t kStsNotReady = 1u << 11;
 constexpr uint32_t kPortConnected = 1u << 0;
 constexpr uint32_t kPortEnabled = 1u << 1;
 constexpr uint32_t kPortReset = 1u << 4;
+constexpr uint32_t kPortPower = 1u << 9;
 constexpr uint32_t kPortConnectChange = 1u << 17;
 constexpr uint32_t kPortResetChange = 1u << 21;
 constexpr uint32_t kPortChangeBits = 0x00FE0000;  // bits 17-23, RW1C
@@ -81,6 +84,9 @@ constexpr uint64_t kIrDequeueBusy = 1u << 3;  // EHB: write 1 to clear
 constexpr uint32_t kExtCapLegacySupport = 1;
 constexpr uint32_t kLegacyBiosOwned = 1u << 16;
 constexpr uint32_t kLegacyOsOwned = 1u << 24;
+// The dword after it, USBLEGCTLSTS: interrupt enables in bits 0, 4 and 13-15, events in 29-31, the rest is kept.
+constexpr uint32_t kLegacySmiPreserve = (7u << 1) | (0xFFu << 5) | (7u << 17);
+constexpr uint32_t kLegacySmiEvents = 7u << 29;
 
 // --- Transfer request blocks.
 struct Trb {

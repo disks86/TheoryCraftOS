@@ -75,7 +75,9 @@
 #include "CPUScheduler/Scheduler.hpp"
 #include "console.hpp"
 #include "Hardware/Bus/SystemPciBus.hpp"
+#include "Hardware/Acpi/AcpiTables.hpp"
 #include "Hardware/Bus/Usb/UsbBus.hpp"
+#include "Hardware/Iommu/DmaRemapping.hpp"
 #include "Hardware/SecurityKey/UsbSecurityKey.hpp"
 #include "SmartCard/SmartCardService.hpp"
 #include "Hardware/Printer/SystemPrinters.hpp"
@@ -1052,6 +1054,31 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     explicit MmioRegisterMapper(hardware::MmioMapper& m) : mapper(m) {}
     bool map_registers(uint64_t physical, uint64_t length, hardware::MmioRegion* region) override { return mapper.ensure_mapped(physical, length, region); }
   } register_mapper(mmio);
+  // Before any driver gives a device an address: an IOMMU that the firmware left translating would stop it (Hardware/Iommu/DmaRemapping.hpp).
+  if (paging_ok) {
+    hardware::AcpiTables remapping_tables(st);
+    hardware::DmaRemappingUnit units[hardware::kMaxDmaRemappingUnits];
+    const uint32_t unit_count =
+        remapping_tables.initialize() ? hardware::find_dma_remapping_units(remapping_tables.find("IVRS"), remapping_tables.find("DMAR"), units) : 0;
+    for (uint32_t i = 0; i < unit_count; ++i) {
+      hardware::MmioRegion window;
+      const char* said = "its registers cannot be reached";
+      Level level = Level::Warning;
+      if (register_mapper.map_registers(units[i].base, hardware::kDmaRemappingRegisterBytes, &window)) {
+        const hardware::DmaRemappingOutcome outcome = hardware::turn_off_dma_remapping(units[i].kind, window);
+        if (outcome != hardware::DmaRemappingOutcome::Stuck) level = Level::Info;
+        said = outcome == hardware::DmaRemappingOutcome::WasOff ? "off" : outcome == hardware::DmaRemappingOutcome::TurnedOff ? "the firmware left it on, turned off" : "cannot be turned off";
+      }
+      Entry(level, "IOMMU").text(units[i].kind == hardware::DmaRemappingUnit::Kind::AmdVi ? "AMD-Vi at " : "VT-d at ").hex(units[i].base).text(": ").text(said);
+    }
+    // A device reaches memory only through bridges that pass its requests on; a firmware switches that on only for the devices it used itself.
+    hardware::PciDeviceInfo bridge;
+    for (uint32_t i = 0; pci.pci_device(i, &bridge); ++i) {
+      if (bridge.class_code != 0x06 || bridge.subclass != 0x04) continue;
+      const uint32_t command = pci.read32(bridge.address, 0x04) & 0xFFFF;   // (the status half is write-1-to-clear)
+      if ((command & 0x6) != 0x6) pci.write32(bridge.address, 0x04, command | 0x6);   // memory space, bus master
+    }
+  }
   // Intel integrated GPUs get native mode setting through their registers; the others use the framebuffer the firmware set up.
   hardware::SystemGpu system_gpu(st, pci, shared_allocator, paging_ok ? &register_mapper : nullptr);
   hardware::IGraphicsProcessingUnit* gpu = system_gpu.gpu();
@@ -1457,6 +1484,11 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   hardware::UsbBus usb(pci, shared_allocator, st);
   usb.initialize();
   Entry(Level::Ok, "USB").dec(usb.controller_count()).text(" controllers, ").dec(usb.device_count()).text(" devices");
+  for (uint32_t c = 0; c < usb.controller_count(); ++c) {
+    const char* failure = usb.controller_failure(c);
+    const hardware::PciAddress at = usb.controller_address(c);
+    if (failure) Entry(Level::Warning, "USB").text("controller at PCI ").hex(at.bus).text(":").hex(at.device).text(".").dec(at.function).text(": ").text(failure);
+  }
   for (uint32_t c = 0; c < usb.controller_count(); ++c) {
     for (uint32_t p = 0; p < usb.port_count(c); ++p) {
       hardware::UsbDeviceDescriptor d;

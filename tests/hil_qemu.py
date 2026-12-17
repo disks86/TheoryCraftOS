@@ -144,6 +144,7 @@ def case_login():
         check("status", status == 0 and "ATX board, the machine is off" in text and "nothing attached" in text, text)
         for gl_board in (True, False):
             c.kvm.gl_board = gl_board
+            c.kvm.deaf_presses = int(gl_board)      # (the first press is ignored once, as on a real machine: the tool must notice and press again)
             c.command("power", "on")
             status, text = c.command("status")
             check(f"the machine is switched on and seen to be ({'GLKVM' if gl_board else 'PiKVM'})", c.machine.on() and "the machine is on" in text, text)
@@ -184,7 +185,8 @@ def case_good():
         start = next((i for i, line in enumerate(sent) if line == got[0]), None)
         check("the log is the debug console's, line for line", start is not None and len(got) > 50 and sent[start:start + len(got) - 1] == got[:-1])
         check("the machine shut down in order when told to", "powering off" in c.machine.debugcon(1) and c.machine.starts == 1 and not c.machine.on())
-        check("the boot key was pressed", c.kvm.keys.count("F11") >= 3, str(c.kvm.keys))
+        check("the boot file went without its debugging information", "without its debugging information" in text and "WARNING" not in text, text)
+        check("the boot key was pressed", "F11" in c.kvm.keys, str(c.kvm.keys))
         picture = os.path.join(BUILD, "hil", "screen.jpg")
         check("there is a picture of the screen", os.path.isfile(picture) and os.path.getsize(picture) > 2000)
         check("the other image is attached again", c.kvm.drive == {"image": "somebodys.iso", "connected": True, "cdrom": True, "rw": False}, str(c.kvm.drive))
@@ -194,8 +196,20 @@ def case_good():
 
 def case_fail():
     with Case("fail") as c:
+        c.machine.start()                 # (a machine that runs is switched off and on: the reset button switches it off for good)
         status, text = c.run("--until", "never logged", "--fail", "UEFI [0-9]")
         check("failed at the line", status == 1 and "Firmware" in text, text)
+        check("the machine was switched off and on", c.machine.starts >= 2 and "off and on" in text, text)
+        c.check_put_back()
+
+
+def case_late():
+    with Case("late") as c:
+        # (the pretend machine does not notice a drive that comes later, so nothing starts: this is about the order)
+        status, text = c.run("--until", "never logged", "--boot-menu", "wait:0.1 attach wait:0.1 click:25,50 Enter", "--connect-timeout", "6")
+        check("nothing started", status == 5, text)
+        check("the drive came after the boot key and before the choice", c.kvm.keys[-4:] == ["move -16384 0", "left 1", "left 0", "Enter"] and
+              c.kvm.keys_before_attach == len(c.kvm.keys) - 4 and c.kvm.keys_before_attach > 0, f"{c.kvm.keys} {c.kvm.keys_before_attach}")
         c.check_put_back()
 
 
@@ -255,7 +269,7 @@ def case_no_network():
 def main():
     if subprocess.run(["cmake", "--build", BUILD, "-j", str(os.cpu_count() or 4), "--target", "esp", "primary"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
         sys.exit("hil_qemu: the build failed")
-    cases = {"login": case_login, "good": case_good, "fail": case_fail, "full": case_full, "panic": case_panic, "freeze": case_freeze, "no-network": case_no_network}
+    cases = {"login": case_login, "good": case_good, "fail": case_fail, "late": case_late, "full": case_full, "panic": case_panic, "freeze": case_freeze, "no-network": case_no_network}
     for name in sys.argv[1:] or cases:
         cases[name]()
     print(f"hil_qemu: {'PASSED' if not failures else str(failures) + ' FAILED'}")

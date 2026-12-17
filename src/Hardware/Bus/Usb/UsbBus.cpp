@@ -21,6 +21,7 @@
 #include "Hardware/Bus/Usb/Ohci/OhciController.hpp"
 #include "Hardware/Bus/Usb/Uhci/UhciController.hpp"
 #include "Hardware/Bus/Usb/Xhci/XhciController.hpp"
+#include "Kernel/Delay.hpp"
 
 namespace hardware {
 
@@ -39,6 +40,7 @@ UsbControllerKind kind_from_prog_if(uint8_t prog_if) {
 
 bool UsbBus::initialize() {
   controllers_.clear();
+  List<XhciController*> started(allocator_);   // (owned by controllers_)
   // Two passes: the USB 2.0 and 3.x controllers first. An EHCI controller claims
   // every port of the chip (routing slower devices to its companion UHCI/OHCI
   // controllers), so the companions must look at their ports only afterwards.
@@ -51,12 +53,17 @@ bool UsbBus::initialize() {
       const bool companion = kind == UsbControllerKind::Uhci || kind == UsbControllerKind::Ohci;
       if (companion != (pass == 1)) continue;
 
-      Controller controller{kind, UniquePointer<IUsbHostController>()};
+      Controller controller{kind, UniquePointer<IUsbHostController>(), d.address, "it did not start"};
       // A controller that fails to initialize has already released its own
       // memory; the pointer frees the object itself.
       if (kind == UsbControllerKind::Xhci) {
         auto host = UniquePointer<XhciController>::make(allocator_, pci_, d, allocator_, st_);
-        if (host && host->initialize()) controller.host = util::move(host);
+        if (host && host->initialize()) {
+          if (started.push_back(host.get())) controller.host = util::move(host);
+          else host->shutdown();
+        } else if (host && host->failure()) {
+          controller.failure = host->failure();
+        }
       } else if (kind == UsbControllerKind::Ehci) {
         auto host = UniquePointer<EhciController>::make(allocator_, pci_, d, allocator_, st_);
         if (host && host->initialize()) controller.host = util::move(host);
@@ -67,10 +74,34 @@ bool UsbBus::initialize() {
         auto host = UniquePointer<OhciController>::make(allocator_, pci_, d, allocator_, st_);
         if (host && host->initialize()) controller.host = util::move(host);
       }
+      if (controller.host) controller.failure = nullptr;
       controllers_.push_back(util::move(controller));
     }
+    if (pass == 0) take_up_devices(started.view());
   }
   return true;
+}
+
+// The reset of an xHCI controller is a reset of its ports too: a device shows up again when its contacts have settled (100 ms, USB 2.0 7.1.7.3) or its
+// SuperSpeed link is trained. One wait serves all controllers: at least 200 ms, until nothing changed for 100 ms, at most a second. (What comes later
+// still is taken up by the hot-plug service.)
+void UsbBus::take_up_devices(ArrayView<XhciController*> started) {
+  if (started.empty()) return;
+  constexpr uint32_t kStepMs = 10, kLeastMs = 200, kQuietMs = 100, kMostMs = 1000;
+  List<uint64_t> seen(allocator_);
+  bool room = true;
+  for (XhciController* host : started) room = room && seen.push_back(host->connected_ports());
+  for (uint32_t waited = 0, quiet = 0; room && waited < kMostMs && (waited < kLeastMs || quiet < kQuietMs); waited += kStepMs) {
+    delay_us(kStepMs * 1000);
+    quiet += kStepMs;
+    for (uint64_t i = 0; i < started.size(); ++i) {
+      const uint64_t now = started[i]->connected_ports();
+      if (now != seen[i]) quiet = 0;
+      seen[i] = now;
+    }
+  }
+  for (XhciController* host : started) host->enumerate_ports();
+  for (XhciController* host : started) host->settle_hubs();
 }
 
 void UsbBus::shutdown() {

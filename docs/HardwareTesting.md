@@ -4,7 +4,7 @@
 is for what an emulator does not have: the firmware, the GPU, the NPU, the network card and the timing of the machine itself.
 
 It is written for a GL.iNet GLKVM and the PiKVM software that is built on (`kvmd`). The KVM is the machine's USB drive, keyboard, screen
-and, with a power board, its reset button. The log does not go through the KVM: the kernel sends it over the machine's own network.
+and, with a power board, its power button. The log does not go through the KVM: the kernel sends it over the machine's own network.
 
 ```
 this computer  --- HTTPS: image, keys, reset, pictures --->  KVM  --- USB, HDMI, (ATX) --->  machine
@@ -25,7 +25,8 @@ this computer  <--- TCP 47110: the log, from the first line on -----------------
    ```
 
 3. **Restarting the machine.** With an ATX power board on the KVM there is nothing to do. `status` says whether the
-   machine is on; **a run presses reset on a running machine**, so save what is open on it first. Without one, choose one of:
+   machine is on; **a run forces a running machine off and starts it again**, so save what is open on it
+   first. (Not its reset button: through a GLKVM that switched a Framework Desktop off and left it off.) Without one, choose one of:
 
    | `config --power` | What happens |
    |---|---|
@@ -41,7 +42,10 @@ this computer  <--- TCP 47110: the log, from the first line on -----------------
    ```
 
    `--boot-key` is pressed over and over from the restart on, `--boot-menu` once after that. `scripts/hil-run.py snapshot screen.jpg` shows
-   which entry the menu has the drive at.
+   which entry the menu has the drive at. With the word `attach` among the menu's keys the drive is plugged in at that point instead of
+   before the restart (`'wait:2 attach wait:4 ArrowDown Enter'`), if it must not be there
+   earlier. `click:X,Y` clicks at a place (percent of the screen's width and height). The boot menu of a
+   Framework Desktop (F12) takes no keys from a GLKVM but does take its mouse: `--boot-key F12 --boot-menu 'wait:3 click:23,48'`.
 5. **Secure Boot off.** The kernel is not signed, so the firmware would refuse it.
 6. **The firewall** of this computer must let in TCP port 47110 from the machine (`config --port` for another one).
 
@@ -51,6 +55,9 @@ this computer  <--- TCP 47110: the log, from the first line on -----------------
 scripts/hil-run.py run --make --until 'Boot: .*starting the desktop'
 scripts/hil-run.py run --until 'starting the desktop' --fail 'PANIC' --grep 'NPU|GPU' --timeout 300
 ```
+
+The boot file goes onto the drive without its debugging information (about 370 of 420 MB), because the firmware reads all of it through the
+KVM's USB link before the kernel starts. The build's own file is left whole.
 
 The runner makes a 2 GB image as the installer would, uploads all of it, attaches it, restarts the machine and follows the log. A
 `TCOS_AUTORUN` build, a selftest or a Wine test build ends by itself, as under QEMU.
@@ -117,3 +124,16 @@ started" and the log says how far the kernel got. A hang before the disk is moun
 `tests/hil_qemu.py` runs the real runner against `tests/fake_glkvm.py`, a pretend KVM whose machine is QEMU: the login, a good and a failing
 run, a KVM without room, a panic, a freeze and a machine without a network. `tests/run_host_tests.sh HardwareTestTest` has the request's
 parser, the commands and the ring.
+
+If the KVM's page says "No HDMI signal" although the machine runs, and a power cycle of the machine does not help, restart the KVM itself
+(this happened on a real GLKVM around the firmware's boot menu). It ends the login: run `scripts/hil-run.py login` again.
+
+A boot with warnings ends with "Boot: 0 failures, N warnings" and not with "starting the desktop", so a run that only wants the end of the
+hardware's start uses `--until 'Boot: (hardware ready|[0-9]+ failures)'`.
+
+### What a real machine does that QEMU does not
+
+- Its firmware may leave the IOMMU translating. Then no driver of ours gets any data from a device, while the firmware's drivers work. The
+  kernel turns it off (`src/Hardware/Iommu/DmaRemapping.hpp`) and says so in a line "IOMMU".
+- USB devices need 100 ms and more to show up again after the controller was reset (`UsbBus::take_up_devices`).
+- A USB controller that does not start has a line "USB: controller at PCI ..." with the reason, and its devices stay with the firmware.

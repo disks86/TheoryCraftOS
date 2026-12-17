@@ -86,7 +86,9 @@ TEST_EXIT = re.compile(r"test-exit: (passed|failed)")
 CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 # Where the installer puts the EFI system partition (src/Install/DiskLayout): 512 MiB at 1 MiB. Only so much is read back for the log's copy.
 ESP_START, ESP_BYTES = 1 << 20, 512 << 20
+ATTACH = "attach"                               # (in the boot menu's keys: plug the USB drive in now, not before the restart)
 REBOOT_GRACE = 5                               # (seconds from the end of the connection to the drive being taken away: the last writes)
+POWER_ON_WAIT = 15            # seconds for the power board to say that the machine is on (about 7 were seen)
 
 
 class HilError(Exception):
@@ -249,8 +251,10 @@ class Kvm:
                   headers={"Content-Length": str(size), "Content-Type": "application/octet-stream"}, timeout=300)
         return time.monotonic() - started
 
-    def attach(self, name, read_write=True, cdrom=False):
+    def insert(self, name, read_write=True, cdrom=False):
         self.call("POST", "/msd/set_params", {"image": name, "cdrom": int(cdrom), "rw": int(read_write)})
+
+    def plug_in(self):
         self.call("POST", "/msd/set_connected", {"connected": 1})
 
     def read_image_start(self, name, count, path):
@@ -267,6 +271,14 @@ class Kvm:
 
     def shortcut(self, names):
         self.call("POST", "/hid/events/send_shortcut", {"keys": ",".join(names)})
+
+    def click(self, x, y):
+        """A click at a place of the screen, in percent of its width and height."""
+        self.call("POST", "/hid/events/send_mouse_move", {"to_x": round(x * 655.35) - 32768, "to_y": round(y * 655.35) - 32768})
+        time.sleep(0.3)
+        for state in (1, 0):
+            self.call("POST", "/hid/events/send_mouse_button", {"button": "left", "state": state})
+            time.sleep(0.15)
 
     def type_text(self, text):
         self.call("POST", "/hid/print", {"limit": 0}, body=text.encode(), headers={"Content-Type": "text/plain"}, timeout=120)
@@ -296,7 +308,34 @@ class Kvm:
         return self.is_on(self.atx() or {})
 
     def atx_power(self, action):
-        """on, off, off_hard or reset_hard; returns when the button was released. (Not with wait=1: GLKVM answers that with an internal error.)"""
+        """on, off, off_hard or reset_hard; returns when the button was released, and after "on" when the machine is on."""
+        if action != "on":
+            return self.press_atx_button(action)
+        # (a real machine let a press go by without starting, so the state decides. The board tells it some seconds late: no second press before that)
+        for attempt in range(3):
+            if attempt:
+                say("  (the machine did not switch on: pressing the power button again)")
+            self.press_atx_button(action)
+            give_up = time.monotonic() + POWER_ON_WAIT
+            while time.monotonic() < give_up:
+                if self.powered():
+                    return
+                time.sleep(0.5)
+        raise HilError("the machine does not switch on: the KVM pressed its power button 3 times")
+
+    def atx_power_cycle(self):
+        """Off and on again. (Not the reset button: on a Framework Desktop with GLKVM's board that switches the machine off and leaves it off.)"""
+        self.atx_power("off_hard")
+        give_up = time.monotonic() + POWER_ON_WAIT
+        while self.powered():
+            if time.monotonic() > give_up:
+                raise HilError("the machine does not switch off: the KVM held its power button down")
+            time.sleep(0.5)
+        time.sleep(2)
+        self.atx_power("on")
+
+    def press_atx_button(self, action):
+        """(Not with wait=1: GLKVM answers that with an internal error.)"""
         self.call("POST", "/atx/power", {"action": action})
         give_up = time.monotonic() + 15
         while time.monotonic() < give_up:
@@ -403,9 +442,17 @@ class Screen:
 # --- The machine: how it is restarted, and the keys its firmware wants.
 
 def press(kvm, keys):
-    """Keys by their names (KeyboardEvent.code: F11, ArrowDown, Enter, KeyA), A+B for keys held together, wait:SECONDS between them."""
+    """Keys by their names (KeyboardEvent.code: F11, ArrowDown, Enter, KeyA), A+B for keys held together, wait:SECONDS between them, "attach" to plug in
+    the USB drive that was chosen, click:X,Y for the mouse (percent of the screen's width and height)."""
     for key in keys:
-        if key.startswith("wait:"):
+        if key == ATTACH:
+            kvm.plug_in()
+        elif key.startswith("click:"):
+            place = re.fullmatch(r"click:(\d{1,2}(?:\.\d+)?),(\d{1,2}(?:\.\d+)?)", key)
+            if not place:
+                raise HilError(f"{key} is not click:X,Y with two numbers below 100 (percent of the screen)")
+            kvm.click(float(place[1]), float(place[2]))
+        elif key.startswith("wait:"):
             time.sleep(float(key[5:]))
         elif "+" in key:
             kvm.shortcut(key.split("+"))
@@ -429,8 +476,8 @@ def power_method(args, settings, kvm):
 def restart_machine(kvm, method, settings):
     if method == "atx":
         if kvm.powered():
-            say("pressing the machine's reset button")
-            kvm.atx_power("reset_hard")
+            say("switching the machine off and on")
+            kvm.atx_power_cycle()
         else:
             say("switching the machine on")
             kvm.atx_power("on")
@@ -664,6 +711,30 @@ def cmake_build(build, targets):
         raise HilError("the build failed")
 
 
+def strip_debug_data(build, staged):
+    """Most of a build's boot file is debugging information, which the kernel does not use but a firmware reads (through a KVM's slow USB link) before
+    it starts the kernel. The build keeps its own file whole, for the debugger."""
+    boot = os.path.join(staged, "EFI", "BOOT")
+    tool = cached(build, "CMAKE_STRIP")
+    for name in os.listdir(boot):
+        if not name.upper().endswith(".EFI"):
+            continue
+        path = os.path.join(boot, name)
+        before = os.path.getsize(path)
+        try:
+            done = subprocess.run([tool or "strip", "--strip-debug", "-o", path + ".small", path], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+            error = done.stderr.strip()[-300:] if done.returncode else None
+        except OSError as e:
+            error = str(e)
+        if error is not None:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(path + ".small")
+            say(f"WARNING: {name} keeps its debugging information, a slow start ({error})")
+            continue
+        os.replace(path + ".small", path)
+        say(f"{name}: {before / 1e6:.0f} MB, {os.path.getsize(path) / 1e6:.0f} MB without its debugging information")
+
+
 def make_image(args, build, folder, request):
     if args.make:
         say("building")
@@ -678,6 +749,7 @@ def make_image(args, build, folder, request):
     os.makedirs(os.path.join(staged, "hardware-test"), exist_ok=True)
     with open(os.path.join(staged, "hardware-test", "request.txt"), "w") as f:
         f.write(request)
+    strip_debug_data(build, staged)
     image = os.path.join(folder, "tcos-hil.img")
     # (a build that starts a program of its own has it on the primary disk, outside the system's folders)
     everything = args.everything or bool(cached(build, "TCOS_AUTORUN"))
@@ -784,7 +856,9 @@ def command_run(args):
         seconds = kvm.upload(image, name)
         say(f"uploaded in {seconds:.0f} s")
         os.remove(image)
-        kvm.attach(name)
+        kvm.insert(name)
+        if ATTACH not in boot_menu:
+            kvm.plug_in()
         screen = Screen(kvm)
         ours = True
         restart_machine(kvm, method, settings)
@@ -867,7 +941,7 @@ def put_back(args, settings, kvm, method, receiver, before, name, outcome, folde
             if args.end == "poweroff":
                 kvm.atx_power("off_hard")
             elif kvm.powered():
-                kvm.atx_power("reset_hard")
+                kvm.atx_power_cycle()
         else:
             say("the machine may still be stuck: without an ATX power board only its own button restarts it (after a panic it restarts by itself)")
     return decided
