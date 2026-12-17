@@ -43,7 +43,9 @@ this computer  <--- TCP 47110: the log, from the first line on -----------------
 
    `--boot-key` is pressed over and over from the restart on, `--boot-menu` once after that. `scripts/hil-run.py snapshot screen.jpg` shows
    which entry the menu has the drive at. With the word `attach` among the menu's keys the drive is plugged in at that point instead of
-   before the restart (`'wait:2 attach wait:4 ArrowDown Enter'`), for a firmware whose keyboard stops working with the drive there.
+   before the restart (`'wait:2 attach wait:4 ArrowDown Enter'`), if it must not be there
+   earlier. `click:X,Y` clicks at a place (percent of the screen's width and height). The boot menu of a
+   Framework Desktop (F12) takes no keys from a GLKVM but does take its mouse: `--boot-key F12 --boot-menu 'wait:3 click:23,48'`.
 5. **Secure Boot off.** The kernel is not signed, so the firmware would refuse it.
 6. **The firewall** of this computer must let in TCP port 47110 from the machine (`config --port` for another one).
 

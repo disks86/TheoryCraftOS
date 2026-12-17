@@ -272,6 +272,14 @@ class Kvm:
     def shortcut(self, names):
         self.call("POST", "/hid/events/send_shortcut", {"keys": ",".join(names)})
 
+    def click(self, x, y):
+        """A click at a place of the screen, in percent of its width and height."""
+        self.call("POST", "/hid/events/send_mouse_move", {"to_x": round(x * 655.35) - 32768, "to_y": round(y * 655.35) - 32768})
+        time.sleep(0.3)
+        for state in (1, 0):
+            self.call("POST", "/hid/events/send_mouse_button", {"button": "left", "state": state})
+            time.sleep(0.15)
+
     def type_text(self, text):
         self.call("POST", "/hid/print", {"limit": 0}, body=text.encode(), headers={"Content-Type": "text/plain"}, timeout=120)
 
@@ -435,10 +443,15 @@ class Screen:
 
 def press(kvm, keys):
     """Keys by their names (KeyboardEvent.code: F11, ArrowDown, Enter, KeyA), A+B for keys held together, wait:SECONDS between them, "attach" to plug in
-    the USB drive that was chosen."""
+    the USB drive that was chosen, click:X,Y for the mouse (percent of the screen's width and height)."""
     for key in keys:
         if key == ATTACH:
             kvm.plug_in()
+        elif key.startswith("click:"):
+            place = re.fullmatch(r"click:(\d{1,2}(?:\.\d+)?),(\d{1,2}(?:\.\d+)?)", key)
+            if not place:
+                raise HilError(f"{key} is not click:X,Y with two numbers below 100 (percent of the screen)")
+            kvm.click(float(place[1]), float(place[2]))
         elif key.startswith("wait:"):
             time.sleep(float(key[5:]))
         elif "+" in key:
