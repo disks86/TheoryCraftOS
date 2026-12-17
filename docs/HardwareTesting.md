@@ -127,3 +127,13 @@ parser, the commands and the ring.
 
 If the KVM's page says "No HDMI signal" although the machine runs, and a power cycle of the machine does not help, restart the KVM itself
 (this happened on a real GLKVM around the firmware's boot menu). It ends the login: run `scripts/hil-run.py login` again.
+
+A boot with warnings ends with "Boot: 0 failures, N warnings" and not with "starting the desktop", so a run that only wants the end of the
+hardware's start uses `--until 'Boot: (hardware ready|[0-9]+ failures)'`.
+
+### What a real machine does that QEMU does not
+
+- Its firmware may leave the IOMMU translating. Then no driver of ours gets any data from a device, while the firmware's drivers work. The
+  kernel turns it off (`src/Hardware/Iommu/DmaRemapping.hpp`) and says so in a line "IOMMU".
+- USB devices need 100 ms and more to show up again after the controller was reset (`UsbBus::take_up_devices`).
+- A USB controller that does not start has a line "USB: controller at PCI ..." with the reason, and its devices stay with the firmware.

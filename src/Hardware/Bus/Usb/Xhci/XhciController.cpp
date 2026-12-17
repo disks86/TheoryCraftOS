@@ -123,20 +123,35 @@ bool XhciController::initialize() {
   const uint32_t psa = (hcc >> 12) & 0xF;   // MaxPSASize: 2^(MaxPSASize + 1) stream contexts at most, 0 when streams are not supported
   max_stream_array_ = psa ? 1u << (psa + 1) : 0;
 
+  failure_ = nullptr;
   if (!take_ownership() || !reset() || !setup_memory() || !start()) {
     shutdown();
     return false;
   }
+  for (uint32_t port = 0; port < ports_; ++port) {   // (a controller that switches its ports' power may have left it off)
+    const uint32_t status = read32(port_register(port));
+    if (!(status & kPortPower)) write32(port_register(port), (status & kPortPreserveMask) | kPortPower);
+  }
+  return true;
+}
 
+uint64_t XhciController::connected_ports() const {
+  uint64_t connected = 0;
+  for (uint32_t port = 0; port < ports_; ++port) connected |= uint64_t{(read32(port_register(port)) & kPortConnected) != 0} << port;
+  return connected;
+}
+
+void XhciController::enumerate_ports() {
+  kernel::ScopedMutex lock_guard(lock_);
   for (uint32_t port = 0; port < ports_; ++port) {
     // Acknowledge the connect change first: one that comes after this is a device plugged in later, which poll_hotplug() takes up.
     const uint32_t status = read32(port_register(port));
     if (status & kPortConnectChange) write32(port_register(port), (status & kPortPreserveMask) | kPortConnectChange);
-    if (read32(port_register(port)) & kPortConnected) enumerate_port(port);
+    if (read32(port_register(port)) & kPortConnected && !enumerate_port(port)) pending_connect_[port] = true;   // (poll_hotplug() tries again)
   }
-  hubs_.settle();   // the hubs among those devices, and what is plugged into them
-  return true;
 }
+
+void XhciController::settle_hubs() { hubs_.settle(); }
 
 // Hands the controller from the BIOS/SMM to the OS (USB Legacy Support).
 bool XhciController::take_ownership() {
@@ -147,8 +162,11 @@ bool XhciController::take_ownership() {
     if ((header & 0xFF) == kExtCapLegacySupport) {
       if (header & kLegacyBiosOwned) {
         write32(cap, header | kLegacyOsOwned);
-        if (!wait_for(cap, kLegacyBiosOwned, 0, 1000)) return false;
+        // (a firmware that does not answer is taken at its silence, as other systems do: its claim is cleared)
+        if (!wait_for(cap, kLegacyBiosOwned, 0, 1000)) write32(cap, (read32(cap) & ~kLegacyBiosOwned) | kLegacyOsOwned);
       }
+      // No more system management interrupts for USB events: the enables go, the events that wait (write 1 to clear) too.
+      write32(cap + 4, (read32(cap + 4) & kLegacySmiPreserve) | kLegacySmiEvents);
       return true;
     }
     const uint32_t next = (header >> 8) & 0xFF;
@@ -161,10 +179,11 @@ bool XhciController::take_ownership() {
 bool XhciController::reset() {
   // Stop first (a controller left running cannot be reset), then reset.
   write32(op_ + kOpUsbCmd, read32(op_ + kOpUsbCmd) & ~kCmdRun);
-  if (!wait_for(op_ + kOpUsbSts, kStsHalted, kStsHalted, 1000)) return false;
+  if (!wait_for(op_ + kOpUsbSts, kStsHalted, kStsHalted, 1000)) return fail("it does not halt");
   write32(op_ + kOpUsbCmd, read32(op_ + kOpUsbCmd) | kCmdReset);
-  if (!wait_for(op_ + kOpUsbCmd, kCmdReset, 0, 1000)) return false;
-  return wait_for(op_ + kOpUsbSts, kStsNotReady, 0, 1000);
+  delay_us(1000);   // (some controllers hang when a register is read right after the reset)
+  if (!wait_for(op_ + kOpUsbCmd, kCmdReset, 0, 10000)) return fail("its reset does not end");
+  return wait_for(op_ + kOpUsbSts, kStsNotReady, 0, 10000) || fail("it is not ready after the reset");
 }
 
 // Controllers without 64-bit addressing can only reach the first 4 GiB.
@@ -173,31 +192,33 @@ bool XhciController::dma_reachable(const void* p) const {
 }
 
 bool XhciController::setup_memory() {
+  if (!(read32(op_ + kOpPageSize) & 1u)) return fail("it has no 4 KiB pages");
   write32(op_ + kOpConfig, max_slots_);  // enable every slot the controller has
 
   dcbaa_ = static_cast<uint64_t*>(allocator_.allocate_dma((max_slots_ + 1) * 8, 4096));
   buffer_ = allocate_dma_view<uint8_t>(allocator_, 4096, 4096);
-  if (!dcbaa_ || buffer_.empty() || !dma_reachable(dcbaa_)) return false;
+  if (!dcbaa_ || buffer_.empty() || !dma_reachable(dcbaa_)) return fail("no memory it can reach");
   __builtin_memset(dcbaa_, 0, (max_slots_ + 1) * 8);
 
   if (scratchpad_count_) {  // the controller keeps private state in these pages
-    if (scratchpad_count_ > 32) return false;
-    scratchpad_table_ = static_cast<uint64_t*>(allocator_.allocate_dma(scratchpad_count_ * 8, 64));
-    if (!scratchpad_table_) return false;
-    for (uint32_t i = 0; i < scratchpad_count_; ++i) {
-      scratchpad_pages_[i] = static_cast<uint8_t*>(allocator_.allocate_dma(4096, 4096));
-      if (!scratchpad_pages_[i]) return false;
-      __builtin_memset(scratchpad_pages_[i], 0, 4096);
-      scratchpad_table_[i] = reinterpret_cast<uint64_t>(scratchpad_pages_[i]);
+    // (up to 1023 pages, so their table can take two pages of its own)
+    scratchpad_table_ = allocate_dma_view<uint64_t>(allocator_, scratchpad_count_, 4096);
+    if (scratchpad_table_.empty()) return fail("no memory for its scratchpad");
+    scratchpad_table_.fill(0);
+    for (uint64_t& entry : scratchpad_table_) {
+      ByteView page = allocate_dma_view<uint8_t>(allocator_, 4096, 4096);
+      if (page.empty()) return fail("no memory for its scratchpad");
+      page.fill(0);
+      entry = reinterpret_cast<uint64_t>(page.data());
     }
-    dcbaa_[0] = reinterpret_cast<uint64_t>(scratchpad_table_);
+    dcbaa_[0] = reinterpret_cast<uint64_t>(scratchpad_table_.data());
   }
   write64(op_ + kOpDcbaap, reinterpret_cast<uint64_t>(dcbaa_));
 
-  if (!command_ring_.init(allocator_)) [[unlikely]] return false;
+  if (!command_ring_.init(allocator_)) [[unlikely]] return fail("no memory for its rings");
   write64(op_ + kOpCrcr, command_ring_.address() | command_ring_.cycle());  // RCS = 1
 
-  if (!event_ring_.init(allocator_)) [[unlikely]] return false;
+  if (!event_ring_.init(allocator_)) [[unlikely]] return fail("no memory for its rings");
   const uint64_t interrupter = runtime_ + kRtInterrupter0;
   write32(interrupter + kIrErstSize, 1);
   write64(interrupter + kIrDequeue, event_ring_.dequeue_address());
@@ -207,12 +228,13 @@ bool XhciController::setup_memory() {
 
 bool XhciController::start() {
   write32(op_ + kOpUsbCmd, read32(op_ + kOpUsbCmd) | kCmdRun);
-  if (!wait_for(op_ + kOpUsbSts, kStsHalted, 0, 1000)) return false;
+  if (!wait_for(op_ + kOpUsbSts, kStsHalted, 0, 1000)) return fail("it does not start");
   running_ = true;
 
   // Prove the command and event rings work before trusting them.
   Trb completion;
-  return run_command(0, kTrbNoop << 10, &completion);
+  if (run_command(0, kTrbNoop << 10, &completion)) return true;
+  return fail(read32(op_ + kOpUsbSts) & kStsHostError ? "it cannot reach memory (host system error)" : "no answer to its first command");
 }
 
 void XhciController::shutdown() {
@@ -225,14 +247,10 @@ void XhciController::shutdown() {
   running_ = false;
   command_ring_.release(allocator_);
   event_ring_.release(allocator_);
-  for (uint8_t*& page : scratchpad_pages_) {
-    allocator_.deallocate(page);
-    page = nullptr;
-  }
-  allocator_.deallocate(scratchpad_table_);
+  for (uint64_t page : scratchpad_table_) allocator_.deallocate(reinterpret_cast<uint8_t*>(page));   // (the addresses setup_memory() wrote there, or 0)
+  release_view(allocator_, scratchpad_table_);
   allocator_.deallocate(dcbaa_);
   release_view(allocator_, buffer_);
-  scratchpad_table_ = nullptr;
   dcbaa_ = nullptr;
 
   // Give the controller back: reset it (it still points at the memory we just
