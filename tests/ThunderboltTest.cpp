@@ -25,6 +25,7 @@
 #include <string.h>
 #include <map>
 #include <sys/mman.h>
+#include <memory>
 #include <vector>
 #include "FakeThunderbolt.hpp"
 #include "FileSystem/Ram/RamFileSystem.hpp"
@@ -3012,6 +3013,102 @@ static void test_usb4_driver() {
   rig.control.start();                                      // (the rig's destructor stops it)
 }
 
+// What the firmware of a Strix Halo machine leaves: its control channel running, with seven receive buffers the chip has already fetched.
+struct FirmwareRings {
+  alignas(16) uint32_t tx[8 * 4] = {}, rx[8 * 4] = {};
+  uint8_t buffers[8][256] = {};
+  explicit FirmwareRings(FakeNhi& chip) {
+    for (uint32_t i = 0; i < 8; ++i) {
+      const uint64_t at = reinterpret_cast<uint64_t>(buffers[i]);
+      rx[i * 4] = static_cast<uint32_t>(at);
+      rx[i * 4 + 1] = static_cast<uint32_t>(at >> 32);
+    }
+    start(chip, tb_reg::kTxRingBase, tb_reg::kTxOptionsBase, tx, 8);
+    start(chip, tb_reg::kRxRingBase, tb_reg::kRxOptionsBase, rx, (256u << 16) | 8);
+    chip.write32(tb_reg::kRxRingBase + 8, 7);
+  }
+  bool untouched() const {
+    for (const auto& buffer : buffers)
+      for (const uint8_t b : buffer)
+        if (b != 0) return false;
+    return true;
+  }
+
+ private:
+  static void start(FakeNhi& chip, uint32_t ring, uint32_t options, const uint32_t* descriptors, uint32_t size) {
+    const uint64_t at = reinterpret_cast<uint64_t>(descriptors);
+    chip.write32(ring, static_cast<uint32_t>(at));
+    chip.write32(ring + 4, static_cast<uint32_t>(at >> 32));
+    chip.write32(ring + 12, size);
+    chip.write32(options, tb_reg::kRingFlagEnable | tb_reg::kRingFlagRaw);
+  }
+};
+
+static void test_leftover_rings() {
+  {   // the driver stops them, and the answers come to its own buffers
+    Usb4Rig rig;
+    rig.control.stop();
+    auto firmware = std::make_unique<FirmwareRings>(rig.chip);
+    CHECK(rig.chip.rx(0).fetched.size() == 7);
+    ThunderboltDriver driver(rig.alloc);
+    CHECK(driver.start_device(rig.chip, nullptr, TbGeneration::Usb4, nullptr) == ThunderboltDriver::Outcome::Started && driver.usb4()->present_count() == 3);
+    CHECK(firmware->untouched());
+    // the same after a sleep, on the way out of which the firmware used the controller
+    CHECK(driver.suspend(false));
+    for (uint64_t route : {0ull, 0x01ull, 0x301ull}) rig.fabric.at(route).regs[5] &= ~kCs5Slp, rig.fabric.at(route).regs[6] &= ~kCs6Slpr;
+    firmware = std::make_unique<FirmwareRings>(rig.chip);
+    CHECK(driver.resume() == ThunderboltDriver::Outcome::Started && driver.device_count() == 2 && firmware->untouched());
+    driver.stop();
+    rig.control.start();
+  }
+  {   // (without that the first answer goes to the firmware's buffer: the model does what the machine did)
+    FakeNhi chip;
+    TestAllocator alloc;
+    FirmwareRings firmware(chip);
+    TbNhi nhi(chip);
+    TbControl control(nhi, alloc);
+    uint32_t word = 0;
+    CHECK(control.start());
+    CHECK(control.read_config(0, 0, TbConfigSpace::Switch, 0, ArrayView<uint32_t>(&word, 1), 1000, nullptr, nullptr) != TbControl::Result::Ok && !firmware.untouched());
+    control.stop();
+  }
+  {   // a controller with its own firmware, and the count
+    FakeNhi chip;
+    TestAllocator alloc;
+    FirmwareRings firmware(chip);
+    ThunderboltDriver driver(alloc);
+    CHECK(driver.start_device(chip) == ThunderboltDriver::Outcome::Started && firmware.untouched());
+    driver.stop();
+    FirmwareRings again(chip);
+    TbNhi nhi(chip);
+    CHECK(nhi.stop_leftover_rings() == 2 && !chip.tx_enabled(0) && chip.rx(0).options == 0 && chip.rx(0).base == 0 && chip.rx(0).size == 0 && chip.tx(0).base == 0);
+    CHECK(nhi.stop_leftover_rings() == 0);
+    chip.present = false;
+    CHECK(nhi.stop_leftover_rings() == 0);
+  }
+}
+
+// Interrupts of a controller that is not Intel's: masked through a register of their own, cleared by writing the bits.
+static void test_other_interrupts() {
+  FakeNhi chip;
+  chip.intel = false;
+  chip.hops = 3;
+  chip.unmasked[0] = 0x3F;
+  chip.notify[0] = 0x1FF;
+  TbNhi nhi(chip, false);
+  nhi.disable_interrupts();
+  CHECK(chip.unmasked[0] == 0 && chip.notify[0] == 0);
+  nhi.set_control_interrupts(true, 0);
+  CHECK(chip.unmasked[0] == ((1u << 0) | (1u << 3)) && (chip.read32(tb_reg::kDmaMisc) & (tb_reg::kDmaMiscDisableAutoClear | tb_reg::kDmaMiscIntAutoClear)) == tb_reg::kDmaMiscDisableAutoClear);
+  chip.completed(false, 0);
+  CHECK(chip.interrupts_raised == 1 && chip.notify[0] == (1u << 3));
+  CHECK(nhi.acknowledge_interrupt() && chip.notify[0] == 0 && !nhi.acknowledge_interrupt());
+  nhi.set_ring_interrupts(true, 0, false, 0);
+  CHECK(chip.unmasked[0] == (1u << 3));
+  nhi.set_control_interrupts(false, 0);
+  CHECK(chip.unmasked[0] == 0);
+}
+
 static void test_usb4_bonding() {
   {   // both ends can: the lanes are bonded, the credits double
     Usb4Rig rig;
@@ -4346,6 +4443,8 @@ int main() {
   test_usb4_runtime_sleep();
   test_usb4_xdomain_failures();
   test_usb4_driver();
+  test_leftover_rings();
+  test_other_interrupts();
   test_usb4_garbage();
   test_garbage();
   test_cio();

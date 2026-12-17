@@ -24,6 +24,7 @@ namespace hardware {
 
 namespace {
 constexpr uint32_t kPollStepUs = 50;
+constexpr uint32_t kRingSettleUs = 1000;   // for a transfer that was under way when its ring was switched off
 
 // The chip and the host share the descriptors: aligned 32 bit volatile accesses inside a view that was bounds-checked by the caller, ordered against the doorbell.
 uint32_t read_shared32(const uint32_t* p) {
@@ -40,9 +41,33 @@ uint64_t tb_bus_address(const void* dma_memory) { return reinterpret_cast<uint64
 void TbNhi::disable_interrupts() {
   const uint32_t hops = hop_count();
   for (uint32_t& m : interrupt_mask_) m = 0;
-  // (an Intel host interface: the enable registers are written whole, and reading a notify register clears what it holds - nhi.c's QUIRK_AUTO_CLEAR_INT)
-  for (uint32_t i = 0; i < (31 + 2 * hops) / 32 && i < 64; ++i) registers_.write32(tb_reg::kRingInterruptBase + i * 4, 0);
-  for (uint32_t i = 0; i < (31 + 3 * hops) / 32 && i < 96; ++i) registers_.read32(tb_reg::kRingNotifyBase + i * 4);
+  const uint32_t mask_base = intel_ ? tb_reg::kRingInterruptBase : tb_reg::kRingInterruptMaskClearBase, mask_value = intel_ ? 0 : ~0u;
+  for (uint32_t i = 0; i < (31 + 2 * hops) / 32 && i < 64; ++i) registers_.write32(mask_base + i * 4, mask_value);
+  for (uint32_t i = 0; i < (31 + 3 * hops) / 32 && i < 96; ++i) {
+    if (intel_) registers_.read32(tb_reg::kRingNotifyBase + i * 4);
+    else registers_.write32(tb_reg::kRingIntClear + i * 4, ~0u);
+  }
+}
+
+uint32_t TbNhi::stop_leftover_rings() {
+  if (!present()) [[unlikely]] return 0;
+  const uint32_t hops = hop_count();
+  uint32_t stopped = 0;
+  auto stop = [&](uint32_t options, uint32_t ring) {
+    if (!(registers_.read32(options) & tb_reg::kRingFlagEnable)) return;
+    registers_.write32(options, 0);
+    for (uint32_t field = 0; field < 16; field += 4) registers_.write32(ring + field, 0);
+    ++stopped;
+  };
+  for (uint32_t hop = 0; hop < hops; ++hop) {
+    stop(tb_reg::kTxOptionsBase + hop * 32, tb_reg::kTxRingBase + hop * 16);
+    stop(tb_reg::kRxOptionsBase + hop * 32, tb_reg::kRxRingBase + hop * 16);
+  }
+  if (stopped != 0) {
+    (void)registers_.read32(tb_reg::kCaps);   // (the writes have arrived once a read is answered)
+    delay_us(kRingSettleUs);
+  }
+  return stopped;
 }
 
 int TbNhi::allocate_hop(bool transmit) {
@@ -70,9 +95,10 @@ void TbNhi::set_ring_interrupts(bool transmit, uint32_t hop, bool on, int vector
   const uint32_t reg = index / 32, bit = 1u << (index % 32);
   if (reg >= 64) return;
   if (vector >= 0) {
-    // (ring_interrupt_active with an MSI-X vector: auto clear on, the ring's slot of the vector allocation names the entry, the throttling of that entry is none)
+    // (ring_interrupt_active with an MSI-X vector: auto clear on - off if it is not Intel's, where one message would clear the other's bits too -, the ring's slot of the vector allocation names the entry, the throttling of that entry is none)
     const uint32_t misc = registers_.read32(tb_reg::kDmaMisc);
-    if (!(misc & tb_reg::kDmaMiscIntAutoClear)) registers_.write32(tb_reg::kDmaMisc, misc | tb_reg::kDmaMiscIntAutoClear);
+    const uint32_t wanted = intel_ ? tb_reg::kDmaMiscIntAutoClear : tb_reg::kDmaMiscDisableAutoClear;
+    if (!(misc & wanted)) registers_.write32(tb_reg::kDmaMisc, misc | wanted);
     const uint32_t step = index / tb_reg::kIntVecAllocPerRegister * 4, shift = index % tb_reg::kIntVecAllocPerRegister * tb_reg::kIntVecAllocBits;
     uint32_t allocation = registers_.read32(tb_reg::kIntVecAllocBase + step);
     allocation &= ~(tb_reg::kIntVecAllocMask << shift);
@@ -82,13 +108,18 @@ void TbNhi::set_ring_interrupts(bool transmit, uint32_t hop, bool on, int vector
   }
   if (on) interrupt_mask_[reg] |= bit;
   else interrupt_mask_[reg] &= ~bit;
-  registers_.write32(tb_reg::kRingInterruptBase + reg * 4, interrupt_mask_[reg]);
+  if (on || intel_) registers_.write32(tb_reg::kRingInterruptBase + reg * 4, interrupt_mask_[reg]);
+  else registers_.write32(tb_reg::kRingInterruptMaskClearBase + reg * 4, bit);
 }
 
 bool TbNhi::acknowledge_interrupt() {
   const uint32_t hops = hop_count();
   uint32_t any = 0;
-  for (uint32_t i = 0; i < (31 + 3 * hops) / 32 && i < 96; ++i) any |= registers_.read32(tb_reg::kRingNotifyBase + i * 4);
+  for (uint32_t i = 0; i < (31 + 3 * hops) / 32 && i < 96; ++i) {
+    const uint32_t said = registers_.read32(tb_reg::kRingNotifyBase + i * 4);
+    if (!intel_ && said != 0) registers_.write32(tb_reg::kRingIntClear + i * 4, said);
+    any |= said;
+  }
   return any != 0;
 }
 

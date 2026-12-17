@@ -2681,7 +2681,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
 #ifdef TCOS_THUNDERBOLT
     // The Thunderbolt / USB4 host interface: Thunderbolt 3 controllers through their own connection manager firmware (which the BIOS has to have started), USB4 ones through the
     // software connection manager and its policy (USB 3 and display tunnels at once). Devices that are connected are listed and announced on the desktop; none gets a PCIe tunnel,
-    // which would give it access to memory, until the user allows it. On by default (-DTCOS_THUNDERBOLT=OFF leaves it out); none of it has run on a real controller.
+    // which would give it access to memory, until the user allows it. On by default (-DTCOS_THUNDERBOLT=OFF leaves it out); a USB4 controller (AMD Strix Halo) with nothing plugged in has run, no device and no Thunderbolt 3 controller yet.
     // The controller is found here and brought up on a thread of its own (one that does not answer takes two seconds to give up on): the desktop loop does the rest, finish_thunderbolt(),
     // once that has ended. Until then (`thunderbolt_startup` is set) nothing else touches the driver.
     UniquePointer<hardware::ThunderboltDriver> thunderbolt;
@@ -2778,6 +2778,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       }
       Entry e(Level::Ok, "Thunderbolt");
       e.text(thunderbolt->model()->name).text(thunderbolt_msix ? " (MSI-X)" : thunderbolt_msi_working ? " (MSI)" : " (polled)");
+      if (thunderbolt->leftover_rings() != 0) e.text(", ").dec(thunderbolt->leftover_rings()).text(" ring(s) of the firmware stopped");
       if (thunderbolt->icm()) {
         e.text(", security level ").dec(static_cast<uint32_t>(thunderbolt->icm()->security_level())).text(", firmware ").dec(thunderbolt->icm()->driver_ready().rom_version).text(".").dec(thunderbolt->icm()->driver_ready().ram_version);
       } else if (thunderbolt->usb4()) {

@@ -26,6 +26,7 @@
 #include <map>
 #include <vector>
 #include "FakeThunderbolt.hpp"
+#include "Hardware/Iommu/DmaOwnership.hpp"
 #include "Hardware/Bus/Thunderbolt/ThunderboltStartup.hpp"
 #include "Kernel/Sync.hpp"
 
@@ -90,6 +91,20 @@ static uint64_t now_ms() {
   return static_cast<uint64_t>(ts.tv_sec) * 1000 + static_cast<uint64_t>(ts.tv_nsec) / 1000000;
 }
 
+// The firmware's rings are stopped before the function loses the firmware's memory.
+struct Ownership final : IDmaOwnership {
+  const SilentController& chip;
+  uint32_t claims = 0;
+  bool rings_off = false;
+  explicit Ownership(const SilentController& c) : chip(c) {}
+  void claim(PciAddress) override {
+    ++claims;
+    MmioRegion r(reinterpret_cast<uint64_t>(chip.registers), sizeof chip.registers);
+    rings_off = r.read32(tb_reg::kTxOptionsBase) == 0 && r.read32(tb_reg::kRxOptionsBase) == 0;
+  }
+  void release(PciAddress) override {}
+};
+
 int main() {
   TestAllocator alloc;
   static SilentController chip;
@@ -119,6 +134,16 @@ int main() {
     startup.begin();
   }
   CHECK(alloc.live == 0 && alloc.dma.empty());
+  {   // rings the firmware left on
+    MmioRegion r(reinterpret_cast<uint64_t>(chip.registers), sizeof chip.registers);
+    r.write32(tb_reg::kTxOptionsBase, tb_reg::kRingFlagEnable | tb_reg::kRingFlagRaw);
+    r.write32(tb_reg::kRxOptionsBase, tb_reg::kRingFlagEnable | tb_reg::kRingFlagRaw);
+    Ownership ownership(chip);
+    g_dma_ownership = &ownership;
+    ThunderboltDriver driver(alloc);
+    CHECK(driver.attach(chip, chip.info, mapper) && driver.leftover_rings() == 2 && ownership.claims == 1 && ownership.rings_off);
+    g_dma_ownership = nullptr;
+  }
   {   // registers that cannot be reached: attach() says so, and bringing it up anyway changes nothing
     ThunderboltDriver driver(alloc);
     chip.has_bar = false;

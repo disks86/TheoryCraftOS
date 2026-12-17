@@ -38,7 +38,9 @@ enum class TbFirmwareMode : uint8_t { Safe = 0, Authentication = 1, EndpointFail
 
 class TbNhi {
  public:
-  explicit TbNhi(ITbRegisters& registers) : registers_(registers) {}
+  // `intel`: the chip has Intel's own way with interrupts (reading a status register clears it, also in the MSI-X mode, and the enable registers are written whole). On any other the status
+  // bits are cleared by writing them, and interrupts are masked through registers of their own (nhi.c: QUIRK_AUTO_CLEAR_INT and what is done without it).
+  explicit TbNhi(ITbRegisters& registers, bool intel = true) : registers_(registers), intel_(intel) {}
 
   ITbRegisters& registers() { return registers_; }
   // The registers answer (a function that fell off the bus reads all ones).
@@ -47,19 +49,23 @@ class TbNhi {
   uint32_t hop_count() { return registers_.read32(tb_reg::kCaps) & tb_reg::kCapsHopMask; }
   uint32_t capability_version() { return (registers_.read32(tb_reg::kCaps) >> tb_reg::kCapsVersionShift) & tb_reg::kCapsVersionMask; }
 
-  // Masks every ring interrupt and clears the pending bits (nhi_disable_interrupts, for a chip without the auto-clear quirk).
+  // Masks every ring interrupt and clears the pending bits (nhi_disable_interrupts).
   void disable_interrupts();
+  // Switches off every ring that is on, and returns how many were. The firmware leaves its control channel running (seen on AMD's Strix Halo): the chip has already fetched the firmware's
+  // receive descriptors, and a ring that is given new descriptors while it is on still writes the first answers to the old buffers, where nobody looks for them. To be called before this
+  // driver starts a ring, and while the chip may still write to the firmware's memory.
+  uint32_t stop_leftover_rings();
   // Hop numbers for the rings of data paths (hop 0 is the control channel). Returns the lowest free hop from 1 up, or -1 if there is none; the two directions are counted apart.
   int allocate_hop(bool transmit);
   void release_hop(bool transmit, uint32_t hop);
 
   // Unmasks (or masks again) the interrupts of one ring of the control channel, hop 0: the transmit ring's bit is the hop, the receive ring's the hop plus the number of hops.
   // With MSI-X (`vector` >= 0, one of the table's first 16 entries) the two rings' interrupts are also routed to that entry (the vector allocation registers) and the chip is told to clear
-  // the status bits itself; with MSI (-1) all the rings share the one message.
+  // the status bits itself (Intel) or to leave them to the handler (others); with MSI (-1) all the rings share the one message.
   void set_control_interrupts(bool on, int vector = -1);
   // The same for any ring: the ring on `hop`, transmit or receive (a data ring once it runs; a ring's interrupt is off until this turns it on, and must be turned off before the hop is released).
   void set_ring_interrupts(bool transmit, uint32_t hop, bool on, int vector = -1);
-  // What the interrupt handler does: reads all the notify registers, which is what lets the chip raise the next interrupt (they are read-to-clear, even those of rings that are masked).
+  // What the interrupt handler does: reads all the notify registers, which is what lets the chip raise the next interrupt, and clears what they say.
   // True if any ring had something to say. Touches only registers, so it is fine in an interrupt handler.
   bool acknowledge_interrupt();
 
@@ -72,6 +78,7 @@ class TbNhi {
 
  private:
   ITbRegisters& registers_;
+  bool intel_;
   uint32_t interrupt_mask_[64] = {};
   uint32_t hops_used_[2][32] = {};            // [transmit][hop / 32]          // what is unmasked, as the chip's registers cannot be read back
 };
