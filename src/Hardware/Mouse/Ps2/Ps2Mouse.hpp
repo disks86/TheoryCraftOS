@@ -19,11 +19,12 @@
 #pragma once
 #include "Hardware/Bus/Ps2/I8042Controller.hpp"
 #include "Hardware/Mouse/MouseBase.hpp"
+#include "Hardware/Mouse/Ps2/Ps2Packet.hpp"
 
 namespace hardware {
 
 // A PS/2 mouse on the i8042's second port, with the IntelliMouse extension
-// (scroll wheel) when the mouse supports it.
+// (scroll wheel) and the IntelliMouse Explorer one (a wheel that tilts) when the mouse supports them.
 class Ps2Mouse final : public MouseBase {
  public:
   explicit constexpr Ps2Mouse(I8042Controller& controller) : controller_(controller) {}
@@ -38,10 +39,13 @@ class Ps2Mouse final : public MouseBase {
 
  private:
   void fetch() override;
+  // Sets three sample rates one after another: how a mouse is asked for its extensions. Then it is asked what it is.
+  [[nodiscard]] bool knock(uint8_t first, uint8_t second, uint8_t third);
+  [[nodiscard]] bool identify(uint8_t* id);
 
   I8042Controller& controller_;
   uint8_t packet_[4] = {};
-  uint32_t packet_length_ = 3;
+  Ps2MouseKind kind_ = Ps2MouseKind::Plain;
   uint32_t filled_ = 0;
 };
 
