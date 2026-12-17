@@ -18,7 +18,7 @@
 """scripts/hil-run.py from end to end without hardware: a pretend GLKVM (tests/fake_glkvm.py) whose machine is QEMU, started from nothing but the image the
 runner uploads, with the real kernel sending its log back. Each case is one way a run on a real machine goes.
 
-    tests/hil_qemu.py [case ...]      cases: login good fail full panic freeze no-network        build: $BUILD (default build), made if needed
+    tests/hil_qemu.py [case ...]      cases: login good blind fail late full panic freeze no-network        build: $BUILD (default build), made if needed
 """
 
 import hashlib
@@ -197,6 +197,22 @@ def case_good():
         check("the machine's own disk was not changed", digest(c.own) == c.own_before)
 
 
+def case_blind():
+    with Case("blind") as c:
+        c.kvm.blind = True                # (its capture is stuck: the machine itself sends the picture)
+        status, text = c.run("--until", "starting the desktop")
+        check("passed", status == 0 and "the machine sent its own" in text, text)
+        picture = os.path.join(BUILD, "hil", "screen.png")
+        data = b""
+        if os.path.exists(picture):
+            with open(picture, "rb") as f:
+                data = f.read()
+        size = (int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big"))
+        check("the machine's picture is a whole one", data[:4] == b"\x89PNG" and data[-8:-4] == b"IEND" and size[0] >= 640 and size[1] >= 480, f"{len(data)} bytes, {size}")
+        check("with something on it", len(data) > 10000, str(len(data)))
+        c.check_put_back()
+
+
 def case_fail():
     with Case("fail") as c:
         c.machine.start()                 # (a machine that runs is switched off and on: the reset button switches it off for good)
@@ -272,7 +288,7 @@ def case_no_network():
 def main():
     if subprocess.run(["cmake", "--build", BUILD, "-j", str(os.cpu_count() or 4), "--target", "esp", "primary"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
         sys.exit("hil_qemu: the build failed")
-    cases = {"login": case_login, "good": case_good, "fail": case_fail, "late": case_late, "full": case_full, "panic": case_panic, "freeze": case_freeze, "no-network": case_no_network}
+    cases = {"login": case_login, "good": case_good, "blind": case_blind, "fail": case_fail, "late": case_late, "full": case_full, "panic": case_panic, "freeze": case_freeze, "no-network": case_no_network}
     for name in sys.argv[1:] or cases:
         cases[name]()
     print(f"hil_qemu: {'PASSED' if not failures else str(failures) + ' FAILED'}")

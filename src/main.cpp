@@ -1941,6 +1941,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     if (stacks.count() > 0) {
       stacks.start_service();  // one thread keeps every stack polled
       network::set_system_network_stacks(&stacks);
+      hardware_test.set_screen(gpu, shared_allocator);
       if (!hardware_test.start_network(stacks, g_image_base, g_image_base + g_image_size)) Entry(Level::Warning, "Hardware test").text("the log's thread could not be started");
       process::set_system_sockets(&sockets);  // Windows sockets (ws2_32.dll): see src/Process/Sockets.hpp
 #ifndef TCOS_SELFTESTS

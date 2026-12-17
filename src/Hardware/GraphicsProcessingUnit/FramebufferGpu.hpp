@@ -37,6 +37,7 @@ class FramebufferGpu : public IGraphicsProcessingUnit {
   void clear(uint32_t color) override { fill_rect(0, 0, width_, height_, color); }
   void blit(uint32_t x, uint32_t y, uint32_t w, uint32_t h, const uint32_t* pixels,
             uint32_t pitch_pixels) override;
+  bool read_screen(ArrayView<uint32_t> out) const override;
 
   // The framebuffer is all the video memory known about unless a subclass says there is more (set_video_memory_total).
   bool video_memory(uint64_t* total_bytes, uint64_t* used_bytes) const override;

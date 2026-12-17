@@ -21,6 +21,7 @@
 #include "FileSystem/SystemLayout.hpp"
 #include "HardwareTest/HardwareTestLog.hpp"
 #include "Kernel/Delay.hpp"
+#include "Media/ImageCodecs.hpp"
 #if defined(__x86_64__)
 #include "Hardware/IoPort.hpp"
 #endif
@@ -34,6 +35,7 @@ using bootlog::Level;
 
 constexpr uint32_t kChunkBytes = 1400;
 constexpr uint64_t kConnectUs = 5000000, kRetryUs = 500000, kHeartbeatUs = 1000000, kDrainUs = 2000000, kPollUs = 20000;
+constexpr uint64_t kPictureUs = 8000000;       // (no sign of life goes out meanwhile: shorter than the runner's --dead)
 constexpr uint64_t kQuietUs = 15000000;        // a main thread with nothing to show for that long is looked at ...
 constexpr uint32_t kMaxStackReports = 5;       // ... so many times at most
 
@@ -75,6 +77,25 @@ bool send_all(network::ITcpSocket& socket, ConstByteView bytes, uint64_t until_u
     if (sent == 0) kernel::sleep_us(kPollUs);
   }
   return true;
+}
+
+// Waits until the socket is connected; false (with the socket given up) if it failed or `until_us` came.
+bool wait_connected(network::ITcpSocket& socket, uint64_t until_us, const bool* stop) {
+  while (!socket.is_connected()) {
+    if (socket.failed() || __atomic_load_n(stop, __ATOMIC_ACQUIRE) || hardware::uptime_us() > until_us) [[unlikely]] {
+      socket.abort();
+      return false;
+    }
+    kernel::sleep_us(kPollUs);
+  }
+  return true;
+}
+
+// The screen as a PNG file; empty if it cannot be read back or memory ran out.
+void take_picture(const hardware::IGraphicsProcessingUnit* screen, allocators::IAllocator& allocator, ByteBuffer* png) {
+  if (!screen) return;
+  media::Image image(allocator);
+  if (!image.create(screen->width(), screen->height()) || !screen->read_screen(image.frame(0)) || !media::encode_png(image, 1, png)) [[unlikely]] png->clear();
 }
 
 }  // namespace
@@ -161,17 +182,28 @@ void Service::network_main(void* self) {
   }
 }
 
+void Service::send_picture(network::INetworkStack& stack) {
+  if (!allocator_) [[unlikely]] return;
+  ByteBuffer png(*allocator_);
+  take_picture(screen_, *allocator_, &png);
+  const uint64_t give_up = hardware::uptime_us() + kPictureUs;
+  SharedPointer<network::ITcpSocket> socket = stack.tcp_open();
+  if (!socket || !socket->connect(request_->host, request_->port) || !wait_connected(*socket, give_up, &stop_network_)) [[unlikely]] return;
+  FixedString<128> hello;
+  if (!hello.append("TCOS-HARDWARE-PICTURE 1 ") || !hello.append(request_->token.view()) || !hello.push_back(' ') || !hello.append_uint(png.size()) ||
+      !hello.push_back('\n') || !send_all(*socket, hello.view().bytes(), give_up) || !send_all(*socket, png.view(), give_up)) [[unlikely]] {
+    socket->abort();
+    return;
+  }
+  socket->close();
+  while (socket->unsent_or_unacknowledged() && !socket->failed() && hardware::uptime_us() < give_up) kernel::sleep_us(kPollUs);
+}
+
 void Service::run_connection(network::INetworkStack& stack, uint64_t* position) {
   SharedPointer<network::ITcpSocket> socket = stack.tcp_open();
   if (!socket || !socket->connect(request_->host, request_->port)) return;
   const uint64_t give_up = hardware::uptime_us() + kConnectUs;
-  while (!socket->is_connected()) {
-    if (socket->failed() || stopping() || hardware::uptime_us() > give_up) {
-      socket->abort();
-      return;
-    }
-    kernel::sleep_us(kPollUs);
-  }
+  if (!wait_connected(*socket, give_up, &stop_network_)) return;
 
   uint8_t chunk[kChunkBytes];
   uint64_t sent = *position;                       // (the log up to here was handed to the connection)
@@ -185,6 +217,7 @@ void Service::run_connection(network::INetworkStack& stack, uint64_t* position) 
     }
   }
   HostCommandReader commands;
+  bool picture_wanted = false;
   uint64_t heartbeat = hardware::uptime_us();
   uint64_t drain_until = 0;                        // (set once the machine shuts down)
   uint64_t chunk_at = 0;                           // (how much of the chunk the connection took)
@@ -200,6 +233,10 @@ void Service::run_connection(network::INetworkStack& stack, uint64_t* position) 
     for (uint8_t b : ConstByteView(in).first(received)) {
       const HostCommand command = commands.take(char(b));
       if (command == HostCommand::None) continue;
+      if (command == HostCommand::Picture) {
+        picture_wanted = true;
+        continue;
+      }
       __atomic_store_n(&restart_, command == HostCommand::Restart, __ATOMIC_RELEASE);
       request_end();
     }
@@ -207,6 +244,10 @@ void Service::run_connection(network::INetworkStack& stack, uint64_t* position) 
       if (drain_until && hardware::uptime_us() > drain_until) break;
       kernel::sleep_us(kPollUs);
       continue;
+    }
+    if (picture_wanted) {
+      picture_wanted = false;
+      if (!stopping()) send_picture(stack);
     }
     uint64_t next = sent;
     const uint64_t more = g_log.read(&next, ByteView(chunk));

@@ -123,11 +123,29 @@ void test_clipped_at_the_edges() {
     check_blit(bgr != 0, 0, 0, 40, 12, 40, 0);    // the whole screen
   }
 }
+
+void test_read_back() {
+  for (int bgr = 0; bgr < 2; ++bgr) {
+    constexpr uint32_t kWidth = 13, kHeight = 5;
+    TestFramebuffer fb(kWidth, kHeight, kWidth + 3, bgr != 0);
+    std::vector<uint32_t> source, got(kWidth * kHeight);
+    for (uint32_t y = 0; y < kHeight; ++y)
+      for (uint32_t x = 0; x < kWidth; ++x) source.push_back(source_pixel(x, y));
+    fb.blit(0, 0, kWidth, kHeight, source.data(), kWidth);
+    const ArrayView<uint32_t> out(got.data(), got.size());
+    CHECK(fb.read_screen(out));
+    bool same = true;
+    for (uint32_t i = 0; i < got.size(); ++i) same &= got[i] == (source[i] | 0xFF000000);
+    CHECK(same);
+    CHECK(!fb.read_screen(out.first(got.size() - 1)));   // (not the screen's size)
+  }
+}
 }  // namespace
 
 int main() {
   test_every_width_and_alignment();
   test_clipped_at_the_edges();
+  test_read_back();
   if (failures) {
     printf("%d framebuffer blit check(s) failed\n", failures);
     return 1;
