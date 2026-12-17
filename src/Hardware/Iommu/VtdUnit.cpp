@@ -26,7 +26,7 @@ constexpr uint64_t kQueueBytes = 4096, kEntryBytes = 16;
 constexpr uint32_t kEntries = kQueueBytes / kEntryBytes;
 
 constexpr uint64_t kCapability = 0x08, kExtended = 0x10, kGlobalCommand = 0x18, kGlobalStatus = 0x1C, kRootTable = 0x20, kContextCommand = 0x28,
-                   kFaultStatus = 0x34, kFaultControl = 0x38, kQueueHead = 0x80, kQueueTail = 0x88, kQueueAddress = 0x90;
+                   kFaultStatus = 0x34, kFaultControl = 0x38, kQueueTail = 0x88, kQueueAddress = 0x90;
 constexpr uint32_t kTranslation = 1u << 31, kSetRootTable = 1u << 30, kWriteBufferFlush = 1u << 27, kQueueEnable = 1u << 26;
 constexpr uint32_t kKeptStatus = 0x96FFFFFF;            // the status without the commands that act once
 constexpr uint32_t kFaultMask = 1u << 31, kFaultOverflow = 1u << 0, kQueueErrors = 7u << 4;
@@ -153,7 +153,7 @@ bool VtdUnit::flush_translations(uint64_t kind, uint16_t domain, uint64_t addres
   return registers_.wait32(at + 12, 1u << 31, 0, kAttempts) || fail();
 }
 
-bool VtdUnit::flush_requester(uint16_t requester) {
+bool VtdUnit::flush_requester(uint32_t requester) {
   (void)requester;   // (all contexts: a bus may have got a table of its own, which changes the root entry)
   return flush_write_buffer() && flush_contexts() && flush_translations(kGlobal, 0, 0);
 }

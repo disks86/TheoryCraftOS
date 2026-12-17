@@ -88,6 +88,10 @@ add_executable(BOOTX64
   src/Hardware/Iommu/DmaRemapping.cpp
   src/Hardware/Iommu/IommuDeviceTable.cpp
   src/Hardware/Iommu/IommuPageTable.cpp
+  src/Hardware/Iommu/IommuStreamTable.cpp
+  src/Hardware/Iommu/IommuTopology.cpp
+  src/Hardware/Iommu/RiscvIommuUnit.cpp
+  src/Hardware/Iommu/SmmuV3Unit.cpp
   src/Hardware/Iommu/VtdUnit.cpp
   src/Kernel/Numa.cpp
   src/CPUScheduler/IoAffinity.cpp

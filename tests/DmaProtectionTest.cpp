@@ -19,12 +19,9 @@
 // The IOMMU (Hardware/Iommu): page tables of both makers, then DmaProtection against simulated units. A simulated unit answers its registers and queues on
 // a thread of its own, walks the tables with a walker written from the specifications, and remembers translations until it is told to forget them, as real
 // ones do: a flush that is missing shows as a device that still reaches freed memory. The allocator is the kernel's, on memory mapped for it.
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/mman.h>
-#include <ucontext.h>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -32,94 +29,15 @@
 #include <mutex>
 #include <thread>
 #include <vector>
-#include "Allocators/Allocator.hpp"
-#include "Hardware/Iommu/DmaProtection.hpp"
+#include "IommuTestMachine.hpp"
 
 using namespace hardware;
 using Kind = DmaRemappingUnit::Kind;
 using Result = DmaProtection::Result;
 
-static std::atomic<int> g_failed{0};
-#define CHECK(...) do { if (!(__VA_ARGS__)) { printf("FAILED line %d: %s\n", __LINE__, #__VA_ARGS__); ++g_failed; } } while (0)
-
 namespace {
 
-constexpr uint64_t kMiB = 1u << 20, kPage = 4096;
 constexpr uint64_t kAddress = 0x000FFFFFFFFFF000ull;
-thread_local uint32_t t_core = 0;
-
-struct Cpu final : ICentralProcessingUnit {
-  const char* name() const override { return "host"; }
-  bool initialize() override { return true; }
-  void shutdown() override {}
-  const char* model() const override { return "host"; }
-  uint32_t core_count() const override { return 16; }
-  uint32_t current_core() const override { return t_core; }
-  CoreKind core_kind(uint32_t) const override { return CoreKind::Performance; }
-  bool start_on_core(uint32_t, CoreFunction, void*) override { return false; }
-  bool core_busy(uint32_t) override { return false; }
-  void halt() const override {}
-  void pause() const override { std::this_thread::yield(); }
-  void breakpoint() const override {}
-  void disable_interrupts() const override {}
-  void enable_interrupts() const override {}
-  uint64_t timestamp_counter() const override { return 0; }
-};
-
-struct Ram final : IRandomAccessMemory {
-  void* region = nullptr;
-  uint64_t bytes = 0;
-  const char* name() const override { return "ram"; }
-  bool initialize() override { return true; }
-  void shutdown() override {}
-  uint64_t total_bytes() const override { return bytes; }
-  uint64_t usable_bytes() const override { return bytes; }
-  void* base() const override { return region; }
-};
-
-void* map_at(uint64_t address, uint64_t bytes) {
-  void* p = mmap(reinterpret_cast<void*>(address), bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-  return p == MAP_FAILED ? nullptr : p;
-}
-
-// A PCI bus of made-up functions.
-struct Bus final : IPciBus {
-  struct Function { PciDeviceInfo info; uint32_t command; uint8_t secondary; uint8_t express; };
-  std::vector<Function> functions;
-  const char* name() const override { return "bus"; }
-  bool initialize() override { return true; }
-  void shutdown() override {}
-  uint32_t device_count() const override { return static_cast<uint32_t>(functions.size()); }
-  bool pci_device(uint32_t i, PciDeviceInfo* out) const override {
-    if (i >= functions.size()) return false;
-    *out = functions[i].info;
-    return true;
-  }
-  const Function* find(PciAddress a) const {
-    for (const Function& f : functions)
-      if (f.info.address.bus == a.bus && f.info.address.device == a.device && f.info.address.function == a.function) return &f;
-    return nullptr;
-  }
-  uint32_t read32(PciAddress a, uint16_t offset) const override {
-    const Function* f = find(a);
-    if (!f) return ~0u;
-    if (offset == 4) return f->command;
-    if (offset == 0x18) return uint32_t{f->secondary} << 8 | a.bus;
-    if (offset == 0x40) return 0x10 | (uint32_t{f->express} << 20);
-    return 0;
-  }
-  void write32(PciAddress, uint16_t, uint32_t) const override {}
-  uint64_t memory_bar(PciAddress, uint8_t) const override { return 0; }
-  uint16_t find_capability(PciAddress a, uint8_t id) const override {
-    const Function* f = find(a);
-    return f && id == 0x10 && f->express != 0xFF ? 0x40 : 0;
-  }
-  void add(PciAddress a, uint8_t class_code, uint8_t subclass, bool master, uint8_t secondary = 0, uint8_t express = 0) {
-    functions.push_back({PciDeviceInfo{a, 0x1234, 1, class_code, subclass, 0}, master ? 6u : 2u, secondary, express});
-  }
-};
-
-uint16_t id_of(PciAddress a) { return static_cast<uint16_t>(a.bus << 8 | a.device << 3 | a.function); }
 
 // One unit. Register accesses of the driver are plain memory; serve() gives them their meaning.
 class Unit {
@@ -701,21 +619,10 @@ void test_tables() {
   }
 }
 
-// The kernel's SpinLock masks interrupts, which a process may not: step over the one-byte cli and sti, so that the real lock runs here.
-void skip_interrupt_masking(int, siginfo_t*, void* context) {
-  greg_t& rip = static_cast<ucontext_t*>(context)->uc_mcontext.gregs[REG_RIP];
-  const uint8_t instruction = *reinterpret_cast<const uint8_t*>(rip);
-  if (instruction == 0xFA || instruction == 0xFB) ++rip;
-  else signal(SIGSEGV, SIG_DFL);   // (a real fault: happens again, and ends the test)
-}
-
 }  // namespace
 
 int main() {
-  struct sigaction action = {};
-  action.sa_sigaction = skip_interrupt_masking;
-  action.sa_flags = SA_SIGINFO;
-  sigaction(SIGSEGV, &action, nullptr);
+  run_interrupt_masking_as_a_process();
   void* low = map_at(0x30000000ull, 32 * kMiB);
   void* high = map_at(0x300000000ull, 32 * kMiB);
   if (!low || !high) {

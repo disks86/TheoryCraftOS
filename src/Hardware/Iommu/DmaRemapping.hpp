@@ -30,18 +30,25 @@ namespace hardware {
 #endif
 inline constexpr uint32_t kDmaRemappingAttempts = TCOS_IOMMU_ATTEMPTS;
 
-// What the ACPI tables say about the units that decide which memory a device may reach (AMD-Vi, VT-d), and turning a unit off. A firmware may leave a
-// unit translating, to protect itself from devices during the start ("pre-boot DMA protection"), and its interrupt remapping on: both have to be taken
-// over (DmaProtection) or switched off before a driver of ours gets data or interrupts from a device.
+// What the ACPI tables say about the units that decide which memory a device may reach (AMD-Vi and VT-d here, the ARM and RISC-V ones in
+// IommuTopology.hpp), and turning a unit off. A firmware may leave a unit translating, to protect itself from devices during the start ("pre-boot DMA
+// protection"), and its interrupt remapping on: both have to be taken over (DmaProtection) or switched off before a driver of ours gets data or interrupts
+// from a device.
 struct DmaRemappingUnit {
-  enum class Kind : uint8_t { AmdVi, VtD };
+  enum class Kind : uint8_t { AmdVi, VtD, SmmuV3, SmmuV2, RiscV };
   Kind kind = Kind::AmdVi;
-  uint8_t flags = 0;       // AMD-Vi: the flags of its IVHD block
-  uint16_t segment = 0;    // the PCI segment of its devices
-  uint64_t base = 0;       // of its registers
+  uint8_t flags = 0;       // AMD-Vi: the flags of its IVHD block; SMMUv3: kCoherentWalks, kOnePage
+  uint16_t segment = 0;    // the PCI segment of its devices (AMD-Vi, VT-d), or the one it is in itself (`in_pci`)
+  uint64_t base = 0;       // of its registers; 0 for `in_pci`: the function's first memory BAR says it
+  uint32_t node = 0;       // ARM, RISC-V: where its node is in the table, which the routes refer to
+  uint16_t function = 0;   // `in_pci`: its requester id
+  bool in_pci = false;     // RISC-V: the unit is a PCI function
+
+  static constexpr uint8_t kCoherentWalks = 1;   // the firmware says that its walks look into the CPU's caches, whatever the unit says
+  static constexpr uint8_t kOnePage = 2;         // every register is in the first 64 KiB
 };
 
-constexpr uint32_t kMaxDmaRemappingUnits = 16;
+constexpr uint32_t kMaxDmaRemappingUnits = 64;   // (large ARM servers have one for every few PCI Express ports)
 constexpr uint64_t kDmaRemappingRegisterBytes = 0x1000;   // the part used here
 
 enum class DmaRemappingOutcome : uint8_t { WasOff, TurnedOff, Stuck };
@@ -65,7 +72,8 @@ class IDmaRemappingVisitor {
 };
 void visit_dma_remapping_tables(ConstByteView ivrs, ConstByteView dmar, IDmaRemappingVisitor& visitor);
 
-// Ends a unit's translation, and the protected memory ranges of VT-d. `registers` is its window, at least kDmaRemappingRegisterBytes long.
+// Ends a unit's translation, and the protected memory ranges of VT-d: every request passes then, also where the unit stopped them all (an SMMU that
+// aborts, a RISC-V unit that is "off"). `registers` is its window, at least kDmaRemappingRegisterBytes long.
 [[nodiscard]] DmaRemappingOutcome turn_off_dma_remapping(DmaRemappingUnit::Kind kind, const MmioRegion& registers);
 
 // VT-d with interrupt remapping left on: lets ordinary interrupt messages (what PciMsi writes) through, or ends the remapping where the unit's x2APIC

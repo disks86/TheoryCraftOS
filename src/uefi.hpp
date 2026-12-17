@@ -208,6 +208,21 @@ struct SystemTable {
   ConfigurationTable* configuration_table;
 };
 
+// The services of the firmware's driver phase (UEFI PI specification, volume 2, 7.2), which are there as long as the boot services are. Found in the
+// configuration table. Only what is used here has a type.
+struct DxeServices {
+  TableHeader hdr;
+  Status (*add_memory_space)(uint32_t type, uint64_t base, uint64_t length, uint64_t capabilities);
+  void* allocate_memory_space;
+  void* free_memory_space;
+  void* remove_memory_space;
+  void* get_memory_space_descriptor;
+  Status (*set_memory_space_attributes)(uint64_t base, uint64_t length, uint64_t attributes);   // (maps the range, too)
+};
+constexpr Guid kDxeServicesTableGuid = {0x05ad34ba, 0x6f02, 0x4214, {0x95, 0x2e, 0x4d, 0xa0, 0x39, 0x8e, 0x2b, 0xb9}};
+constexpr uint32_t kGcdMemoryTypeRegisters = 3;
+constexpr uint64_t kMemoryUncached = 1;
+
 struct LoadedImage {
   uint32_t revision;
   Handle parent_handle;

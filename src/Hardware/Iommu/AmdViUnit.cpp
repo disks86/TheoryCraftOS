@@ -126,7 +126,7 @@ bool AmdViUnit::flush_all() {
   return wait();
 }
 
-bool AmdViUnit::flush_requester(uint16_t requester) { return command(requester, kInvalidateDevice, 0) && wait(); }
+bool AmdViUnit::flush_requester(uint32_t requester) { return command(requester, kInvalidateDevice, 0) && wait(); }
 
 bool AmdViUnit::flush_pages(uint16_t domain, uint64_t base, uint64_t bytes) {
   // One command takes a page, or a naturally aligned power of two of them: then the address bits below the half of the size are ones. The smallest

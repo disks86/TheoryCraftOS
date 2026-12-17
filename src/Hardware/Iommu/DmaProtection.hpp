@@ -25,6 +25,8 @@
 #include "Hardware/Iommu/DmaRemapping.hpp"
 #include "Hardware/Iommu/IommuDeviceTable.hpp"
 #include "Hardware/Iommu/IommuPageTable.hpp"
+#include "Hardware/Iommu/IommuStreamTable.hpp"
+#include "Hardware/Iommu/IommuTopology.hpp"
 #include "Hardware/Iommu/IommuUnit.hpp"
 #include "Hardware/RegisterMapper.hpp"
 #include "ObjectContainer/List.hpp"
@@ -33,13 +35,16 @@
 
 namespace hardware {
 
-// Keeps devices out of memory that is not theirs, with the machine's IOMMU (AMD-Vi or VT-d): a broken or hostile device, or a driver that programs a wrong
+// Keeps devices out of memory that is not theirs, with the machine's IOMMU (AMD-Vi, VT-d, ARM SMMUv3, RISC-V): a broken or hostile device, or a driver that programs a wrong
 // address, gets an error instead of the kernel's memory. docs/Iommu.md has the whole picture.
 //
 // An address means the same for a device as for the CPU (drivers hand out physical addresses), but a device reaches only
 //  - memory from IAllocator::allocate_dma() and allocate_device(), from the moment it is allocated until it is freed, and
 //  - what the firmware's tables reserve for devices.
 // A function that the firmware's driver runs reaches everything until a driver of ours claims it (IDmaOwnership).
+//
+// On ARM and RISC-V the units know devices by numbers of their own, and the interrupt messages of devices go through them too, so their target is mapped as
+// well. Devices outside PCI segment 0, which this kernel does not see, reach everything there.
 //
 // claim(), release(), grant() and revoke() may be called from any context; the rest from the boot thread.
 class DmaProtection final : public allocators::IDeviceMemoryObserver, public IDmaOwnership {
@@ -54,7 +59,9 @@ class DmaProtection final : public allocators::IDeviceMemoryObserver, public IDm
   };
 
   struct Machine {
-    ConstByteView ivrs, dmar;                    // the ACPI tables, empty if there are none
+    ConstByteView ivrs, dmar;                    // the ACPI tables, empty if there are none: x86,
+    ConstByteView iort, rimt, madt;              // ARM and RISC-V
+    bool riscv_unit_in_pci = false;              // RISC-V without a RIMT: look for a unit among the PCI functions, which then has all the others behind it
     IRegisterMapper* mapper = nullptr;
     const IPciBus* pci = nullptr;
     const IPcieBus* pcie = nullptr;              // the same bus, if it is PCI Express (nullptr otherwise)
@@ -75,6 +82,7 @@ class DmaProtection final : public allocators::IDeviceMemoryObserver, public IDm
   uint32_t unit_count() const { return static_cast<uint32_t>(units_.count()); }
   DmaRemappingUnit::Kind kind() const { return kind_; }
   uint32_t units_left_on() const { return left_on_; }        // units the firmware had translating
+  uint32_t old_units() const { return old_units_; }          // SMMUv2, which are only turned off: what is behind them reaches everything
   uint32_t firmware_functions() const;                       // PCI functions that reach everything
   DmaAccess access(PciAddress function) const;
   bool reachable(uint64_t address) const;                    // by a device with DmaAccess::DeviceMemory
@@ -90,14 +98,32 @@ class DmaProtection final : public allocators::IDeviceMemoryObserver, public IDm
   bool revoke(uint64_t base, uint64_t bytes) override;
 
  private:
-  struct Range { uint64_t base, bytes; };
+  struct Range { uint64_t base, bytes; IommuMemory memory; };
   struct Alias { uint16_t first, last, alias; };
   static constexpr uint32_t kMostRequesters = 4;
   struct Requesters { uint16_t id[kMostRequesters]; uint32_t count; };
   class Tables;   // collects what the ACPI tables say
+  class Streams;
+  struct StreamUnit {                          // ARM, RISC-V: one of units_, at the same index
+    DmaRemappingUnit unit;
+    MmioRegion window;
+    UniquePointer<IommuStreamTable> table;
+  };
 
+  static bool uses_streams(DmaRemappingUnit::Kind kind) { return kind != DmaRemappingUnit::Kind::AmdVi && kind != DmaRemappingUnit::Kind::VtD; }
+  static uint32_t find_units(const Machine& machine, ArrayView<DmaRemappingUnit> out);
   Result set_up(const Machine& machine, ArrayView<const DmaRemappingUnit> found);
-  Result map_into(IommuPageTable& table, uint64_t base, uint64_t bytes);
+  Result set_up_tables(const Machine& machine, ArrayView<const DmaRemappingUnit> found);          // x86
+  Result set_up_stream_tables(const Machine& machine, ArrayView<const DmaRemappingUnit> found);   // ARM, RISC-V
+  Result choose_arm_format(IommuStreamFormat& format, ArrayView<IommuStreamFormat> formats);
+  Result choose_riscv_format(uint64_t memory_end, IommuStreamFormat& format, ArrayView<IommuStreamFormat> formats);
+  Result map_into(IommuPageTable& table, uint64_t base, uint64_t bytes, IommuMemory memory = IommuMemory::Ordinary);
+  // What the tables say about a PCI requester id, and changing it. One whose requests go through no unit reaches everything, whatever is asked for.
+  const IommuRoute* route_of(uint16_t requester) const;
+  DmaAccess access_of(uint16_t requester) const;
+  bool set_access(uint16_t requester, DmaAccess access, ArrayView<uint64_t>* spare);
+  ArrayView<uint64_t> allocate_spare() const;                // empty where set_access() never needs one
+  void flush(uint16_t requester);
   Requesters requesters(PciAddress function) const;
   bool firmware_has(uint16_t requester) const;
   // With lock_ held, so `spares` is the memory it may use (kMostRequesters pages, or none where nothing can need one): asking the allocator here could
@@ -114,10 +140,12 @@ class DmaProtection final : public allocators::IDeviceMemoryObserver, public IDm
   List<PciAddress> firmware_;                  // functions that the firmware's drivers run
   List<Range> reserved_;
   List<Alias> aliases_;
+  List<StreamUnit> streams_;
+  List<IommuRoute> routes_;                    // `unit` is an index in streams_
   const IPciBus* pci_ = nullptr;
   const IPcieBus* pcie_ = nullptr;
   DmaRemappingUnit::Kind kind_ = DmaRemappingUnit::Kind::AmdVi;
-  uint32_t left_on_ = 0;
+  uint32_t left_on_ = 0, old_units_ = 0;
   bool on_ = false, broken_ = false;
 };
 

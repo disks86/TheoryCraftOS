@@ -2,15 +2,17 @@
 
 A device with bus mastering reads and writes memory on its own. Without an IOMMU it reaches all of it: a driver that programs a wrong address, a
 device with bad firmware, or one that somebody plugs into a Thunderbolt port can overwrite the kernel or read it. The kernel uses the IOMMU of the
-machine, AMD-Vi or Intel VT-d, to let devices reach only the memory that was allocated for devices. The code is in `src/Hardware/Iommu`.
+machine (AMD-Vi, Intel VT-d, ARM SMMUv3 or the RISC-V IOMMU) to let devices reach only the memory that was allocated for devices. The code is in `src/Hardware/Iommu`.
 
-The build option `TCOS_IOMMU` (default ON) turns it off: then the unit is only switched off, as the firmware may have left it on.
+With the build option `TCOS_IOMMU=OFF` (the default is ON) the units are only switched off, as the firmware may have left them on.
 
 ## What a device reaches
 
 | Device | Reaches |
 |---|---|
-| Any device, also one plugged in later | memory from `allocate_dma()` and `allocate_device()`, and the ranges the firmware reserves (RMRR, IVMD) |
+| Any device, also one plugged in later | memory from `allocate_dma()` and `allocate_device()`, and the ranges the firmware reserves (RMRR, IVMD, RMR) |
+| Any device on ARM and RISC-V | also the pages where interrupt messages go (GIC ITS, GICv2m, IMSIC) |
+| A device of the platform that the ARM or RISC-V tables put behind a unit, outside PCI | all memory: the kernel does not see these devices |
 | A function the firmware's drivers still run | all memory, until a driver here takes it |
 | Any device, if the machine has no IOMMU or it cannot be used | all memory |
 
@@ -37,6 +39,13 @@ which functions are left.
   `AmdViUnit` and `VtdUnit` drive the registers and queues.
 - The allocator tells `DmaProtection` when memory becomes device memory, and when it stops being that. Freed memory is used again only after the unit
   has confirmed that it forgot the translation. If a unit stops answering, the memory is never used again, and the log says so.
+- ARM and RISC-V units know a device by a stream or device id. `IommuTopology` reads from the ACPI tables IORT and RIMT which PCI functions are behind
+  which unit, and with which ids. `IommuStreamTable` writes the table of these ids, `SmmuV3Unit` and `RiscvIommuUnit` drive the units. A RISC-V
+  machine without a RIMT may have its unit as a PCI function, as QEMU does.
+- SMMUv3 uses stage 1 page tables where every unit has them, else stage 2. RISC-V uses the first of Sv48, Sv48x4, Sv39 and Sv39x4 that all units have
+  and that reaches the end of memory.
+- The AArch64 and RISC-V images start it in `src/Arch/DeviceProtection.cpp`. They have no PCI drivers yet, so today it guards against the devices
+  themselves.
 - If anything fails while it starts, all units are turned off and the log has a warning: every driver can work with that.
 - At shutdown the protection ends, before the firmware gets its devices back.
 
@@ -44,7 +53,9 @@ which functions are left.
 
 - `tests/run_host_tests.sh DmaProtectionTest DmaRemappingTest`: simulated units that walk the tables on their own and remember translations, so a
   missing flush is found. Also damaged ACPI tables, units that stop answering, and several threads that allocate and free.
-- QEMU: `scripts/qemu-run.py ... -- -device intel-iommu` or `-device amd-iommu`. QEMU's virtio devices go around the IOMMU unless they have
+- `tests/run_host_tests.sh IommuStreamTest`: the same for SMMUv3 and the RISC-V IOMMU. The simulated units act on each register access
+  (`tests/simulated_mmio`) and check that the driver keeps the order the specifications ask for.
+- QEMU (x86): `scripts/qemu-run.py ... -- -device intel-iommu` or `-device amd-iommu`. QEMU's virtio devices go around the IOMMU unless they have
   `iommu_platform=on,disable-legacy=on`. QEMU 10.0's AMD unit stops a refused request but did not log it, so there is no line for it there.
 
 ## Not done
@@ -54,5 +65,7 @@ which functions are left.
 - Interrupts: a device can send any interrupt message. Interrupt remapping is not used for protection.
 - Graphics cards that the firmware showed its picture with keep reaching all memory: their drivers copy from ordinary memory.
 - Units of PCI segments other than 0 are turned off.
+- **The AArch64 and RISC-V images with an IOMMU have never been booted**, not even in QEMU. Their units were only simulated.
+- SMMUv2 has no driver: it is turned off, and the log says so.
+- ARM and RISC-V machines that describe themselves with a device tree and not with ACPI: their units are not found.
 - Requests with a PASID. The AMD NPU driver uses PASID 0 only; if its device tags requests with it, they are refused.
-- ARM's SMMU and the RISC-V IOMMU.

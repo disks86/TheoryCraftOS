@@ -36,13 +36,22 @@ constexpr uint32_t kVtdExtendedInterrupts = 1u << 11;   // (of the interrupt tab
 constexpr uint32_t kVtdOneShot = 0x96FFFFFF;       // the status without the bits of commands that act once (as the specification says to write it back)
 constexpr uint32_t kVtdProtectedEnable = 1u << 31, kVtdProtectedStatus = 1u << 0;
 
+// SMMUv3 (ARM IHI 0070, 6.3), SMMUv2 (ARM IHI 0062, 10.6.1).
+constexpr uint64_t kSmmuControl = 0x20, kSmmuControlDone = 0x24, kSmmuBypass = 0x44;
+constexpr uint32_t kSmmuEnable = 1u << 0, kSmmuBypassUpdate = 1u << 31, kSmmuBypassAbort = 1u << 20;
+constexpr uint64_t kOldSmmuControl = 0x00;
+constexpr uint32_t kOldSmmuClientsBypass = 1u << 0;
+// RISC-V IOMMU (specification 1.0, 5.5): mode 0 stops everything, 1 passes everything, the others translate.
+constexpr uint64_t kRiscvDirectory = 0x10;
+constexpr uint32_t kRiscvMode = 0xF, kRiscvBare = 1, kRiscvBusy = 1u << 4;
+
 constexpr uint32_t kAttempts = kDmaRemappingAttempts;
 
 uint32_t add(ArrayView<DmaRemappingUnit> out, uint32_t count, DmaRemappingUnit::Kind kind, uint8_t flags, uint16_t segment, uint64_t base) {
   if (base == 0 || count >= out.size()) return count;
   for (uint32_t i = 0; i < count; ++i)
     if (out[i].base == base) return count;         // (IVRS describes one unit in up to three blocks, of types 10h, 11h and 40h)
-  out[count] = DmaRemappingUnit{kind, flags, segment, base};
+  out[count] = DmaRemappingUnit{kind, flags, segment, base, 0, 0, false};
   return count + 1;
 }
 
@@ -151,7 +160,35 @@ void visit_dma_remapping_tables(ConstByteView ivrs, ConstByteView dmar, IDmaRema
   });
 }
 
+namespace {
+DmaRemappingOutcome turn_off_smmu(const MmioRegion& registers) {
+  const uint32_t control = registers.read32(kSmmuControl), bypass = registers.read32(kSmmuBypass);
+  if (!(control & kSmmuEnable) && !(bypass & kSmmuBypassAbort)) return DmaRemappingOutcome::WasOff;
+  if (bypass & kSmmuBypassAbort) {                  // what happens to requests while it is off: they pass
+    if (!registers.wait32(kSmmuBypass, kSmmuBypassUpdate, 0, kAttempts)) [[unlikely]] return DmaRemappingOutcome::Stuck;
+    registers.write32(kSmmuBypass, (bypass & ~kSmmuBypassAbort) | kSmmuBypassUpdate);
+    if (!registers.wait32(kSmmuBypass, kSmmuBypassUpdate, 0, kAttempts)) [[unlikely]] return DmaRemappingOutcome::Stuck;
+  }
+  registers.write32(kSmmuControl, control & ~kSmmuEnable);
+  return registers.wait32(kSmmuControlDone, kSmmuEnable, 0, kAttempts) ? DmaRemappingOutcome::TurnedOff : DmaRemappingOutcome::Stuck;
+}
+
+DmaRemappingOutcome turn_off_riscv(const MmioRegion& registers) {
+  if (!registers.wait32(kRiscvDirectory, kRiscvBusy, 0, kAttempts)) [[unlikely]] return DmaRemappingOutcome::Stuck;
+  if ((registers.read32(kRiscvDirectory) & kRiscvMode) == kRiscvBare) return DmaRemappingOutcome::WasOff;
+  registers.write64(kRiscvDirectory, kRiscvBare);
+  return registers.wait32(kRiscvDirectory, kRiscvBusy | kRiscvMode, kRiscvBare, kAttempts) ? DmaRemappingOutcome::TurnedOff : DmaRemappingOutcome::Stuck;
+}
+}  // namespace
+
 DmaRemappingOutcome turn_off_dma_remapping(DmaRemappingUnit::Kind kind, const MmioRegion& registers) {
+  if (kind == DmaRemappingUnit::Kind::SmmuV3) return turn_off_smmu(registers);
+  if (kind == DmaRemappingUnit::Kind::RiscV) return turn_off_riscv(registers);
+  if (kind == DmaRemappingUnit::Kind::SmmuV2) {
+    if (registers.read32(kOldSmmuControl) & kOldSmmuClientsBypass) return DmaRemappingOutcome::WasOff;
+    registers.set_bits32(kOldSmmuControl, kOldSmmuClientsBypass);
+    return registers.read32(kOldSmmuControl) & kOldSmmuClientsBypass ? DmaRemappingOutcome::TurnedOff : DmaRemappingOutcome::Stuck;
+  }
   if (kind == DmaRemappingUnit::Kind::AmdVi) {
     if (!(registers.read32(kAmdControl) & kAmdEnable)) return DmaRemappingOutcome::WasOff;
     registers.clear_bits32(kAmdControl, kAmdEnable);
