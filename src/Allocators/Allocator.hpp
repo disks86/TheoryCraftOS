@@ -28,7 +28,7 @@ namespace allocators {
 // Memory comes from a PageFrameAllocator (LLFree): RAM is managed in 4 KiB frames, in a low pool (below 4 GiB, where initialize() puts
 // the RAM's main region) and a high one (add_region() puts everything at or above 4 GiB there). allocate() and allocate_aligned() take
 // from the high pool first, so that the scarce low memory stays for what devices can only reach there; allocate_dma() takes from the low
-// pool only.
+// pool only. allocate_device() is for devices that take 64-bit addresses: whole frames from either pool.
 //
 //  - Requests up to kMaxSmall bytes come from size classes (32 bytes to 16 KiB). Each class carves spans of a few frames into objects;
 //    free objects sit on lists ("magazines"). Every core has one magazine per class, which a caller takes with one atomic exchange,
@@ -63,7 +63,13 @@ class Allocator final : public IAllocator {
   void* allocate(uint64_t size) override;
   void* allocate_aligned(uint64_t size, uint64_t alignment) override;
   void* allocate_dma(uint64_t size, uint64_t alignment) override;
+  void* allocate_device(uint64_t size, uint64_t alignment) override;
   void deallocate(void* ptr) override;
+
+  // From now on `observer` hears of every frame that becomes device memory or stops being it (nullptr: nobody). Frames that devices had
+  // before are not reported, so this belongs before the first driver: false, and no observer, when there are some already.
+  [[nodiscard]] bool set_device_memory_observer(IDeviceMemoryObserver* observer);
+  uint64_t device_bytes() const { return __atomic_load_n(&device_bytes_, __ATOMIC_RELAXED); }   // what devices may reach at the moment
 
   // Gives the frames of spans whose objects are all free back to the frame allocator, so free_bytes() counts them again (a leak check
   // compares it before and after: call this before each reading). Walks every cached free object; one caller at a time does the work,
@@ -83,7 +89,9 @@ class Allocator final : public IAllocator {
   struct Caches;
 
   void* allocate_small(uint32_t cls, bool dma);
-  void* allocate_frames(uint64_t size, uint64_t alignment, bool dma);
+  void* allocate_frames(uint64_t size, uint64_t alignment, bool low_only, bool device);
+  bool grant(uint64_t base, uint64_t frames);
+  void free_device_frames(uint64_t base, uint64_t frames);
   void* allocate_with_reclaim(uint64_t size, uint64_t alignment, bool dma);
   void free_small(Span* span, void* ptr);
   FreeObject* new_span(uint32_t cls, bool dma);
@@ -99,6 +107,8 @@ class Allocator final : public IAllocator {
   Caches* caches_ = nullptr;      // in the metadata of the first area
   uint32_t (*core_)() = nullptr;
   uint32_t reclaiming_ = 0;       // someone is in reclaim()
+  uint64_t device_bytes_ = 0;
+  IDeviceMemoryObserver* observer_ = nullptr;
 };
 
 }  // namespace allocators

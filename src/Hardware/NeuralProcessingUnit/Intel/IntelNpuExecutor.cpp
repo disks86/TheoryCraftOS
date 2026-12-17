@@ -132,7 +132,7 @@ IntelNpuExecutor::Buffer IntelNpuExecutor::create_buffer(uint64_t bytes, Space s
   Buffer buffer;
   if (bytes == 0 || bytes > UINT64_MAX - kPage) [[unlikely]] return buffer;
   bytes = whole_pages(bytes);
-  ArrayView<uint8_t> memory = allocate_view<uint8_t>(allocator_, bytes, kPage);
+  ArrayView<uint8_t> memory = allocate_device_view<uint8_t>(allocator_, bytes, kPage);
   if (memory.empty()) [[unlikely]] return buffer;
   memory.fill(0);
   flush(memory);

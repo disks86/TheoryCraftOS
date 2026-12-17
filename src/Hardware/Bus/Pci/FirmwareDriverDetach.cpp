@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/Bus/Pci/FirmwareDriverDetach.hpp"
+#include "Hardware/Iommu/DmaOwnership.hpp"
 #include "Kernel/Firmware.hpp"
 
 namespace hardware {
@@ -58,14 +59,41 @@ bool for_each_matching_handle(efi::SystemTable* st, PciAddress address, Action a
 }
 }  // namespace
 
+bool firmware_drives(efi::SystemTable* st, PciAddress address) {
+  efi::BootServices* bs = st ? st->boot_services : nullptr;
+  if (!bs) return false;
+  bool driven = false;
+  kernel::firmware([&] {
+    efi::Uintn count = 0;
+    efi::Handle* handles = nullptr;
+    if (bs->locate_handle_buffer(efi::LocateSearchType::ByProtocol, &efi::kPciIoGuid, nullptr, &count, &handles) != efi::kSuccess) return;
+    for (efi::Uintn i = 0; i < count && !driven; ++i) {
+      efi::PciIo* io = nullptr;
+      if (bs->handle_protocol(handles[i], &efi::kPciIoGuid, reinterpret_cast<void**>(&io)) != efi::kSuccess) continue;
+      efi::Uintn segment, bus, device, function;
+      if (io->get_location(io, &segment, &bus, &device, &function) != efi::kSuccess) continue;
+      if (segment != 0 || bus != address.bus || device != address.device || function != address.function) continue;
+      efi::OpenProtocolInformationEntry* openers = nullptr;
+      efi::Uintn opener_count = 0;
+      if (bs->open_protocol_information(handles[i], &efi::kPciIoGuid, &openers, &opener_count) != efi::kSuccess) continue;
+      for (efi::Uintn o = 0; o < opener_count; ++o) driven |= (openers[o].attributes & efi::kOpenProtocolByDriver) != 0;
+      if (openers) bs->free_pool(openers);
+    }
+    bs->free_pool(handles);
+  });
+  return driven;
+}
+
 bool detach_firmware_drivers(efi::SystemTable* st, PciAddress address) {
   bool ok = false;
   kernel::firmware([&] { ok = for_each_matching_handle(st, address, Action::Disconnect); });
+  claim_device_dma(address);   // (after its driver let go: until then its buffers must stay reachable)
   return ok;
 }
 
 bool reattach_firmware_drivers(efi::SystemTable* st, PciAddress address) {
   bool ok = false;
+  release_device_dma(address);
   kernel::firmware([&] { ok = for_each_matching_handle(st, address, Action::Connect); });
   return ok;
 }

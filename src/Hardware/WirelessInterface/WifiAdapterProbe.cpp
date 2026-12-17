@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/WirelessInterface/WifiAdapterProbe.hpp"
+#include "Hardware/Iommu/DmaOwnership.hpp"
 #include "Hardware/WirelessInterface/WifiChipFactory.hpp"
 
 namespace hardware {
@@ -123,6 +124,7 @@ WifiChipResult WifiChipSlot::start(const DetectedWifiAdapter& adapter, const Inp
     constexpr uint16_t kCommand = 0x04;
     // memory decoding and bus mastering; the status half of the register clears when written, so only the low half is kept
     const uint32_t command = inputs.pci->read32(adapter.pci.address, kCommand) & 0xFFFF;
+    claim_device_dma(adapter.pci.address);
     inputs.pci->write32(adapter.pci.address, kCommand, command | (1u << 1) | (1u << 2));
   }
   return chip_->start(firmware);

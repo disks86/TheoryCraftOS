@@ -39,7 +39,8 @@ constexpr uint32_t kQueueDesc = 0x20, kQueueDriver = 0x28, kQueueDevice = 0x30;
 
 constexpr uint8_t kStatusAcknowledge = 1, kStatusDriver = 2, kStatusDriverOk = 4, kStatusFeaturesOk = 8;
 constexpr uint8_t kStatusFailed = 0x80;
-constexpr uint32_t kFeatureVersion1 = 1u << 0;  // bit 32, in feature word 1
+constexpr uint32_t kFeatureVersion1 = 1u << 0;         // bit 32, in feature word 1
+constexpr uint32_t kFeatureAccessPlatform = 1u << 1;   // bit 33: the device's requests go through the IOMMU like any other's. It may insist on it.
 
 constexpr uint32_t kPciCommand = 0x04;
 }  // namespace
@@ -124,13 +125,14 @@ bool VirtioPciDevice::initialize() {
 
   // Only VIRTIO_F_VERSION_1 (feature bit 32) is wanted; refuse legacy-only devices.
   set_common32(kFeatureSelect, 1);
-  if (!(common32(kFeature) & kFeatureVersion1)) return false;
+  const uint32_t platform = common32(kFeature) & (kFeatureVersion1 | kFeatureAccessPlatform);
+  if (!(platform & kFeatureVersion1)) return false;
   set_common32(kFeatureSelect, 0);
   accepted_features_ = common32(kFeature) & requested_features_;  // only what both sides have
   set_common32(kDriverFeatureSelect, 0);
   set_common32(kDriverFeature, accepted_features_);
   set_common32(kDriverFeatureSelect, 1);
-  set_common32(kDriverFeature, kFeatureVersion1);
+  set_common32(kDriverFeature, platform);
 
   set_common8(kStatus, kStatusAcknowledge | kStatusDriver | kStatusFeaturesOk);
   if (!(common8(kStatus) & kStatusFeaturesOk)) {

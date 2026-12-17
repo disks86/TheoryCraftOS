@@ -23,13 +23,22 @@
 
 namespace hardware {
 
-// The units that decide which memory a device may reach (AMD-Vi, VT-d). A firmware may leave them translating, to protect itself from devices during the
-// start ("pre-boot DMA protection"): then only the memory its own drivers asked for is reachable, and every driver of ours fails in the same way (the
-// device takes its commands, and none of its data ever arrives). The kernel gives devices physical addresses, so translation has to be off.
+// How many reads of a register to wait for an answer of a unit: a read takes about a microsecond. (In host tests it takes a nanosecond, and the unit is a
+// thread that has to get its turn first: tests/run_host_tests.sh says more.)
+#ifndef TCOS_IOMMU_ATTEMPTS
+#define TCOS_IOMMU_ATTEMPTS 1000000
+#endif
+inline constexpr uint32_t kDmaRemappingAttempts = TCOS_IOMMU_ATTEMPTS;
+
+// What the ACPI tables say about the units that decide which memory a device may reach (AMD-Vi, VT-d), and turning a unit off. A firmware may leave a
+// unit translating, to protect itself from devices during the start ("pre-boot DMA protection"), and its interrupt remapping on: both have to be taken
+// over (DmaProtection) or switched off before a driver of ours gets data or interrupts from a device.
 struct DmaRemappingUnit {
   enum class Kind : uint8_t { AmdVi, VtD };
   Kind kind = Kind::AmdVi;
-  uint64_t base = 0;   // of its registers
+  uint8_t flags = 0;       // AMD-Vi: the flags of its IVHD block
+  uint16_t segment = 0;    // the PCI segment of its devices
+  uint64_t base = 0;       // of its registers
 };
 
 constexpr uint32_t kMaxDmaRemappingUnits = 16;
@@ -40,7 +49,27 @@ enum class DmaRemappingOutcome : uint8_t { WasOff, TurnedOff, Stuck };
 // The units that the ACPI tables "IVRS" (AMD) and "DMAR" (Intel) list, each once; either table may be empty. Returns how many were written to `out`.
 [[nodiscard]] uint32_t find_dma_remapping_units(ConstByteView ivrs, ConstByteView dmar, ArrayView<DmaRemappingUnit> out);
 
+// Device numbers are PCI requester ids: bus << 8 | device << 3 | function. Ranges include both ends.
+class IDmaRemappingVisitor {
+ public:
+  // Memory the firmware (its system management mode, a graphics engine) shares with devices: they must go on reaching it. [base, base + bytes).
+  virtual void reserved_memory(uint16_t segment, uint64_t base, uint64_t bytes) = 0;
+  // AMD-Vi: which special messages the devices may send, as the "data setting" byte of an IVHD device entry.
+  virtual void device_settings(uint16_t segment, uint16_t first, uint16_t last, uint8_t settings) = 0;
+  // AMD-Vi: the requests of these devices carry the id `alias`.
+  virtual void device_alias(uint16_t segment, uint16_t first, uint16_t last, uint16_t alias) = 0;
+
+ protected:
+  constexpr IDmaRemappingVisitor() = default;
+  ~IDmaRemappingVisitor() = default;
+};
+void visit_dma_remapping_tables(ConstByteView ivrs, ConstByteView dmar, IDmaRemappingVisitor& visitor);
+
 // Ends a unit's translation, and the protected memory ranges of VT-d. `registers` is its window, at least kDmaRemappingRegisterBytes long.
 [[nodiscard]] DmaRemappingOutcome turn_off_dma_remapping(DmaRemappingUnit::Kind kind, const MmioRegion& registers);
+
+// VT-d with interrupt remapping left on: lets ordinary interrupt messages (what PciMsi writes) through, or ends the remapping where the unit's x2APIC
+// mode rules them out. WasOff when nothing was in the way. (AMD-Vi remaps interrupts per device table entry, so it ends with the firmware's table.)
+[[nodiscard]] DmaRemappingOutcome let_interrupt_messages_pass(DmaRemappingUnit::Kind kind, const MmioRegion& registers);
 
 }  // namespace hardware

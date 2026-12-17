@@ -104,6 +104,13 @@ struct SimpleTextInput {
   void* wait_for_key;
 };
 
+// EFI_OPEN_PROTOCOL_INFORMATION_ENTRY: who uses a protocol of a handle.
+struct OpenProtocolInformationEntry {
+  Handle agent, controller;
+  uint32_t attributes, open_count;
+};
+constexpr uint32_t kOpenProtocolByDriver = 0x10;
+
 struct BootServices {
   TableHeader hdr;
   void* raise_tpl;
@@ -142,7 +149,7 @@ struct BootServices {
   Status (*disconnect_controller)(Handle controller, Handle driver_image, Handle child);
   void* open_protocol;
   void* close_protocol;
-  void* open_protocol_information;
+  Status (*open_protocol_information)(Handle, const Guid* protocol, OpenProtocolInformationEntry** entries, Uintn* count);   // (free with free_pool)
   void* protocols_per_handle;
   Status (*locate_handle_buffer)(LocateSearchType, const Guid* protocol, void* key,
                                  Uintn* handle_count, Handle** buffer);

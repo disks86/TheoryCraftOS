@@ -37,12 +37,30 @@ class IAllocator {
   // here. Allocators with a single region need not tell the two apart, which
   // is what the default does.
   virtual void* allocate_dma(uint64_t size, uint64_t alignment) { return allocate_aligned(size, alignment); }
-  // Releases a pointer from allocate() or allocate_aligned(); nullptr is ignored.
+  // The same for a device that takes 64-bit addresses: memory from anywhere, so that big buffers (textures, matrices) leave the first 4 GiB
+  // alone. A device may reach nothing but memory from allocate_dma() and allocate_device(): where the machine has an IOMMU it stops the rest
+  // (Hardware/Iommu/DmaProtection.hpp).
+  virtual void* allocate_device(uint64_t size, uint64_t alignment) { return allocate_aligned(size, alignment); }
+  // Releases a pointer from any of the calls above; nullptr is ignored.
   virtual void deallocate(void* ptr) = 0;
 
  protected:
   constexpr IAllocator() = default;
   ~IAllocator() = default;
+};
+
+// Told which page frames devices may reach: each range when it becomes device memory, and again before it is used for anything else. Called from
+// every context the allocator is called from (threads, interrupt handlers), so it must not block, and it must not ask for device memory itself.
+class IDeviceMemoryObserver {
+ public:
+  // False: the range cannot be given to devices (the allocation fails).
+  [[nodiscard]] virtual bool grant(uint64_t base, uint64_t bytes) = 0;
+  // After it returned true no device reaches the range any more. False: one still might, so the frames are never used again.
+  [[nodiscard]] virtual bool revoke(uint64_t base, uint64_t bytes) = 0;
+
+ protected:
+  constexpr IDeviceMemoryObserver() = default;
+  ~IDeviceMemoryObserver() = default;
 };
 
 // allocate() aligns an object to its size: a size that is a multiple of 2^k gets an address that is a multiple of min(2^k, 64).

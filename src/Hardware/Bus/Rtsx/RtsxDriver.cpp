@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/Bus/Rtsx/RtsxDriver.hpp"
+#include "Hardware/Iommu/DmaOwnership.hpp"
 
 namespace hardware {
 
@@ -40,6 +41,7 @@ RtsxDriver::Outcome RtsxDriver::start(IPciBus& pci, const PciDeviceInfo& device,
   stop();
   if (!supports(device)) return outcome_ = Outcome::UnknownDevice;
   const uint32_t command = pci.read32(device.address, kPciCommand) & 0xFFFF;
+  claim_device_dma(device.address);
   pci.write32(device.address, kPciCommand, command | (1u << 1) | (1u << 2) | (1u << 10));     // memory space, bus mastering, INTx disabled
   const uint64_t base = pci.memory_bar(device.address, 0);
   MmioRegion region;

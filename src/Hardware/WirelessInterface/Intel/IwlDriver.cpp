@@ -18,6 +18,7 @@
 
 
 #include "Hardware/WirelessInterface/Intel/IwlDriver.hpp"
+#include "Hardware/Iommu/DmaOwnership.hpp"
 #include "Utility/String.hpp"
 
 namespace hardware {
@@ -53,6 +54,7 @@ IwlDriver::Outcome IwlDriver::start(IPciBus& pci, const PciDeviceInfo& device, I
   if (!info) [[unlikely]] return fail(Outcome::UnknownDevice, "");
   // memory space and bus mastering (the card writes the receive rings); the status bits above the command register clear when written, so only the low half is kept
   const uint32_t command = pci.read32(device.address, kPciCommand) & 0xFFFF;
+  claim_device_dma(device.address);
   pci.write32(device.address, kPciCommand, command | (1u << 1) | (1u << 2));
   const uint64_t base = pci.memory_bar(device.address, 0);
   MmioRegion region;

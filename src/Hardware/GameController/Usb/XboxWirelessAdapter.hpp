@@ -36,6 +36,7 @@
 #include "Hardware/GameController/Usb/XboxWirelessFrames.hpp"
 #include "Hardware/WirelessInterface/WifiFirmwareSource.hpp"
 #include "Kernel/Sync.hpp"
+#include "Utility/AllocatedView.hpp"
 #include "Utility/ArrayView.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/SharedPointer.hpp"
@@ -79,7 +80,10 @@ class XboxWirelessAdapter {
   static constexpr uint32_t kMaxClients = 8;
 
   XboxWirelessAdapter(IUsbHostController& host, uint32_t port, allocators::IAllocator& allocator);
-  ~XboxWirelessAdapter() { stop(); }
+  ~XboxWirelessAdapter() {
+    stop();
+    release_view(allocator_, scratch_);
+  }
   XboxWirelessAdapter(const XboxWirelessAdapter&) = delete;
   XboxWirelessAdapter& operator=(const XboxWirelessAdapter&) = delete;
 
@@ -151,7 +155,7 @@ class XboxWirelessAdapter {
   uint32_t generation_;
   allocators::IAllocator& allocator_;
   mutable kernel::Mutex mutex_;
-  ByteBuffer scratch_;              // one outgoing bulk packet (firmware chunks are the largest)
+  ByteView scratch_;                // one outgoing bulk packet (firmware chunks are the largest)
   uint8_t configuration_ = 0;
   uint8_t command_out_ = 0, data_out_ = 0;
   uint16_t command_out_max_ = 0, data_out_max_ = 0;

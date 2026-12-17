@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/Sensor/AmdSfh/AmdSfhDriver.hpp"
+#include "Hardware/Iommu/DmaOwnership.hpp"
 #include "Hardware/CentralProcessingUnit/Cpuid.hpp"
 #include "Kernel/Delay.hpp"
 #include "Utility/AllocatedView.hpp"
@@ -151,6 +152,7 @@ AmdSfhDriver::Outcome AmdSfhDriver::start(IPciBus& pci, const PciDeviceInfo& dev
   stop();
   if (!supports(device)) return outcome_ = Outcome::UnknownDevice;
   const uint32_t command = pci.read32(device.address, kPciCommand) & 0xFFFF;
+  claim_device_dma(device.address);
   pci.write32(device.address, kPciCommand, command | kCommandMemory | kCommandBusMaster | kCommandIntxDisable);   // (polled: no interrupt wanted)
   const uint64_t base = pci.memory_bar(device.address, L::kRegisterBar);
   MmioRegion region;

@@ -133,7 +133,7 @@ hardware's start uses `--until 'Boot: (hardware ready|[0-9]+ failures)'`.
 
 ### What a real machine does that QEMU does not
 
-- Its firmware may leave the IOMMU translating. Then no driver of ours gets any data from a device, while the firmware's drivers work. The
-  kernel turns it off (`src/Hardware/Iommu/DmaRemapping.hpp`) and says so in a line "IOMMU".
+- It has an IOMMU, which the firmware may have left translating. The kernel takes it over ([Iommu.md](Iommu.md)) and says so in a line "IOMMU". Lines
+  "IOMMU: stopped PCI ..." mean that a driver gave its device memory that is not device memory. If nothing works, try a build with `-DTCOS_IOMMU=OFF`.
 - USB devices need 100 ms and more to show up again after the controller was reset (`UsbBus::take_up_devices`).
 - A USB controller that does not start has a line "USB: controller at PCI ..." with the reason, and its devices stay with the firmware.
