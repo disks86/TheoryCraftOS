@@ -33,6 +33,21 @@ uint32_t adler32(ConstByteView data, uint32_t adler = 1);
 // decompression bombs). `consumed` (optional) gets the input bytes used.
 bool inflate(ConstByteView in, ByteBuffer* out, uint64_t max_output, bool raw = false, uint64_t* consumed = nullptr);
 
+// Where inflate_stream() takes its input from and puts what comes out, a piece at a time.
+class InflateStream {
+ public:
+  // The next bytes, up to out.size(); how many. 0: there are no more.
+  virtual uint64_t read(ByteView out) = 0;
+  // False ends it.
+  [[nodiscard]] virtual bool write(ConstByteView bytes) = 0;
+
+ protected:
+  ~InflateStream() = default;
+};
+// Inflates bare deflate data (RFC 1951) of any length without having all of it in memory (about 1.5 MiB of working memory). False if the data is corrupt or ends
+// early, write() returned false, or memory ran out; what came out until then was written.
+[[nodiscard]] bool inflate_stream(InflateStream& stream, allocators::IAllocator& allocator);
+
 // Inflates bare deflate data (RFC 1951) appending to `out`, where matches may reach back into the last `history` bytes that `out` already holds - the
 // blocks before this one of an MSZIP stream, each of which is deflate data with the ones before it as its dictionary. False as for inflate().
 bool inflate_with_history(ConstByteView in, ByteBuffer* out, uint64_t max_output, uint64_t history);

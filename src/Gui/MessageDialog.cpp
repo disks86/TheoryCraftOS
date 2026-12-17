@@ -115,8 +115,11 @@ bool MessageDialog::show(WindowManager& manager) {
     return true;
   }
   __atomic_store_n(&choice_, static_cast<uint8_t>(Choice::Decline), __ATOMIC_RELEASE);
-  const int32_t w = kWidth, h = kHeight;
   const int32_t area_w = static_cast<int32_t>(manager.dialog_area().width), area_h = static_cast<int32_t>(manager.dialog_area().height);
+  constexpr int32_t kAroundText = 40;      // the frame's edges, the padding and the labels' own margins
+  const int32_t text1 = Painter::text_width(line1_.text()), text2 = Painter::text_width(line2_.text()), text = (text1 > text2 ? text1 : text2) + kAroundText;
+  const int32_t widest = area_w > kWidth ? area_w : kWidth;
+  const int32_t w = text < kWidth ? kWidth : text > widest ? widest : text, h = kHeight;
   set_bounds({manager.dialog_area().x + ((area_w - w) / 2 > 0 ? (area_w - w) / 2 : 0), manager.dialog_area().y + ((area_h - h) / 3 > 0 ? (area_h - h) / 3 : 0), static_cast<uint32_t>(w),
               static_cast<uint32_t>(h)});
   if (!manager.add_window(this, /*modal=*/true)) return false;

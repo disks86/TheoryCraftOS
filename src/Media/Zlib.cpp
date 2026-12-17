@@ -48,6 +48,7 @@ constexpr uint8_t kCodeLengthOrder[19] = {16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 
 // A canonical Huffman code for decoding, in the compact form of zlib's "puff": how many codes there are of each length and
 // the symbols in code order. Codes of up to kFastBits bits are looked up whole instead.
 constexpr int kFastBits = 9;
+constexpr uint64_t kWindowBytes = 32768;      // how far back a match reaches at most
 struct HuffmanCode {
   uint16_t count[16];
   uint16_t symbol[288];
@@ -93,11 +94,51 @@ struct Inflater {
   uint64_t max_output;
   bool failed = false;
   uint64_t history = 0;      // bytes of `out` before out_start that matches may reach back into (MSZIP: the blocks before this one)
+  // inflate_stream(): `in` is the part of the input that is in memory, `max_output` how much of the output is gathered before it goes on.
+  InflateStream* stream = nullptr;
+  ByteBuffer* window = nullptr;
+  bool ended = false;        // the input has nothing more
+
+  // At least `count` unread bytes in `in`, if the input has them: what was read is dropped but for what give_back() may want again.
+  bool more(uint64_t count) {
+    constexpr uint64_t kKeep = 8, kPiece = 256u << 10;
+    if (!stream) return false;
+    while (in.size() - position < count && !ended) {
+      const uint64_t keep_from = position > kKeep ? position - kKeep : 0, left = in.size() - keep_from;
+      const ByteView all = window->writable_view();
+      for (uint64_t i = 0; i < left; ++i) all[i] = all[keep_from + i];      // (a few bytes, or a stored block's beginning)
+      window->truncate(left);
+      position -= keep_from;
+      uint64_t got = 0;
+      const bool room = window->append_unwritten(kPiece);
+      if (room) got = stream->read(window->writable_view().subview(left, kPiece));
+      window->truncate(left + (got <= kPiece ? got : 0));
+      in = window->view();
+      ended = got == 0;
+    }
+    return in.size() - position >= count;
+  }
+  // Hands on what there is, and keeps as much as a match can reach back.
+  bool drain(uint64_t keep) {
+    if (!stream) return false;
+    const ByteView all = out->writable_view();
+    if (!stream->write(ConstByteView(all).subview(written))) return false;
+    if (all.size() <= keep) {
+      written = all.size();
+      return true;
+    }
+    const ConstByteView tail = ConstByteView(all).subview(all.size() - keep);
+    for (uint64_t i = 0; i < keep; ++i) all[i] = tail[i];
+    out->truncate(keep);
+    written = keep;
+    return true;
+  }
+  uint64_t written = 0;      // of what is in `out`, how much was handed on
 
   uint32_t bits(int need) {
     uint64_t value = bit_buffer;
     while (bit_count < need) {
-      if (position >= in.size()) {
+      if (position >= in.size() && !more(1)) {
         failed = true;
         return 0;
       }
@@ -118,6 +159,7 @@ struct Inflater {
       bit_count += 32;
       return;
     }
+    if (stream && !ended && more(4)) return fill();
     for (; position < in.size() && bit_count <= 56; bit_count += 8) bit_buffer |= uint64_t{in[position++]} << bit_count;
   }
   // Gives back the whole bytes fill() read ahead, so that `position` is where the data read so far ends.
@@ -152,8 +194,8 @@ struct Inflater {
   }
 
   bool put(uint8_t byte) {
-    if (out->size() - out_start >= max_output || !out->put8(byte)) return false;
-    return true;
+    if (out->size() - out_start >= max_output && !drain(kWindowBytes)) return false;
+    return out->put8(byte);
   }
 
   // Copies `length` bytes from `distance` back in what this stream has written.
@@ -197,10 +239,10 @@ struct Inflater {
   bool stored() {
     bit_buffer = 0;
     bit_count = 0;
-    if (position + 4 > in.size()) [[unlikely]] return false;
+    if (position + 4 > in.size() && !more(4)) [[unlikely]] return false;
     const uint32_t len = in[position] | (in[position + 1] << 8), inverse = in[position + 2] | (in[position + 3] << 8);
     position += 4;
-    if (len != (~inverse & 0xFFFF) || position + len > in.size()) return false;
+    if (len != (~inverse & 0xFFFF) || (position + len > in.size() && !more(len))) return false;
     for (uint32_t i = 0; i < len; ++i)
       if (!put(in[position + i])) [[unlikely]] return false;
     position += len;
@@ -291,6 +333,24 @@ bool inflate(ConstByteView in, ByteBuffer* out, uint64_t max_output, bool raw, u
   }
   if (consumed) *consumed = z.position;
   return true;
+}
+
+bool inflate_stream(InflateStream& stream, allocators::IAllocator& allocator) {
+  constexpr uint64_t kGathered = 1u << 20;
+  ByteBuffer window(allocator), out(allocator);
+  Inflater z{ConstByteView(), 0, 0, 0, &out, 0, kGathered};
+  z.stream = &stream, z.window = &window;
+  bool last = false;
+  while (!last) {
+    last = z.bits(1) != 0;
+    const uint32_t type = z.bits(2);
+    if (z.failed) return false;
+    // (before a stored block, whose bytes are taken from `in` directly)
+    if (type == 0) z.give_back();
+    const bool ok = type == 0 ? z.stored() : type == 1 ? z.fixed() : type == 2 && z.dynamic();
+    if (!ok || z.failed) return false;
+  }
+  return z.drain(0);
 }
 
 bool inflate_with_history(ConstByteView in, ByteBuffer* out, uint64_t max_output, uint64_t history) {

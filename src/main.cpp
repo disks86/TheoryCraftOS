@@ -16,6 +16,10 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
+#ifdef TCOS_KNOWLEDGE_SELFTEST
+#include "Knowledge/LabelDownload.hpp"
+#include "Media/Zip.hpp"
+#endif
 #include "Process/WindowsSystem.hpp"
 #include "Proofing/ProofingService.hpp"
 #include "Process/WindowsRegistry.hpp"
@@ -254,6 +258,8 @@
 #include "SystemBattery.hpp"
 #include "Hardware/Battery/ChargeLimitControls.hpp"
 #include "FileSystem/SystemLayout.hpp"
+#include "Desktop/Format.hpp"
+#include "Maps/HttpMapNetwork.hpp"
 #include "SystemAssistant.hpp"
 #include "SystemPrintService.hpp"
 #include "uefi.hpp"
@@ -3299,6 +3305,70 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     assistant_parts.unix_seconds = wall_clock_seconds;
     SystemAssistant system_assistant(allocator, assistant_parts);
     desktop.set_assistant_host(system_assistant.host());
+    maps::HttpMapNetwork maps_network(shared_allocator, &web_tls);      // Maps' downloads (docs/Maps.md)
+    maps::MapHost maps_host;
+    maps_host.network = &maps_network;
+    desktop.set_maps_host(maps_host);
+    maps::HttpMapNetwork knowledge_network(shared_allocator, &web_tls, "TheoryCraftOS-KnowledgeBase/1.0");      // the Knowledge Base's downloads (docs/KnowledgeBase.md)
+    maps::HttpMapNetwork knowledge_lists(shared_allocator, &web_tls, "TheoryCraftOS-KnowledgeBase/1.0");        // and its lists, during one
+    knowledge::KnowledgeHost knowledge_host;
+    knowledge_host.network = &knowledge_network;
+    knowledge_host.lists = &knowledge_lists;
+#ifdef TCOS_KNOWLEDGE_SELFTEST
+    // The real drug labels are 1.8 GB: the self test makes its library of a few made-up ones, which come from here instead of from openFDA.
+    struct PretendedLabels final : maps::IMapNetwork {
+      enum : uint32_t { kFiles = 3, kEach = 400 };
+      explicit PretendedLabels(allocators::IAllocator& a) : allocator(a) {}
+      allocators::IAllocator& allocator;
+      static void print_id(uint32_t n, String* out) {
+        for (int shift = 28; shift >= 0; shift -= 4) (void)out->push_back("0123456789abcdef"[(n >> shift) & 15]);
+        (void)out->append("-0000-0000-0000-000000000000");
+      }
+      bool make(uint32_t part, ByteBuffer* zipped) const {
+        String t(allocator);
+        bool ok = t.append("{\"meta\":{\"last_updated\":\"2026-12-30\",\"results\":{\"skip\":") && t.append_uint(part * kEach) && t.append(",\"limit\":") && t.append_uint(kEach) && t.append(",\"total\":") &&
+                  t.append_uint(kFiles * kEach) && t.append("}},\"results\":[");
+        for (uint32_t i = 0; i < kEach && ok; ++i) {
+          const uint32_t n = part * kEach + i;
+          ok = t.append(i ? ",{\"set_id\":\"" : "{\"set_id\":\"");
+          print_id(n, &t);
+          ok = ok && t.append("\",\"version\":\"1\",\"effective_time\":\"20260101\",\"dosage_and_administration\":[\"Dosage and administration ") &&
+               t.append(n % 100 == 7 ? StringView("Give paracetamol every 4 to 6 hours to children, not more than four times in 24 hours.") : StringView("One tablet a day with water.")) &&
+               t.append("\"],\"openfda\":{\"brand_name\":[\"") && t.append(n % 100 == 7 ? StringView("Paracetamol for Children ") : StringView("Remedy ")) && t.append_uint(n) &&
+               t.append("\"],\"generic_name\":[\"") && t.append(n % 100 == 7 ? StringView("PARACETAMOL") : StringView("REMEDINE")) && t.append("\"],\"manufacturer_name\":[\"A Maker\"]}}");
+        }
+        media::ZipWriter zip(allocator, zipped);
+        return ok && t.append("]}") && zip.add("labels.json", t.view().bytes()) && zip.finish();
+      }
+      bool fetch(StringView url, uint64_t, String* body, uint32_t* status) override {
+        *status = 404, body->clear();
+        if (url != knowledge::kLabelListUrl) return false;
+        *status = 200;
+        bool ok = body->append("{\"results\":{\"drug\":{\"label\":{\"export_date\":\"2026-12-30\",\"partitions\":[");
+        for (uint32_t i = 0; i < kFiles; ++i)
+          ok = ok && body->append(i ? ",{\"file\":\"https://download.open.fda.gov/" : "{\"file\":\"https://download.open.fda.gov/") && body->append_uint(i) && body->append(".json.zip\",\"size_mb\":\"0.1\"}");
+        return ok && body->append("]}}}}");
+      }
+      bool download(StringView url, uint64_t offset, uint64_t, uint64_t* start, Sink sink, void* context, const bool*) override {
+        ByteBuffer zipped(allocator);
+        const uint32_t part = static_cast<uint32_t>(url.without_suffix(9).last(1)[0] - '0');
+        if (part >= kFiles || !make(part, &zipped) || offset > zipped.size()) return false;
+        *start = offset;
+        return sink(context, zipped.view().dropped(offset));
+      }
+      StringView last_error() const override { return "the pretended server does not have it"; }
+    };
+    static PretendedLabels pretended_labels(shared_allocator);
+    if (knowledge::kLabelOffer == TCOS_KNOWLEDGE_SELFTEST) knowledge_host.network = knowledge_host.lists = &pretended_labels;
+#endif
+    desktop.set_knowledge_host(knowledge_host);
+    maps::HttpMapNetwork education_network(shared_allocator, &web_tls, "TheoryCraftOS-Education/1.0");      // Education's downloads (docs/Education.md)
+    maps::HttpMapNetwork education_lists(shared_allocator, &web_tls, "TheoryCraftOS-Education/1.0");        // and the list of courses, during one
+    education::EducationHost education_host;
+    education_host.network = &education_network;
+    education_host.lists = &education_lists;
+    education_host.today = wall_clock_seconds;
+    desktop.set_education_host(education_host);
     desktop.set_file_system(&explorer_files.file_system());
     // "Install TheoryCraftOS" (docs/Installer.md): the wizard's disks, the copy and the firmware's boot entry; Restart Now restarts the machine
     // the way the Start menu's Shut Down ends it (windows with unsaved changes are asked first).
@@ -3782,6 +3852,412 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     };
     static AssistantSelfTest assistant_selftest{&shared_allocator, &desktop};
     kernel::detach(kernel::spawn(&AssistantSelfTest::main, &assistant_selftest, "assistant-selftest"));
+#endif
+#ifdef TCOS_MAPS_SELFTEST
+    // The build asked for the whole path of Maps to be tried (tests/maps_qemu.sh): once the network is up, the overview of the world, the map TCOS_MAPS_SELFTEST
+    // and a small area cut out of the map of the world are fetched (or found on the disk, from a run before), shown and searched, and the area is deleted again.
+    struct MapsSelfTest {
+      allocators::IAllocator* allocator;
+      desktop::Desktop* shell;
+      static void say(StringView a, StringView b = StringView(), StringView c = StringView()) {
+        console::puts("maps-selftest: ");
+        for (StringView t : {a, b, c}) console::puts(t);
+        console::puts("\n");
+      }
+      // The finished map of that title: its file's name.
+      bool find(StringView title, String* file) {
+        bool there = false;
+        shell->maps().service()->with_maps([&](ArrayView<const UniquePointer<maps::MapRecord>> all) {
+          for (const UniquePointer<maps::MapRecord>& r : all)
+            if (r->finished && (r->title == title || r->offer == title)) there = file->assign(r->file);
+        });
+        return there;
+      }
+      // Until nothing is being done any more. False after `seconds`.
+      bool wait(uint32_t seconds) {
+        for (uint32_t i = 0; i < seconds * 4; ++i) {
+          maps::MapStatus s(*allocator);
+          if (!shell->maps().service()->status(&s)) return false;
+          if (i >= 2 && s.job.empty() && s.waiting == 0 && !s.searching && !s.measuring && !shell->maps().map().painting()) return true;
+          if (i % 40 == 39) {
+            String done(*allocator), total(*allocator);
+            (void)(desktop::format_size(s.done, &done) && desktop::format_size(s.total, &total));
+            say("... ", s.job, done), say("    of ", total);
+          }
+          kernel::sleep_ms(250);
+        }
+        return false;
+      }
+      bool fetch(StringView title, bool (*ask)(maps::MapService&)) {
+        String file(*allocator);
+        for (uint32_t attempt = 0; attempt < 10 && !find(title, &file); ++attempt) {      // (DHCP may take a while)
+          kernel::sleep_ms(3000);
+          if (!ask(*shell->maps().service())) return say("not taken: ", title), false;
+          if (!wait(1800)) return say("the download did not end: ", title), false;
+          maps::MapStatus s(*allocator);
+          if (shell->maps().service()->status(&s)) say(s.result, " ", s.detail);
+        }
+        return find(title, &file);
+      }
+      bool look_for(StringView name) {
+        desktop::MapsWindow& w = shell->maps();
+        (void)w.search_box().set_text(name);
+        if (!w.search() || !wait(60)) return say("no search: ", name), false;
+        kernel::sleep_ms(500);      // (the window goes there)
+        (void)wait(60);
+        String first(*allocator), names(*allocator);
+        const bool found = w.results().item_text(0, 0, &first);
+        (void)w.map().names(&names);
+        const bool shown = names.view().contains(name);
+        say(name, found ? " found: " : " not found", first);
+        say(shown ? "on the map: " : "not on the map: ", name);
+        return found && first.view().contains(name) && shown;
+      }
+      bool run() {
+        desktop::MapsWindow& w = shell->maps();
+        shell->open_maps();
+        if (!w.service()) return say("no service"), false;
+        if (!fetch("World overview", [](maps::MapService& s) { return s.download_world(); })) return false;
+        if (!fetch(TCOS_MAPS_SELFTEST, [](maps::MapService& s) { return s.download_offer(TCOS_MAPS_SELFTEST); })) return false;
+        // Vaduz and around, out of the map of the world.
+        static constexpr maps::GeoBounds kArea{9.49, 47.12, 9.55, 47.16};
+        String file(*allocator);
+        if (find("Vaduz", &file) && (!w.service()->remove(file) || !wait(30))) return false;
+        if (!w.service()->measure(kArea) || !wait(120)) return say("the area was not measured"), false;
+        const maps::AreaSizes sizes = w.service()->sizes();
+        String size(*allocator);
+        (void)desktop::format_size(sizes.bytes[sizes.max_zoom], &size);
+        say("the area: ", sizes.result == maps::MapResult::Ok ? StringView("measured, ") : maps::result_text(sizes.result), size);
+        if (!fetch("Vaduz", [](maps::MapService& s) { return s.download_area("Vaduz", kArea, 15); })) return false;
+        bool passed = look_for("Vaduz");
+        // It can be deleted although it is on the screen.
+        if (!find("Vaduz", &file) || !w.service()->remove(file)) return false;
+        kernel::sleep_ms(1000);
+        (void)wait(30);
+        String path(*allocator);
+        filesystem::DirectoryEntry info;
+        (void)(path.assign(filesystem::layout::kMapsFolder) && path.append("/") && path.append(file) && path.append(".pmtiles"));
+        const bool gone = files->stat(path, &info) != filesystem::Status::Ok;
+        say(gone ? "deleted" : "still on the disk");
+        passed = look_for("Honolulu") && passed && gone;
+        return passed;
+      }
+      filesystem::IFileSystem* files;
+      static void main(void* argument) {
+        MapsSelfTest& t = *static_cast<MapsSelfTest*>(argument);
+        const bool passed = t.run();
+        kernel::sleep_ms(1500);      // (the window shows the end, for a picture of it)
+        say(passed ? "PASSED" : "FAILED");
+        end_unattended_run(*t.shell, passed);
+      }
+    };
+    static MapsSelfTest maps_selftest{&shared_allocator, &desktop, &explorer_files.file_system()};
+    kernel::detach(kernel::spawn(&MapsSelfTest::main, &maps_selftest, "maps-selftest"));
+#endif
+#ifdef TCOS_KNOWLEDGE_SELFTEST
+    // The build asked for the whole path of the Knowledge Base to be tried (tests/knowledge_qemu.sh): once the network is up, the library
+    // TCOS_KNOWLEDGE_SELFTEST is fetched from the Kiwix project (or found on the disk, from a run before), searched and read.
+    struct KnowledgeSelfTest {
+      allocators::IAllocator* allocator;
+      desktop::Desktop* shell;
+      static void say(StringView a, StringView b = StringView(), StringView c = StringView()) {
+        console::puts("knowledge-selftest: ");
+        for (StringView part : {a, b, c}) console::puts(part);
+        console::puts("\n");
+      }
+      desktop::KnowledgeWindow& window() const { return shell->knowledge_base(); }
+      bool find(StringView offer, String* file) const {
+        bool there = false;
+        window().service()->with_books([&](ArrayView<const UniquePointer<knowledge::KnowledgeRecord>> all) {
+          for (const UniquePointer<knowledge::KnowledgeRecord>& r : all)
+            if (r->finished && !r->broken && r->offer == offer) there = file->assign(r->file);
+        });
+        return there;
+      }
+      // Until nothing is being done any more. False after `seconds`.
+      bool wait(uint32_t seconds) const {
+        for (uint32_t i = 0; i < seconds * 4; ++i) {
+          knowledge::KnowledgeStatus s(*allocator);
+          if (!window().service()->status(&s)) return false;
+          if (i >= 4 && s.job.empty() && s.waiting == 0 && !s.searching && !window().reader().loading()) return true;
+          if (i % 40 == 39) {
+            String done(*allocator);
+            (void)desktop::format_size(s.done, &done);
+            say("... ", s.job, done);
+          }
+          kernel::sleep_ms(250);
+        }
+        return false;
+      }
+      bool shows(StringView title) const {
+        String shown(*allocator);
+        (void)shown.assign(window().reader().page_title());
+        say("shown: ", shown, window().reader().address());
+        return shown.view().contains(title);
+      }
+      bool run() const {
+        desktop::KnowledgeWindow& w = window();
+        shell->open_knowledge();
+        if (!w.service()) return say("no service"), false;
+        constexpr StringView kOffer = TCOS_KNOWLEDGE_SELFTEST;
+        String file(*allocator), first(*allocator);
+        for (uint32_t attempt = 0; attempt < 10 && !find(kOffer, &file); ++attempt) {      // (DHCP may take a while)
+          kernel::sleep_ms(3000);
+          if (!w.service()->download(kOffer)) return say("not taken: ", kOffer), false;
+          if (!wait(1800)) return say("the download did not end"), false;
+          knowledge::KnowledgeStatus s(*allocator);
+          if (w.service()->status(&s)) say(s.result, " ", s.detail);
+        }
+        if (!find(kOffer, &file)) return false;
+        say("here: ", file);
+        if (!w.open_library(file) || !wait(60)) return say("the first page did not open"), false;
+        bool passed = !w.reader().address().empty();
+        (void)shows({});
+        (void)w.search_box().set_text("paracetamol for children");
+        if (!w.search() || !wait(60)) return say("no search"), false;
+        kernel::sleep_ms(2000);      // (the best page is opened, and the excerpts arrive)
+        if (!wait(60)) return say("the page did not open"), false;
+        (void)w.results().item_text(0, 0, &first);
+        say("found: ", first), say("excerpt: ", w.excerpt()), say("status: ", w.status());
+        passed = first.view().contains("aracetamol") && w.excerpt().contains("aracetamol") && shows("aracetamol") && w.reader().script_errors() == 0 && passed;
+        if (w.reader().script_errors()) say("scripts: ", w.reader().script_log());
+        // Words as they stand, and on the page: larger, with every place of a word marked.
+        (void)w.search_box().set_text("\"every 4 to 6 hours\"");
+        if (!w.search() || !wait(60)) return say("no phrase search"), false;
+        kernel::sleep_ms(2000);
+        if (!wait(60)) return say("the page with the phrase did not open"), false;
+        say("phrase: ", w.excerpt()), say("status: ", w.status());
+        passed = w.excerpt().contains("every 4 to 6 hours") && passed;
+        w.reader().set_zoom(150);
+        kernel::sleep_ms(3000);
+        String picked(*allocator), places(*allocator);
+        bool marked = false;
+        {
+          gui::UiGuard lock(&w.reader());
+          gui::PageView& page = w.reader().page();
+          w.reader().show_find();
+          (void)w.reader().find_bar().box().set_text("hours");
+          marked = page.find_count() > 0 && page.picture() && page.picture()->zoom == 150 && page.selected_text(&picked) && picked.view().equals_ignore_case("hours");
+          (void)places.append_uint(page.find_count());
+        }
+        say("on the page: ", places, marked ? " places" : " places, but not marked");
+        return passed && marked;
+      }
+      static void main(void* argument) {
+        KnowledgeSelfTest& t = *static_cast<KnowledgeSelfTest*>(argument);
+        const bool passed = t.run();
+        kernel::sleep_ms(1500);      // (the window shows the end, for a picture of it)
+        say(passed ? "PASSED" : "FAILED");
+        end_unattended_run(*t.shell, passed);
+      }
+    };
+    static KnowledgeSelfTest knowledge_selftest{&shared_allocator, &desktop};
+    kernel::detach(kernel::spawn(&KnowledgeSelfTest::main, &knowledge_selftest, "knowledge-selftest"));
+#endif
+#ifdef TCOS_EDUCATION_SELFTEST
+    // The build asked for the whole path of Education to be tried (tests/education_qemu.sh): once the network is up, the table of contents of the channel
+    // TCOS_EDUCATION_SELFTEST is fetched from Kolibri Studio (or found on the disk, from a run before), then the smallest lesson of each kind in it, and each is
+    // opened. The lines "shown" are for pictures.
+    struct EducationSelfTest {
+      allocators::IAllocator* allocator;
+      desktop::Desktop* shell;
+      static void say(StringView a, StringView b = StringView(), StringView c = StringView()) {
+        console::puts("education-selftest: ");
+        for (StringView part : {a, b, c}) console::puts(part);
+        console::puts("\n");
+      }
+      desktop::EducationWindow& window() const { return shell->education_window(); }
+      // Until nothing is being done any more. False after `seconds`.
+      bool wait(uint32_t seconds) const {
+        for (uint32_t i = 0; i < seconds * 4; ++i) {
+          education::EducationStatus s(*allocator);
+          if (!window().service()->status(&s)) return false;
+          if (i >= 4 && s.job.empty() && !s.asking && (s.waiting == 0 || s.stopped)) return true;
+          if (i % 40 == 39) {
+            String done(*allocator);
+            (void)desktop::format_size(s.done, &done);
+            say("... ", s.job, done);
+          }
+          kernel::sleep_ms(250);
+        }
+        return false;
+      }
+      bool lesson(const SharedPointer<education::Channel>& channel, education::Kind kind) const {
+        desktop::EducationWindow& w = window();
+        education::CourseService& service = *w.service();
+        const StringView name = education::kind_name(kind);
+        education::Lesson best;
+        uint64_t least = 0;
+        for (uint32_t i = 0; i < channel->nodes().size(); ++i) {
+          const education::Node& n = channel->node(i);
+          if (n.kind != kind || n.for_teachers || n.file_count == 0) continue;
+          const uint64_t bytes = service.amount(*channel, i).bytes;
+          if (best.channel && bytes >= least) continue;
+          best = {channel, i};
+          least = bytes;
+        }
+        if (!best.channel) return true;      // (none of that kind)
+        say(name, ": ", best.title());
+        if (!service.is_here(best) && (!service.download(*channel, best.index) || !wait(900) || !service.is_here(best))) return say(name, " did not arrive"), false;
+        if (!w.open_lesson(best)) return say(name, " was not opened"), false;
+        const uint64_t before = service.study(best).seconds;
+        bool good = false;
+        for (uint32_t i = 0; i < 120 && !good; ++i) {
+          kernel::sleep_ms(500);
+          good = w.document().visible() ? w.document().page_count() > 0 : !w.reader().loading() && !w.reader().page_title().empty();
+        }
+        kernel::sleep_ms(3000);      // (its scripts, and for a picture)
+        if (good && (kind == education::Kind::Video || kind == education::Kind::Audio)) {      // played as with the space bar, until the player has said that it was
+          {
+            gui::UiGuard lock(&w);
+            gui::KeyArgs press;
+            press.usage = hardware::key::kSpace;
+            press.character = ' ';
+            (void)w.reader().page().on_key(press);
+          }
+          good = false;
+          for (uint32_t i = 0; i < 80 && !good; ++i) {
+            kernel::sleep_ms(500);
+            good = service.study(best).seconds > before;
+          }
+          if (!good) say(name, " did not play");
+        }
+        if (w.reader().script_errors()) say("scripts: ", w.reader().script_log()), good = false;
+        say(good ? "shown: " : "not shown: ", name);
+        kernel::sleep_ms(1000);
+        return good;
+      }
+      bool run() const {
+        desktop::EducationWindow& w = window();
+        shell->open_education();
+        if (!w.service()) return say("no service"), false;
+        education::Id id;
+        if (!education::parse_id(TCOS_EDUCATION_SELFTEST, &id)) return say("that is no channel"), false;
+        (void)wait(60);
+        for (uint32_t attempt = 0; attempt < 10 && !w.service()->channel(id); ++attempt) {      // (DHCP may take a while)
+          kernel::sleep_ms(3000);
+          if (!w.service()->add_channel(id, "The channel") || !wait(900)) return say("the table of contents did not arrive"), false;
+          education::EducationStatus s(*allocator);
+          if (w.service()->status(&s)) say(s.result, " ", s.detail);
+        }
+        const SharedPointer<education::Channel> channel = w.service()->channel(id);
+        if (!channel) return false;
+        String count(*allocator);
+        (void)count.append_uint(channel->nodes().size());
+        say("here: ", channel->name(), ", nodes: "), say(count);
+        bool passed = true;
+        for (const education::Kind kind : {education::Kind::Document, education::Kind::Exercise, education::Kind::App, education::Kind::Audio, education::Kind::Video}) passed = lesson(channel, kind) && passed;
+        return passed;
+      }
+      static void main(void* argument) {
+        EducationSelfTest& t = *static_cast<EducationSelfTest*>(argument);
+        const bool passed = t.run();
+        kernel::sleep_ms(1500);
+        say(passed ? "PASSED" : "FAILED");
+        end_unattended_run(*t.shell, passed);
+      }
+    };
+    static EducationSelfTest education_selftest{&shared_allocator, &desktop};
+    kernel::detach(kernel::spawn(&EducationSelfTest::main, &education_selftest, "education-selftest"));
+#endif
+#ifdef TCOS_PDF_SELFTEST
+    // The build asked for the PDF Viewer to be tried with real files (tests/pdf_qemu.sh): every PDF of the Documents folder is opened as a double click in the
+    // file explorer opens it; its first, middle and last pages are shown, a word of it is found, and text is copied. The lines "shown" are for pictures.
+    const auto pdf_wait = [](auto&& ready) {
+      for (uint32_t i = 0; i < 600; ++i) {
+        if (ready()) return true;
+        kernel::sleep_ms(50);
+      }
+      return false;
+    };
+    using PdfWait = decltype(pdf_wait);
+    struct PdfSelfTest {
+      PdfWait wait;
+      allocators::IAllocator* allocator;
+      desktop::Desktop* shell;
+      filesystem::IFileSystem* files;
+      static void say(StringView a, StringView b = StringView(), StringView c = StringView()) {
+        console::puts("pdf-selftest: ");
+        for (StringView part : {a, b, c}) console::puts(part);
+        console::puts("\n");
+      }
+      gui::PdfView& view() const { return shell->pdf_viewer().view(); }
+      // Until the page is on the screen as it is meant to be: no work is left, and there is a picture and the text of it.
+      bool shows(uint32_t page) const {
+        return wait([&] {
+          bool drawn = false;
+          view().pages().images(page, [&](const SharedPointer<document::pdf::PdfPages::Image>&) { drawn = true; });
+          return drawn && view().pages().contents(page) && view().pages().idle();
+        });
+      }
+      bool look_through(StringView path) const {
+        using State = document::pdf::PdfPages::State;
+        const uint64_t start = hardware::uptime_us();
+        if (!desktop::Desktop::can_show(path) || !shell->open_path(path)) return say("not opened: ", path), false;
+        if (!wait([&] { return shell->pdf_viewer().path() == path && view().pages().status().state != State::Reading; }) || view().pages().status().state != State::Ready)
+          return say("not read: ", path), false;
+        kernel::sleep_ms(200);      // (the window takes the new document in)
+        const uint32_t pages = view().page_count();
+        if (!shows(0)) return say("the first page is missing: ", path), false;
+        console::puts("  pages: "), console::put_dec(pages), console::puts(", milliseconds to the first: "), console::put_dec(static_cast<int64_t>((hardware::uptime_us() - start) / 1000)), console::puts("\n");
+        say("shown ", path);
+        kernel::sleep_ms(1500);
+        bool passed = true;
+        for (const uint32_t page : {pages / 2, pages - 1}) {
+          if (page == 0) continue;
+          shell->window().locked([&] { (void)view().go_to_page(page); });
+          kernel::sleep_ms(200);
+          if (!shows(page)) say("a page is missing: ", path), passed = false;
+          if (page != pages - 1) say("shown ", path, ", the middle"), kernel::sleep_ms(1500);
+        }
+        // A long word of the first page, found from the start.
+        shell->window().locked([&] { (void)view().go_to_page(0); });
+        kernel::sleep_ms(200);
+        if (!shows(0)) return false;
+        String word(*allocator);
+        const SharedPointer<const document::pdf::PdfPages::Contents> first = view().pages().contents(0);
+        for (uint64_t at = 0, end = 0; first && at < first->text.characters().size(); at = end + 1) {
+          uint64_t begin = 0;
+          first->text.word_at(at, &begin, &end);
+          const StringView here = first->text.between(begin, end);
+          if (here.size() > word.size() && here.size() < 24) (void)word.assign(here);
+          if (end < at) end = at;
+        }
+        if (word.size() < 3) return say("  (no text)"), passed;
+        bool asked = false;
+        shell->window().locked([&] { asked = view().find(word, false); });
+        const bool found = asked && wait([&] { return !view().found().running && view().has_selection(); });
+        const bool copied = found && view().copy() && wait([&] { return view().pages().idle(); });
+        kernel::sleep_ms(300);
+        say(found && copied ? "  found and copied: " : "  NOT found or copied: ", word);
+        return found && copied && passed;
+      }
+      bool run() const {
+        kernel::sleep_ms(2000);
+        uint32_t shown = 0;
+        bool passed = true;
+        UniquePointer<filesystem::IDirectory> folder;
+        if (files->open_directory(filesystem::layout::kDocuments, &folder) != filesystem::Status::Ok) return say("no Documents folder"), false;
+        for (filesystem::DirectoryEntry e; folder->next(&e) == filesystem::Status::Ok;) {
+          if (!desktop::PdfViewer::is_pdf_name(e.name)) continue;
+          String path(*allocator);
+          if (!path.assign(filesystem::layout::kDocuments) || !path.append("/") || !path.append(e.name)) return false;
+          passed = look_through(path) && passed;
+          shell->window().locked([&] { shell->pdf_viewer().close(); });      // (the next file gets this window again)
+          kernel::sleep_ms(300);
+          ++shown;
+        }
+        return passed && shown != 0;
+      }
+      static void main(void* argument) {
+        PdfSelfTest& t = *static_cast<PdfSelfTest*>(argument);
+        const bool passed = t.run();
+        say(passed ? "PASSED" : "FAILED");
+        end_unattended_run(*t.shell, passed);
+      }
+    };
+    static PdfSelfTest pdf_selftest{pdf_wait, &shared_allocator, &desktop, &explorer_files.file_system()};
+    kernel::detach(kernel::spawn(&PdfSelfTest::main, &pdf_selftest, "pdf-selftest"));
 #endif
 #ifdef TCOS_VPN_SELFTEST
     // The build asked for the VPN's whole path to be tried (tests/vpn_qemu.sh): a WireGuard configuration for the test server on this machine's

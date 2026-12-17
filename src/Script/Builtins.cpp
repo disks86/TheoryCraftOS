@@ -864,6 +864,18 @@ NATIVE(function_apply) {
   return vm.call(self, arg_at(args, argc, 0), nullptr, 0, result);
 }
 
+// __reflect_apply(f, self, args): not by way of Function.prototype.apply, where a script may have put one of its own (that calls Reflect.apply, perhaps).
+NATIVE(reflect_apply) {
+  (void)self;
+  const Value f = arg_at(args, argc, 0);
+  if (!need_function(vm, f)) return false;
+  JsObject* list = nullptr;
+  bool made = false;
+  if (!arguments_list(vm, arg_at(args, argc, 2), false, &list, &made)) return false;
+  const Vm::PassThrough pass(vm, !made);   // (as above)
+  return vm.call(f, arg_at(args, argc, 1), list->items, list->length, result);
+}
+
 NATIVE(function_bind) {
   if (!need_function(vm, self)) return false;
   JsObject* b = vm.new_object(vm.function_proto());
@@ -1697,7 +1709,7 @@ NATIVE(string_normalize) {
   }
   List<uint32_t> in(vm.allocator()), normalized(vm.allocator());
   code_points_of(s, &in);
-  unicode_text::normalize(in, form, &normalized, vm.allocator());
+  if (!unicode_text::normalize(in, form, &normalized, vm.allocator())) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "out of memory");
   String out(vm.allocator());
   for (uint64_t i = 0; i < normalized.count(); ++i) append_code_point(&out, normalized[i]);
   *result = str_value(vm, out.view());
@@ -3452,6 +3464,7 @@ bool install_builtins(Vm& vm) {
   vm.define_native(g, "__proto_of", object_get_prototype_of, 1);
   vm.define_accessor(vm.object_proto(), vm.intern("__proto__"), Value::make_object(vm.new_native(proto_getter, "get __proto__", 0)), Value::make_object(vm.new_native(proto_setter, "set __proto__", 1)), 0);
   vm.define_native(g, "__reflect_construct", reflect_construct, 3);
+  vm.define_native(g, "__reflect_apply", reflect_apply, 3);
   vm.define_native(g, "__function_protos", function_protos, 0);
   vm.define_native(object, "getOwnPropertySymbols", object_get_own_property_symbols, 1);
 

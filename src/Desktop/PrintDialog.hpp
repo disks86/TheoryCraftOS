@@ -58,7 +58,8 @@ class PrintDialog : public gui::Frame {
   // What is going to be printed, for the preview and the page count. A text is copied; a picture is borrowed and must stay valid while the
   // dialog is up. The next show() uses whatever was given last for its kind.
   void set_text(StringView text) { text_.assign(text); }
-  void set_picture(const graphics::Surface* picture) { picture_ = picture; }
+  // A picture stands for a document of several pages with `pages`: which of them to print can then be chosen, as for a text.
+  void set_picture(const graphics::Surface* picture, uint32_t pages = 1) { picture_ = picture, picture_pages_ = pages; }
 
   // Run when Properties is chosen: printer_index() is the printer picked in the list. (A handler given once stays.)
   void on_printer_properties(gui::Handler handler) { gui::UiGuard lock(this); printer_properties_ = handler; update_properties_button(); }
@@ -112,6 +113,7 @@ class PrintDialog : public gui::Frame {
   static void on_next(void* self, gui::Control&);
   void relayout();
   void update_pages();
+  bool has_pages() const { return kind_ == Kind::Text || picture_pages_ > 1; }
   static void on_cancel(void* self, gui::Control&);
   static void on_properties(void* self, gui::Control&);
   void update_properties_button();
@@ -138,6 +140,7 @@ class PrintDialog : public gui::Frame {
   hardware::TextLayout layout_;
   String text_;
   const graphics::Surface* picture_ = nullptr;
+  uint32_t picture_pages_ = 1;
   uint32_t margin_mm10_ = 42;
   gui::Button print_, cancel_;
   IPrintService* service_ = nullptr;

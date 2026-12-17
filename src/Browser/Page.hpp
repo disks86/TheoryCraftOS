@@ -199,6 +199,20 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   // The pointer is over the node with that serial (0: over none), pressed or not: the node and its ancestors take :hover (and :active), and the page is drawn again
   // if a style rule depends on that.
   void set_pointer(uint32_t node_serial, bool pressed);
+  // What the mouse did over the page, for its scripts: pointerdown / mousedown and their friends, with over, out, enter and leave when the pointer comes to
+  // another element, and pointer capture. (x, y) is a place in the page in CSS pixels, `button` the DOM's number of the one that changed (0 left, 1 middle,
+  // 2 right), `buttons` the DOM's bits of those still held. False: the page did not want what a press does (preventDefault() of mousedown): no text is
+  // selected and the focus stays where it is. The click itself is click(), told after the Up.
+  struct PointerInput {
+    enum class Kind : uint8_t { Move, Down, Up, Leave };      // (Leave: the pointer went off the page)
+    Kind kind = Kind::Move;
+    uint8_t button = 0, buttons = 0;
+    bool ctrl = false, shift = false, alt = false;
+    uint8_t clicks = 1;      // a Down or Up: the how manieth press in a row it is
+    uint32_t node = 0;       // the serial of the node under the pointer (0: the page itself)
+    int32_t x = 0, y = 0;
+  };
+  bool pointer(const PointerInput& input);
   // Moves pictures and videos along (animated pictures, playing videos) and fires the events that follow (load, error, timeupdate, ended ...); true if
   // anything visible changed or an event was fired. Called often while objects().animating().
   bool step_objects(double now_ms);
@@ -246,6 +260,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   // The blink phase of the caret of the focused field. The next changed()/render() reflect it.
   void set_caret_visible(bool visible);
   bool has_controls();
+  // Does the page, or one in a frame of it, listen for keys although nothing has the focus (a game, a player)?
+  bool hears_keys();
   // Is a modal <dialog> open (the rest of the page does not take clicks or keys)?
   bool has_modal() { return modal_dialog() != nullptr; }
   // Runs the timers that are due at `now_ms` (the host clock); true if any ran.
@@ -290,6 +306,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   void console(int level, StringView text) override;
   void alert(StringView text) override { env_.alert(text); }
   void document_write(StringView text, bool newline) override;
+  bool ignores_writes() const override { return running_deferred_; }
   uint64_t now_ms() override { return env_.now_ms(); }
   StringView location() override { return address_.view(); }
   StringView title() override { return page_title(); }
@@ -421,6 +438,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
 
   // --- dom::IScriptRunner
   StringView external(uint32_t index, StringView src) override;
+  bool defer(dom::Node* script, uint32_t index) override;
   void run(dom::Node* script, StringView source, String* written) override;
 
   // --- IStyleSource
@@ -491,7 +509,9 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   void toggle_list(dom::Node* select);
   void choose_option(dom::Node* option);
   bool press_key(dom::Node* n, FormKey key, char character, uint8_t modifiers);
+  bool key_without_focus(FormKey key, char character, uint8_t modifiers);
   void flush_errors();
+  void run_deferred_scripts();
   static bool custom_error(void* context, const dom::Node* control);
   void note_error(StringView text);
   void fetch_pending_styles();
@@ -509,6 +529,10 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   dom::Document doc_;
   List<UniquePointer<dom::Document>> extra_documents_;
   List<Fetched> scripts_, sheets_;
+  struct Deferred {
+    uint32_t script = 0, index = 0;      // the element's serial, its number for external()
+  };
+  List<Deferred> deferred_;              // scripts that wait for the end of the page
   PageObjects objects_;
   uint32_t errors_ = 0;
   // Time spent per phase of the load, in microseconds (see timing_summary).
@@ -519,7 +543,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   String slowest_fetch_url_{allocator_}, slowest_script_name_{allocator_};
   uint64_t rendered_version_ = 0;
   bool caret_visible_ = true, caret_dirty_ = false;   // the blink phase, and whether it changed since the last render
-  bool loading_ = true, engine_failed_ = false;
+  bool loading_ = true, engine_failed_ = false, running_deferred_ = false;
   int32_t scroll_request_ = -1;
   String referrer_;
   bool fragment_pending_ = false;
@@ -602,6 +626,16 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   StyleSheet style_cache_;
   uint32_t pointer_node_ = 0;
   bool pointer_pressed_ = false;
+  // Pointer events: the element the pointer is over and the one that has captured it (serials), where it was last, the frame it is in (its index + 1) ...
+  uint32_t over_node_ = 0, captured_node_ = 0;
+  uint64_t pointer_frame_ = 0;
+  int32_t pointer_x_ = 0, pointer_y_ = 0;
+  bool pointer_seen_ = false;
+  bool mouse_suppressed_ = false;      // the page prevented pointerdown: no mouse events until the button is let go
+  bool press_prevented_ = false;       // ... or mousedown: the press does not move the focus
+  uint8_t press_clicks_ = 1;           // the press that led to the next click() is the how manieth in a row
+  void pointer_crossed(dom::Node* from, dom::Node* to, EventInit init);
+  [[nodiscard]] bool fire_pointer(dom::Node* target, const char* type, const EventInit& init);
   struct Socket {
     uint32_t id = 0;
     UniquePointer<IWebSocket> socket;

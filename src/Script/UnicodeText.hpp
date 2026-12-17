@@ -107,26 +107,23 @@ inline uint32_t combining_class(uint32_t cp) {
 constexpr uint32_t kHangulBase = 0xAC00, kLBase = 0x1100, kVBase = 0x1161, kTBase = 0x11A7, kLCount = 19, kVCount = 21, kTCount = 28, kNCount = kVCount * kTCount,
                    kSCount = kLCount * kNCount;
 
-inline void decompose_into(uint32_t cp, bool compatibility, List<uint32_t>* out) {
+[[nodiscard]] inline bool decompose_into(uint32_t cp, bool compatibility, List<uint32_t>* out) {
   if (cp < 0xA0) {
-    out->push_back(cp);
-    return;
+    return out->push_back(cp);
   }
   if (cp >= kHangulBase && cp < kHangulBase + kSCount) {
     const uint32_t s = cp - kHangulBase;
-    out->push_back(kLBase + s / kNCount);
-    out->push_back(kVBase + (s % kNCount) / kTCount);
-    if (s % kTCount) out->push_back(kTBase + s % kTCount);
-    return;
+    return out->push_back(kLBase + s / kNCount) && out->push_back(kVBase + (s % kNCount) / kTCount) && (s % kTCount == 0 || out->push_back(kTBase + s % kTCount));
   }
   const uint32_t* row = compatibility ? find_wide_row(t::kCompatibilityDecomposition, t::kCompatibilityDecompositionCount, cp)
                                       : find_wide_row(t::kCanonicalDecomposition, t::kCanonicalDecompositionCount, cp);
   if (!row) {
-    out->push_back(cp);
-    return;
+    return out->push_back(cp);
   }
   const uint32_t* pool = compatibility ? t::kCompatibilityDecompositionPool : t::kCanonicalDecompositionPool;
-  for (uint32_t k = 0; k < row[2]; ++k) out->push_back(pool[row[1] + k]);
+  for (uint32_t k = 0; k < row[2]; ++k)
+    if (!out->push_back(pool[row[1] + k])) [[unlikely]] return false;
+  return true;
 }
 
 inline bool compose_pair(uint32_t first, uint32_t second, uint32_t* composite) {
@@ -152,11 +149,12 @@ inline bool compose_pair(uint32_t first, uint32_t second, uint32_t* composite) {
   return false;
 }
 
-// form: 0 NFC, 1 NFD, 2 NFKC, 3 NFKD.
-inline void normalize(const List<uint32_t>& in, int form, List<uint32_t>* out, allocators::IAllocator& alloc) {
+// form: 0 NFC, 1 NFD, 2 NFKC, 3 NFKD. False if memory ran out.
+[[nodiscard]] inline bool normalize(const List<uint32_t>& in, int form, List<uint32_t>* out, allocators::IAllocator& alloc) {
   const bool compatibility = form >= 2, compose = form == 0 || form == 2;
   List<uint32_t> d(alloc);
-  for (uint64_t i = 0; i < in.count(); ++i) decompose_into(in[i], compatibility, &d);
+  for (uint64_t i = 0; i < in.count(); ++i)
+    if (!decompose_into(in[i], compatibility, &d)) [[unlikely]] return false;
   // canonical ordering: runs of combining marks are sorted by class (stable)
   for (uint64_t i = 1; i < d.count(); ++i) {
     const uint32_t cc = combining_class(d[i]);
@@ -170,13 +168,13 @@ inline void normalize(const List<uint32_t>& in, int form, List<uint32_t>* out, a
     }
   }
   if (!compose) {
-    for (uint64_t i = 0; i < d.count(); ++i) out->push_back(d[i]);
-    return;
+    for (uint64_t i = 0; i < d.count(); ++i)
+      if (!out->push_back(d[i])) [[unlikely]] return false;
+    return true;
   }
   // canonical composition
   uint64_t starter = d.count();   // the index (in `out`) of the last starter, or none
   uint32_t last_class = 0;
-  const uint64_t base = out->count();
   for (uint64_t i = 0; i < d.count(); ++i) {
     const uint32_t cp = d[i];
     const uint32_t cc = combining_class(cp);
@@ -194,9 +192,9 @@ inline void normalize(const List<uint32_t>& in, int form, List<uint32_t>* out, a
     } else {
       last_class = cc;
     }
-    out->push_back(cp);
+    if (!out->push_back(cp)) [[unlikely]] return false;
   }
-  (void)base;
+  return true;
 }
 
 }  // namespace unicode_text

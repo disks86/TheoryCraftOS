@@ -636,11 +636,41 @@ add_executable(BOOTX64
   src/WordProcessor/Html.cpp
   src/WordProcessor/Markdown.cpp
   src/WordProcessor/Works.cpp
+  src/Bible/BookNames.cpp
+  src/Bible/Library.cpp
+  src/Bible/Markup.cpp
+  src/Bible/Module.cpp
+  src/Bible/Search.cpp
+  src/WordProcessor/Bidi.cpp
   src/WordProcessor/DocumentLayout.cpp
   src/WordProcessor/FontMeasurer.cpp
   src/WordProcessor/PagePainter.cpp
   src/WordProcessor/PdfExport.cpp
+  src/Document/Pdf/PdfPages.cpp
   src/Document/Pdf/PdfWriter.cpp
+  src/Document/Pdf/Reader/CMap.cpp
+  src/Document/Pdf/Reader/CMapData.cpp
+  src/Document/Pdf/Reader/CffFont.cpp
+  src/Document/Pdf/Reader/FaxDecoder.cpp
+  src/Document/Pdf/Reader/FontNameData.cpp
+  src/Document/Pdf/Reader/FontNames.cpp
+  src/Document/Pdf/Reader/Jbig2Decoder.cpp
+  src/Document/Pdf/Reader/Jpeg2000Decoder.cpp
+  src/Document/Pdf/Reader/PageText.cpp
+  src/Document/Pdf/Reader/PdfCanvas.cpp
+  src/Document/Pdf/Reader/PdfColor.cpp
+  src/Document/Pdf/Reader/PdfContent.cpp
+  src/Document/Pdf/Reader/PdfCrypt.cpp
+  src/Document/Pdf/Reader/PdfDocument.cpp
+  src/Document/Pdf/Reader/PdfFile.cpp
+  src/Document/Pdf/Reader/PdfFilters.cpp
+  src/Document/Pdf/Reader/PdfFont.cpp
+  src/Document/Pdf/Reader/PdfFunction.cpp
+  src/Document/Pdf/Reader/PdfImage.cpp
+  src/Document/Pdf/Reader/PdfObject.cpp
+  src/Document/Pdf/Reader/PdfShading.cpp
+  src/Document/Pdf/Reader/PdfText.cpp
+  src/Document/Pdf/Reader/Type1Font.cpp
   src/Document/Pdf/TrueTypeSubset.cpp
   src/Presentation/Deck.cpp
   src/Presentation/SlidePainter.cpp
@@ -685,6 +715,7 @@ add_executable(BOOTX64
   src/Paint/PaintBuilder.cpp
   src/Paint/DisplayPainter.cpp
   src/Paint/HitTest.cpp
+  src/Paint/DisplayZoom.cpp
   src/Paint/Raster.cpp
   src/Paint/PainterEffects.cpp
   src/Browser/Url.cpp
@@ -831,6 +862,8 @@ add_executable(BOOTX64
   src/Font/FontDataSerif.cpp
   src/Font/FontDataMono.cpp
   src/Font/FontDataFallback.cpp
+  src/Font/FontDataScripture.cpp
+  src/Font/FontDataSymbols.cpp
   src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp
   src/Hardware/GraphicsProcessingUnit/SystemGpu.cpp
   src/Hardware/GraphicsProcessingUnit/Multi/GpuTopology.cpp
@@ -1013,7 +1046,49 @@ add_executable(BOOTX64
   src/Desktop/AssistantApplications.cpp
   src/Desktop/AssistantQuestion.cpp
   src/Desktop/AssistantWindow.cpp
+  src/Desktop/BibleReader.cpp
   src/Desktop/ChatView.cpp
+  src/Desktop/MapAreaDialog.cpp
+  src/Desktop/EducationWindow.cpp
+  src/Desktop/KnowledgeWindow.cpp
+  src/Education/Catalog.cpp
+  src/Education/Channel.cpp
+  src/Education/CoursePages.cpp
+  src/Education/CourseService.cpp
+  src/Education/CourseStore.cpp
+  src/Education/Learners.cpp
+  src/Knowledge/ArchivePages.cpp
+  src/Knowledge/Book.cpp
+  src/Knowledge/CompressedLength.cpp
+  src/Knowledge/DrugLabels.cpp
+  src/Knowledge/KnowledgeCatalog.cpp
+  src/Knowledge/KnowledgeDownload.cpp
+  src/Knowledge/KnowledgeSearch.cpp
+  src/Knowledge/KnowledgeService.cpp
+  src/Knowledge/KnowledgeStore.cpp
+  src/Knowledge/LabelDownload.cpp
+  src/Knowledge/LabelLibrary.cpp
+  src/Knowledge/SearchText.cpp
+  src/Knowledge/Stemmers.cpp
+  src/Knowledge/XapianIndex.cpp
+  src/Knowledge/XapianWriter.cpp
+  src/Knowledge/ZimArchive.cpp
+  src/Knowledge/ZimWriter.cpp
+  src/Desktop/MapsWindow.cpp
+  src/Maps/Coverage.cpp
+  src/Maps/MapArchive.cpp
+  src/Maps/MapCatalog.cpp
+  src/Maps/MapDownload.cpp
+  src/Maps/MapExtract.cpp
+  src/Maps/MapPainter.cpp
+  src/Maps/MapService.cpp
+  src/Maps/MapSet.cpp
+  src/Maps/MapStore.cpp
+  src/Maps/MapStyle.cpp
+  src/Maps/MapText.cpp
+  src/Maps/PlaceSearch.cpp
+  src/Maps/TileMath.cpp
+  src/Maps/VectorTile.cpp
   src/SystemAssistant.cpp
   src/Ai/Assistant.cpp
   src/Ai/Chat.cpp
@@ -1073,6 +1148,7 @@ add_executable(BOOTX64
   src/Desktop/Notepad.cpp
   src/Desktop/Spreadsheet.cpp
   src/Desktop/WordProcessor.cpp
+  src/Desktop/PdfViewer.cpp
   src/Desktop/Presenter.cpp
   src/Desktop/DatabaseConnectionDialog.cpp
   src/Desktop/DatabaseNavigator.cpp
@@ -1080,6 +1156,7 @@ add_executable(BOOTX64
   src/Desktop/DatabaseQueryPage.cpp
   src/Desktop/DatabaseSources.cpp
   src/Desktop/WebBrowser.cpp
+  src/Desktop/PageFindBar.cpp
   src/Desktop/WebNotifications.cpp
   src/Desktop/ThunderboltPrompts.cpp
   src/Desktop/WebAudio.cpp
@@ -1145,6 +1222,7 @@ add_executable(BOOTX64
   src/Gui/Controls/ColorPicker.cpp
   src/Gui/Controls/DatePicker.cpp
   src/Gui/Controls/ScrollBar.cpp
+  src/Gui/Controls/ReadingView.cpp
   src/Gui/Controls/ScrollPanel.cpp
   src/Gui/Controls/GridModel.cpp
   src/Gui/Controls/DataGrid.cpp
@@ -1160,6 +1238,9 @@ add_executable(BOOTX64
   src/Gui/Controls/BreadcrumbBar.cpp
   src/Gui/Controls/SpreadsheetGrid.cpp
   src/Gui/Controls/PageView.cpp
+  src/Gui/Controls/PageText.cpp
+  src/Gui/Controls/MapView.cpp
+  src/Gui/Controls/PdfView.cpp
   src/Gui/Controls/PageRasterizer.cpp
   src/Gui/Controls/TextEditor.cpp
   src/Gui/Controls/ImageView.cpp
@@ -1175,6 +1256,7 @@ add_executable(BOOTX64
   src/Media/CabinetService.cpp
   src/Media/Lzx.cpp
   src/Media/Zstd.cpp
+  src/Media/ZstdEncoder.cpp
   src/Media/Xxh3.cpp
   src/Media/Xz.cpp
   src/Media/Lz4.cpp
@@ -2168,6 +2250,22 @@ set(TCOS_ASSISTANT_SELFTEST_MEMORY 0 CACHE STRING "With TCOS_ASSISTANT_SELFTEST:
 if(TCOS_ASSISTANT_SELFTEST)
   target_compile_definitions(BOOTX64 PRIVATE "TCOS_ASSISTANT_SELFTEST=\"${TCOS_ASSISTANT_SELFTEST}\"" "TCOS_ASSISTANT_SELFTEST_MEMORY=${TCOS_ASSISTANT_SELFTEST_MEMORY}"
     "TCOS_ASSISTANT_SELFTEST_CPU=$<BOOL:${TCOS_ASSISTANT_SELFTEST_CPU}>")
+endif()
+set(TCOS_MAPS_SELFTEST "" CACHE STRING "A map of the catalog (hawaii) for Maps to fetch, show and search when the kernel is up (tests/maps_qemu.sh)")
+if(TCOS_MAPS_SELFTEST)
+  target_compile_definitions(BOOTX64 PRIVATE "TCOS_MAPS_SELFTEST=\"${TCOS_MAPS_SELFTEST}\"")
+endif()
+set(TCOS_KNOWLEDGE_SELFTEST "" CACHE STRING "A library of the catalog (nhs.uk_en_medicines) for the Knowledge Base to fetch, search and show when the kernel is up (tests/knowledge_qemu.sh)")
+if(TCOS_KNOWLEDGE_SELFTEST)
+  target_compile_definitions(BOOTX64 PRIVATE "TCOS_KNOWLEDGE_SELFTEST=\"${TCOS_KNOWLEDGE_SELFTEST}\"")
+endif()
+set(TCOS_EDUCATION_SELFTEST "" CACHE STRING "A channel of Kolibri (its id) for Education to add, download a part of and show when the kernel is up (tests/education_qemu.sh)")
+if(TCOS_EDUCATION_SELFTEST)
+  target_compile_definitions(BOOTX64 PRIVATE "TCOS_EDUCATION_SELFTEST=\"${TCOS_EDUCATION_SELFTEST}\"")
+endif()
+option(TCOS_PDF_SELFTEST "Open every PDF file of the Documents folder in the PDF Viewer when the kernel is up, and look through it (tests/pdf_qemu.sh)" OFF)
+if(TCOS_PDF_SELFTEST)
+  target_compile_definitions(BOOTX64 PRIVATE TCOS_PDF_SELFTEST)
 endif()
 set(TCOS_FILETRANSFER_SELFTEST "" CACHE STRING "A server address with user and password (sftp://alice:secret@10.0.2.2:2222/) for File Transfer to upload to and download from when the kernel is up (tests/filetransfer_qemu.sh)")
 if(TCOS_FILETRANSFER_SELFTEST)

@@ -17,6 +17,8 @@
  */
 
 #include "WordProcessor/PagePainter.hpp"
+#include "Font/Shaper.hpp"
+#include "WordProcessor/Bidi.hpp"
 
 namespace wordprocessor {
 
@@ -54,10 +56,10 @@ class RendererSink final : public IPageSink {
 
 }  // namespace
 
-void PagePainter::draw_text(IPageSink& sink, font::FontHandle font, StringView text, int64_t pen, int32_t baseline, uint32_t color, ArrayView<const int64_t> xs,
-                            uint32_t selected_from, uint32_t selected_to, uint32_t selected_color) {
+void PagePainter::draw_text(IPageSink& sink, font::FontHandle font, StringView text, StringView shown, int64_t pen, int32_t baseline, uint32_t color,
+                            ArrayView<const int64_t> xs, uint32_t selected_from, uint32_t selected_to, uint32_t selected_color) {
   font::FontSet& fonts = measurer_.fonts();
-  if (!fonts.shape(font, text, FontMeasurer::shape_options(), &run_)) [[unlikely]] return;
+  if (!fonts.shape(font, shown, FontMeasurer::shape_options(), &run_)) [[unlikely]] return;
   const ArrayView<const font::ShapedGlyph> glyphs = run_.glyphs.view();
   uint32_t last_cluster = UINT32_MAX;
   for (uint64_t index = 0; index < glyphs.size(); ++index) {
@@ -92,6 +94,33 @@ void PagePainter::draw_text(IPageSink& sink, font::FontHandle font, StringView t
   }
 }
 
+template <typename Emit>
+void PagePainter::for_each_span(const DocumentLayout& layout, const PlacedLine& placed, uint32_t from, uint32_t to, Emit&& emit) const {
+  const uint32_t start = layout.line(placed).start;
+  if (!layout.is_bidirectional(placed.paragraph)) {
+    emit(floor_pixels(xs_[from]), floor_pixels(xs_[to]));
+    return;
+  }
+  bool open = false;
+  int64_t left = 0, right = 0;
+  for (uint32_t i = from; i < to; ++i) {
+    const int32_t advance = layout.advance_of(placed, start + i);
+    if (advance <= 0) continue;
+    const int64_t a = xs_[i], b = a + advance;
+    if (open && a == right) {
+      right = b;
+    } else if (open && b == left) {
+      left = a;
+    } else {
+      if (open) emit(floor_pixels(left), floor_pixels(right));
+      open = true;
+      left = a;
+      right = b;
+    }
+  }
+  if (open) emit(floor_pixels(left), floor_pixels(right));
+}
+
 void PagePainter::paint_line(IPageSink& sink, const Document& document, const DocumentLayout& layout, const PlacedLine& placed, int32_t left, int32_t top,
                              const Selection& selection) {
   const Paragraph& paragraph = document.paragraph(placed.paragraph);
@@ -110,6 +139,9 @@ void PagePainter::paint_line(IPageSink& sink, const Document& document, const Do
     x += layout.advance_of(placed, i);
   }
   (void)xs_.push_back(x);
+  const bool bidirectional = layout.is_bidirectional(placed.paragraph);
+  if (bidirectional)
+    for (uint32_t i = line.start; i < line.end; ++i) xs_[i - line.start] = int64_t{left} * 64 + layout.visual_x_of(placed, i);
   const ArrayView<const int64_t> xs = xs_.view();
 
   // The part of the line that is selected, as bytes of the line.
@@ -124,9 +156,20 @@ void PagePainter::paint_line(IPageSink& sink, const Document& document, const Do
     }
     // (the end of a paragraph inside the selection shows as a sliver after its last line)
     selected_past_end = line.end == paragraph.size() && start <= line_end && line_end < end;
-    const int32_t from = floor_pixels(xs[selected_from]);
-    const int32_t to = floor_pixels(xs[selected_to]) + (selected_past_end ? (line.height / 3 > 4 ? line.height / 3 : 4) : 0);
-    if (to > from) sink.fill_rect(graphics::Rect2D{from, top, static_cast<uint32_t>(to - from), static_cast<uint32_t>(line.height)}, selection.color);
+    const int32_t sliver = selected_past_end ? (line.height / 3 > 4 ? line.height / 3 : 4) : 0;
+    const auto fill = [&](int32_t from, int32_t to) {
+      if (to > from) sink.fill_rect(graphics::Rect2D{from, top, static_cast<uint32_t>(to - from), static_cast<uint32_t>(line.height)}, selection.color);
+    };
+    if (bidirectional) {
+      for_each_span(layout, placed, selected_from, selected_to, fill);
+      if (sliver != 0) {
+        const int32_t end_x = left + floor_pixels(layout.x_of(placed, line.end));
+        if (layout.is_right_to_left(placed.paragraph)) fill(end_x - sliver, end_x);
+        else fill(end_x, end_x + sliver);
+      }
+    } else {
+      fill(floor_pixels(xs[selected_from]), floor_pixels(xs[selected_to]) + sliver);
+    }
   }
 
   // The bullet or the number of a list, before the paragraph's first line.
@@ -145,8 +188,14 @@ void PagePainter::paint_line(IPageSink& sink, const Document& document, const Do
       while (count != 0) label[label_length++] = digits[--count];
       label[label_length++] = '.';
     }
-    const int64_t label_x = int64_t{left} * 64 + line.x - int64_t{layout.to_pixels(DocumentLayout::kListIndent)} * 64;
-    draw_text(sink, measurer_.font(label_style, zoom), StringView(label, label_length), label_x, baseline, label_style.color, ArrayView<const int64_t>(), 0, 0, 0);
+    const int64_t indent = int64_t{layout.to_pixels(DocumentLayout::kListIndent)} * 64;
+    int64_t label_x = int64_t{left} * 64 + line.x - indent;
+    const font::FontHandle label_font = measurer_.font(label_style, zoom);
+    const StringView label_text(label, label_length);
+    if (layout.is_right_to_left(placed.paragraph)) {   // (on the right, then)
+      label_x = int64_t{left} * 64 + layout.x_of(placed, line.start) + indent - measurer_.fonts().measure(label_font, label_text, FontMeasurer::shape_options());
+    }
+    draw_text(sink, label_font, label_text, label_text, label_x, baseline, label_style.color, ArrayView<const int64_t>(), 0, 0, 0);
   }
 
   // The text, run by run.
@@ -160,7 +209,32 @@ void PagePainter::paint_line(IPageSink& sink, const Document& document, const Do
     const uint32_t first = from - line.start, count = to - from;
     const uint32_t part_selected_from = selected_from > first ? selected_from - first : 0;
     const uint32_t part_selected_to = selected_to > first ? selected_to - first : 0;
-    draw_text(sink, font, text.substr(from, count), xs[first], baseline, style.color, xs.subview(first, uint64_t{count} + 1), part_selected_from, part_selected_to,
+    const StringView part = text.substr(from, count);
+    StringView shown = part;
+    if (bidirectional) {
+      // Right-to-left characters that have a mirror image show it.
+      mirrored_.clear();
+      bool changed = false, ok = true;
+      for (uint64_t at = 0; at < part.size() && ok;) {
+        const uint64_t start = at;
+        const uint32_t cp = font::decode_utf8(part, &at);
+        const uint32_t drawn = layout.runs_right_to_left(placed, from + static_cast<uint32_t>(start)) ? mirrored(cp) : cp;
+        if (drawn == cp) {
+          ok = mirrored_.append(part.substr(start, at - start));
+          continue;
+        }
+        changed = true;
+        const uint64_t size = mirrored_.size();
+        if (drawn < 0x80) ok = mirrored_.push_back(static_cast<char>(drawn));
+        else if (drawn < 0x800) ok = mirrored_.push_back(static_cast<char>(0xC0 | (drawn >> 6))) && mirrored_.push_back(static_cast<char>(0x80 | (drawn & 0x3F)));
+        else
+          ok = mirrored_.push_back(static_cast<char>(0xE0 | (drawn >> 12))) && mirrored_.push_back(static_cast<char>(0x80 | ((drawn >> 6) & 0x3F))) &&
+               mirrored_.push_back(static_cast<char>(0x80 | (drawn & 0x3F)));
+        ok = ok && mirrored_.size() - size == at - start;
+      }
+      if (changed && ok) shown = mirrored_.view();
+    }
+    draw_text(sink, font, part, shown, xs[first], baseline, style.color, xs.subview(first, uint64_t{count} + 1), part_selected_from, part_selected_to,
               selection.text_color);
     if (style.flags & (TextStyle::kUnderline | TextStyle::kStrike)) {
       // The lines are as thick as the font is heavy: a fourteenth of its size, a pixel at least. (Blanks at the end of a line carry none.)
@@ -172,12 +246,14 @@ void PagePainter::paint_line(IPageSink& sink, const Document& document, const Do
       const uint32_t cuts[4] = {from, selected_from + line.start < from ? from : selected_from + line.start > end ? end : selected_from + line.start,
                                 selected_to + line.start < from ? from : selected_to + line.start > end ? end : selected_to + line.start, end};
       for (uint32_t piece = 0; piece < 3; ++piece) {
-        const int32_t x0 = floor_pixels(xs[cuts[piece] - line.start]), x1 = floor_pixels(xs[cuts[piece + 1] - line.start]);
-        if (x1 <= x0) continue;
+        if (cuts[piece + 1] <= cuts[piece]) continue;
         const uint32_t color = piece == 1 ? selection.text_color : style.color;
-        const uint32_t width = static_cast<uint32_t>(x1 - x0);
-        if (style.underline()) sink.fill_rect(graphics::Rect2D{x0, baseline + thickness, width, static_cast<uint32_t>(thickness)}, color);
-        if (style.strike()) sink.fill_rect(graphics::Rect2D{x0, baseline - metrics.ascent * 3 / (64 * 10), width, static_cast<uint32_t>(thickness)}, color);
+        for_each_span(layout, placed, cuts[piece] - line.start, cuts[piece + 1] - line.start, [&](int32_t x0, int32_t x1) {
+          if (x1 <= x0) return;
+          const uint32_t width = static_cast<uint32_t>(x1 - x0);
+          if (style.underline()) sink.fill_rect(graphics::Rect2D{x0, baseline + thickness, width, static_cast<uint32_t>(thickness)}, color);
+          if (style.strike()) sink.fill_rect(graphics::Rect2D{x0, baseline - metrics.ascent * 3 / (64 * 10), width, static_cast<uint32_t>(thickness)}, color);
+        });
       }
     }
   }

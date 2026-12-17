@@ -742,7 +742,7 @@ const char kCollections[] = R"JSLIB((function (g) {
   if (!Object.is) def(Object, 'is', function (a, b) { return a === b ? (a !== 0 || 1 / a === 1 / b) : (a !== a && b !== b); });
   if (!Object.fromEntries) def(Object, 'fromEntries', function (iterable) { var o = {}; for (var e of iterable) o[e[0]] = e[1]; return o; });
   var Reflect = {
-    apply: function (f, self, args) { return f.apply(self, args); },
+    apply: function (f, self, args) { return __reflect_apply(f, self, args); },
     construct: function (F, args, newTarget) {
       if (typeof F !== 'function') throw new TypeError(String(F) + ' is not a constructor');
       if (newTarget === undefined) newTarget = F; else if (typeof newTarget !== 'function') throw new TypeError(String(newTarget) + ' is not a constructor');

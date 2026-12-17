@@ -42,6 +42,7 @@
 #include "Dom/Dom.hpp"
 #include "Graphics/Graphics2D/IRenderer2D.hpp"
 #include "Kernel/Sync.hpp"
+#include "Media/ByteSource.hpp"
 #include "Media/Image.hpp"
 #include "Media/Dash.hpp"
 #include "Media/Eme.hpp"
@@ -110,6 +111,11 @@ class IObjectEnvironment {
  public:
   // The bytes at an address (an image, a video), at most `limit`. False if they cannot be had.
   virtual bool fetch_bytes(StringView address, uint64_t limit, ByteBuffer* out) = 0;
+  // The content of an address as something that is read while it plays, so that its size does not matter. Null if it has to be fetched whole (or is not there).
+  virtual UniquePointer<media::IByteSource> open_source(StringView address) { (void)address; return UniquePointer<media::IByteSource>(); }
+  // open_video() and open_audio() for such a source.
+  virtual UniquePointer<IVideoClip> open_video_source(UniquePointer<media::IByteSource> source) { (void)source; return UniquePointer<IVideoClip>(); }
+  virtual UniquePointer<IVideoClip> open_audio_source(UniquePointer<media::IByteSource> source) { (void)source; return UniquePointer<IVideoClip>(); }
   // Opens a video file for playing; the clip keeps `data` as long as it needs it. Null if this machine cannot play it.
   virtual UniquePointer<IVideoClip> open_video(UniquePointer<ByteBuffer> data) { (void)data; return UniquePointer<IVideoClip>(); }
   // The same for a sound file: a clip whose width() and height() are 0 and that has no picture. Null if this machine cannot play it.

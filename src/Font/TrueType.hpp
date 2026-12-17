@@ -90,8 +90,17 @@ class TrueTypeFont {
 
   // Reads the table directory and the tables needed to measure and draw. `face_index` selects a face of a
   // 'ttcf' collection. False if the data is not a usable TrueType font (truncated, corrupt, CFF outlines).
-  bool parse(ConstByteView sfnt, uint32_t face_index = 0);
+  // `embedded`: the font of a document, which has only what the document needs: it may lack the character map and the advances (they are the document's to
+  // say), and tables that run past the end of the file are cut off there.
+  bool parse(ConstByteView sfnt, uint32_t face_index = 0, bool embedded = false);
   bool valid() const { return valid_; }
+
+  // A table as it is in the file; empty if there is none.
+  ConstByteView table(uint32_t tag) const {
+    ConstByteView data;
+    (void)find_table(tag, &data);
+    return data;
+  }
 
   uint32_t units_per_em() const { return metrics_.units_per_em; }
   uint32_t glyph_count() const { return num_glyphs_; }

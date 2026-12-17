@@ -851,6 +851,7 @@ The toolkit is in `src/Gui` and the built-in applications in `src/Desktop`. Befo
 | Undo in text | `gui::TextEditor::undo` / `redo` |
 | Frame, title bar, frame buttons, size borders | `gui::Frame` |
 | Several documents as tabs in one frame | `gui::TabFrame` |
+| A whole program inside a page of another one (the page view of the Knowledge Base and of Education is the web browser) | `gui::Frame::embed` |
 | Frame order, activation, modal dialogs, `Alt+Tab` | `gui::WindowManager`, `gui::WindowSwitcher` |
 | Warning with a decision | `gui::MessageDialog`: the default button comes first, `Enter` chooses it, `Esc` and the Close button decline |
 | Information, warning or error with one OK button | `gui::NoticeDialog` with `NoticeKind` |
@@ -859,6 +860,8 @@ The toolkit is in `src/Gui` and the built-in applications in `src/Desktop`. Befo
 | Toolbar, tooltip, status and progress | `ToolStrip`, `Tooltip`, `Label`, `ProgressBar` |
 | Choice controls | `Button`, `CheckBox`, `Toggle`, `RadioButton`, `DropDown`, `ListView`, `TreeView`, `DataGrid`, `SpinBox`, `Slider`, `TabControl`, `DatePicker` |
 | Text | `TextBox` (single field), `TextEditor` (multi-line) |
+| Formatted text to read, with links | `ReadingView` (lines as wide as the control); `DocumentView` to edit formatted text |
+| Pages of a PDF document, with selection, search and links | `PdfView` |
 | Scrolling | `ScrollPanel`, `ScrollBar` |
 | Pointer shapes | `gui::CursorShape` via `Control::cursor_shape()` |
 | Drag and drop | `Control::accepts_drop`, `on_drag_over`, `on_drop`, `on_drag_ended` |

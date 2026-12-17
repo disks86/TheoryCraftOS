@@ -129,6 +129,45 @@ inline constexpr const char* kAssistantChats = "/AppStore/Assistant/Chats";
 inline constexpr const char* kAssistantAttachments = "/AppStore/Assistant/Attachments";      // copies of the pictures and recordings in conversations
 inline constexpr const char* kAssistantModels = "/AppStore/Assistant/Models";
 
+// The Maps application (src/Maps; the "Maps" application's folder): the downloaded maps, each a PMTiles file with a .json beside it that says what it is, the
+// list of what can be downloaded, and where the map was when the window was last closed.
+inline constexpr const char* kMapsFolder = "/AppStore/Maps";
+inline constexpr const char* kMapsCatalog = "/AppStore/Maps/catalog.json";
+inline constexpr const char* kMapsSettings = "/AppStore/Maps/settings.json";
+
+// The Knowledge Base (src/Knowledge, desktop::KnowledgeWindow; the "KnowledgeBase" application's folder): the downloaded libraries, each a ZIM archive (in
+// parts where the disk cannot hold it in one file) with a .json beside it that says what it is, the lists of what can be downloaded, the settings with the
+// bookmarks, and the documents from archives that were handed to another application.
+inline constexpr const char* kKnowledgeFolder = "/AppStore/KnowledgeBase";
+inline constexpr const char* kKnowledgeCollections = "/AppStore/KnowledgeBase/collections.json";
+inline constexpr const char* kKnowledgeWikipedias = "/AppStore/KnowledgeBase/wikipedia.json";
+inline constexpr const char* kKnowledgeLabels = "/AppStore/KnowledgeBase/drug-labels.json";      // (which drug labels openFDA has)
+inline constexpr const char* kKnowledgeSettings = "/AppStore/KnowledgeBase/settings.json";
+inline constexpr const char* kKnowledgeSettingsNew = "/AppStore/KnowledgeBase/settings.json.new";      // (written first, then put in its place)
+inline constexpr const char* kKnowledgeOpened = "/AppStore/KnowledgeBase/Opened";
+
+// Education (src/Education, desktop::EducationWindow; the "Education" application's folder): courses from Kolibri's library. Content has them laid out the way
+// Kolibri does, so that its drives and folders can be read and made with it: databases/<channel>.sqlite3 are the tables of contents, storage/a/b/ab....mp4 the files,
+// named by their MD5. Beside it are the list of what can be downloaded, which files are here and were checked, what is still to be fetched, the settings, and
+// a file for every learner with what was learned.
+inline constexpr const char* kEducationFolder = "/AppStore/Education";
+inline constexpr const char* kEducationDatabases = "/AppStore/Education/content/databases";
+inline constexpr const char* kEducationStorage = "/AppStore/Education/content/storage";
+inline constexpr const char* kEducationDownloads = "/AppStore/Education/Downloads";      // what has not arrived whole yet
+inline constexpr const char* kEducationChannels = "/AppStore/Education/channels.json";
+inline constexpr const char* kEducationFiles = "/AppStore/Education/files.list";
+inline constexpr const char* kEducationQueue = "/AppStore/Education/queue.json";
+inline constexpr const char* kEducationSettings = "/AppStore/Education/settings.json";
+inline constexpr const char* kEducationLearners = "/AppStore/Education/Learners";
+
+// The Bible program (src/Bible, desktop::BibleReader; the "Bible" application's folder): the e-Sword modules that were added to it, its settings, and
+// the study notes, which are an e-Sword commentary of their own.
+inline constexpr const char* kBibleFolder = "/AppStore/Bible";
+inline constexpr const char* kBibleModules = "/AppStore/Bible/Modules";
+inline constexpr const char* kBibleSettings = "/AppStore/Bible/settings.txt";
+inline constexpr const char* kBibleSettingsNew = "/AppStore/Bible/settings.txt.new";      // (written first, then put in its place)
+inline constexpr const char* kBibleNotes = "/AppStore/Bible/Study Notes.cmtx";
+
 // The name the EFI system partition is mounted under (the folder "/EFI").
 inline constexpr const char* kEfiMountName = "EFI";
 

@@ -1239,6 +1239,9 @@ static void test_apply_array_likes() {
   CHECK(eval("(function () {}).apply(null, { get length() { throw new Error('len'); } })").find("ERR: Error: len") == 0);
   CHECK(eval("(function () {}).apply(null, { length: 2, get 1() { throw new Error('el'); } })").find("ERR: Error: el") == 0);
   CHECK(is("Reflect.apply(function (a, b) { return this + a + b; }, 'r', { length: 2, 0: 1, 1: 2 })", "r12"));
+  // Reflect.apply does not go through what a script put in the place of apply(), and wants an object with the arguments.
+  CHECK(is("var ap = Function.prototype.apply, n = 0; Function.prototype.apply = function (s, a) { n++; return Reflect.apply(this, s, a); }; var r = Math.max.apply(null, [1, 5, 3]); Function.prototype.apply = ap; r + ',' + n", "5,1"));
+  CHECK(is("var e1 = ''; try { Reflect.apply(Math.max, null); } catch (e) { e1 = e.name; } try { Reflect.apply({}, null, []); } catch (e) { e1 += e.name; } e1", "TypeErrorTypeError"));
   CHECK(is("function P(a, b) { this.s = a + b; }  Reflect.construct(P, { length: 2, 0: 'n', 1: 'ew' }).s + Reflect.construct(Array, new Uint8Array([1, 2, 3])).length", "new3"));
   CHECK(eval("Reflect.construct(function () {}, null)").find("ERR: TypeError") == 0);
   // the collector may run in the function that is called: the list made from the array-like stays alive, and so do its elements

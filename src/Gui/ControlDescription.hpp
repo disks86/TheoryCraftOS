@@ -93,7 +93,7 @@ class ControlDescription {
     part.name_size = static_cast<uint32_t>(name.size());
     if (!part.text.append(name) || !part.text.append(after) || !parts.push_back(util::move(part))) [[unlikely]] return lose();
     Part* kept = parts.get(parts.count() - 1);
-    kept->area = area;
+    if (area.width && area.height) kept->area = area;      // (what is scrolled out of view is nowhere, not a line at the edge)
     kept->key = key;
     return kept;
   }

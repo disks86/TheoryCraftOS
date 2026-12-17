@@ -64,10 +64,14 @@ class BrowserVideoClip final : public browser::IVideoClip {
     data_[0] = util::move(data);
     sources_[0].reset(data_[0]->view());
   }
+  // Read while it plays. (Such a clip has no extend(): that is for files in memory.)
+  BrowserVideoClip(allocators::IAllocator& allocator, const hardware::IClock& clock, hardware::SystemVideoCodecs& codecs, audio::AudioMixer* mixer, UniquePointer<media::IByteSource> stream)
+      : stream_(util::move(stream)), player_(clock, codecs, allocator, mixer) {}
   // The pictures are decoded by a thread of the player's own, not by the page's (whose scripts would hold them up, and be held up by them); if that
   // thread cannot be made, update() does the work as before.
   bool open() {
-    if (player_.open_media(sources_[0]) != video::OpenResult::Ok) return false;
+    media::IByteSource& source = stream_ ? *stream_ : static_cast<media::IByteSource&>(sources_[0]);
+    if (player_.open_media(source) != video::OpenResult::Ok) return false;
     player_.start_service();
     return true;
   }
@@ -96,7 +100,7 @@ class BrowserVideoClip final : public browser::IVideoClip {
     return true;
   }
   bool extend(UniquePointer<ByteBuffer>* data, int64_t shift_us) override {
-    if (!data || !*data) return false;
+    if (!data || !*data || stream_) return false;
     const uint32_t spare = active_ ^ 1u;
     sources_[spare].reset((*data)->view());
     if (!player_.continue_media(sources_[spare], shift_us)) {
@@ -114,6 +118,7 @@ class BrowserVideoClip final : public browser::IVideoClip {
   // The file the player reads, and a second place for the one extend() gives it next (declared before the player, which is so destroyed first).
   UniquePointer<ByteBuffer> data_[2];
   media::MemoryByteSource sources_[2];
+  UniquePointer<media::IByteSource> stream_;
   uint32_t active_ = 0;
   video::VideoPlayer player_;
 };
@@ -123,9 +128,12 @@ class BrowserAudioClip final : public browser::IVideoClip {
  public:
   BrowserAudioClip(allocators::IAllocator& allocator, audio::AudioMixer& mixer, UniquePointer<ByteBuffer> data)
       : data_(util::move(data)), source_(data_->view()), player_(mixer, allocator), allocator_(allocator) {}
+  BrowserAudioClip(allocators::IAllocator& allocator, audio::AudioMixer& mixer, UniquePointer<media::IByteSource> file)
+      : file_(util::move(file)), cached_(UniquePointer<media::CachedByteSource>::make(allocator, *file_, allocator)), player_(mixer, allocator), allocator_(allocator) {}
   ~BrowserAudioClip() { player_.close(); }
   bool open() {
-    stream_ = media::open_audio_stream(source_, allocator_);
+    if (file_ && !cached_) [[unlikely]] return false;
+    stream_ = media::open_audio_stream(cached_ ? static_cast<media::IByteSource&>(*cached_) : source_, allocator_);
     return stream_ && stream_->frame_count() > 0 && player_.open(stream_.get());
   }
 
@@ -151,6 +159,8 @@ class BrowserAudioClip final : public browser::IVideoClip {
  private:
   UniquePointer<ByteBuffer> data_;
   media::MemoryByteSource source_;
+  UniquePointer<media::IByteSource> file_;                 // or a file that is read while it plays, through
+  UniquePointer<media::CachedByteSource> cached_;
   UniquePointer<audio::IPcmSource> stream_;
   audio::AudioPlayer player_;
   allocators::IAllocator& allocator_;
@@ -174,6 +184,9 @@ class BrowserAudioClip final : public browser::IVideoClip {
     "<li>Alt+Left, Alt+Right: back and forward</li><li>F5 or Ctrl+R: reload the page</li><li>Esc: stop a page that is loading</li>" \
     "<li>Ctrl+T: new tab</li><li>Ctrl+Tab: next tab</li><li>Ctrl+W: close the tab</li>" \
     "<li>Ctrl+O: open a file</li><li>Ctrl+S: save the page</li>" \
+    "<li>Ctrl+F: find words on the page</li><li>F3, Shift+F3: the next place, the one before</li>" \
+    "<li>Ctrl+Plus, Ctrl+Minus, Ctrl+0: larger, smaller, actual size</li>" \
+    "<li>Ctrl+A: select the page</li><li>Ctrl+C: copy what is selected</li>" \
     "<li>Space, Page Up, Page Down, Home, End: scroll</li><li>F10: the menus</li><li>F1: this page</li></ul>" \
     "<p>A place to start: <a href=\"http://example.com/\">http://example.com/</a></p>" \
     "</body></html>"
@@ -305,8 +318,10 @@ WebBrowser::WebBrowser(allocators::IAllocator& allocator)
       address_(allocator),
       status_(allocator),
       page_(allocator),
+      find_bar_(allocator, page_),
       own_local_(allocator),
       own_hub_(allocator),
+      initiator_(allocator),
       env_(*this, allocator),
       pip_window_(allocator),
       defer_go_(allocator),
@@ -348,8 +363,18 @@ WebBrowser::WebBrowser(allocators::IAllocator& allocator)
     delete_item_ = edit->add_item("Delete", {&WebBrowser::on_delete, this}, "Del");
     edit->add_separator();
     select_all_item_ = edit->add_item("Select All", {&WebBrowser::on_select_all, this}, "Ctrl+A");
+    edit->add_separator();
+    find_item_ = edit->add_item("Find...", {&WebBrowser::on_find, this}, "Ctrl+F");
+    edit->add_item("Find Next", {&WebBrowser::on_find_next, this}, "F3");
+    edit->add_item("Find Previous", {&WebBrowser::on_find_previous, this}, "Shift+F3");
   }
-  if (Menu* view = menu_.add_menu("View")) dark_item_ = view->add_item("Dark Colors", {&WebBrowser::on_toggle_dark, this});
+  if (Menu* view = menu_.add_menu("View")) {
+    zoom_in_item_ = view->add_item("Zoom In", {&WebBrowser::on_zoom_in, this}, "Ctrl+Plus");
+    zoom_out_item_ = view->add_item("Zoom Out", {&WebBrowser::on_zoom_out, this}, "Ctrl+Minus");
+    zoom_reset_item_ = view->add_item("Actual Size", {&WebBrowser::on_zoom_reset, this}, "Ctrl+0");
+    view->add_separator();
+    dark_item_ = view->add_item("Dark Colors", {&WebBrowser::on_toggle_dark, this});
+  }
   if (Menu* go = menu_.add_menu("Go")) {
     go_menu_ = go;
     back_item_ = go->add_item("Back", {&WebBrowser::on_back, this}, "Alt+Left");
@@ -375,6 +400,7 @@ WebBrowser::WebBrowser(allocators::IAllocator& allocator)
   // The page's context menu: the link under the pointer first, then what can be done with the page. Everything in it is in the menu bar too
   // (a link is opened with a click).
   link_item_ = page_menu_.add_item("Open Link", {&WebBrowser::on_open_link, this});
+  page_copy_item_ = page_menu_.add_item("Copy", {&WebBrowser::on_copy_selection, this});
   page_menu_.add_separator();
   page_back_item_ = page_menu_.add_item("Back", {&WebBrowser::on_back, this});
   page_forward_item_ = page_menu_.add_item("Forward", {&WebBrowser::on_forward, this});
@@ -442,6 +468,7 @@ WebBrowser::WebBrowser(allocators::IAllocator& allocator)
   page_.on_hover_changed(Handler::immediate(&WebBrowser::on_hover, this));
   node_handler_ = {&WebBrowser::on_node_click, this};
   pointer_handler_ = {&WebBrowser::on_pointer, this};
+  mouse_handler_ = {&WebBrowser::on_mouse, this};
   resize_handler_ = {&WebBrowser::on_view_resized, this};
   scroll_handler_ = {&WebBrowser::on_view_scrolled, this};
   timer_handler_ = {&WebBrowser::on_timers, this};
@@ -450,13 +477,17 @@ WebBrowser::WebBrowser(allocators::IAllocator& allocator)
   key_handler_ = {&WebBrowser::on_form_key, this};
   page_.on_node_clicked(Handler::immediate(&WebBrowser::route_node, this));
   page_.on_pointer_changed(Handler::immediate(&WebBrowser::route_pointer, this));
+  page_.on_mouse_input(Handler::immediate(&WebBrowser::route_mouse, this));
   page_.on_key_pressed(Handler::immediate(&WebBrowser::route_key, this));
   page_.on_resized(Handler::immediate(&WebBrowser::route_resize, this));
   page_.on_scrolled(Handler::immediate(&WebBrowser::route_scroll, this));
+  page_.on_selection_changed(Handler::immediate(&WebBrowser::on_selection, this));
+  page_.set_clock(&uptime_ms_);
 
   add(&menu_);
   add(&toolbar_);
   add(&status_bar_);
+  add(&find_bar_);
   add(&page_);   // Fill goes last
   update_buttons();
   update_title(StringView());
@@ -464,9 +495,21 @@ WebBrowser::WebBrowser(allocators::IAllocator& allocator)
   show_welcome();
 }
 
+void WebBrowser::set_viewer(const Viewer& viewer) {
+  {
+    UiGuard lock(this);
+    viewer_ = viewer;
+    menu_.set_visible(false);
+    toolbar_.set_visible(false);
+    status_bar_.set_visible(false);
+    set_padding(Insets::all(0));
+  }
+  queue(gone_handler_, *this, true);      // (the program's own page instead of the browser's)
+}
+
 void WebBrowser::show_welcome() {
   Fetched welcome(allocator());
-  welcome.body.append(bytes_of(kWelcome));
+  welcome.body.append(bytes_of(viewer() ? viewer_.blank : StringView(kWelcome)));
   welcome.type.assign("text/html");
   show(welcome);
   say("Type an address in the Address box and press Enter.");
@@ -511,6 +554,15 @@ browser::IRtcService* WebBrowser::rtc() {
 void WebBrowser::stop_work() {
   worker_.stop();
   prefetcher_.shutdown();
+}
+
+void WebBrowser::drop_page() {
+  stop_work();
+  {
+    UiGuard lock(&page_);
+    page_.set_object_painter(nullptr);
+  }
+  live_.reset();      // (not under the lock: this waits for the threads)
 }
 
 WebBrowser::~WebBrowser() {
@@ -573,11 +625,17 @@ void WebBrowser::update_commands() {
   const bool in_address = address_.focused(), selection = in_address && address_.has_selection();
   const bool in_page = page_.focused() && __atomic_load_n(&page_capture_, __ATOMIC_ACQUIRE) == PageView::kCaptureAll;
   item(cut_item_, selection || in_page);
-  item(copy_item_, selection || in_page);
+  const bool page_text = page_.focused() && !in_page && page_.shows_picture();      // (the page itself, not a field in it)
+  item(copy_item_, selection || in_page || (page_text && page_.has_selection()));
+  item(page_copy_item_, page_.has_selection());
+  item(zoom_in_item_, page_.zoom() < PageView::kMaxZoom);
+  item(zoom_out_item_, page_.zoom() > PageView::kMinZoom);
+  item(zoom_reset_item_, page_.zoom() != 100);
   item(paste_item_, in_address || in_page);
   item(delete_item_, selection || in_page);
-  item(select_all_item_, (in_address && !address_.text().empty()) || in_page);
+  item(select_all_item_, (in_address && !address_.text().empty()) || in_page || page_text);
   if (go_dirty_ && menu_.open_menu_index() < 0) rebuild_go_history();
+  viewer_changed();
 }
 
 // The Go menu ends with the pages around the one shown, the newest first; choosing one goes there. (Called with the window's lock held, while the
@@ -621,6 +679,7 @@ void WebBrowser::update_title(StringView page_title) {
   if (name.empty()) title.assign("Web Browser");
   else format_message(&title, "%1 - Web Browser", name);
   set_title(title.view());
+  viewer_changed();
 }
 
 void WebBrowser::show_address(StringView address) { address_.set_text(address); }
@@ -858,7 +917,12 @@ void WebBrowser::on_link(void* self, Control&) {
 // Opens what a link of the page shown leads to; a link this browser cannot follow (mail, another program's) gets a message that says so.
 void WebBrowser::follow_link(StringView link) {
   String target(allocator());
-  if (browser::resolve_reference(allocator(), current_.view(), link, &target)) {
+  const bool known = browser::resolve_reference(allocator(), current_.view(), link, &target);
+  if (viewer() && !known) {      // (mail, another program's)
+    (void)viewer_.open(viewer_.context, link);
+    return;
+  }
+  if (known) {
     pending_referrer_.assign(current_.view());
     if (!navigate(target.view())) pending_referrer_.clear();
     return;
@@ -971,6 +1035,7 @@ void WebBrowser::run_request() {
 // --- Loading ----------------------------------------------------------------------------------------
 
 void WebBrowser::load(Request kind, StringView target) {
+  if (viewer() && (kind == Request::Go || kind == Request::Submit) && !viewer_.open(viewer_.context, target)) return;
   String address(allocator());
   bool in_place = false;
   {
@@ -1052,6 +1117,10 @@ void WebBrowser::load(Request kind, StringView target) {
 }
 
 bool WebBrowser::fetch(StringView address, Fetched* page, uint64_t limit, bool subresource) {
+  if (viewer() && (browser::is_file_address(address) || !loader_)) {
+    page->error.assign("This page is not in the library.");
+    return false;
+  }
   if (browser::is_file_address(address)) return fetch_file(address, page, limit);
   if (address.equals(kHelpAddress)) {   // the built-in help page
     page->type.assign("text/html");
@@ -1069,6 +1138,11 @@ bool WebBrowser::fetch(StringView address, Fetched* page, uint64_t limit, bool s
   options.headers = "Accept: text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1\r\n";
   options.now_ms = page_clock_ms();
   if (subresource) options.timeout_ms = kSubresourceTimeoutMs;
+  String initiator(allocator());
+  if (subresource) {
+    if (!copy_initiator(&initiator)) [[unlikely]] return false;
+    options.initiator = initiator;
+  }
   browser::NetResponse result(allocator());
   // a service worker in charge of the address answers a page being opened first
   const browser::ServiceWorkerHub::Intercept verdict =
@@ -1263,6 +1337,7 @@ void WebBrowser::show(Fetched& page) {
   prefetcher_.cancel_all();   // (what the old page was getting is of no use now)
   if (live_) live_->unload();   // (pagehide, unload)
   live_.reset();   // (the old page and its scripts go before the new one comes)
+  set_initiator(page.address.view());
   __atomic_store_n(&refresh_armed_, false, __ATOMIC_RELEASE);
   {
     UiGuard lock(this);
@@ -1365,7 +1440,9 @@ void WebBrowser::show(Fetched& page) {
 void WebBrowser::present(UniquePointer<browser::PagePicture> picture, bool keep_scroll, uint32_t http_status) {
   String page_title(allocator());
   if (live_) page_title.assign(live_->page_title());
+  if (picture) picture->set_zoom(static_cast<uint32_t>((media_.resolution_dpi * 100 + 48) / 96));      // (what the page was laid out for)
   page_.set_picture(util::move(picture), keep_scroll);
+  find_bar_.update();
   int32_t scroll = defer_scroll_;
   defer_scroll_ = -1;
   if (live_) {
@@ -1525,7 +1602,7 @@ void WebBrowser::update_key_capture() {
     return;
   }
   __atomic_store_n(&caret_blinks_, live_->caret_blinks(), __ATOMIC_RELEASE);
-  const uint8_t mode = live_->has_focus() || live_->has_modal() ? PageView::kCaptureAll : live_->has_controls() ? PageView::kCaptureTab : PageView::kCaptureNone;
+  const uint8_t mode = live_->has_focus() || live_->has_modal() ? PageView::kCaptureAll : live_->hears_keys() ? PageView::kCaptureHeard : live_->has_controls() ? PageView::kCaptureTab : PageView::kCaptureNone;
   __atomic_store_n(&page_capture_, mode, __ATOMIC_RELEASE);   // (the Edit menu works on the page's field while one is typed in)
   page_.set_capture_keys(mode);
 }
@@ -1569,7 +1646,7 @@ void WebBrowser::on_form_key(void* self, Control&) {
     bool taken;
     if (k == Key::Character && (character < 32 || character > 126)) taken = false;
     else taken = b->live_->key(k, character, mods);
-    if (!taken) b->page_.scroll_key(args);
+    if (!taken && !b->view_key(args)) b->page_.scroll_key(args);
   }
   b->settle();
 }
@@ -1587,6 +1664,7 @@ browser::MediaEnvironment WebBrowser::current_media() {
     m.width = page_.viewport_width();
     m.height = page_.viewport_height();
   }
+  m.resolution_dpi = static_cast<int32_t>((page_.zoom() * 96 + 50) / 100);
   if (const gui::Window* screen = window()) {   // (the window tree's root covers the screen: `screen.width` is the display's, not the page area's)
     const auto& all = screen->bounds();
     if (all.width > 1 && all.height > 1) { m.screen_width = static_cast<int32_t>(all.width); m.screen_height = static_cast<int32_t>(all.height); }
@@ -1609,6 +1687,13 @@ uint64_t WebBrowser::page_clock_ms() {
 
 // Is the page on show: its tab is the selected one of its window (or it has a window of its own) and that window is not minimized?
 bool WebBrowser::window_shown() {
+  if (holder()) {      // a part of another window: whatever it is in must be visible all the way up
+    UiGuard lock(this);
+    if (state() == gui::Frame::State::Minimized) return false;
+    for (const gui::Control* c = this; c; c = c->parent())
+      if (!c->visible()) return false;
+    return true;
+  }
   gui::Frame* window = host() ? host() : this;
   if (window->state() == gui::Frame::State::Minimized) return false;
   const gui::TabFrame* tabs = window->as_tabs();
@@ -1693,6 +1778,36 @@ void WebBrowser::on_pointer(void* self, Control&) {
   if (!b->live_) return;
   b->live_->set_pointer(b->page_.pointer_node(), b->page_.pointer_pressed());
   b->settle();
+}
+
+// The page's scripts hear what the mouse does. One release at a time: the click it makes is queued right after it and comes before the next press.
+void WebBrowser::on_mouse(void* self, Control& sender) {
+  auto* b = static_cast<WebBrowser*>(self);
+  PageView::MouseInput m;
+  bool any = false;
+  while (b->page_.take_mouse(&m)) {
+    if (!b->live_) continue;
+    using From = PageView::MouseInput::Kind;
+    using To = browser::Page::PointerInput;
+    To input;
+    input.kind = m.kind == From::Down ? To::Kind::Down : m.kind == From::Up ? To::Kind::Up : m.kind == From::Leave ? To::Kind::Leave : To::Kind::Move;
+    input.button = m.button == MouseButton::Right ? 2 : m.button == MouseButton::Middle ? 1 : 0;
+    input.buttons = static_cast<uint8_t>((m.left ? 1 : 0) | (m.right ? 2 : 0) | (m.middle ? 4 : 0));
+    input.ctrl = (m.modifiers & hardware::modifier::kControl) != 0;
+    input.shift = (m.modifiers & hardware::modifier::kShift) != 0;
+    input.alt = (m.modifiers & (hardware::modifier::kLeftAlt | hardware::modifier::kRightAlt)) != 0;
+    input.clicks = m.clicks;
+    input.node = m.node;
+    input.x = m.x;
+    input.y = m.y;
+    any = true;
+    if (!b->live_->pointer(input)) b->page_.drop_press();
+    if (m.kind == From::Up) {
+      b->queue(b->mouse_handler_, sender, true);
+      break;
+    }
+  }
+  if (any) b->settle();
 }
 
 void WebBrowser::on_node_click(void* self, Control&) {
@@ -1890,6 +2005,44 @@ UniquePointer<browser::IVideoClip> WebBrowser::Env::open_audio(UniquePointer<Byt
   return clip;
 }
 
+// A video or sound of a library or disk the loader can read from as it goes: nothing is fetched ahead.
+UniquePointer<media::IByteSource> WebBrowser::Env::open_source(StringView address) {
+  String initiator(owner_.allocator());
+  if (!owner_.loader_ || !owner_.copy_initiator(&initiator)) return UniquePointer<media::IByteSource>();
+  browser::NetRequest request;
+  request.url = address;
+  request.initiator = initiator;
+  return owner_.loader_->open_source(request);
+}
+
+UniquePointer<browser::IVideoClip> WebBrowser::Env::open_video_source(UniquePointer<media::IByteSource> source) {
+  if (!owner_.codecs_ || !owner_.clock_ || !source) return UniquePointer<browser::IVideoClip>();
+  auto clip = UniquePointer<BrowserVideoClip>::make(owner_.allocator(), owner_.allocator(), *owner_.clock_, *owner_.codecs_, owner_.mixer_, util::move(source));
+  if (!clip || !clip->open()) return UniquePointer<browser::IVideoClip>();
+  return clip;
+}
+
+UniquePointer<browser::IVideoClip> WebBrowser::Env::open_audio_source(UniquePointer<media::IByteSource> source) {
+  if (!owner_.mixer_ || !source) return UniquePointer<browser::IVideoClip>();
+  auto clip = UniquePointer<BrowserAudioClip>::make(owner_.allocator(), owner_.allocator(), *owner_.mixer_, util::move(source));
+  if (!clip || !clip->open()) return UniquePointer<browser::IVideoClip>();
+  return clip;
+}
+
+void WebBrowser::set_initiator(StringView address) {
+  browser::WebUrl url(allocator());
+  String origin(allocator());
+  if (browser::WebUrl::parse(allocator(), address, nullptr, &url) && url.is_special() && !url.is_file()) url.origin(&origin);
+  else (void)origin.assign("null");
+  kernel::ScopedMutex guard(initiator_lock_);
+  initiator_ = util::move(origin);
+}
+
+bool WebBrowser::copy_initiator(String* out) {
+  kernel::ScopedMutex guard(initiator_lock_);
+  return out->assign(initiator_);
+}
+
 bool WebBrowser::Env::video_decode_accelerated(StringView codec, uint32_t width, uint32_t height) {
   if (!owner_.codecs_) return false;
   const hardware::VideoCodec which = codec.equals("h264") ? hardware::VideoCodec::H264 : codec.equals("hevc") ? hardware::VideoCodec::Hevc : codec.equals("vp8") ? hardware::VideoCodec::Vp8
@@ -2074,7 +2227,7 @@ bool WebBrowser::Env::set_fullscreen(bool on) {
 }
 
 void WebBrowser::apply_fullscreen(bool on) {
-  if (on == fullscreen_) return;
+  if (on == fullscreen_ || viewer()) return;
   fullscreen_ = on;
   menu_.set_visible(!on);
   toolbar_.set_visible(!on);
@@ -2104,6 +2257,28 @@ void WebBrowser::apply_hash(StringView hash) {
 
 // --- Keys -------------------------------------------------------------------------------------------
 
+void WebBrowser::set_zoom(uint32_t percent) {
+  UiGuard lock(this);
+  page_.set_zoom(percent);
+  update_commands();
+}
+
+bool WebBrowser::view_key(const KeyArgs& args) {
+  namespace key = hardware::key;
+  if (args.modifiers & (hardware::modifier::kLeftAlt | hardware::modifier::kRightAlt)) return false;
+  if (args.modifiers & hardware::modifier::kControl) {
+    switch (args.usage) {
+      case 0x2E: case 0x57: zoom_step(true); return true;       // = and +, and the keypad's +
+      case 0x2D: case 0x56: zoom_step(false); return true;
+      case 0x27: case 0x62: set_zoom(100); return true;         // 0
+      default: return false;
+    }
+  }
+  if (args.usage != key::kF1 + 2) return false;
+  find_next(!(args.modifiers & hardware::modifier::kShift));
+  return true;
+}
+
 bool WebBrowser::on_key(const KeyArgs& args) {
   namespace key = hardware::key;
   const bool control = args.modifiers & hardware::modifier::kControl;
@@ -2120,6 +2295,12 @@ bool WebBrowser::on_key(const KeyArgs& args) {
       address_.select_all();
       return true;
     }
+  }
+  if (view_key(args)) return true;
+  if (viewer()) {      // (the other keys are the program's)
+    if (alt && !control && args.usage == key::kLeft) return go_back();
+    if (alt && !control && args.usage == key::kRight) return go_forward();
+    return Frame::on_key(args);
   }
   if (args.usage == key::kEnter && address_.focused()) {
     navigate(address_.text());
@@ -2158,6 +2339,7 @@ bool WebBrowser::on_key(const KeyArgs& args) {
       case key::kA + 18: ask_save(); return true;    // S
       case key::kA + 22: close(); return true;       // W: the tab
       case key::kA + 11: focus_address(); return true;   // L
+      case key::kA + 5: show_find(); return true;    // F
       default: break;
     }
   }

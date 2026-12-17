@@ -70,6 +70,7 @@ struct LineInfo {
   LayoutUnit x, y, width, height;   // the line box (relative to the container's border box); `x` is where its content starts after alignment
   LayoutUnit baseline;              // distance from the top of the line box to the baseline
   uint32_t first_fragment = 0, fragment_count = 0;
+  bool broken = false;              // a line break of the page ends it (<br>, a line end in preformatted text), not the width
 };
 
 struct Box {

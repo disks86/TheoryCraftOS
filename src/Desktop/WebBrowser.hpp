@@ -53,6 +53,7 @@
 #include "Gui/Controls/ContextMenu.hpp"
 #include "Gui/MessageDialog.hpp"
 #include "Gui/Controls/Menu.hpp"
+#include "Desktop/PageFindBar.hpp"
 #include "Gui/Controls/PageView.hpp"
 #include "Gui/Controls/Panel.hpp"
 #include "Gui/Controls/TextBox.hpp"
@@ -113,6 +114,8 @@ class WebBrowser : public gui::Frame {
   explicit WebBrowser(allocators::IAllocator& allocator);
   // Ends the page's thread and the downloads, and waits for them. Before the page loader and what it uses go (Desktop::stop).
   void stop_work();
+  // stop_work(), and the page with its scripts goes, with the threads that fetch for it: nothing asks the page loader for anything after this.
+  void drop_page();
   ~WebBrowser();
 
   // Does the file name say it is a web page (.html, .htm)?
@@ -217,6 +220,36 @@ class WebBrowser : public gui::Frame {
   gui::MenuBar& menu_bar() { return menu_; }
   void ask_open();
 
+  // The page view of another program (the Knowledge Base), which embeds this frame in a window of its own (gui::Frame::embed): only the page is seen, no menu, bars
+  // or address box, and the keys that belong to those go to the program. Pages come from the page loader alone, never from the system's files, and cannot have
+  // more windows, notifications, a microphone or the whole screen.
+  struct Viewer {
+    // Asked before a page is opened, whoever asks for it - a link, a form, a script (not for Back and Forward): false if the program takes care of the address
+    // itself, or nobody does. Called on the page's thread, without the UI lock.
+    bool (*open)(void* context, StringView address) = nullptr;
+    // Something the program shows has changed: the page, its title, whether it can go back, whether it is loading. On any thread, with the UI lock held.
+    void (*changed)(void* context) = nullptr;
+    void* context = nullptr;
+    StringView blank;      // the page that is shown before the first one (HTML; a constant)
+  };
+  // Before the window is shown and the first page is opened.
+  void set_viewer(const Viewer& viewer);
+  // Leaves the page and everything before it: the window starts afresh.
+  void close_page() { queue(gone_handler_, *this, true); }
+  // Finding words on the page (a bar at the bottom), and how large the page is shown, in percent.
+  void show_find() { find_bar_.open(); }
+  void find_next(bool forward) { find_bar_.find_next(forward); }
+  PageFindBar& find_bar() { return find_bar_; }
+  uint32_t zoom() const { return page_.zoom(); }
+  void set_zoom(uint32_t percent);
+  void zoom_step(bool larger) { set_zoom(gui::PageView::next_zoom(page_.zoom(), larger)); }
+  // The keys for these: F3 and Shift+F3, Ctrl with Plus, Minus and 0. False if it is another one.
+  bool view_key(const gui::KeyArgs& args);
+  // The title of the page shown ("" without one).
+  StringView page_title() const { return shown_title_.view(); }
+  // What the status bar says: how the last page went.
+  StringView status_text() const { return status_text_.view(); }
+
   // window.open() from a page: the handler opens `address` in another tab / window (and may call set_opened_by_script() on it). Called on the page's thread.
   // `content_type` and `body` are those of the request when a form was posted into the window (content_type empty: a GET of `address`).
   using OpenWindowFn = bool (*)(void* context, WebBrowser& from, StringView address, StringView target, StringView content_type, StringView body);
@@ -262,6 +295,9 @@ class WebBrowser : public gui::Frame {
     void prefetch(StringView address) override;
     UniquePointer<browser::IVideoClip> open_video(UniquePointer<ByteBuffer> data) override;
     UniquePointer<browser::IVideoClip> open_audio(UniquePointer<ByteBuffer> data) override;
+    UniquePointer<media::IByteSource> open_source(StringView address) override;
+    UniquePointer<browser::IVideoClip> open_video_source(UniquePointer<media::IByteSource> source) override;
+    UniquePointer<browser::IVideoClip> open_audio_source(UniquePointer<media::IByteSource> source) override;
     bool video_decode_accelerated(StringView codec, uint32_t width, uint32_t height) override;
     void navigate(StringView address, bool replace) override;
     void navigate_post(StringView address, StringView content_type, StringView body) override;
@@ -292,7 +328,7 @@ class WebBrowser : public gui::Frame {
     void alert(StringView text) override;
     bool confirm(StringView) override { return false; }
     void scroll_to(int32_t line) override;
-    bool fullscreen_supported() override { return true; }
+    bool fullscreen_supported() override { return !owner_.viewer(); }
     bool pip_supported() override { return true; }
     bool open_pip(uint32_t video_serial, uint32_t width, uint32_t height, browser::PageObjects& objects) override;
     void close_pip() override;
@@ -318,6 +354,10 @@ class WebBrowser : public gui::Frame {
     uint64_t tab_;
   };
   friend class Env;
+  bool viewer() const { return viewer_.open != nullptr; }
+  void viewer_changed() {
+    if (viewer_.changed) viewer_.changed(viewer_.context);
+  }
 
   static void on_back(void* self, gui::Control&);
   static void on_forward(void* self, gui::Control&);
@@ -333,6 +373,7 @@ class WebBrowser : public gui::Frame {
   static void on_hover(void* self, gui::Control&);
   static void on_node_click(void* self, gui::Control&);
   static void on_pointer(void* self, gui::Control&);
+  static void on_mouse(void* self, gui::Control&);
   static void on_form_key(void* self, gui::Control&);
   static void on_view_resized(void* self, gui::Control&);
   static void on_timers(void* self, gui::Control&);
@@ -352,6 +393,14 @@ class WebBrowser : public gui::Frame {
   static void on_paste(void* self, gui::Control&);
   static void on_delete(void* self, gui::Control&);
   static void on_select_all(void* self, gui::Control&);
+  static void on_find(void* self, gui::Control&) { static_cast<WebBrowser*>(self)->show_find(); }
+  static void on_find_next(void* self, gui::Control&) { static_cast<WebBrowser*>(self)->find_next(true); }
+  static void on_find_previous(void* self, gui::Control&) { static_cast<WebBrowser*>(self)->find_next(false); }
+  static void on_zoom_in(void* self, gui::Control&) { static_cast<WebBrowser*>(self)->zoom_step(true); }
+  static void on_zoom_out(void* self, gui::Control&) { static_cast<WebBrowser*>(self)->zoom_step(false); }
+  static void on_zoom_reset(void* self, gui::Control&) { static_cast<WebBrowser*>(self)->set_zoom(100); }
+  static void on_copy_selection(void* self, gui::Control&) { (void)static_cast<WebBrowser*>(self)->page_.copy_selection(); }
+  static void on_selection(void* self, gui::Control&) { static_cast<WebBrowser*>(self)->update_commands(); }
   static void on_help(void* self, gui::Control&);
   static void on_about(void* self, gui::Control&);
   static void on_menu_opening(void* self, gui::Control&);
@@ -414,6 +463,8 @@ class WebBrowser : public gui::Frame {
   void notify(gui::NoticeKind kind, StringView text) {
     if (!gui::NoticeDialog::post(notices_, manager(), kind, text)) say(text);
   }
+
+  Viewer viewer_;
 
   struct Hop {
     WebBrowser* owner = nullptr;
@@ -479,6 +530,8 @@ class WebBrowser : public gui::Frame {
   AddressBox address_;
   gui::Label status_;
   gui::PageView page_;
+  PageFindBar find_bar_;
+  gui::MenuItem *find_item_ = nullptr, *zoom_in_item_ = nullptr, *zoom_out_item_ = nullptr, *zoom_reset_item_ = nullptr, *page_copy_item_ = nullptr;
   filesystem::IFileSystem* fs_ = nullptr;
   FileDialog* dialog_ = nullptr;
   gui::NoticeDialog* notices_ = nullptr;
@@ -492,6 +545,11 @@ class WebBrowser : public gui::Frame {
   browser::PageHub own_hub_;
   int32_t request_delta_ = 0;       // how far Back / Forward goes in the history
   UniquePointer<font::FontSet> layout_fonts_;   // the fonts the page is measured with (on the handler thread; the view paints with a set of its own)
+  // The origin of the page being shown, which everything the page view fetches for it is asked for in the name of (NetRequest::initiator). Download threads read it.
+  void set_initiator(StringView address);
+  [[nodiscard]] bool copy_initiator(String* out);
+  kernel::Mutex initiator_lock_;
+  String initiator_;
   uint32_t document_ = 0;           // the number of the document shown (it changes whenever a page is loaded)
   gui::Handler load_handler_;
   // The page's work (loading, scripts, timers, clicks and keys on it) runs on a thread of the browser's own, not on the window's handler thread that the whole
@@ -499,6 +557,7 @@ class WebBrowser : public gui::Frame {
   void queue(const gui::Handler& handler, gui::Control& sender, bool coalesce) { worker_.post(handler, sender, coalesce); }
   static void route_node(void* self, gui::Control& s) { auto* b = static_cast<WebBrowser*>(self); b->queue(b->node_handler_, s, false); }
   static void route_pointer(void* self, gui::Control& s) { auto* b = static_cast<WebBrowser*>(self); b->queue(b->pointer_handler_, s, true); }
+  static void route_mouse(void* self, gui::Control& s) { auto* b = static_cast<WebBrowser*>(self); b->queue(b->mouse_handler_, s, true); }
   static void route_pip(void* self, gui::Control& s) { auto* b = static_cast<WebBrowser*>(self); b->queue(b->pip_handler_, s, true); }
   static void on_pip_changed(void* self, gui::Control&);
   static void route_resize(void* self, gui::Control& s) { auto* b = static_cast<WebBrowser*>(self); b->queue(b->resize_handler_, s, true); }
@@ -514,7 +573,7 @@ class WebBrowser : public gui::Frame {
   bool scripts_enabled_ = true, dark_ = false;
   gui::MenuItem *scripts_item_ = nullptr, *dark_item_ = nullptr, *third_party_item_ = nullptr;
   bool block_third_party_ = false;
-  gui::Handler pointer_handler_, node_handler_, resize_handler_, scroll_handler_, timer_handler_, key_handler_, caret_handler_;
+  gui::Handler pointer_handler_, mouse_handler_, node_handler_, resize_handler_, scroll_handler_, timer_handler_, key_handler_, caret_handler_;
   // The blinking caret of a focused text field: tick() flips the phase every half period (counted from the last key or click, so it stays
   // solid while typing) and queues caret_handler_, which tells the page. `caret_blinks_` is kept by the handler thread.
   static constexpr uint64_t kCaretHalfPeriodMs = 530;

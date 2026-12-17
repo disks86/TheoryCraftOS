@@ -2800,6 +2800,7 @@ class TreeBuilder {
     if (!scripts_ || fragment_ || !javascript || script_depth_ > 3 || has_attribute(script, "nomodule")) return;
     for (const Node* p = script->parent; p; p = p->parent)
       if (p->is_tag("template") || p->template_content) return;   // (what is in a template is inert)
+    if (has_src && has_attribute(script, "defer") && !has_attribute(script, "async") && scripts_->defer(script, index)) return;
     String inline_text(doc_.allocator());
     text_content(script, &inline_text);
     const StringView source = has_src ? scripts_->external(index, src) : inline_text.view();

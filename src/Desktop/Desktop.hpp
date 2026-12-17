@@ -18,7 +18,7 @@
 
 // The desktop shell: a full-screen root window holding the desktop surface - where the window manager
 // stacks application windows - and a taskbar along the bottom with the Start button (its menu opens
-// upwards), the window switcher in the space in between, and the clock. The Start menu offers "File Explorer", "Computer Manager", "Text Editor", "Terminal", "Calculator", "Calendar", "To-Do", "Paint", "Media Player", "3D Test",
+// upwards), the window switcher in the space in between, and the clock. The Start menu offers "File Explorer", "Computer Manager", "Text Editor", "Terminal", "Calculator", "Calendar", "To-Do", "Maps", "Paint", "Media Player", "3D Test",
 // then the Windows and Linux applications installed on the system as "Name (Windows)" / "Name (Linux)" (InstalledApps.hpp: their Start menu
 // shortcuts and desktop entries, looked for again each time the menu opens; one starts in a new Terminal window),
 // "Notifications" (what the toasts said, for whoever missed one) and "About TheoryCraftOS" (ordinary windows; a second File Explorer, Text Editor or Paint opens a new window next to the first, as many as wanted,
@@ -48,6 +48,10 @@
 #include "Desktop/CalendarStore.hpp"
 #include "Desktop/AppManager.hpp"
 #include "Desktop/AssistantWindow.hpp"
+#include "Desktop/EducationWindow.hpp"
+#include "Desktop/KnowledgeWindow.hpp"
+#include "Desktop/MapsWindow.hpp"
+#include "Desktop/BibleReader.hpp"
 #include "Desktop/Todo.hpp"
 #include "Desktop/TodoStore.hpp"
 #include "Desktop/TransferClient.hpp"
@@ -69,6 +73,7 @@
 #include "Hardware/Monitor/MonitorLayoutStore.hpp"
 #include "Desktop/Spreadsheet.hpp"
 #include "Desktop/WordProcessor.hpp"
+#include "Desktop/PdfViewer.hpp"
 #include "Desktop/Presenter.hpp"
 #include "Desktop/Paint.hpp"
 #include "Desktop/InstalledApps.hpp"
@@ -116,7 +121,7 @@ class Desktop {
  public:
   static constexpr int32_t kTaskbarHeight = 32;
   // What gui::Frame::app_kind() says about a program's windows.
-  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter, kAppTransfer, kAppRemote, kAppAssistant };
+  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter, kAppTransfer, kAppRemote, kAppAssistant, kAppMaps, kAppBible, kAppKnowledge, kAppPdf, kAppEducation };
 
   // The devices may be null (a machine without a mouse still shows the desktop).
   Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& renderer, hardware::IKeyboard* keyboard,
@@ -209,6 +214,8 @@ class Desktop {
     media_clock_ = clock;
     web_browser_.set_media_services(mixer, codecs, clock);
     for (uint64_t i = 0; i < extra_browsers_.count(); ++i) extra_browsers_[i]->set_media_services(mixer, codecs, clock);
+    knowledge_.reader().set_media_services(mixer, codecs, clock);
+    education_.reader().set_media_services(mixer, codecs, clock);
   }
   // The machine's MIDI output hardware for the media player to play MIDI files on (nullptr: none, they are synthesized in software).
   void set_midi_output(midi::IMidiOutput* output) { media_player_.set_midi_output(output); }
@@ -274,6 +281,10 @@ class Desktop {
   Presenter* open_presenter(gui::TabFrame* into = nullptr);
   Presenter& presenter() { return presenter_; }
   uint32_t presenter_count() const;
+  // Opens a PDF Viewer window: the first one is pdf_viewer() (when that is closed), further ones are made as needed and go away when closed.
+  PdfViewer* open_pdf_viewer(gui::TabFrame* into = nullptr);
+  PdfViewer& pdf_viewer() { return pdf_viewer_; }
+  uint32_t pdf_viewer_count() const;
   // Opens a terminal window: the first one is terminal() (when that is closed), further ones are made as needed and go away when closed.
   Terminal* open_terminal(gui::TabFrame* into = nullptr);
   Terminal& terminal() { return terminal_; }
@@ -309,6 +320,24 @@ class Desktop {
   // Opens the assistant (there is one: a model fills the memory of most machines), or brings it to the front.
   AssistantWindow* open_assistant(gui::TabFrame* into = nullptr);
   AssistantWindow& assistant() { return assistant_; }
+  // What Maps fetches maps through and its clock (docs/Maps.md); the desktop adds the file system. Set it before set_file_system().
+  void set_maps_host(const maps::MapHost& host) { maps_host_ = host; }
+  // Opens Maps (there is one), or brings it to the front.
+  MapsWindow* open_maps(gui::TabFrame* into = nullptr);
+  MapsWindow& maps() { return maps_; }
+  // Opens the Bible program (docs/Bible.md; there is one: its modules and notes are open in one place), or brings it to the front.
+  BibleReader* open_bible(gui::TabFrame* into = nullptr);
+  BibleReader& bible() { return bible_; }
+  // What the Knowledge Base fetches libraries through and its clock (docs/KnowledgeBase.md); the desktop adds the file system. Set it before set_file_system().
+  void set_knowledge_host(const knowledge::KnowledgeHost& host) { knowledge_host_ = host; }
+  // Opens the Knowledge Base (there is one), or brings it to the front.
+  KnowledgeWindow* open_knowledge(gui::TabFrame* into = nullptr);
+  KnowledgeWindow& knowledge_base() { return knowledge_; }
+  // What Education fetches courses through and its clock (docs/Education.md); the desktop adds the file system. Set it before set_file_system().
+  void set_education_host(const education::EducationHost& host) { education_host_ = host; }
+  // Opens Education (there is one), or brings it to the front.
+  EducationWindow* open_education(gui::TabFrame* into = nullptr);
+  EducationWindow& education_window() { return education_; }
   AssistantApplications& assistant_applications() { return assistant_applications_; }      // (what its tools do with the other windows)
   uint32_t todo_count() const;
   // Opens a File Transfer window (docs/FileTransfer.md): the first one is transfer_client() (when that is closed), further ones are made as needed.
@@ -369,6 +398,8 @@ class Desktop {
   void open_computer_manager();
   // Opens a file explorer window: the first one is explorer() (when that is closed), further ones are made as needed and go away when closed.
   FileExplorer* open_explorer(gui::TabFrame* into = nullptr);
+  // Whether open_file() has a program that shows files of that name as what they are.
+  static bool can_show(StringView name);
   // Opens what `path` names the way a double click in a file explorer would: a folder in a file explorer (an open one, else a new one), a
   // picture in Paint, a sound or video in the media player, anything else in a text editor. False if it does not exist.
   bool open_path(StringView path);
@@ -477,6 +508,9 @@ class Desktop {
   static void on_spreadsheet(void* self, gui::Control&);
   static void on_word_processor(void* self, gui::Control&);
   static void on_presenter(void* self, gui::Control&);
+  static void on_pdf_viewer(void* self, gui::Control&);
+  static void on_pdf_web(void* self, gui::Control& sender);
+  static void on_pdf_file(void* self, gui::Control& sender);
   static void on_database_query(void* self, gui::Control&);
   static void on_web_browser(void* self, gui::Control&);
   static bool on_shortcut(void* self, const gui::KeyArgs& args);
@@ -491,6 +525,13 @@ class Desktop {
   static void on_remote_desktop(void* self, gui::Control&);
   static void on_app_manager(void* self, gui::Control&);
   static void on_assistant(void* self, gui::Control&);
+  static void on_maps(void* self, gui::Control&);
+  static void on_bible(void* self, gui::Control&);
+  static void on_knowledge(void* self, gui::Control&);
+  static void on_knowledge_file(void* self, gui::Control&);
+  static void on_knowledge_web(void* self, gui::Control&);
+  static void on_education(void* self, gui::Control&);
+  static void on_education_web(void* self, gui::Control&);
   static int64_t calendar_time(void* self);
   static void on_explorer_properties(void* self, gui::Control&);
   static void on_new_terminal(void* self, gui::Control&);
@@ -569,6 +610,7 @@ class Desktop {
   void setup_spreadsheet(Spreadsheet& sheet);
   void setup_word_processor(WordProcessor& writer);
   void setup_presenter(Presenter& presenter);
+  void setup_pdf_viewer(PdfViewer& viewer);
   void setup_database_query(DatabaseQuery& query);
   void setup_web_browser(WebBrowser& web);
   static void setup_sign_in_browser(void* self, WebBrowser& web);
@@ -590,6 +632,7 @@ class Desktop {
   Spreadsheet* spreadsheet_for(StringView path);
   WordProcessor* word_processor_for(StringView path);
   Presenter* presenter_for(StringView path);
+  PdfViewer* pdf_viewer_for(StringView path);
   DatabaseQuery* database_query_for(StringView path);
 
   allocators::IAllocator& allocator_;
@@ -630,6 +673,7 @@ class Desktop {
   Spreadsheet spreadsheet_;
   WordProcessor word_processor_;
   Presenter presenter_;
+  PdfViewer pdf_viewer_;
   UniquePointer<DatabaseSources> database_sources_;   // the saved database connections (declared before the windows that use it: it goes after them)
   DatabaseQuery database_query_;
   browser::CookieJar cookie_jar_;   // the web browser's cookies, shared by all its windows
@@ -659,6 +703,13 @@ class Desktop {
   ai::AssistantHost assistant_host_;
   AssistantApplications assistant_applications_{allocator_, window_, windows_, start_.menu(), start_};      // (before the window whose thread uses it)
   AssistantWindow assistant_;
+  maps::MapHost maps_host_;
+  MapsWindow maps_;
+  BibleReader bible_;
+  KnowledgeWindow knowledge_;
+  knowledge::KnowledgeHost knowledge_host_;
+  EducationWindow education_;
+  education::EducationHost education_host_;
   MediaPlayer media_player_;
   Graphics3DTest graphics_test_;
   gui::MessageDialog display_confirm_dialog_;   // "keep these display settings?"
@@ -711,6 +762,7 @@ class Desktop {
   List<UniquePointer<Spreadsheet>> extra_sheets_;
   List<UniquePointer<WordProcessor>> extra_writers_;
   List<UniquePointer<Presenter>> extra_presenters_;
+  List<UniquePointer<PdfViewer>> extra_pdfs_;
   List<UniquePointer<DatabaseQuery>> extra_queries_;
   List<UniquePointer<WebBrowser>> extra_browsers_;
   List<UniquePointer<Terminal>> extra_terminals_;

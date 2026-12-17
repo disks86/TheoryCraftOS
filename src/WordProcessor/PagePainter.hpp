@@ -59,7 +59,7 @@ class PagePainter {
     uint32_t text_color = 0xFFFFFFFF;  // of the selected text
   };
 
-  PagePainter(allocators::IAllocator& allocator, FontMeasurer& measurer) : measurer_(measurer), run_(allocator), xs_(allocator) {}
+  PagePainter(allocators::IAllocator& allocator, FontMeasurer& measurer) : measurer_(measurer), run_(allocator), mirrored_(allocator), xs_(allocator) {}
 
   // Draws the lines of `page` whose boxes touch the rows [clip_top, clip_bottom) of the target. (x, y) is where the page's top left
   // corner stands on the target. The paper itself is the caller's to draw.
@@ -72,13 +72,19 @@ class PagePainter {
  private:
   void paint_line(IPageSink& sink, const Document& document, const DocumentLayout& layout, const PlacedLine& placed, int32_t left, int32_t top,
                   const Selection& selection);
+  // The boxes of the bytes [from, to) (of the line) of a line, in pixels of the target, where neighbours join: one for text that runs left
+  // to right, one for every stretch of it in a bidirectional paragraph.
+  template <typename Emit>
+  void for_each_span(const DocumentLayout& layout, const PlacedLine& placed, uint32_t from, uint32_t to, Emit&& emit) const;
   // Text from a pen position (26.6) on a baseline. With `xs`, the glyph of the character at byte i of the text stands at xs[i] instead of
   // where the pen came to, and the bytes [selected_from, selected_to) are drawn in `selected_color`.
-  void draw_text(IPageSink& sink, font::FontHandle font, StringView text, int64_t pen, int32_t baseline, uint32_t color, ArrayView<const int64_t> xs,
+  // `shown` is the text with what is drawn in place of it (mirrored brackets), byte for byte; the glyphs carry the characters of `text`.
+  void draw_text(IPageSink& sink, font::FontHandle font, StringView text, StringView shown, int64_t pen, int32_t baseline, uint32_t color, ArrayView<const int64_t> xs,
                  uint32_t selected_from, uint32_t selected_to, uint32_t selected_color);
 
   FontMeasurer& measurer_;
   font::GlyphRun run_;
+  String mirrored_;    // a right-to-left run with its brackets turned round
   List<int64_t> xs_;   // of the line being drawn: where each of its bytes starts, and where the last one ends (26.6, on the target)
 };
 

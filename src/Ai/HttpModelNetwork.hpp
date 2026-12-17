@@ -33,10 +33,13 @@ namespace ai {
 class HttpModelNetwork final : public IModelNetwork {
  public:
   // `tls` (nullptr: https cannot be used) must outlive this.
-  HttpModelNetwork(allocators::IAllocator& allocator, const network::TlsConfig* tls) : allocator_(allocator), tls_(tls), error_(allocator) {}
+  // `agent` (a string constant): what the requests say they come from.
+  HttpModelNetwork(allocators::IAllocator& allocator, const network::TlsConfig* tls, StringView agent = "TheoryCraftOS-Assistant/1.0") : allocator_(allocator), tls_(tls), agent_(agent), error_(allocator) {}
 
   bool fetch(StringView url, StringView accept, uint64_t max_bytes, String* body, uint32_t* status) override;
-  bool download(StringView url, uint64_t offset, uint64_t* start, Sink sink, void* context, const bool* cancel) override;
+  bool download(StringView url, uint64_t offset, uint64_t* start, Sink sink, void* context, const bool* cancel) override { return download_part(url, offset, 0, start, sink, context, cancel); }
+  // The same for `bytes` bytes only (0: to the end).
+  bool download_part(StringView url, uint64_t offset, uint64_t bytes, uint64_t* start, Sink sink, void* context, const bool* cancel);
   StringView last_error() const override { return error_; }
 
  private:
@@ -46,6 +49,7 @@ class HttpModelNetwork final : public IModelNetwork {
 
   allocators::IAllocator& allocator_;
   const network::TlsConfig* tls_;
+  StringView agent_;
   String error_;
 };
 

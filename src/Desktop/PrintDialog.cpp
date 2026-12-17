@@ -286,7 +286,7 @@ bool PrintDialog::show(WindowManager& manager, Kind kind, StringView title, Hand
   set_title(title);
   picture_row_.set_visible(kind == Kind::Picture);
   stretch_row_.set_visible(kind == Kind::Picture);
-  range_row_.set_visible(kind == Kind::Text);
+  range_row_.set_visible(has_pages());
   message_.set_text(StringView());
   loading_ = true;   // the choices go back to their starting values without the preview following each one
   copies_.set_value(1);
@@ -399,7 +399,7 @@ void PrintDialog::gather() {
   if (quality_.selected_index() >= 0 && static_cast<uint32_t>(quality_.selected_index()) < dpi_count_) options_.dpi = dpis_[quality_.selected_index()];
   options_.copies = static_cast<uint16_t>(copies_.value());
   options_.toner_save = toner_.checked();
-  if (kind_ == Kind::Text && page_range_.checked()) {
+  if (has_pages() && page_range_.checked()) {
     from_page_.normalize();
     to_page_.normalize();
     options_.first_page = static_cast<uint32_t>(from_page_.value());
@@ -431,7 +431,8 @@ void PrintDialog::relayout() {
 
 void PrintDialog::update_pages() {
   const uint32_t pages = preview_.page_count();
-  const int32_t last = pages ? static_cast<int32_t>(pages) : 1;
+  const uint32_t all = kind_ == Kind::Picture ? picture_pages_ : pages;
+  const int32_t last = all ? static_cast<int32_t>(all) : 1;
   const bool was_loading = loading_;
   loading_ = true;
   from_page_.set_range(1, last);
@@ -441,7 +442,7 @@ void PrintDialog::update_pages() {
     to_page_.set_value(last);
   }
   loading_ = was_loading;
-  const bool ranged = page_range_.checked() && kind_ == Kind::Text;
+  const bool ranged = page_range_.checked() && has_pages();
   from_page_.set_enabled(ranged);
   to_page_.set_enabled(ranged);
   String text(allocator());
@@ -476,7 +477,7 @@ void PrintDialog::on_from(void* self, Control&) {   // the range stays in order,
   auto* d = static_cast<PrintDialog*>(self);
   if (d->loading_) return;
   if (d->to_page_.value() < d->from_page_.value()) d->to_page_.set_value(d->from_page_.value());
-  if (d->page_range_.checked()) {
+  if (d->page_range_.checked() && d->kind_ == Kind::Text) {
     d->preview_.set_page(static_cast<uint32_t>(d->from_page_.value() - 1));
     d->update_pages();
   }

@@ -28,6 +28,7 @@
 #include "Font/FontSet.hpp"
 #include "Paint/HitTest.hpp"
 #include "Gui/Control.hpp"
+#include "Gui/Controls/PageText.hpp"
 #include "Gui/Controls/PageRasterizer.hpp"
 #include "Gui/Controls/ScrollBar.hpp"
 #include "Utility/UniquePointer.hpp"
@@ -45,17 +46,47 @@ class PageView : public Control {
   void set_document(UniquePointer<browser::HtmlDocument> document, bool keep_scroll = false);
   const browser::HtmlDocument* document() const { return document_.get(); }
 
-  // --- The page as pixels (what the browser uses). Shows a picture made by browser::Page::render_picture(): it is drawn at its size in CSS pixels, scrolls by
+  // --- The page as pixels (what the browser uses). Shows a picture made by browser::Page::render_picture(): it is drawn at its size, scrolls by
   // pixels, and what is under the pointer is found in it. Showing a picture replaces the document, and the other way round. The picture is laid out for
   // viewport_width() (the control's width less the scroll bar), which fires the resize handler whenever it or viewport_height() changes.
   void set_picture(UniquePointer<browser::PagePicture> picture, bool keep_scroll = false);
   const browser::PagePicture* picture() const { return picture_.get(); }
   bool shows_picture() const { return picture_mode_; }
-  int32_t viewport_width() const { return viewport_w_; }
-  int32_t viewport_height() const { return viewport_h_; }
-  int32_t scroll_y() const { return scroll_y_; }
-  void scroll_to_y(int32_t y);
-  void scroll_by_y(int32_t dy);
+  // Everything the view says and is told about the page (its size, where it is scrolled to, where a click was) is in CSS pixels, whatever the zoom.
+  int32_t viewport_width() const { return to_css(viewport_w_, zoom_); }
+  int32_t viewport_height() const { return to_css(viewport_h_, zoom_); }
+  int32_t scroll_y() const { return to_css(scroll_y_, picture_zoom()); }
+  void scroll_to_y(int32_t y) { scroll_to_row(from_css(y)); }
+
+  // --- Zoom: how large a CSS pixel is, in percent. A new one changes the viewport, which fires the resize handler: whoever lays the page out then does so
+  // again and gives the view a picture of that zoom (PagePicture::set_zoom). The picture on show stays until then.
+  static constexpr uint32_t kMinZoom = 50, kMaxZoom = 300;
+  uint32_t zoom() const { return zoom_; }
+  void set_zoom(uint32_t percent);
+  // The next larger or smaller of the usual sizes (the same one at the end of them).
+  static uint32_t next_zoom(uint32_t percent, bool larger);
+
+  // --- Selecting text (a picture only): with the mouse (a drag, a double click takes the word), and with Shift and the arrow keys, Home and End.
+  // Ctrl+C or Ctrl+Insert copies it, Ctrl+A selects the whole page.
+  bool has_selection() const { return picture_mode_ && anchor_ != caret_; }
+  [[nodiscard]] bool selected_text(String* out) const;
+  bool copy_selection();      // false: nothing is selected, or it could not be copied
+  void select_all();
+  void clear_selection();
+  // Fires when the text that is selected changes (also when it goes with the page).
+  void on_selection_changed(Handler handler) { UiGuard lock(this); selection_handler_ = handler; }
+  // What time it is in milliseconds, for double clicks (it must outlive the view; nullptr: there are none).
+  void set_clock(const uint64_t* now_ms) { UiGuard lock(this); clock_ = now_ms; }
+
+  // --- Finding words on the page (a picture only), whatever their case and accents. All places are marked; the current one is selected and scrolled to.
+  // Looks for `words` ("": no more) and goes to the first place from the selection or the top of the view on. The words are looked for again in every new
+  // picture of the page. False: they are not there.
+  bool find(StringView words);
+  bool find_next(bool forward);      // round the end of the page
+  void stop_finding();               // no place is marked any more; what is selected stays
+  bool at_found() const { return found_at_ < found_.count() && selection() == found_[found_at_]; }      // the current one is selected
+  uint64_t find_count() const { return found_.count(); }
+  uint64_t find_index() const { return found_at_; }      // which of them is the current one
   // The serial of the link element the pointer is on or that was clicked (0: none).
   uint32_t hovered_link_node() const { return hovered_link_node_; }
 
@@ -72,6 +103,23 @@ class PageView : public Control {
   void on_pointer_changed(Handler handler) { UiGuard lock(this); pointer_handler_ = handler; }
   uint32_t pointer_node() const { return pointer_node_; }
   bool pointer_pressed() const { return pointer_pressed_; }
+
+  // --- What the mouse does, for the page's scripts
+  // Every move, press and release over the page, in order (a move that nobody has read yet is replaced by the next one). The handler is fired when one comes;
+  // take_mouse() reads them. (x, y) is a place in the page in CSS pixels, `node` the serial of what is there (0: nothing). A drag goes on outside the control.
+  struct MouseInput {
+    enum class Kind : uint8_t { Move, Down, Up, Leave };
+    Kind kind = Kind::Move;
+    MouseButton button = MouseButton::None;
+    bool left = false, right = false, middle = false;      // what is held after it
+    uint8_t modifiers = 0, clicks = 1;                     // modifier:: bits; the how manieth press in a row
+    uint32_t node = 0;
+    int32_t x = 0, y = 0;
+  };
+  void on_mouse_input(Handler handler) { UiGuard lock(this); mouse_handler_ = handler; }
+  bool take_mouse(MouseInput* out);
+  // The page took the press that is going on for itself (preventDefault() of mousedown): it selects no text.
+  void drop_press();
 
   // --- Clicks on the page itself
   // Fires when the pointer is pressed and released on the same piece of text that came from a node of the page (Run::node); clicked_node() is that node's
@@ -116,7 +164,8 @@ class PageView : public Control {
   // With a capture mode, keys go to the page (a control being typed in) before the view scrolls with them: kCaptureTab takes Tab only (it focuses the first
   // control), kCaptureAll takes every key but those held with Control or Alt. A taken key is queued and the handler fired; take_key() reads the queue, and
   // scroll_key() does what the view does with a key that the page did not want.
-  enum : uint8_t { kCaptureNone = 0, kCaptureTab = 1, kCaptureAll = 2 };
+  // kCaptureHeard is for a page that listens for keys while nothing in it has the focus: like kCaptureAll, but Ctrl+A and Ctrl+C stay the view's.
+  enum : uint8_t { kCaptureNone = 0, kCaptureTab = 1, kCaptureAll = 2, kCaptureHeard = 3 };
   void on_key_pressed(Handler handler) { UiGuard lock(this); key_handler_ = handler; }
   void set_capture_keys(uint8_t mode) { UiGuard lock(this); capture_ = mode; }
   bool take_key(KeyArgs* out);
@@ -138,6 +187,7 @@ class PageView : public Control {
   void on_mouse_move(const MouseArgs& args) override;
   void on_mouse_up(const MouseArgs& args) override;
   void on_mouse_leave() override;
+  CursorShape cursor_shape(int32_t x, int32_t y) const override;
   bool on_key(const KeyArgs& args) override;
   void describe(ControlDescription* out) const override;
   void reveal_part(uint32_t key) override;
@@ -146,6 +196,27 @@ class PageView : public Control {
   Size default_size() const override { return {320, 200}; }
 
  private:
+  static int32_t to_css(int32_t pixels, uint32_t zoom) { return zoom == 100 ? pixels : static_cast<int32_t>(int64_t{pixels} * 100 / zoom); }
+  uint32_t picture_zoom() const { return picture_ ? picture_->zoom : zoom_; }
+  int32_t from_css(int32_t y) const {      // (rounded up, so that scroll_y() gives the same again)
+    const uint32_t zoom = picture_zoom();
+    return zoom == 100 || y <= 0 ? y : y >= INT32_MAX / 4 ? INT32_MAX / 4 : static_cast<int32_t>((int64_t{y} * zoom + 99) / 100);
+  }
+  // The same in pixels of the screen.
+  void scroll_to_row(int32_t y);
+  void scroll_by_y(int32_t dy) { scroll_to_row(scroll_y_ + dy); }
+  // The text of the picture on show (made when it is first wanted); nullptr: there is none.
+  PageText* page_text();
+  TextRange selection() const { return anchor_ < caret_ ? TextRange{anchor_, caret_} : TextRange{caret_, anchor_}; }
+  void select(uint32_t anchor, uint32_t caret);
+  bool text_position(int32_t x, int32_t y, uint32_t* position);      // a point of this control
+  bool selects_at(int32_t x, int32_t y) const;                       // does a press there begin a selection?
+  void drag_selection(int32_t x, int32_t y);
+  bool selection_key(const KeyArgs& args);
+  void reveal(TextRange range);
+  void search_page();      // found_ from find_words_
+  void go_to_found(uint64_t index);
+  void paint_marks(graphics::IRenderer2D& r, const Painter& painter, int32_t left, int32_t top, uint32_t paper);
   void measure();       // columns_, rows_ and the scroll bar from the size, and the layout when it is stale
   void sync_scroll_bar();
   bool locate(int32_t x, int32_t y, uint32_t* line, uint32_t* column) const;
@@ -190,6 +261,18 @@ class PageView : public Control {
   uint32_t asked_w_ = 0, asked_h_ = 0;
   UniquePointer<font::FontSet> fonts_;   // the painter's fonts (made with the first picture): the page was measured with another set, on another thread
   bool picture_mode_ = false;
+  uint32_t zoom_ = 100;
+  PageText text_;
+  bool text_made_ = false;
+  uint32_t anchor_ = 0, caret_ = 0;      // the selection, as places in the text
+  bool pressed_text_ = false, selecting_ = false;
+  int32_t press_x_ = 0, press_y_ = 0;
+  uint64_t press_time_ = 0;
+  const uint64_t* clock_ = nullptr;
+  String find_words_, fallback_;         // (fallback_: the clipboard when the window has none)
+  List<TextRange> found_;
+  uint64_t found_at_ = 0;
+  Handler selection_handler_;
   int32_t scroll_y_ = 0, viewport_w_ = 1, viewport_h_ = 1, notified_w_ = 0, notified_h_ = 0;
   uint32_t hovered_link_node_ = 0;
   int32_t cursor_x_ = -1, cursor_y_ = -1;
@@ -204,6 +287,15 @@ class PageView : public Control {
   bool pointer_pressed_ = false;
   Handler pointer_handler_;
   void set_pointer(uint32_t node, bool pressed);
+  static constexpr uint32_t kMouseQueue = 32;
+  MouseInput mouse_queue_[kMouseQueue];
+  uint32_t mouse_first_ = 0, mouse_count_ = 0;
+  bool left_ = false, right_ = false, middle_ = false;      // the buttons held
+  uint64_t down_time_ = 0;                                  // the last press: when, where, and the how manieth in a row
+  int32_t down_x_ = 0, down_y_ = 0;
+  uint8_t down_clicks_ = 0;
+  Handler mouse_handler_;
+  void note_mouse(MouseInput::Kind kind, const MouseArgs& args);
   Handler link_handler_, hover_handler_, node_handler_, resize_handler_, key_handler_, scroll_handler_;
   uint8_t capture_ = kCaptureNone, queued_ = 0;
   KeyArgs queue_[16];

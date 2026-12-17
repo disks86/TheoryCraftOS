@@ -108,8 +108,18 @@ class DocumentLayout {
   uint32_t first_line_of_page(uint32_t page) const { return page < page_first_.count() ? page_first_[page] : line_count(); }
   // The placed line a position is on.
   uint32_t line_of(Position position) const;
-  // 26.6, from the left edge of the text area: where the character at `offset` of the line's paragraph starts.
+  // 26.6, from the left edge of the text area: where the character at `offset` of the line's paragraph starts (its right edge, if it runs
+  // from right to left).
   int32_t x_of(const PlacedLine& placed, uint32_t offset) const;
+  // Whether the paragraph holds text that runs from right to left: its characters are then not in the order of their bytes, and the
+  // functions below say where each one is.
+  bool is_bidirectional(uint32_t paragraph) const { return layouts_[paragraph]->levels.count() != 0; }
+  // Whether the paragraph itself reads from right to left (it starts at the right edge).
+  bool is_right_to_left(uint32_t paragraph) const { return layouts_[paragraph]->base_level != 0; }
+  // In a bidirectional paragraph. Whether the character at `offset` runs right to left, and (26.6, from the left edge of the text area)
+  // where the pen stands to draw it: the left edge of its box, or the middle of its place on the letter for a Hebrew mark.
+  bool runs_right_to_left(const PlacedLine& placed, uint32_t offset) const { return (layouts_[placed.paragraph]->levels[offset] & 1) != 0; }
+  int32_t visual_x_of(const PlacedLine& placed, uint32_t offset) const { return layouts_[placed.paragraph]->lefts[offset]; }
   // 26.6: how far the pen moves for the character that starts at `offset` (0 for the other bytes of a character).
   int32_t advance_of(const PlacedLine& placed, uint32_t offset) const {
     const ParagraphLayout& layout = *layouts_[placed.paragraph];
@@ -136,15 +146,20 @@ class DocumentLayout {
  private:
   struct ParagraphLayout {
     static constexpr uint8_t kContinuation = 1 << 0, kBlank = 1 << 1, kBreak = 1 << 2;
-    explicit ParagraphLayout(allocators::IAllocator& allocator) : advances(allocator), kinds(allocator), lines(allocator) {}
+    explicit ParagraphLayout(allocators::IAllocator& allocator) : advances(allocator), kinds(allocator), lines(allocator), levels(allocator), lefts(allocator) {}
     List<int32_t> advances;   // per byte of the text: see ITextMeasurer::measure
     List<uint8_t> kinds;      // per byte: not the first of its character, a blank (stretched on a justified line), a soft line break
     List<Line> lines;
+    // Only for a paragraph with right-to-left text (empty otherwise), per byte: its direction (WordProcessor/Bidi.hpp) and visual_x_of().
+    List<uint8_t> levels;
+    List<int32_t> lefts;
+    uint8_t base_level = 0;
     uint32_t revision = 0;
   };
 
   int32_t to_fixed(int64_t twips) const { return static_cast<int32_t>(twips * 64 * zoom_ / 1500); }
   UniquePointer<ParagraphLayout> set_paragraph(const Paragraph& paragraph, ITextMeasurer& measurer) const;
+  [[nodiscard]] bool place_visually(const Paragraph& paragraph, const Line& line, ParagraphLayout* layout) const;
   [[nodiscard]] bool stack(const Document& document);
   void clear();
 
