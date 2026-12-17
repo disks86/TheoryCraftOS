@@ -388,6 +388,23 @@ static void test_inline_and_misc() {
 }
 
 // Truncated and corrupted markup lays out without a sanitizer report.
+// direction: rtl: the first column is the rightmost, spans and collapsed borders go with it
+static void test_right_to_left() {
+  Laid p(page("<table id=t dir=rtl cellspacing=0 cellpadding=0><tr><td id=a>aaaa</td><td id=b>bb</td></tr><tr><td id=c colspan=2>c</td></tr><tr><td id=d rowspan=2>d</td><td id=e>e</td></tr><tr><td id=f>f</td></tr></table>").c_str());
+  CHECK(p.ok && px(p.at("t").width) == 48 && p.abs_x("t") == 0);   // (the table's own place is its parent's business)
+  CHECK(p.abs_x("a") == 16 && p.abs_x("b") == 0 && p.abs_x("c") == 0 && px(p.at("c").width) == 48 && p.abs_x("d") == 16 && p.abs_x("e") == 0 && p.abs_x("f") == 0);
+  const Box& a = p.at("a");
+  CHECK(px(a.width) == 32 && px(p.at("d").fragments[0].x) == 24);   // (the cells' text begins at the right)
+  Laid q(page("<div dir=rtl><table id=t cellspacing=5 cellpadding=0><tr><td id=a>aaaa</td><td id=b>bb</td></tr></table></div>").c_str());
+  CHECK(q.abs_x("t") == 800 - 63 && q.abs_x("a") == 800 - 5 - 32 && q.abs_x("b") == 800 - 5 - 32 - 5 - 16);
+  // a wide border on the first cell's outer side: the table's right side has it when it runs from right to left
+  Laid r(page("<table id=t dir=rtl style='border-collapse:collapse'><tr><td id=a style='padding:0;border-right:8px solid #f00'>aa</td><td id=b style='padding:0;border-left:2px solid #00f'>b</td></tr></table>").c_str());
+  CHECK(px(r.at("t").border.right) == 4 && px(r.at("a").border.right) == 4 && px(r.at("b").border.left) == 1 && px(r.at("t").border.left) == 1 && r.abs_x("a") > r.abs_x("b"));
+  // a table too wide for its room sticks out at the left
+  Laid s(page("<div dir=rtl style='width:40px'><table id=t cellspacing=0 cellpadding=0><tr><td>abcdefghij</td></tr></table></div>").c_str());
+  CHECK(s.abs_x("t") == -40);
+}
+
 static void test_robustness() {
   static const char kDoc[] =
       "<table border=1 cellpadding=2 width=90%><caption>c</caption><thead><tr><th>h1<th colspan=2>h2</thead><tbody><tr><td rowspan=2>a<td>b<td>c<tr><td colspan=3>d"
@@ -432,6 +449,7 @@ int main() {
   test_anonymous_boxes();
   test_nested_and_layout_tables();
   test_inline_and_misc();
+  test_right_to_left();
   test_robustness();
   CHECK(g_alloc.live == 0);
   if (g_failed) {

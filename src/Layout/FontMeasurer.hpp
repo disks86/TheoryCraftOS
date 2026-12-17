@@ -32,6 +32,15 @@ class FontMeasurer final : public ITextMeasurer {
 
   TextMetrics metrics(const browser::Style& style) override;
   LayoutUnit width(const browser::Style& style, StringView text) override;
+  LayoutUnit run_width(const browser::Style& style, StringView text, TextRun run) override;
+
+  // A whole line of text of its own (a form control's value, a list marker): how it is put in order in a box with this style, and its glyphs.
+  static font::TextOrder line_order(const browser::Style& style) {
+    return style.unicode_bidi == browser::UnicodeBidi::Plaintext ? font::TextOrder::LineAuto
+           : style.direction == browser::Direction::Rtl          ? font::TextOrder::LineRightToLeft
+                                                                 : font::TextOrder::LineLeftToRight;
+  }
+  [[nodiscard]] bool shape_line(const browser::Style& style, StringView text, font::GlyphRun* run);
 
   // The font a style asks for (cached: styles of a page are few).
   font::FontHandle handle_for(const browser::Style& style);

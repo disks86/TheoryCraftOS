@@ -667,6 +667,21 @@ Value attributes_value(DomBindings::Impl& c, dom::Node* n) {
   return Value::make_object(list);
 }
 
+// Scrolls an element (the root one: the page) to `x` and `y`; a null one stays. NaN and the infinities count as 0.
+void scroll_element(DomBindings::Impl& c, dom::Node* n, const double* x, const double* y) {
+  const auto whole = [](double v) { return !(v > 0) || v - v != 0 ? 0 : v > 100000000 ? 100000000 : static_cast<int32_t>(v + 0.5); };
+  if (n == (c.doc.quirks_mode ? c.doc.body() : c.doc.document_element())) {
+    if (!y || whole(*y) == c.scroll_line) return;
+    c.scroll_line = whole(*y);
+    c.host.scroll_to(c.scroll_line);
+    update_metrics(c);
+    return;
+  }
+  IDomHost::ScrollBox at;
+  c.host.scroll_box(n, &at);   // (one that is not laid out yet: from the start)
+  c.host.scroll_box_to(n, x ? whole(*x) : at.x, y ? whole(*y) : at.y);
+}
+
 bool node_get(Vm& vm, JsObject* o, JsString* key, Value* out) {
   dom::Node* n = static_cast<dom::Node*>(o->host_data);
   DomBindings::Impl& c = impl(vm);
@@ -888,6 +903,17 @@ bool node_get(Vm& vm, JsObject* o, JsString* key, Value* out) {
       double size = width ? view.width : view.height;
       if ((IS("scrollWidth") || IS("scrollHeight")) && c.host.node_rect(n, box) && (width ? box[2] : box[3]) > size) size = width ? box[2] : box[3];
       *out = num_value(static_cast<double>(static_cast<int64_t>(size + 0.5)));
+      return true;
+    }
+    IDomHost::ScrollBox scrolls;
+    if (element && (IS("scrollWidth") || IS("scrollHeight")) && c.host.scroll_box(n, &scrolls)) {
+      *out = num_value(IS("scrollWidth") ? scrolls.width + scrolls.max_x : scrolls.height + scrolls.max_y);
+      return true;
+    }
+    if (element && (IS("scrollTop") || IS("scrollLeft"))) {
+      const bool down = IS("scrollTop");
+      if (viewport_element) *out = num_value(down ? c.scroll_line : 0);
+      else if (c.host.scroll_box(n, &scrolls)) *out = num_value(down ? scrolls.y : scrolls.x);
       return true;
     }
     if (element && (IS("offsetWidth") || IS("offsetHeight") || IS("clientWidth") || IS("clientHeight") || IS("scrollWidth") || IS("scrollHeight")) && c.host.node_rect(n, box)) {
@@ -1252,7 +1278,13 @@ HostClass::Set node_set(Vm& vm, JsObject* o, JsString* key, const Value& value) 
     if (!arg_text(vm, value, &text)) [[unlikely]] return HostClass::Set::Threw;
     return done(dom::set_attribute(n, "style", text.view()));
   }
-  if (IS("scrollTop") || IS("scrollLeft") || IS("offsetWidth") || IS("offsetHeight") || IS("classList") || IS("dataset") || IS("attributes") || IS("tagName") || IS("children") ||
+  if (IS("scrollTop") || IS("scrollLeft")) {
+    double to;
+    if (!vm.to_number(value, &to)) [[unlikely]] return HostClass::Set::Threw;
+    if (element) scroll_element(c, n, IS("scrollLeft") ? &to : nullptr, IS("scrollTop") ? &to : nullptr);
+    return HostClass::Set::Handled;
+  }
+  if (IS("offsetWidth") || IS("offsetHeight") || IS("classList") || IS("dataset") || IS("attributes") || IS("tagName") || IS("children") ||
       IS("parentNode") || IS("childNodes") || IS("nodeType") || IS("nodeName"))
     return HostClass::Set::Handled;   // (read-only or without effect here)
   if (IS("value") && n->is_tag("textarea")) {
@@ -1814,6 +1846,43 @@ NATIVE(el_rect) {
   *result = Value::make_object(r);
   return true;
 }
+
+// element.scrollTo(x, y) / scrollTo({left, top}), and scrollBy: what is not given stays.
+bool scroll_element_by_args(Vm& vm, const Value& self, const Value* args, uint32_t argc, bool by) {
+  DomBindings::Impl& c = impl(vm);
+  dom::Node* n = node_of(self);
+  if (!n || !n->is_element()) return true;
+  double x = 0, y = 0;
+  bool has_x = false, has_y = false;
+  const Value a0 = arg_at(args, argc, 0);
+  if (argc >= 2) {
+    if (!vm.to_number(a0, &x) || !vm.to_number(args[1], &y)) return false;
+    has_x = has_y = true;
+  } else if (a0.is_object()) {
+    Value v;
+    if (!vm.get_named(a0, "left", &v)) return false;
+    if (!v.is_undefined()) {
+      if (!vm.to_number(v, &x)) return false;
+      has_x = true;
+    }
+    if (!vm.get_named(a0, "top", &v)) return false;
+    if (!v.is_undefined()) {
+      if (!vm.to_number(v, &y)) return false;
+      has_y = true;
+    }
+  }
+  if (by) {
+    IDomHost::ScrollBox at;
+    const bool viewport = n == (c.doc.quirks_mode ? c.doc.body() : c.doc.document_element());
+    if (!viewport && !c.host.scroll_box(n, &at)) return true;
+    x += viewport ? 0 : at.x;
+    y += viewport ? c.scroll_line : at.y;
+  }
+  scroll_element(c, n, has_x ? &x : nullptr, has_y ? &y : nullptr);
+  return true;
+}
+NATIVE(el_scroll_to) { return scroll_element_by_args(vm, self, args, argc, false); }
+NATIVE(el_scroll_by) { return scroll_element_by_args(vm, self, args, argc, true); }
 
 NATIVE(el_scroll_into_view) {
   (void)args; (void)argc;
@@ -2610,8 +2679,9 @@ bool install_nodes(DomBindings::Impl& c) {
   vm.define_native(ep, "focus", do_nothing, 0);
   vm.define_native(ep, "blur", do_nothing, 0);
   vm.define_native(ep, "scrollIntoView", el_scroll_into_view, 0);
-  vm.define_native(ep, "scrollTo", do_nothing, 0);
-  vm.define_native(ep, "scrollBy", do_nothing, 0);
+  vm.define_native(ep, "scrollTo", el_scroll_to, 0);
+  vm.define_native(ep, "scroll", el_scroll_to, 0);
+  vm.define_native(ep, "scrollBy", el_scroll_by, 0);
   vm.define_native(ep, "getElementsByName", node_get_by_name, 1);
 
   JsObject* dp = c.document_proto;

@@ -144,6 +144,9 @@ class Builder final : public browser::IContainerSizes {
     build_node(html, root_style, root, 1);
     sheet_.swap_container_sizes(outer_sizes_);
     if (failed_) return false;
+    // (the page as a whole runs as its root element does)
+    for (const BoxId id : tree_.box(root).children)
+      if (tree_.box(id).node == html->serial) tree_.box(root).style.direction = tree_.box(id).style.direction;
     finalize(root);
     return !failed_;
   }
@@ -546,6 +549,7 @@ class Builder final : public browser::IContainerSizes {
         if (anon == kNoBox) { failed_ = true; return; }
         Style& as = tree_.box(anon).style;
         as.display = Display::Block;
+        as.unicode_bidi = tree_.box(id).style.unicode_bidi;   // (not inherited, but this is still the text of the box it stands in)
         tree_.box(anon).inline_content = true;
         tree_.box(anon).establishes_bfc = flex;   // (an item of a flex or grid container)
         tree_.box(anon).parent = id;

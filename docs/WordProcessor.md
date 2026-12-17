@@ -157,7 +157,8 @@ Formatting survives cut, copy and paste inside one Word Processor window; the sy
 - The clipboard carries formatting only inside one window; between windows and to other applications it is plain text.
 - Typing is what the keyboard driver delivers (ASCII); other characters arrive by paste or from a file, and are shown with the
   bundled fonts' coverage.
-- Text runs left to right; there is no bidirectional layout and no hyphenation.
+- Hebrew and Arabic text is ordered from right to left line by line (implicit levels only: no embeddings, isolates or bracket pairs) and
+  Arabic letters join, but a paragraph has no direction setting of its own. There is no hyphenation.
 - Spelling and grammar are US English only, as the proofing service is.
 - PDF export writes plain PDF 1.7: no structure tree (tagged PDF for screen readers), no bookmarks, no PDF/A metadata. The console font's
   Type 3 glyphs are drawn only when the bundled fonts are missing, which the host tests cannot arrange; that path is checked by review.

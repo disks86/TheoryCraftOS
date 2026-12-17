@@ -607,7 +607,7 @@ bool dispatch_event(DomBindings::Impl& c, dom::Node* target, bool target_is_wind
     if (activation && activation->is_tag("input") && dom::input_type(activation) == dom::InputType::Checkbox) {
       was_checked = dom::is_checked(activation);
       was_indeterminate = activation->form_state & dom::kFormIndeterminate;
-      activation->form_state &= static_cast<uint8_t>(~dom::kFormIndeterminate);
+      activation->form_state &= static_cast<uint16_t>(~dom::kFormIndeterminate);
       dom::set_checked(activation, !was_checked);
     } else if (activation && activation->is_tag("input") && dom::input_type(activation) == dom::InputType::Radio) {
       was_checked = dom::is_checked(activation);

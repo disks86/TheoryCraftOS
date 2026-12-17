@@ -509,9 +509,10 @@ void sort_edges(ArrayView<Edge> e) {
   }
 }
 
-// The pixels (centres inside) of the polygons, as horizontal spans in the clip.
-bool scan_fill(allocators::IAllocator& a, const List<CanvasPoint>& pts, const List<Path::Sub>& subs, bool even_odd, int32_t cx0, int32_t cy0, int32_t cx1, int32_t cy1,
-               List<CanvasSpan>* out) {
+// The pixels (centres inside) of the polygons, scaled by sx and sy, as horizontal spans in the clip: emit(y, x0, x1), row by row. False if it says so.
+template <typename Emit>
+bool scan_rows(allocators::IAllocator& a, const List<CanvasPoint>& pts, const List<Path::Sub>& subs, bool even_odd, int32_t cx0, int32_t cy0, int32_t cx1, int32_t cy1, double sx,
+               double sy, Emit&& emit) {
   if (cx1 <= cx0 || cy1 <= cy0) return true;
   List<Edge> edges(a);
   double min_y = 1e300, max_y = -1e300;
@@ -519,8 +520,9 @@ bool scan_fill(allocators::IAllocator& a, const List<CanvasPoint>& pts, const Li
     const Path::Sub& sub = subs[s];
     if (sub.count < 3) continue;
     for (uint32_t i = 0; i < sub.count; ++i) {
-      const CanvasPoint& p = pts[sub.first + i];
-      const CanvasPoint& q = pts[sub.first + (i + 1) % sub.count];
+      const CanvasPoint& from = pts[sub.first + i];
+      const CanvasPoint& to = pts[sub.first + (i + 1) % sub.count];
+      const CanvasPoint p{from.x * sx, from.y * sy}, q{to.x * sx, to.y * sy};
       if (p.y == q.y || p.x != p.x || p.y != p.y || q.x != q.x || q.y != q.y) continue;
       Edge e;
       if (p.y < q.y) e = Edge{p.x, p.y, q.x, q.y, 1};
@@ -576,12 +578,84 @@ bool scan_fill(allocators::IAllocator& a, const List<CanvasPoint>& pts, const Li
         if (x0 < cx0) x0 = cx0;
         if (x1 > cx1) x1 = cx1;
         if (x1 > x0) {
-          if (out->count() >= kMaxSpans || !out->push_back(CanvasSpan{y, x0, x1})) return false;
+          if (!emit(y, x0, x1)) return false;
         }
       }
     }
   }
   return true;
+}
+
+// The same as a list, whole pixels only.
+bool scan_fill(allocators::IAllocator& a, const List<CanvasPoint>& pts, const List<Path::Sub>& subs, bool even_odd, int32_t cx0, int32_t cy0, int32_t cx1, int32_t cy1,
+               List<CanvasSpan>* out) {
+  return scan_rows(a, pts, subs, even_odd, cx0, cy0, cx1, cy1, 1, 1,
+                   [&](int32_t y, int32_t x0, int32_t x1) { return out->count() < kMaxSpans && out->push_back(CanvasSpan{y, x0, x1, 255}); });
+}
+
+// Whether the polygons have only upright and level edges between whole pixels, so that no pixel is covered in part.
+bool on_pixels(const List<CanvasPoint>& pts, const List<Path::Sub>& subs) {
+  for (const Path::Sub& sub : subs.view()) {
+    if (sub.count < 3) continue;
+    for (uint32_t i = 0; i < sub.count; ++i) {
+      const CanvasPoint& p = pts[sub.first + i];
+      const CanvasPoint& q = pts[sub.first + (i + 1) % sub.count];
+      if ((p.x != q.x && p.y != q.y) || dfloor(p.x) != p.x || dfloor(p.y) != p.y) return false;
+    }
+  }
+  return true;
+}
+
+// The pixels that the polygons cover, with how much of each: spans of equal coverage, in order, none empty. A pixel has 8 rows of 32 places.
+bool scan_cover(allocators::IAllocator& a, const List<CanvasPoint>& pts, const List<Path::Sub>& subs, bool even_odd, int32_t cx0, int32_t cy0, int32_t cx1, int32_t cy1,
+                List<CanvasSpan>* out) {
+  constexpr int32_t kRows = 8, kPlaces = 32, kWhole = kRows * kPlaces;
+  constexpr int32_t kFarthest = 1 << 24;      // (so that the places can be counted)
+  if (cx1 <= cx0 || cy1 <= cy0) return true;
+  if (on_pixels(pts, subs) || cx0 < -kFarthest || cy0 < -kFarthest || cx1 > kFarthest || cy1 > kFarthest) return scan_fill(a, pts, subs, even_odd, cx0, cy0, cx1, cy1, out);
+  struct Cell {
+    int32_t part = 0;        // places of this pixel alone
+    int32_t change = 0;      // how many more are covered from this pixel on
+  };
+  List<Cell> cells(a);
+  for (uint32_t left = static_cast<uint32_t>(cx1 - cx0) + 1; left > 0; --left)
+    if (!cells.push_back(Cell{})) [[unlikely]] return false;
+  int32_t row = 0, first = 0, last = -1;      // (the cells that were touched)
+  const auto flush = [&] {
+    int32_t run = 0, start = first, shown = 0;
+    for (int32_t x = first; x <= last; ++x) {
+      Cell& cell = cells[static_cast<uint32_t>(x)];
+      run += cell.change;
+      const int32_t places = run + cell.part, level = places >= kWhole ? 255 : places * 255 / kWhole;
+      cell = Cell();
+      if (level == shown) continue;
+      if (shown > 0 && (out->count() >= kMaxSpans || !out->push_back(CanvasSpan{row, cx0 + start, cx0 + x, static_cast<uint8_t>(shown)}))) return false;
+      start = x, shown = level;
+    }
+    const int32_t end = last + 1;
+    last = -1;
+    return shown <= 0 || start >= end || (out->count() < kMaxSpans && out->push_back(CanvasSpan{row, cx0 + start, cx0 + end, static_cast<uint8_t>(shown)}));
+  };
+  const bool scanned = scan_rows(a, pts, subs, even_odd, cx0 * kPlaces, cy0 * kRows, cx1 * kPlaces, cy1 * kRows, kPlaces, kRows, [&](int32_t y, int32_t x0, int32_t x1) {
+    const int32_t at = y >= 0 ? y / kRows : -((-y + kRows - 1) / kRows);
+    if (at != row && last >= 0 && !flush()) return false;
+    row = at;
+    x0 -= cx0 * kPlaces, x1 -= cx0 * kPlaces;
+    const int32_t from = x0 / kPlaces, to = x1 / kPlaces;
+    if (last < 0) first = from;
+    first = from < first ? from : first;
+    last = to > last ? to : last;
+    if (from == to) {
+      cells[static_cast<uint32_t>(from)].part += x1 - x0;
+      return true;
+    }
+    cells[static_cast<uint32_t>(from)].part += kPlaces - x0 % kPlaces;
+    cells[static_cast<uint32_t>(from) + 1].change += kPlaces;
+    cells[static_cast<uint32_t>(to)].part += x1 % kPlaces;
+    cells[static_cast<uint32_t>(to)].change -= kPlaces;
+    return true;
+  });
+  return scanned && (last < 0 || flush());
 }
 
 // --- Stroking -----------------------------------------------------------------------------------------------------------------------
@@ -851,6 +925,19 @@ uint32_t composite_pixel(uint32_t dst, uint32_t src, Composite op) {
 uint32_t with_alpha(uint32_t color, double alpha) {
   const double a = static_cast<double>(color >> 24) * alpha;
   return (static_cast<uint32_t>(a < 0 ? 0 : a > 255 ? 255 : a + 0.5) << 24) | (color & 0xFFFFFF);
+}
+
+// The colour where a shape covers `cover` of 255 of a pixel.
+uint32_t covered(uint32_t color, uint32_t cover) { return mul_div_255(color >> 24, cover) << 24 | (color & 0xFFFFFF); }
+
+// `part` of 255 of the way from one colour to another, both with their alpha apart: what a soft edge of the clip lets through.
+uint32_t blend_between(uint32_t from, uint32_t to, uint32_t part) {
+  if (part >= 255) return to;
+  const uint32_t a = (from >> 24) * (255 - part), b = (to >> 24) * part, sum = a + b;
+  if (sum == 0) return 0;
+  uint32_t out = (sum + 127) / 255 << 24;
+  for (int shift = 16; shift >= 0; shift -= 8) out |= (((from >> shift) & 0xFF) * a + ((to >> shift) & 0xFF) * b + sum / 2) / sum << shift;
+  return out;
 }
 
 }  // namespace
@@ -1154,15 +1241,46 @@ uint32_t CanvasBitmap::paint_color(const CanvasPaint& p, const Transform& invers
 // Solid colour, plain blending: only recorded. Spans of consecutive rows with the same extent become one rectangle.
 bool CanvasBitmap::emit_solid(const List<Span>& spans, int32_t dx, int32_t dy, uint32_t color) {
   if ((color >> 24) == 0) return true;
+  // Many pixels that are covered in part (text, curves): one picture instead of a rectangle for each.
+  constexpr uint32_t kManyParts = 24;
+  constexpr int64_t kPictureArea = 512 * 512;
+  uint32_t parts = 0;
+  for (uint64_t i = 0; i < spans.count() && parts < kManyParts; ++i) parts += spans[i].cover != 255;
+  if (parts >= kManyParts) {
+    int32_t bx0 = state_.clip_x1, bx1 = state_.clip_x0;
+    for (const Span& sp : spans.view()) {
+      bx0 = sp.x0 + dx < bx0 ? sp.x0 + dx : bx0;
+      bx1 = sp.x1 + dx > bx1 ? sp.x1 + dx : bx1;
+    }
+    bx0 = bx0 < state_.clip_x0 ? state_.clip_x0 : bx0;
+    bx1 = bx1 > state_.clip_x1 ? state_.clip_x1 : bx1;
+    int32_t by0 = spans[0].y + dy, by1 = spans[spans.count() - 1].y + dy + 1;
+    by0 = by0 < state_.clip_y0 ? state_.clip_y0 : by0;
+    by1 = by1 > state_.clip_y1 ? state_.clip_y1 : by1;
+    if (bx1 <= bx0 || by1 <= by0) return true;
+    Block block;
+    if (int64_t{bx1 - bx0} * (by1 - by0) <= kPictureArea && make_block(static_cast<uint32_t>(bx1 - bx0), static_cast<uint32_t>(by1 - by0), &block)) {
+      block.pixels.fill(0);
+      for (const Span& sp : spans.view()) {
+        const int32_t y = sp.y + dy, x0 = sp.x0 + dx > bx0 ? sp.x0 + dx : bx0, x1 = sp.x1 + dx < bx1 ? sp.x1 + dx : bx1;
+        if (y < by0 || y >= by1 || x1 <= x0) continue;
+        block.pixels.subview(static_cast<uint64_t>(y - by0) * block.width + static_cast<uint32_t>(x0 - bx0), static_cast<uint32_t>(x1 - x0)).fill(covered(color, sp.cover));
+      }
+      if (record_image(bx0, by0, block)) return true;
+      release_block(&block);
+      return false;
+    }
+  }
   struct Open {
     int32_t x0, x1, y0, y1;
+    uint8_t cover;
   };
   List<Open> prev(allocator_), cur(allocator_);
   const int32_t cx0 = state_.clip_x0, cy0 = state_.clip_y0, cx1 = state_.clip_x1, cy1 = state_.clip_y1;
   auto flush_list = [&](List<Open>& list) {
     for (uint64_t i = 0; i < list.count(); ++i) {
       const Open& o = list[i];
-      if (!record_rect(o.x0, o.y0, static_cast<uint32_t>(o.x1 - o.x0), static_cast<uint32_t>(o.y1 - o.y0), color)) return false;
+      if (!record_rect(o.x0, o.y0, static_cast<uint32_t>(o.x1 - o.x0), static_cast<uint32_t>(o.y1 - o.y0), covered(color, o.cover))) return false;
     }
     list.clear();
     return true;
@@ -1186,7 +1304,7 @@ bool CanvasBitmap::emit_solid(const List<Span>& spans, int32_t dx, int32_t dy, u
     bool merged = false;
     if (prev.count() <= 64) {
       for (uint64_t k = 0; k < prev.count(); ++k) {
-        if (prev[k].x0 == x0 && prev[k].x1 == x1 && prev[k].y1 == y) {
+        if (prev[k].x0 == x0 && prev[k].x1 == x1 && prev[k].y1 == y && prev[k].cover == sp.cover) {
           Open o = prev[k];
           o.y1 = y + 1;
           prev.remove_at(k);
@@ -1196,7 +1314,7 @@ bool CanvasBitmap::emit_solid(const List<Span>& spans, int32_t dx, int32_t dy, u
         }
       }
     }
-    if (!merged && !cur.push_back(Open{x0, x1, y, y + 1})) [[unlikely]] return false;
+    if (!merged && !cur.push_back(Open{x0, x1, y, y + 1, sp.cover})) [[unlikely]] return false;
   }
   return flush_list(prev) && flush_list(cur);
 }
@@ -1207,9 +1325,10 @@ bool CanvasBitmap::cpu_spans(const List<Span>& spans, const CanvasPaint& paint, 
   const int32_t cx0 = state_.clip_x0, cy0 = state_.clip_y0, cx1 = state_.clip_x1, cy1 = state_.clip_y1;
   const uint32_t id = state_.clip_mask;
   auto put = [&](int32_t x, int32_t y, uint32_t src) {
-    if (id && mask_at(id, x, y) == 0) return;
+    const uint32_t shown = id ? mask_at(id, x, y) : 255;
+    if (shown == 0) return;
     uint32_t& d = base_[uint64_t{static_cast<uint32_t>(y)} * width_ + static_cast<uint32_t>(x)];
-    d = composite_pixel(d, src, op);
+    d = blend_between(d, composite_pixel(d, src, op), shown);
   };
   uint64_t si = 0;
   if (whole) {
@@ -1218,9 +1337,9 @@ bool CanvasBitmap::cpu_spans(const List<Span>& spans, const CanvasPaint& paint, 
       uint64_t sj = si;
       for (int32_t x = cx0; x < cx1; ++x) {
         while (sj < spans.count() && spans[sj].y + dy == y && spans[sj].x1 + dx <= x) ++sj;
-        const bool covered = sj < spans.count() && spans[sj].y + dy == y && spans[sj].x0 + dx <= x && x < spans[sj].x1 + dx;
+        const bool inside = sj < spans.count() && spans[sj].y + dy == y && spans[sj].x0 + dx <= x && x < spans[sj].x1 + dx;
         uint32_t src = 0;
-        if (covered) src = with_alpha(paint_color(paint, inverse, x - dx + 0.5, y - dy + 0.5), alpha);
+        if (inside) src = covered(with_alpha(paint_color(paint, inverse, x - dx + 0.5, y - dy + 0.5), alpha), spans[sj].cover);
         put(x, y, src);
       }
     }
@@ -1237,7 +1356,7 @@ bool CanvasBitmap::cpu_spans(const List<Span>& spans, const CanvasPaint& paint, 
     if (x1 > cx1) x1 = cx1;
     for (int32_t x = x0; x < x1; ++x) {
       const uint32_t color = paint.kind == CanvasPaint::Kind::Solid ? paint.color : paint_color(paint, inverse, x - dx + 0.5, y - dy + 0.5);
-      const uint32_t src = with_alpha(color, alpha);
+      const uint32_t src = covered(with_alpha(color, alpha), sp.cover);
       if ((src >> 24) == 0 && op == Composite::SourceOver) continue;
       put(x, y, src);
     }
@@ -1247,28 +1366,17 @@ bool CanvasBitmap::cpu_spans(const List<Span>& spans, const CanvasPaint& paint, 
   return true;
 }
 
-bool CanvasBitmap::emit_spans(const List<Span>& spans, const CanvasPaint& paint, const Transform& inverse, bool use_shadow) {
+bool CanvasBitmap::emit_spans(const List<Span>& spans, const CanvasPaint& paint, const Transform& inverse) {
   const double alpha = state_.global_alpha;
   if (alpha <= 0 && state_.composite == Composite::SourceOver) return true;
-  const bool shadow = use_shadow && (state_.shadow_color >> 24) != 0 && (state_.shadow_x != 0 || state_.shadow_y != 0 || state_.shadow_blur != 0);
-  if (shadow) {
-    CanvasPaint sp;
-    sp.kind = CanvasPaint::Kind::Solid;
-    sp.color = state_.shadow_color;
-    const int32_t sx = round_i32(state_.shadow_x), sy = round_i32(state_.shadow_y);
-    if (gpu_eligible(sp, alpha)) {
-      if (!emit_solid(spans, sx, sy, solid_for(sp, alpha))) return false;
-    } else if (!cpu_spans(spans, sp, inverse, sx, sy, alpha, state_.composite)) {
-      return false;
-    }
-  }
   if (gpu_eligible(paint, alpha)) return emit_solid(spans, 0, 0, solid_for(paint, alpha));
   return cpu_spans(spans, paint, inverse, 0, 0, alpha, state_.composite);
 }
 
 bool CanvasBitmap::fill_polygons(const List<CanvasPoint>& points, const List<Path::Sub>& subs, bool even_odd, const CanvasPaint& paint, bool use_shadow) {
+  if (use_shadow && has_shadow() && state_.global_alpha > 0 && !shadow_polygons(points, subs, even_odd, paint)) return false;
   List<Span> spans(allocator_);
-  if (!scan_fill(allocator_, points, subs, even_odd, state_.clip_x0, state_.clip_y0, state_.clip_x1, state_.clip_y1, &spans)) return false;
+  if (!scan_cover(allocator_, points, subs, even_odd, state_.clip_x0, state_.clip_y0, state_.clip_x1, state_.clip_y1, &spans)) return false;
   if (spans.count() == 0 && !(state_.composite == Composite::Copy || state_.composite == Composite::SourceIn || state_.composite == Composite::SourceOut ||
                               state_.composite == Composite::DestinationIn || state_.composite == Composite::DestinationAtop))
     return true;
@@ -1276,7 +1384,90 @@ bool CanvasBitmap::fill_polygons(const List<CanvasPoint>& points, const List<Pat
   if (!transform_invert(state_.ctm, &inverse)) {
     if (paint.kind != CanvasPaint::Kind::Solid) return true;
   }
-  return emit_spans(spans, paint, inverse, use_shadow);
+  return emit_spans(spans, paint, inverse);
+}
+
+// --- Shadows ------------------------------------------------------------------------------------------------------------------------
+
+bool CanvasBitmap::has_shadow() const { return (state_.shadow_color >> 24) != 0 && (state_.shadow_x != 0 || state_.shadow_y != 0 || state_.shadow_blur > 0); }
+
+// A Gaussian with half of shadowBlur as its deviation is made of three running means of this many pixels, as the specification of SVG's feGaussianBlur says.
+uint32_t CanvasBitmap::blur_box() const {
+  constexpr double kMost = 400;
+  const double blur = state_.shadow_blur < kMost ? state_.shadow_blur : kMost;
+  return blur > 0 ? static_cast<uint32_t>(blur / 2 * 1.8799712 + 0.5) : 0;      // (3 * sqrt(2 pi) / 4)
+}
+
+namespace {
+
+// The running mean over `box` pixels of `count` values that are `stride` apart, moved left by `back`. `line` has room for them.
+void running_mean(ArrayView<uint32_t> values, uint64_t start, uint64_t stride, uint32_t count, uint32_t box, uint32_t back, ArrayView<uint32_t> line) {
+  uint64_t sum = 0;
+  for (uint32_t i = 0; i < count; ++i) line[i] = values[start + i * stride];
+  // (the pixel i is the mean of i - back ... i - back + box - 1)
+  for (uint32_t i = 0; i + back < box && i < count; ++i) sum += line[i];
+  for (uint32_t i = 0; i < count; ++i) {
+    values[start + i * stride] = static_cast<uint32_t>((sum + box / 2) / box);
+    const uint32_t enters = i + box - back;
+    if (enters < count) sum += line[enters];
+    if (i >= back) sum -= line[i - back];
+  }
+}
+
+}  // namespace
+
+bool CanvasBitmap::place_blurred(const Block& block, int32_t ox, int32_t oy, uint32_t color) {
+  const uint32_t box = blur_box(), edge = box < 2 ? 0 : (box * 3 + 1) / 2;
+  if (uint64_t{block.width} + 2 * edge > 0x7FFFFFFFu || uint64_t{block.height} + 2 * edge > 0x7FFFFFFFu) [[unlikely]] return true;
+  Block soft;
+  const uint32_t w = block.width + 2 * edge, h = block.height + 2 * edge;
+  if (!make_block(w, h, &soft)) return true;
+  soft.pixels.fill(0);
+  for (uint32_t j = 0; j < block.height; ++j)
+    for (uint32_t i = 0; i < block.width; ++i) soft.pixels[uint64_t{j + edge} * w + i + edge] = (block.pixels[uint64_t{j} * block.width + i] >> 24) << 16;      // (finer than 255 steps)
+  if (edge > 0) {
+    ArrayView<uint32_t> line = allocate_view<uint32_t>(allocator_, w > h ? w : h);
+    if (line.empty()) [[unlikely]] {
+      release_block(&soft);
+      return false;
+    }
+    // An even mean is not centred: one a half pixel to the left, one to the right, and a centred one of one pixel more.
+    const uint32_t boxes[3] = {box, box, box | 1}, backs[3] = {box / 2, (box - 1) / 2, (box | 1) / 2};
+    for (uint32_t pass = 0; pass < 3; ++pass) {
+      for (uint32_t j = 0; j < h; ++j) running_mean(soft.pixels, uint64_t{j} * w, 1, w, boxes[pass], backs[pass], line);
+      for (uint32_t i = 0; i < w; ++i) running_mean(soft.pixels, i, w, h, boxes[pass], backs[pass], line);
+    }
+    release_view(allocator_, line);
+  }
+  for (uint32_t& p : soft.pixels) p = covered(color, (p + 0x8000) >> 16);
+  return place_block(&soft, ox - static_cast<int32_t>(edge) + round_i32(state_.shadow_x), oy - static_cast<int32_t>(edge) + round_i32(state_.shadow_y), state_.global_alpha, false);
+}
+
+bool CanvasBitmap::shadow_polygons(const List<CanvasPoint>& points, const List<Path::Sub>& subs, bool even_odd, const CanvasPaint& paint) {
+  const int32_t sx = round_i32(state_.shadow_x), sy = round_i32(state_.shadow_y), edge = static_cast<int32_t>(blur_box() * 3 / 2 + 2);
+  constexpr int32_t kFar = 1 << 20;
+  if (sx < -kFar || sx > kFar || sy < -kFar || sy > kFar) return true;      // (out of sight)
+  // (what is outside the clip may have its shadow inside)
+  List<Span> spans(allocator_);
+  if (!scan_cover(allocator_, points, subs, even_odd, state_.clip_x0 - sx - edge, state_.clip_y0 - sy - edge, state_.clip_x1 - sx + edge, state_.clip_y1 - sy + edge, &spans)) return false;
+  if (spans.empty()) return true;
+  CanvasPaint shade;
+  shade.color = paint.kind == CanvasPaint::Kind::Solid ? covered(state_.shadow_color, paint.color >> 24) : state_.shadow_color;
+  if (blur_box() < 2) {
+    if (gpu_eligible(shade, state_.global_alpha)) return emit_solid(spans, sx, sy, solid_for(shade, state_.global_alpha));
+    return cpu_spans(spans, shade, Transform::Identity(), sx, sy, state_.global_alpha, state_.composite);
+  }
+  int32_t x0 = spans[0].x0, x1 = spans[0].x1;
+  for (const Span& s : spans.view()) x0 = s.x0 < x0 ? s.x0 : x0, x1 = s.x1 > x1 ? s.x1 : x1;
+  const int32_t y0 = spans[0].y, y1 = spans[spans.count() - 1].y + 1;
+  Block block;
+  if (!make_block(static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0), &block)) return true;
+  block.pixels.fill(0);
+  for (const Span& s : spans.view())
+    block.pixels.subview(static_cast<uint64_t>(s.y - y0) * block.width + static_cast<uint32_t>(s.x0 - x0), static_cast<uint32_t>(s.x1 - s.x0)).fill(uint32_t{s.cover} << 24);
+  const bool placed = place_blurred(block, x0, y0, shade.color);
+  release_block(&block);
+  return placed;
 }
 
 bool CanvasBitmap::fill_path(const Path* path, bool even_odd) {
@@ -1347,6 +1538,14 @@ bool CanvasBitmap::in_stroke(const Path* path, double x, double y) {
 
 bool CanvasBitmap::new_mask_from(const List<Span>& spans, uint32_t* id) {
   const uint64_t bytes = uint64_t{width_} * height_;
+  // The newest ones that no state uses any more make room.
+  uint64_t used = state_.clip_mask;
+  for (const CanvasState& s : saved_.view()) used = s.clip_mask > used ? s.clip_mask : used;
+  while (masks_.count() > used) {
+    release_view(allocator_, masks_[masks_.count() - 1].bytes);
+    masks_.remove_at(masks_.count() - 1);
+    mask_bytes_ -= bytes;
+  }
   if (masks_.count() >= 48 || mask_bytes_ + bytes > (96u << 20)) return false;
   Mask m;
   m.bytes = allocate_view<uint8_t>(allocator_, bytes);
@@ -1355,8 +1554,8 @@ bool CanvasBitmap::new_mask_from(const List<Span>& spans, uint32_t* id) {
   for (uint64_t i = 0; i < spans.count(); ++i) {
     const Span& s = spans[i];
     for (int32_t x = s.x0; x < s.x1; ++x) {
-      uint8_t v = 255;
-      if (state_.clip_mask) v = mask_at(state_.clip_mask, x, s.y);
+      uint8_t v = s.cover;
+      if (state_.clip_mask) v = static_cast<uint8_t>(mul_div_255(v, mask_at(state_.clip_mask, x, s.y)));
       m.bytes[uint64_t{static_cast<uint32_t>(s.y)} * width_ + static_cast<uint32_t>(x)] = v;
     }
   }
@@ -1383,7 +1582,7 @@ bool CanvasBitmap::clip_path(const Path* path, bool even_odd) {
     return true;
   }
   int32_t bx0 = spans[0].x0, bx1 = spans[0].x1;
-  const int32_t by0 = spans[0].y, by1 = spans[spans.count() - 1].y + 1;
+  int32_t by0 = spans[0].y, by1 = spans[spans.count() - 1].y + 1;
   bool rectangular = true;
   for (uint64_t i = 0; i < spans.count(); ++i) {
     if (spans[i].x0 < bx0) bx0 = spans[i].x0;
@@ -1399,6 +1598,11 @@ bool CanvasBitmap::clip_path(const Path* path, bool even_odd) {
     state_.clip_y1 = by1;
     return true;
   }
+  // Any other shape has soft edges. (A rectangle between pixels goes to whole ones above: it needs no mask then.)
+  spans.clear();
+  if (!scan_cover(allocator_, points, subs, even_odd, state_.clip_x0, state_.clip_y0, state_.clip_x1, state_.clip_y1, &spans)) return false;
+  for (const Span& s : spans.view()) bx0 = s.x0 < bx0 ? s.x0 : bx0, bx1 = s.x1 > bx1 ? s.x1 : bx1;
+  if (!spans.empty()) by0 = spans[0].y, by1 = spans[spans.count() - 1].y + 1;
   uint32_t id = 0;
   if (!new_mask_from(spans, &id)) {   // (no room for another mask: keep the bounds only)
     state_.clip_x0 = bx0;
@@ -1462,7 +1666,10 @@ bool CanvasBitmap::clear_rect(double x, double y, double w, double h) {
       if (iy1 > state_.clip_y1) iy1 = state_.clip_y1;
       for (int32_t j = iy0; j < iy1; ++j)
         for (int32_t i = ix0; i < ix1; ++i)
-          if (state_.clip_mask == 0 || mask_at(state_.clip_mask, i, j)) base_[uint64_t{static_cast<uint32_t>(j)} * width_ + static_cast<uint32_t>(i)] = 0;
+        {
+          uint32_t& d = base_[uint64_t{static_cast<uint32_t>(j)} * width_ + static_cast<uint32_t>(i)];
+          d = state_.clip_mask ? blend_between(d, 0, mask_at(state_.clip_mask, i, j)) : 0;
+        }
       touch();
       return true;
     }
@@ -1474,7 +1681,7 @@ bool CanvasBitmap::clear_rect(double x, double y, double w, double h) {
   List<Path::Sub> subs(allocator_);
   if (!p.flatten(state_.ctm, &points, &subs)) return false;
   List<Span> spans(allocator_);
-  if (!scan_fill(allocator_, points, subs, false, state_.clip_x0, state_.clip_y0, state_.clip_x1, state_.clip_y1, &spans)) return false;
+  if (!scan_cover(allocator_, points, subs, false, state_.clip_x0, state_.clip_y0, state_.clip_x1, state_.clip_y1, &spans)) return false;
   CanvasPaint clear;
   clear.color = 0xFF000000u;
   Transform identity = Transform::Identity();
@@ -1616,6 +1823,10 @@ bool CanvasBitmap::sample_picture(const ImageSource& src, double sx, double sy, 
 
 // Puts a block of device pixels on the canvas: recorded when the display can do it, else mixed into the pixels.
 bool CanvasBitmap::place_block(Block* block, int32_t ox, int32_t oy, double alpha, bool use_shadow) {
+  if (use_shadow && alpha > 0 && has_shadow() && !place_blurred(*block, ox, oy, state_.shadow_color)) {
+    release_block(block);
+    return false;
+  }
   if (alpha <= 0 && state_.composite == Composite::SourceOver) {
     release_block(block);
     return true;
@@ -1624,32 +1835,6 @@ bool CanvasBitmap::place_block(Block* block, int32_t ox, int32_t oy, double alph
     for (uint64_t i = 0; i < block->pixels.size(); ++i) block->pixels[i] = with_alpha(block->pixels[i], alpha);
   }
   const bool direct = state_.composite == Composite::SourceOver && state_.clip_mask == 0;
-  if (use_shadow && (state_.shadow_color >> 24) != 0 && (state_.shadow_x != 0 || state_.shadow_y != 0 || state_.shadow_blur != 0)) {
-    Block shadow;
-    if (make_block(block->width, block->height, &shadow)) {
-      for (uint64_t i = 0; i < shadow.pixels.size(); ++i) {
-        const uint32_t a = block->pixels[i] >> 24;
-        shadow.pixels[i] = with_alpha(state_.shadow_color, a / 255.0);
-      }
-      int32_t sx = ox + round_i32(state_.shadow_x), sy = oy + round_i32(state_.shadow_y);
-      if (direct) {
-        // (the shadow is kept as a recorded picture, clipped to the clip rectangle by replay)
-        Block clipped;
-        if (!clip_block(&shadow, &sx, &sy, &clipped)) release_block(&shadow);
-        else {
-          release_block(&shadow);
-          if (!record_image(sx, sy, clipped)) {
-            release_block(&clipped);
-            return false;
-          }
-        }
-      } else {
-        flatten();
-        mix_block(shadow, sx, sy);
-        release_block(&shadow);
-      }
-    }
-  }
   if (direct) {
     Block clipped;
     if (!clip_block(block, &ox, &oy, &clipped)) {
@@ -1694,11 +1879,12 @@ void CanvasBitmap::mix_block(const Block& block, int32_t ox, int32_t oy) {
     for (uint32_t i = 0; i < block.width; ++i) {
       const int32_t x = ox + static_cast<int32_t>(i);
       if (x < state_.clip_x0 || x >= state_.clip_x1) continue;
-      if (state_.clip_mask && mask_at(state_.clip_mask, x, y) == 0) continue;
+      const uint32_t shown = state_.clip_mask ? mask_at(state_.clip_mask, x, y) : 255;
+      if (shown == 0) continue;
       const uint32_t src = block.pixels[uint64_t{j} * block.width + i];
       if ((src >> 24) == 0 && op == Composite::SourceOver) continue;
       uint32_t& d = base_[uint64_t{static_cast<uint32_t>(y)} * width_ + static_cast<uint32_t>(x)];
-      d = composite_pixel(d, src, op);
+      d = blend_between(d, composite_pixel(d, src, op), shown);
     }
   }
   base_empty_ = false;

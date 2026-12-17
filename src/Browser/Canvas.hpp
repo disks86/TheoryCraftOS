@@ -76,9 +76,10 @@ struct CanvasPoint {
   double x = 0, y = 0;
 };
 
-// Pixels [x0, x1) of row y.
+// Pixels [x0, x1) of row y, and how much of each a shape covers (255: all of it).
 struct CanvasSpan {
   int32_t y, x0, x1;
+  uint8_t cover = 255;
 };
 
 // Lines and curves. The points go through the transform that was set when they were added (a canvas's current path takes the context's transform;
@@ -177,7 +178,7 @@ struct CanvasState {
   double font_size = 10;
   bool font_bold = false;
   uint8_t font_text_length = 0;                   // the font as the script wrote it ("bold 20px Arial"); 0: the default, "10px sans-serif"
-  char font_text[96];
+  char font_text[200];
   uint8_t text_align = 0, text_baseline = 0;     // align: 0 start, 1 end, 2 left, 3 right, 4 center; baseline: 0 alphabetic, 1 top, 2 hanging, 3 middle, 4 ideographic, 5 bottom
   bool smoothing = true;
   uint32_t shadow_color = 0;
@@ -232,7 +233,7 @@ class CanvasBitmap {
   bool stroke_rect(double x, double y, double w, double h);
   bool clear_rect(double x, double y, double w, double h);
 
-  // --- Text (the 8x16 screen font, scaled to the font size)
+  // --- Text in the 8x16 screen font, scaled to the font size: for where there is no set of fonts (CanvasText.hpp has the text with fonts)
   bool fill_text(StringView text, double x, double y, double max_width);
   bool stroke_text(StringView text, double x, double y, double max_width);
   double measure_text(StringView text) const;
@@ -277,7 +278,10 @@ class CanvasBitmap {
   void replay(graphics::IRenderer2D& r, int32_t ox, int32_t oy, const Rect2D& view);
   void clear_all();
   bool fill_polygons(const List<CanvasPoint>& points, const List<Path::Sub>& subs, bool even_odd, const CanvasPaint& paint, bool use_shadow);
-  bool emit_spans(const List<Span>& spans, const CanvasPaint& paint, const Transform& paint_space, bool use_shadow);
+  bool emit_spans(const List<Span>& spans, const CanvasPaint& paint, const Transform& paint_space);
+  [[nodiscard]] bool has_shadow() const;
+  [[nodiscard]] uint32_t blur_box() const;      // below 2: no blur
+  bool shadow_polygons(const List<CanvasPoint>& points, const List<Path::Sub>& subs, bool even_odd, const CanvasPaint& paint);
   bool emit_solid(const List<Span>& spans, int32_t dx, int32_t dy, uint32_t color);
   bool cpu_spans(const List<Span>& spans, const CanvasPaint& paint, const Transform& inverse, int32_t dx, int32_t dy, double alpha, Composite op);
   bool stroke_polygons(const List<CanvasPoint>& points, const List<Path::Sub>& subs, List<CanvasPoint>* out_points, List<Path::Sub>* out_subs);
@@ -295,6 +299,8 @@ class CanvasBitmap {
   void release_block(Block* block);
   void release_blocks(List<Block>& blocks);
   bool ensure_base();
+  // The shadow of a shape whose coverage is in the alpha of `block` (device pixels, its top left at ox, oy).
+  bool place_blurred(const Block& block, int32_t ox, int32_t oy, uint32_t color);
   bool new_mask_from(const List<Span>& spans, uint32_t* id);
   uint8_t mask_at(uint32_t id, int32_t x, int32_t y) const;
   void touch() { ++version_; }

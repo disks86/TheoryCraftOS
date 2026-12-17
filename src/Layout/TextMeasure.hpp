@@ -32,12 +32,22 @@ struct TextMetrics {
   LayoutUnit height() const { return ascent + descent; }
 };
 
+// How a piece of text stands in its line: which way it runs, and whether its first and last letters are joined to the text before and after it.
+struct TextRun {
+  bool right_to_left = false, join_before = false, join_after = false;
+};
+
 class ITextMeasurer {
  public:
   virtual TextMetrics metrics(const browser::Style& style) = 0;
   // The advance width of `text` (UTF-8 without line breaks) set in the style's font: weight, style, size, letter and word spacing
   // included.
   virtual LayoutUnit width(const browser::Style& style, StringView text) = 0;
+  // The same for a piece of text that runs from right to left or whose letters join their neighbours.
+  virtual LayoutUnit run_width(const browser::Style& style, StringView text, TextRun run) {
+    (void)run;
+    return width(style, text);
+  }
 
  protected:
   ITextMeasurer() = default;

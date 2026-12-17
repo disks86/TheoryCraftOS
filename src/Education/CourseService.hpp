@@ -25,6 +25,7 @@
 #include <stdint.h>
 #include "Education/Catalog.hpp"
 #include "Education/CoursePages.hpp"
+#include "Education/Classroom.hpp"
 #include "Education/CourseStore.hpp"
 #include "Education/Learners.hpp"
 #include "Kernel/Sync.hpp"
@@ -51,8 +52,8 @@ struct EducationStatus {
   String result, detail;                 // how the last one ended; "": nothing to say
   bool failed = false;
   bool asking = false;                   // for the list of channels
-  // These go up with every change of the channels or files here, the list of channels, and the learners or what they did.
-  uint32_t courses_serial = 0, offers_serial = 0, learners_serial = 0;
+  // These go up with every change of the channels or files here, the list of channels, the learners or what they did, and the classes.
+  uint32_t courses_serial = 0, offers_serial = 0, learners_serial = 0, classes_serial = 0;
 };
 
 // What there is in a topic (or a channel), without what this system cannot show.
@@ -71,6 +72,49 @@ struct LearnerInfo {
   uint64_t seconds = 0, last = 0;
 };
 using LearnerList = List<UniquePointer<LearnerInfo>>;
+
+// For teachers.
+struct ClassInfo {
+  explicit ClassInfo(allocators::IAllocator& a) : name(a) {}
+  Id id;
+  String name;
+  uint32_t members = 0;
+};
+using ClassList = List<UniquePointer<ClassInfo>>;
+
+struct PlanInfo {
+  explicit PlanInfo(allocators::IAllocator& a) : title(a) {}
+  Id id;
+  String title;
+  bool quiz = false, chosen = false;     // chosen: the questions of the quiz are, and what it is made of stays
+  Stage stage = Stage::Draft;
+  uint32_t parts = 0, questions = 0;
+  uint32_t members = 0, finished = 0;    // of the class, and those who are through with it
+};
+using PlanList = List<UniquePointer<PlanInfo>>;
+
+// How one learner did with all of a lesson or quiz, or all learners with one part of it.
+struct ReportLine {
+  explicit ReportLine(allocators::IAllocator& a) : name(a) {}
+  Id id;
+  String name;
+  Kind kind = Kind::Other;               // of the part
+  uint32_t done = 0, of = 0;             // things finished or questions answered, or learners who did
+  uint32_t right = 0, begun = 0;
+  bool over = false;                     // a learner who is through with it
+  uint64_t seconds = 0, last = 0;
+};
+using ReportList = List<UniquePointer<ReportLine>>;
+
+// What a learner was given.
+struct Assigned {
+  explicit Assigned(allocators::IAllocator& a) : title(a), from(a) {}
+  Id id;
+  String title, from;                    // from: the class
+  bool quiz = false, tried = false, over = false;
+  uint32_t done = 0, of = 0, right = 0;
+};
+using AssignedList = List<UniquePointer<Assigned>>;
 
 class CourseService final : public ICourses {
  public:
@@ -128,6 +172,34 @@ class CourseService final : public ICourses {
   bool finish(const Lesson& lesson);
   bool forget(const Lesson& lesson);
 
+  // For teachers (ClassService.cpp). Like the learners, the classes belong to everybody who uses this computer. What is asked for of a class or a lesson that is gone
+  // is false.
+  [[nodiscard]] bool classes(ClassList* out) const;
+  [[nodiscard]] bool add_class(StringView name, Id* id);
+  [[nodiscard]] bool rename_class(const Id& id, StringView name);
+  [[nodiscard]] bool remove_class(const Id& id);                  // with its lessons and quizzes, and what was answered in those
+  bool is_member(const Id& of, const Id& learner) const;
+  [[nodiscard]] bool set_member(const Id& of, const Id& learner, bool on);
+  // Lessons (things of the courses in an order) and quizzes (questions of exercises). They are drafts until they are given to the class.
+  [[nodiscard]] bool plans(const Id& of, PlanList* out) const;
+  [[nodiscard]] bool add_plan(const Id& of, StringView title, bool quiz, Id* id);
+  [[nodiscard]] bool rename_plan(const Id& id, StringView title);
+  [[nodiscard]] bool remove_plan(const Id& id);
+  // One thing, or all in a topic; only exercises go into a quiz. What is in it already is not added again. Not possible for a quiz that was given.
+  [[nodiscard]] bool add_to_plan(const Id& id, const Lesson& what, uint32_t* added);
+  [[nodiscard]] bool remove_part(const Id& id, uint32_t index);
+  [[nodiscard]] bool move_part(const Id& id, uint32_t index, bool down);
+  [[nodiscard]] bool set_questions(const Id& id, uint32_t count);      // how many a quiz is to have
+  enum class Given : uint8_t { Ok, NotThere, Empty, NoQuestions, NotSaved };      // NoQuestions: none of its exercises is on this computer, or can be checked
+  Given give(const Id& id);                                       // also once more, after it was closed
+  bool close_plan(const Id& id);
+  // One line for each learner of the class, or for each part (for a quiz that was given: each question).
+  [[nodiscard]] bool report_learners(const Id& plan, ReportList* out) const;
+  [[nodiscard]] bool report_parts(const Id& plan, ReportList* out) const;
+  // For the learner: what there is to do, and the things in a lesson (those whose course is here).
+  [[nodiscard]] bool assigned(AssignedList* out) const;
+  [[nodiscard]] bool lessons_of(const Id& plan, String* title, List<Lesson>* out);
+
   // Videos in a lower resolution where there is one; materials for teachers are shown; how large pages are shown, in percent.
   bool small_videos() const;
   void set_small_videos(bool on);
@@ -140,6 +212,9 @@ class CourseService final : public ICourses {
   [[nodiscard]] bool lesson(const Id& node, Lesson* out) override;
   Study study(const Lesson& lesson) const override;
   [[nodiscard]] bool report(const Lesson& lesson, const Report& report, Study* now) override;
+  [[nodiscard]] bool quiz(const Id& id, Quiz* out) override;
+  [[nodiscard]] bool quiz_answer(const Id& id, uint32_t question, bool right) override;
+  [[nodiscard]] bool quiz_finish(const Id& id) override;
 
  private:
   struct Job {
@@ -177,6 +252,17 @@ class CourseService final : public ICourses {
   Learner* current() const;      // (with the lock)
   Learner* learner_of(const Id& id) const;
   Id fresh_id();
+  static bool comes_before(StringView a, StringView b);      // in a list of names
+  void load_classes();
+  bool save_classes();
+  bool forget_quizzes(ArrayView<const Id> quizzes);
+  bool choose_questions(ArrayView<const Id> exercises, uint32_t wanted, List<UniquePointer<QuizQuestion>>* out);
+  bool change_quiz(const Id& id, uint32_t question, bool right, bool finish);
+  const Plan* find_plan(const Id& id, const SchoolClass** of) const;      // (with the lock)
+  static bool may_change(const Plan& plan) { return plan.questions.empty(); }
+  static uint32_t parts_done(const Plan& plan, const Learner& who);
+  static bool is_over(const Plan& plan, const Learner& who);
+  static bool is_shown(const SchoolClass& of, const Plan& plan, const Learner& who);
   bool change_study(const Lesson& lesson, void (*change)(Study&, const Lesson&, const Report&), const Report& report, Study* now);
   void finished(StringView title, Result result, StringView detail, StringView good);
   void courses_changed();
@@ -194,6 +280,7 @@ class CourseService final : public ICourses {
   ChannelOffers offers_;
   List<UniquePointer<Learner>> learners_;
   Id learner_;
+  Classroom classroom_;
   List<UniquePointer<Job>> jobs_;
   UniquePointer<Job> busy_;         // what lane 0 is at
   bool paused_ = false, working_[2] = {}, closing_ = false, reading_ = false;

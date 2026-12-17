@@ -380,12 +380,12 @@ static void ui_guide_knowledge() {
     layout_checked(w);
     battery_test::shot(screen, w, "knowledge-many");
 
-    // Tab goes round the page without getting stuck in the page view.
+    // Tab goes round the page without getting stuck in the page view, whose links it visits on the way.
     k.show_page(desktop::KnowledgeWindow::kRead);
     layout_checked(w);
     w.set_focus(&k.search_box());
     bool inside = false, back = false;
-    for (int i = 0; i < 40 && !back; ++i) {
+    for (int i = 0; i < 400 && !back; ++i) {
       press(w, key::kTab);
       inside = inside || kt::is_within(page, w.focus());
       back = w.focus() == &k.search_box();

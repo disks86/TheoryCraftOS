@@ -528,6 +528,7 @@ add_executable(BOOTX64
   src/Browser/Renderer.cpp
   src/Browser/RendererBoxes.cpp
   src/Browser/Page.cpp
+  src/Browser/PageFonts.cpp
   src/Browser/DomBindings.cpp
   src/Browser/DomBindingsSurface.cpp
   src/Browser/DomBindingsNode.cpp
@@ -614,6 +615,7 @@ add_executable(BOOTX64
   src/Browser/ResourcePrefetcher.cpp
   src/Browser/SessionHistory.cpp
   src/Browser/Canvas.cpp
+  src/Browser/CanvasText.cpp
   src/Browser/Objects.cpp
   src/Browser/MseClip.cpp
   src/Browser/Svg.cpp
@@ -621,6 +623,7 @@ add_executable(BOOTX64
   src/Dom/LiveRanges.cpp
   src/Dom/Selector.cpp
   src/Dom/Form.cpp
+  src/Dom/Directionality.cpp
   src/Dom/Entities.cpp
   src/Dom/LegacyEncodings.cpp
   src/Dom/HtmlBuilder.cpp
@@ -709,6 +712,7 @@ add_executable(BOOTX64
   src/Layout/BoxBuilder.cpp
   src/Layout/Layout.cpp
   src/Layout/Inline.cpp
+  src/Layout/InlineBidi.cpp
   src/Layout/Intrinsic.cpp
   src/Layout/Positioned.cpp
   src/Layout/FontMeasurer.cpp
@@ -718,6 +722,7 @@ add_executable(BOOTX64
   src/Layout/TableFixup.cpp
   src/Layout/Multicol.cpp
   src/Paint/PaintBuilder.cpp
+  src/Paint/Scrolling.cpp
   src/Paint/DisplayPainter.cpp
   src/Paint/HitTest.cpp
   src/Paint/DisplayZoom.cpp
@@ -860,6 +865,7 @@ add_executable(BOOTX64
   src/Font/GlyphRaster.cpp
   src/Font/GlyphCache.cpp
   src/Font/FontSet.cpp
+  src/Font/WebFonts.cpp
   src/Font/FontFiles.cpp
   src/Font/Shaper.cpp
   src/Font/SystemFontService.cpp
@@ -869,6 +875,10 @@ add_executable(BOOTX64
   src/Font/FontDataFallback.cpp
   src/Font/FontDataScripture.cpp
   src/Font/FontDataSymbols.cpp
+  src/Font/FontDataArabic.cpp
+  src/Font/Bidi.cpp
+  src/Font/JoiningForms.cpp
+  src/Font/ComplexShaper.cpp
   src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp
   src/Hardware/GraphicsProcessingUnit/SystemGpu.cpp
   src/Hardware/GraphicsProcessingUnit/Multi/GpuTopology.cpp
@@ -1054,14 +1064,19 @@ add_executable(BOOTX64
   src/Desktop/BibleReader.cpp
   src/Desktop/ChatView.cpp
   src/Desktop/MapAreaDialog.cpp
+  src/Desktop/ClassesPanel.cpp
   src/Desktop/EducationWindow.cpp
   src/Desktop/KnowledgeWindow.cpp
   src/Education/Catalog.cpp
+  src/Education/ClassService.cpp
+  src/Education/Classroom.cpp
   src/Education/Channel.cpp
   src/Education/CoursePages.cpp
   src/Education/CourseService.cpp
   src/Education/CourseStore.cpp
   src/Education/Learners.cpp
+  src/Education/H5p.cpp
+  src/Education/PageText.cpp
   src/Knowledge/ArchivePages.cpp
   src/Knowledge/Book.cpp
   src/Knowledge/CompressedLength.cpp
@@ -2263,6 +2278,19 @@ endif()
 set(TCOS_KNOWLEDGE_SELFTEST "" CACHE STRING "A library of the catalog (nhs.uk_en_medicines) for the Knowledge Base to fetch, search and show when the kernel is up (tests/knowledge_qemu.sh)")
 if(TCOS_KNOWLEDGE_SELFTEST)
   target_compile_definitions(BOOTX64 PRIVATE "TCOS_KNOWLEDGE_SELFTEST=\"${TCOS_KNOWLEDGE_SELFTEST}\"")
+endif()
+# H5P's core library is under the GPL 3 and not in this repository: Education shows H5P activities only in a build that finds it (scripts/make_h5p_core.py).
+set(TCOS_H5P_CORE "${CMAKE_SOURCE_DIR}/build/h5p-core" CACHE PATH "The folder with H5P's core library (docs/Education.md); without it Education shows no H5P activities")
+if(EXISTS "${TCOS_H5P_CORE}/js/h5p.js")
+  file(GLOB_RECURSE TCOS_H5P_FILES CONFIGURE_DEPENDS "${TCOS_H5P_CORE}/*")
+  add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/H5pCore.cpp"
+    COMMAND "${CMAKE_SOURCE_DIR}/scripts/make_h5p_core.py" "${TCOS_H5P_CORE}" "${CMAKE_BINARY_DIR}/H5pCore.cpp"
+    DEPENDS "${CMAKE_SOURCE_DIR}/scripts/make_h5p_core.py" ${TCOS_H5P_FILES} VERBATIM)
+  target_sources(BOOTX64 PRIVATE "${CMAKE_BINARY_DIR}/H5pCore.cpp")
+  message(STATUS "Education: with H5P's core library from ${TCOS_H5P_CORE}")
+else()
+  target_sources(BOOTX64 PRIVATE src/Education/H5pCoreNone.cpp)
+  message(STATUS "Education: without H5P's core library (no ${TCOS_H5P_CORE})")
 endif()
 set(TCOS_EDUCATION_SELFTEST "" CACHE STRING "A channel of Kolibri (its id) for Education to add, download a part of and show when the kernel is up (tests/education_qemu.sh)")
 if(TCOS_EDUCATION_SELFTEST)

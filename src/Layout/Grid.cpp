@@ -537,7 +537,7 @@ struct GridLayout {
       const Box& c = tree_.box(cid);
       if (c.kind == BoxKind::Marker) continue;
       if (c.out_of_flow) {
-        if (register_absolutes) ctx_.register_absolute(cid, id_, box().content_left(), box().content_top());
+        if (register_absolutes) ctx_.register_absolute(cid, id_, box().content_left() + (rtl() ? box().content_width() : LayoutUnit()), box().content_top(), rtl());
         continue;
       }
       if (items_.count() >= kMaxItems) break;
@@ -1258,10 +1258,13 @@ struct GridLayout {
     return last.pos + last.base - d.tracks[static_cast<uint64_t>(it.pos[axis])].pos;
   }
 
+  // The columns run from the right in a right-to-left container: positions along a row are counted from there, and turned round when an item is placed.
+  bool rtl() const { return tree_.box(id_).style.direction == browser::Direction::Rtl; }
+  Place along_row(Place p) const { return !rtl() ? p : p == Place::Left ? Place::End : p == Place::Right ? Place::Start : p; }
   Align justify_of(const Box& b) {
     const Style& s = b.style;
     const Place p = s.justify_self != Place::Auto ? s.justify_self : box().style.justify_items;
-    return to_align(p, b.kind != BoxKind::Replaced);
+    return to_align(along_row(p), b.kind != BoxKind::Replaced);
   }
   Align align_of(const Box& b) {
     const Style& s = b.style;
@@ -1383,11 +1386,11 @@ struct GridLayout {
     result.empty = items_.count() == 0;
     for (uint64_t k = 0; k < items_.count(); ++k) column_contributions(items_[k], true, content_width);
     // columns
-    if (!size_tracks(0, Mode::Definite, content_width, cs.justify_content)) {
+    if (!size_tracks(0, Mode::Definite, content_width, along_row(cs.justify_content))) {
       ctx_.failed_ = true;
       return result;
     }
-    position_tracks(0, true, content_width, cs.justify_content);
+    position_tracks(0, true, content_width, along_row(cs.justify_content));
     // rows
     if (!measure_rows()) {
       ctx_.failed_ = true;
@@ -1445,7 +1448,9 @@ struct GridLayout {
       }
       x = ml;
     } else {
-      switch (justify_of(b)) {
+      Align align = justify_of(b);
+      if (rtl() && align != Align::Center) align = align == Align::End ? Align::Start : Align::End;
+      switch (align) {
         case Align::End: x = area_w - mr - b.width; break;
         case Align::Center: x = (area_w - b.width - ml - mr) / 2 + ml; break;
         default: x = ml; break;
@@ -1476,7 +1481,7 @@ struct GridLayout {
     b.margin.right = mr;
     b.margin.top = mt;
     b.margin.bottom = mb;
-    b.x = cont.content_left() + area_x + x;
+    b.x = cont.content_left() + (rtl() ? cont.content_width() - area_x - area_w : area_x) + x;
     b.y = cont.content_top() + area_y + y;
     ctx_.apply_relative(b);
   }

@@ -40,7 +40,7 @@ bool is_dark(uint32_t color) {
 
 PageView::PageView(allocators::IAllocator& allocator)
     : Control(allocator), layout_(allocator), scroll_bar_(allocator, Orientation::Vertical), clicked_link_(allocator), hovered_link_(allocator),
-      raster_(allocator), text_(allocator), find_words_(allocator), fallback_(allocator), found_(allocator) {
+      raster_(allocator), text_(allocator), find_words_(allocator), fallback_(allocator), found_(allocator), areas_(allocator), area_requests_(allocator) {
   scroll_bar_.on_value_changed(Handler::immediate(&PageView::scroll_changed, this));
   add(&scroll_bar_);
   static uint64_t next_layer_key = 0;
@@ -86,7 +86,16 @@ void PageView::set_picture(UniquePointer<browser::PagePicture> picture, bool kee
     fonts_ = UniquePointer<font::FontSet>::make(allocator(), allocator());
     if (fonts_) fonts_->add_bundled_fonts();
   }
-  if (!keep_scroll) scroll_y_ = 0;
+  if (fonts_ && picture_) fonts_->use_web_fonts(picture_->fonts);   // (without the memory for them the text is drawn in the system's fonts)
+  if (!keep_scroll) scroll_y_ = 0, key_area_ = 0, area_requests_.clear();
+  areas_.clear();
+  if (picture_) {
+    for (paint::ScrollArea a : picture_->scroll_areas.view()) {
+      for (const AreaRequest& r : area_requests_)      // (it is on its way further already)
+        if (r.node == a.node) a.x = r.x, a.y = r.y;
+      areas_.push_back(a);
+    }
+  }
   hover_ = -1;
   hovered_link_node_ = 0;
   hovered_link_.clear();
@@ -380,6 +389,145 @@ bool PageView::take_mouse(MouseInput* out) {
   return true;
 }
 
+// --- Boxes on the page that scroll ---------------------------------------------------------------------------------------------------
+
+paint::ScrollArea* PageView::area_of(uint32_t node) {
+  for (paint::ScrollArea& a : areas_)
+    if (a.node == node && node != 0) return &a;
+  return nullptr;
+}
+
+bool PageView::is_in_area(uint32_t node, uint32_t area) const {
+  const dom::Document* doc = picture_ ? picture_->document : nullptr;
+  for (const dom::Node* n = doc ? doc->by_serial(node) : nullptr; n; n = n->parent)
+    if (n->serial == area) return true;
+  return false;
+}
+
+paint::ScrollArea* PageView::area_at(int32_t x, int32_t y, bool bar, bool* vertical) {
+  if (!picture_mode_ || areas_.count() == 0) return nullptr;
+  const int32_t page_y = y + scroll_y_;
+  const uint32_t under = node_at(x, y);
+  for (uint64_t i = areas_.count(); i > 0; --i) {   // (the inner ones come last)
+    paint::ScrollArea& a = areas_[i - 1];
+    if (!a.visible.contains(x, page_y) || !(a.has_bar_x() || a.has_bar_y())) continue;
+    if (under != 0 && !is_in_area(under, a.node)) continue;   // (something else lies over it)
+    if (!bar) return &a;
+    static constexpr bool kBothWays[] = {true, false};
+    for (const bool down : kBothWays) {
+      if (!(down ? a.has_bar_y() : a.has_bar_x()) || !a.track(down, area_bar()).contains(x, page_y)) continue;
+      *vertical = down;
+      return &a;
+    }
+    return nullptr;
+  }
+  return nullptr;
+}
+
+bool PageView::move_area(paint::ScrollArea* area, int32_t x, int32_t y) {
+  x = x < 0 ? 0 : x > area->max_x ? area->max_x : x;
+  y = y < 0 ? 0 : y > area->max_y ? area->max_y : y;
+  if (x == area->x && y == area->y) return false;
+  area->x = x;
+  area->y = y;
+  bool queued = false;
+  for (AreaRequest& r : area_requests_)
+    if (r.node == area->node) r.x = x, r.y = y, queued = true;
+  if (!queued && !area_requests_.push_back({area->node, x, y})) [[unlikely]] return false;
+  fire(area_handler_);
+  return true;
+}
+
+bool PageView::take_area_scroll(uint32_t* node, int32_t* x, int32_t* y) {
+  UiGuard lock(this);
+  if (area_requests_.count() == 0) return false;
+  const AreaRequest r = area_requests_[0];
+  area_requests_.remove_at(0);
+  *node = r.node;
+  const uint32_t zoom = picture_zoom();
+  // (the end of the box stays its end, whatever the rounding)
+  const paint::ScrollArea* a = area_of(r.node);
+  *x = to_css(r.x, zoom) + (a && r.x == a->max_x && zoom != 100);
+  *y = to_css(r.y, zoom) + (a && r.y == a->max_y && zoom != 100);
+  return true;
+}
+
+// The innermost box at a place that can go that way goes; false if there is none.
+bool PageView::scroll_area_by(int32_t x, int32_t y, int32_t pixels) {
+  const paint::ScrollArea* inner = area_at(x, y, false, nullptr);
+  if (!inner) return false;
+  const uint32_t from = inner->node;
+  for (uint64_t i = areas_.count(); i > 0; --i) {
+    paint::ScrollArea& a = areas_[i - 1];
+    if (a.node != from && !is_in_area(from, a.node)) continue;
+    if (a.has_bar_y() && (pixels < 0 ? a.y > 0 : a.y < a.max_y)) return move_area(&a, a.x, a.y + pixels);
+  }
+  return false;
+}
+
+void PageView::on_mouse_wheel(const MouseArgs& args) {
+  UiGuard lock(this);
+  const int32_t lines = args.wheel > 0 ? -3 : args.wheel < 0 ? 3 : 0;
+  if (lines != 0 && scroll_area_by(args.x, args.y, lines * kLineHeight)) return;
+  scroll_by(lines);
+}
+
+bool PageView::press_area_bar(int32_t x, int32_t y) {
+  bool vertical = true;
+  paint::ScrollArea* a = area_at(x, y, true, &vertical);
+  if (!a) return false;
+  const paint::IRect thumb = a->thumb(vertical, area_bar());
+  const int32_t at = vertical ? y + scroll_y_ : x, start = vertical ? thumb.y : thumb.x, end = vertical ? thumb.bottom() : thumb.right();
+  key_area_ = a->node;
+  if (at >= start && at < end) {
+    drag_area_ = a->node;
+    drag_vertical_ = vertical;
+    drag_grab_ = at - start;
+    return true;
+  }
+  const int32_t screen = (vertical ? a->view.height : a->view.width) * 9 / 10, by = at < start ? -screen : screen;
+  move_area(a, a->x + (vertical ? 0 : by), a->y + (vertical ? by : 0));
+  return true;
+}
+
+void PageView::drag_area_bar(int32_t x, int32_t y) {
+  paint::ScrollArea* a = area_of(drag_area_);
+  if (!a) {   // (the page changed: it does not scroll any more)
+    drag_area_ = 0;
+    return;
+  }
+  const int32_t to = a->offset_for_thumb(drag_vertical_, area_bar(), (drag_vertical_ ? y + scroll_y_ : x) - drag_grab_);
+  move_area(a, drag_vertical_ ? a->x : to, drag_vertical_ ? to : a->y);
+}
+
+// The keys that scroll, for the box that was clicked last; on a page that has nothing to scroll itself, for its largest box that does. At its end the page goes on.
+bool PageView::area_key(const KeyArgs& args) {
+  UiGuard lock(this);
+  paint::ScrollArea* a = area_of(key_area_);
+  if (!a && picture_ && picture_->height() <= viewport_h_) {
+    int64_t most = 0;
+    for (paint::ScrollArea& each : areas_) {
+      const int64_t size = int64_t{each.visible.width} * each.visible.height;
+      if (each.has_bar_y() && size > most) a = &each, most = size;
+    }
+  }
+  if (!a) return false;
+  const int32_t step = 40, screen = a->view.height > 80 ? a->view.height - 40 : a->view.height;
+  const bool shift = args.modifiers & hardware::modifier::kShift;
+  switch (args.usage) {
+    case kUp: return a->has_bar_y() && move_area(a, a->x, a->y - step);
+    case kDown: return a->has_bar_y() && move_area(a, a->x, a->y + step);
+    case hardware::key::kLeft: return a->has_bar_x() && move_area(a, a->x - step, a->y);
+    case hardware::key::kRight: return a->has_bar_x() && move_area(a, a->x + step, a->y);
+    case kPageUp: return a->has_bar_y() && move_area(a, a->x, a->y - screen);
+    case kPageDown: return a->has_bar_y() && move_area(a, a->x, a->y + screen);
+    case kSpace: return a->has_bar_y() && move_area(a, a->x, a->y + (shift ? -screen : screen));
+    case kHome: return a->has_bar_y() && move_area(a, a->x, 0);
+    case kEnd: return a->has_bar_y() && move_area(a, a->x, a->max_y);
+    default: return false;
+  }
+}
+
 void PageView::drop_press() {
   UiGuard lock(this);
   if (!pressed_text_) return;
@@ -389,6 +537,9 @@ void PageView::drop_press() {
 
 void PageView::on_mouse_down(const MouseArgs& args) {
   UiGuard lock(this);
+  if (args.button == MouseButton::Left && press_area_bar(args.x, args.y)) return;
+  if (const paint::ScrollArea* area = area_at(args.x, args.y, false, nullptr)) key_area_ = area->node;
+  else key_area_ = 0;
   note_mouse(MouseInput::Kind::Down, args);
   if (args.button == MouseButton::Left) set_pointer(pointer_node_ ? pointer_node_ : node_at(args.x, args.y), true);
   press_link_ = args.button == MouseButton::Left ? link_index_at(args.x, args.y) : -1;
@@ -417,6 +568,10 @@ void PageView::on_mouse_down(const MouseArgs& args) {
 
 void PageView::on_mouse_move(const MouseArgs& args) {
   UiGuard lock(this);
+  if (drag_area_ != 0) {
+    drag_area_bar(args.x, args.y);
+    return;
+  }
   note_mouse(MouseInput::Kind::Move, args);
   if (picture_mode_) {
     paint::HitResult r;
@@ -432,6 +587,10 @@ void PageView::on_mouse_move(const MouseArgs& args) {
 
 void PageView::on_mouse_up(const MouseArgs& args) {
   UiGuard lock(this);
+  if (drag_area_ != 0) {
+    if (args.button == MouseButton::Left) drag_area_ = 0;
+    return;
+  }
   note_mouse(MouseInput::Kind::Up, args);
   const int32_t pressed = press_link_;
   const uint32_t pressed_node = press_node_;
@@ -572,7 +731,7 @@ bool PageView::selection_key(const KeyArgs& args) {
   }
   uint32_t to = caret_;
   if (args.usage == key::kLeft || args.usage == key::kRight) {
-    to = text_.step(caret_, args.usage == key::kRight, control);
+    to = text_.step(caret_, (args.usage == key::kRight) != text_.runs_left(picture_->list, caret_), control);
   } else if (control) {      // (Ctrl+Shift+Home and End: the ends of the page)
     if (args.usage == kUp || args.usage == kDown) return false;
     to = args.usage == kHome ? 0 : text_.size();
@@ -722,6 +881,7 @@ bool PageView::scroll_key(const KeyArgs& args) {
   }
   const bool shift = args.modifiers & hardware::modifier::kShift;
   if (picture_mode_) {
+    if (area_key(args)) return true;
     const int32_t step = 40, screen = viewport_h_ > 80 ? viewport_h_ - 40 : viewport_h_;
     switch (args.usage) {
       case kUp: scroll_by_y(-step); return true;

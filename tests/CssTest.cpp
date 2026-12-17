@@ -868,6 +868,7 @@ static void test_property_matrix() {
       {"clip-path", "circle(40%)", false, SIG(TXT(clip_path))},
       {"writing-mode", "vertical-lr", true, SIG(sig_num(static_cast<int>(s.writing_mode)))},
       {"direction", "rtl", true, SIG(sig_num(static_cast<int>(s.direction)))},
+      {"unicode-bidi", "plaintext", false, SIG(sig_num(static_cast<int>(s.unicode_bidi)))},
       {"color-scheme", "dark", true, SIG(sig_num(static_cast<int>(s.color_scheme)))},
       {"scroll-snap-type", "y proximity", false, SIG(TXT(scroll_snap_type))},
       {"scroll-snap-align", "center", false, SIG(TXT(scroll_snap_align))},
@@ -1007,7 +1008,7 @@ static void test_new_garbage() {
       "@font-face{", "@font-face{src:url(", "@font-face{font-family:'a';src:url(a) format(}", "@font-face{font-family:a;src:url(a);unicode-range:U+", "@font-face{font-family:a;src:url(a);unicode-range:U+1-}",
       "@font-face{font-family:a;src:local(", "@keyframes a{", "@keyframes a{from{", "@keyframes a{50%{opacity:1}", "@keyframes a{%{}}", "@keyframes a{,{}}", "@property --a{", "@property --a{syntax:'",
       "@container", "@container (", "@container a b c (min-width:1px){", "@scope (", "@scope (a) to (", "@scope (a) to {", "@starting-style{", "@media{@layer{@scope(a){@container(width>1px){a{color:red}",
-      "a{color-scheme:}", "a{color-scheme:light light light}", "a{container:/}", "a{container-type:wat}", "a{writing-mode:}", "a{scroll-snap-type:}", "a{overscroll-behavior:}",
+      "a{color-scheme:}", "a{color-scheme:light light light}", "a{container:/}", "a{container-type:wat}", "a{writing-mode:}", "a{unicode-bidi:}", "a{unicode-bidi:isolate embed}", "a{scroll-snap-type:}", "a{overscroll-behavior:}",
       "a{background-position:calc(}", "a{background-size:1px 2px 3px}", "a{background-repeat:repeat repeat repeat}", "a{background-clip:}",
   };
   for (const char* css : sheets) {
@@ -1143,11 +1144,32 @@ static void test_ancestor_filter() {
   CHECK(p.style("yw").height.is_auto() && p.style("y2").height.is_auto() && px(p.style("y2").max_width) == 7 && px(p.style("yw").max_width) == 7);
 }
 
+// direction and unicode-bidi: the dir attribute, <bdi> and <bdo>, and what follows the start and the end of a line.
+static void test_direction() {
+  const auto d = [](const Style& s) { return s.direction == Direction::Rtl; };
+  Page p("<style>#css{direction:rtl} #back{direction:ltr} #i{margin-inline-start:7px;padding-inline-end:3px;border-inline-start:2px solid red} #f{float:inline-start;clear:inline-end} #reset{all:unset}"
+         "#list{direction:rtl} #over{direction:rtl;padding-right:5px}</style>"
+         "<div id=a dir=rtl><p id=in>x</p><p id=back>x</p><div id=i>x</div><div id=f>x</div><div id=reset>x</div><ul id=u><li>x</ul><blockquote id=q>x</blockquote><input id=tel type=tel></div><div id=css>x</div>"
+         "<div id=bad dir=sideways>x</div><bdo id=o dir=rtl>x</bdo><bdi id=bdi>\xD7\x90</bdi><textarea id=ta dir=auto>\xD7\x90</textarea><div id=auto dir=auto>1 <bdi>a</bdi><b dir=ltr>a</b> \xD8\xA8 a</div>"
+         "<ul id=list><li>x</ul><ul id=over><li>x</ul>");
+  CHECK(d(p.style("a")) && p.style("a").unicode_bidi == UnicodeBidi::Isolate && d(p.style("in")) && p.style("in").unicode_bidi == UnicodeBidi::Normal);
+  CHECK(!d(p.style("back")) && d(p.style("css")) && !d(p.style("bad")) && d(p.style("reset")) && !d(p.style("tel")));   // (`all` leaves the direction alone)
+  const Style i = p.style("i"), f = p.style("f");
+  CHECK(px(i.margin[1]) == 7 && px(i.margin[3]) == 0 && px(i.padding[3]) == 3 && i.border_px100[1] == 200 && i.border_px100[3] == 0);
+  CHECK(f.float_side == Float::Right && f.clear == Clear::Left);
+  CHECK(d(p.style("o")) && p.style("o").unicode_bidi == UnicodeBidi::IsolateOverride && d(p.style("bdi")) && p.style("bdi").unicode_bidi == UnicodeBidi::Isolate);
+  CHECK(d(p.style("ta")) && p.style("ta").unicode_bidi == UnicodeBidi::Plaintext && d(p.style("auto")));
+  // the room for the markers of a list, and the indent of a quotation, are where the lines begin, however the direction was set
+  CHECK(px(p.style("u").padding[1]) > 0 && px(p.style("u").padding[3]) == 0 && px(p.style("q").margin[1]) > 0 && px(p.style("q").margin[3]) == 0);
+  CHECK(px(p.style("list").padding[1]) == px(p.style("u").padding[1]) && px(p.style("list").padding[3]) == 0 && px(p.style("over").padding[1]) == 5 && px(p.style("over").padding[3]) == 0);
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
   test_units_and_math();
   test_vars();
   test_shorthands();
+  test_direction();
   test_keywords_and_cascade();
   test_display_and_boxes();
   test_selectors_and_at_rules();

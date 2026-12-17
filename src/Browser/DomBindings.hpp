@@ -119,6 +119,12 @@ class IDomHost {
   virtual void close_window() {}
   virtual StringView referrer() { return StringView(); }
   virtual void scroll_node_into_view(dom::Node* node) { (void)node; }
+  // An element whose box scrolls what is in it: where it is, and how far it goes (pixels); the size of what it shows. False if it is no such box.
+  struct ScrollBox {
+    int32_t x = 0, y = 0, max_x = 0, max_y = 0, width = 0, height = 0;
+  };
+  virtual bool scroll_box(dom::Node* node, ScrollBox* out) { (void)node; (void)out; return false; }
+  virtual void scroll_box_to(dom::Node* node, int32_t x, int32_t y) { (void)node; (void)x; (void)y; }
   // Where the element is on the page as the last picture laid it out, in CSS pixels: x, y, width, height of its border box from the top left of the document, then
   // the width and height of its content box (0 for an inline box that is not replaced) and the padding at its left and top. False
   // if it has no box (display: none, not in the document) or nothing was laid out yet; layout_ready() says whether anything was.

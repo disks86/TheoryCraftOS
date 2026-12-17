@@ -17,6 +17,7 @@
  */
 #include "Desktop/EducationWindow.hpp"
 #include "Desktop/Format.hpp"
+#include "FileSystem/SystemLayout.hpp"
 #include "Gui/Window.hpp"
 #include "Gui/Windows/WindowManager.hpp"
 #include "Hardware/Keyboard/KeyCodes.hpp"
@@ -89,7 +90,7 @@ EducationWindow::EducationWindow(allocators::IAllocator& a)
       status_(a), learner_label_(a), search_label_(a), path_(a), learner_(a), find_(a), clear_(a), search_(a, find_, {&call<&EducationWindow::search>, this}), home_(a), up_(a), open_(a), next_(a), finish_(a), download_(a),
       delete_(a), contents_(a), contents_menu_(a), about_(a), reader_(a), document_(a), filter_label_(a), language_label_(a), filter_(a), language_(a), courses_(a), courses_menu_(a), course_about_(a), add_(a), course_(a),
       browse_(a), drop_(a), import_(a), stop_(a), resume_(a), progress_(a), people_(a), name_label_(a), add_learner_(a), name_(a, add_learner_, {&call<&EducationWindow::add_learner>, this}), choose_(a), rename_(a),
-      remove_(a), people_about_(a), ask_(a), leaving_address_(a), shown_(a), words_(a), rows_(a), course_rows_(a), language_codes_(a), learner_ids_(a), people_ids_(a), worker_(a) {
+      remove_(a), people_about_(a), classes_(a, *this), ask_(a), leaving_address_(a), shown_(a), words_(a), rows_(a), course_rows_(a), language_codes_(a), learner_ids_(a), people_ids_(a), note_(a), worker_(a) {
   using W = EducationWindow;
   set_title(kTitle);
   set_bounds({40, 20, 940, 650});
@@ -131,6 +132,15 @@ EducationWindow::EducationWindow(allocators::IAllocator& a)
     library->add_separator();
     refresh_item_ = library->add_item("Refresh List", {&call<&W::refresh_list>, this}, "F5");
   }
+  if (Menu* teach = menu_.add_menu("Class")) {
+    plan_item_ = teach->add_item("Add to Lesson or Quiz", {&call<&W::add_to_plan>, this}, "Ctrl+L");
+    teach->add_separator();
+    give_item_ = teach->add_item("Give to Class", {&call<&W::give_or_close>, this});
+    plan_drop_item_ = teach->add_item("Delete Lesson or Quiz...", {&call<&W::delete_plan>, this});
+    report_item_ = teach->add_item("Save Report...", {&call<&W::save_report>, this});
+    teach->add_separator();
+    teach->add_item("Show Classes", {&call<&W::show_classes>, this});
+  }
   if (Menu* help = menu_.add_menu("Help")) {
     help->add_item("Help Topics", {&call<&W::show_help>, this}, "F1");
     help->add_separator();
@@ -168,6 +178,7 @@ EducationWindow::EducationWindow(allocators::IAllocator& a)
   list_open_item_ = contents_menu_.add_item("Open", {&call<&W::open_selected>, this});
   list_download_item_ = contents_menu_.add_item("Download", {&call<&W::download_selected>, this});
   list_delete_item_ = contents_menu_.add_item("Delete...", {&call<&W::ask_delete_selected>, this});
+  list_plan_item_ = contents_menu_.add_item("Add to Lesson or Quiz", {&call<&W::add_to_plan>, this});
   contents_.set_context_menu(&contents_menu_);
   about_.set_lines(kAboutLines);
   WebBrowser::Viewer viewer;
@@ -226,6 +237,7 @@ EducationWindow::EducationWindow(allocators::IAllocator& a)
   (void)tabs_.add_page("Learn", &learn_page_);
   (void)tabs_.add_page("Library", &library_page_);
   (void)tabs_.add_page("Learners", &learners_page_);
+  (void)tabs_.add_page("Classes", &classes_);
   tabs_.on_selection_changed({&call<&W::refresh>, this});
   add(&menu_);
   add(&tabs_);
@@ -274,6 +286,7 @@ void EducationWindow::set_host(const EducationHost& host) {
     network_ = host.network != nullptr;
     service_ = util::move(made);
     pages_ = util::move(pages);
+    classes_.set_service(service_.get(), host.files);
     if (any.empty()) tabs_.select_page(kLibrary);      // (there is nothing to learn from yet)
   }
   service.start();
@@ -293,6 +306,7 @@ bool EducationWindow::visit(StringView address) {
   String text(allocator_);
   if (!service_) return false;
   UiGuard lock(this);
+  if (parse_quiz_address(allocator_, address, &node)) return node == quiz_;
   if (parse_address(allocator_, address, &node)) return lesson_.channel && lesson_.node().id == node;      // (a lesson leads to no other one)
   if (ask_.showing()) return false;
   if (!open_web_handler_ || !(address.starts_with("http://") || address.starts_with("https://"))) {
@@ -310,6 +324,7 @@ void EducationWindow::leave_lesson() {
   {
     UiGuard lock(this);
     lesson_ = Lesson();
+    quiz_ = Id();
     look_ = Look::Nothing;
     used_us_ = 0;
     if (document_.visible()) document_.set_visible(false), reader_.set_visible(true);
@@ -330,6 +345,7 @@ bool EducationWindow::open_lesson(const Lesson& lesson) {
   {
     UiGuard lock(this);
     lesson_ = lesson;
+    quiz_ = Id();
     look_ = look;
     used_us_ = 0;
     pages_seen_ = place;
@@ -351,6 +367,24 @@ bool EducationWindow::open_lesson(const Lesson& lesson) {
   UiGuard lock(this);
   if (learn_page_.bounds().width) learn_page_.layout();
   if (window()) window()->set_focus(look == Look::Pdf ? static_cast<Control*>(&document_) : &reader_.page());
+  show_status();
+  update_controls();
+  return opened;
+}
+
+bool EducationWindow::open_quiz(const Id& quiz) {
+  String where(allocator_);
+  if (!service_ || !quiz_address(quiz, &where)) return false;
+  leave_lesson();
+  {
+    UiGuard lock(this);
+    quiz_ = quiz;
+    look_ = Look::Page;
+    tabs_.select_page(kLearn);
+  }
+  const bool opened = reader_.navigate(where);
+  UiGuard lock(this);
+  if (window()) window()->set_focus(&reader_.page());
   show_status();
   update_controls();
   return opened;
@@ -384,7 +418,7 @@ void EducationWindow::tick(uint64_t uptime_us) {
   UiGuard lock(this);
   const uint64_t since = uptime_us > tick_us_ ? uptime_us - tick_us_ : 0;
   tick_us_ = uptime_us;
-  const bool used = lesson_.channel && lesson_.node().kind == Kind::App && look_ == Look::Page && active() && tabs_.selected_page() == kLearn;
+  const bool used = lesson_.channel && (lesson_.node().kind == Kind::App || lesson_.node().kind == Kind::H5p) && look_ == Look::Page && active() && tabs_.selected_page() == kLearn;
   constexpr uint64_t kPause = 2000000;      // (longer: the computer slept)
   if (!used || since > kPause) return;
   used_us_ += since;
@@ -426,13 +460,14 @@ void EducationWindow::refresh() {
   EducationStatus now(allocator_);
   if (!service_ || !service_->status(&now)) return;
   if (service_->zoom() != reader_.zoom()) service_->set_zoom(reader_.zoom());      // (it can be changed from in the page too)
-  bool courses = false, offers = false, learners = false, contents = false, ask_list = false;
+  bool courses = false, offers = false, learners = false, classes = false, contents = false, ask_list = false;
   {
     UiGuard lock(this);
     courses = first_ || now.courses_serial != shown_.courses_serial || now.job != shown_.job.view() || now.waiting != shown_.waiting || now.stopped != shown_.stopped;
     offers = first_ || now.offers_serial != shown_.offers_serial;
     learners = first_ || now.learners_serial != shown_.learners_serial;
-    contents = courses || learners;
+    classes = learners || now.classes_serial != shown_.classes_serial;
+    contents = courses || classes;
     first_ = false;
     shown_ = util::move(now);
     // The list is fetched by itself the first time somebody looks at the page and there is none.
@@ -461,6 +496,7 @@ void EducationWindow::refresh() {
   if (offers) show_languages();
   if (courses || offers) show_courses();
   if (learners) show_learners();
+  if (classes) classes_.refresh();
   if (contents) show_contents();
   {
     UiGuard lock(this);
@@ -476,6 +512,7 @@ bool EducationWindow::make_row(const Lesson& lesson, bool full_path, Row* row) {
   const Node& n = lesson.node();
   String a(allocator_), b(allocator_);
   row->lesson = lesson;
+  row->id = n.id;
   row->folder = n.kind == Kind::Topic;
   const Amount amount = service_->amount(c, lesson.index);
   row->missing = amount.missing;
@@ -500,13 +537,32 @@ bool EducationWindow::make_row(const Lesson& lesson, bool full_path, Row* row) {
   // What the box under the list says: what it is, where it is from, how much there is to download.
   const auto sentence = [&](StringView text) { return (row->about.empty() || row->about.append(row->about.view().ends_with('.') ? " " : ". ")) && row->about.append(text); };
   if (full_path && !(format_message(&a, "In the course \"%1\".", c.name()) && sentence(a))) [[unlikely]] return false;
-  if (n.kind == Kind::H5p && !sentence("H5P activities need a program library that is not part of this system.")) [[unlikely]] return false;
+  if (n.kind == Kind::H5p && !can_show(n.kind) && !sentence("H5P activities need H5P's program library, which this build of the system does not have.")) [[unlikely]] return false;
   if (n.seconds && !(format_time(n.seconds, &b) && format_message(&a, "Length: %1.", b) && sentence(a))) [[unlikely]] return false;
   if (row->missing && !(format_size(row->missing, &b) && format_message(&a, row->folder && amount.here ? "Still to download: %1." : "To download: %1.", b) && sentence(a))) [[unlikely]] return false;
   if (amount.cannot_show && row->folder && !(format_numbers(&a, amount.cannot_show == 1 ? "1 thing in it cannot be shown on this system." : "%1 things in it cannot be shown on this system.", amount.cannot_show) && sentence(a))) [[unlikely]] return false;
   const StringView author = c.text(n.author).empty() ? c.author() : c.text(n.author), license = c.text(n.license);
   if (!row->folder && !author.empty() && !(format_message(&a, "By %1.", author) && sentence(a))) [[unlikely]] return false;
   return row->folder || license.empty() || (format_message(&a, "License: %1.", license) && sentence(a));
+}
+
+// The lessons and quizzes of teachers.
+bool EducationWindow::make_given_rows(Rows* rows) {
+  AssignedList given(allocator_);
+  if (!service_->assigned(&given)) [[unlikely]] return false;
+  for (const UniquePointer<Assigned>& g : given.view()) {
+    UniquePointer<Row> row = UniquePointer<Row>::make(allocator_, allocator_);
+    if (!row || !row->title.assign(g->title) || !row->kind.assign(g->quiz ? "Quiz" : "Lesson")) [[unlikely]] return false;
+    row->id = g->id, row->quiz = g->quiz, row->folder = !g->quiz;
+    const bool told = !g->quiz ? format_numbers(&row->state, "%1 of %2 finished", g->done, g->of)
+                      : g->over ? format_numbers(&row->state, "%1 of %2 right", g->right, g->of)
+                      : g->tried ? format_numbers(&row->state, "%1 of %2 answered", g->done, g->of) : row->state.assign("New");
+    const StringView about = !g->quiz ? StringView("A lesson for the class \"%1\". Open it to see what is in it.")
+                             : g->over ? StringView("A quiz of the class \"%1\". It is over: open it to see the result.")
+                                       : StringView("A quiz for the class \"%1\". Open it to answer its questions. The result is shown when it is handed in.");
+    if (!told || !format_message(&row->about, about, g->from) || !rows->push_back(util::move(row))) [[unlikely]] return false;
+  }
+  return true;
 }
 
 bool EducationWindow::make_rows(const SharedPointer<Channel>& channel, uint32_t topic, StringView words, Rows* rows) {
@@ -527,7 +583,8 @@ bool EducationWindow::make_rows(const SharedPointer<Channel>& channel, uint32_t 
       if ((teaching || !channel->node(i).for_teachers) && !put({channel, i}, false)) [[unlikely]] return false;
     return true;
   }
-  // All courses, then what was begun.
+  // What a teacher gave, all courses, then what was begun.
+  if (!make_given_rows(rows)) [[unlikely]] return false;
   CourseService::Channels all(allocator_);
   if (!service_->channels(&all) || !service_->recent(&found)) [[unlikely]] return false;
   for (const SharedPointer<Channel>& c : all.view())
@@ -545,17 +602,38 @@ void EducationWindow::show_contents() {
   SharedPointer<Channel> channel;
   String words(allocator_), where(allocator_);
   uint32_t topic = 0, serial = 0;
+  Id plan;
   {
     UiGuard lock(this);
     channel = place_;
     topic = topic_;
     serial = contents_serial_;
+    plan = plan_;
     if (!words.assign(words_)) [[unlikely]] return;
   }
   Rows fresh(allocator_);
-  if (!service_ || !make_rows(channel, topic, words, &fresh)) [[unlikely]] return;
+  if (!service_) [[unlikely]] return;
+  if (!plan.empty() && words.empty()) {
+    List<Lesson> lessons(allocator_);
+    if (!service_->lessons_of(plan, &where, &lessons)) {      // (it was taken back, or another learner has it)
+      UiGuard lock(this);
+      if (plan_ == plan) plan_ = Id(), ++contents_serial_, serial = contents_serial_;
+      plan = Id();
+      where.clear();
+    } else {
+      for (const Lesson& l : lessons.view()) {
+        UniquePointer<Row> row = UniquePointer<Row>::make(allocator_, allocator_);
+        if (!row || !make_row(l, true, row.get()) || !fresh.push_back(util::move(row))) [[unlikely]] return;
+      }
+      if (lessons.empty()) (void)where.append(": the courses it is from are not on this computer.");
+    }
+  }
+  const bool given = !plan.empty() && words.empty();
+  if (!given && !make_rows(channel, topic, words, &fresh)) [[unlikely]] return;
   // "Course > Topic > Topic"
-  if (!words.empty()) {
+  if (given) {
+    // (the title of the lesson)
+  } else if (!words.empty()) {
     (void)format_message(&where, fresh.empty() ? "No lesson has the words \"%1\" in its title." : "Lessons with \"%1\" in the title:", words);
   } else if (!channel) {
     (void)where.assign(fresh.empty() ? "There is no course on this computer yet. Choose one on the Library page." : "All courses");
@@ -570,10 +648,10 @@ void EducationWindow::show_contents() {
   Id selected = select_;
   select_ = Id();
   if (selected.empty())
-    if (const Row* r = chosen()) selected = r->lesson.node().id;
+    if (const Row* r = chosen()) selected = r->id;
   path_.set_text(where);
   bool same = fresh.count() == rows_.count() && contents_.item_count() == fresh.count();
-  for (uint64_t i = 0; same && i < fresh.count(); ++i) same = fresh[i]->lesson.node().id == rows_[i]->lesson.node().id && fresh[i]->title == rows_[i]->title.view();
+  for (uint64_t i = 0; same && i < fresh.count(); ++i) same = fresh[i]->id == rows_[i]->id && fresh[i]->title == rows_[i]->title.view();
   if (same) {      // (only how far things are: the list stays where it is)
     for (uint32_t i = 0; i < fresh.count(); ++i)
       if (!(fresh[i]->state == rows_[i]->state.view())) (void)contents_.set_item_text(i, 1, fresh[i]->state);
@@ -585,7 +663,7 @@ void EducationWindow::show_contents() {
   for (UniquePointer<Row>& r : fresh) {
     const StringView cells[] = {r->title, r->state, r->kind};
     if (!same && contents_.add_item(cells, 3, r->folder ? ItemIcon::Folder : ItemIcon::File) < 0) [[unlikely]] break;
-    if (select < 0 && r->lesson.node().id == selected) select = static_cast<int32_t>(rows_.count());
+    if (select < 0 && r->id == selected) select = static_cast<int32_t>(rows_.count());
     if (!rows_.push_back(util::move(r))) [[unlikely]] break;
   }
   if (!same || contents_.selected_item() != select) contents_.select_item(select < 0 && rows_.count() && !same ? 0 : select);
@@ -765,7 +843,9 @@ void EducationWindow::show_status() {
   String text(allocator_), a(allocator_), b(allocator_);
   if (!service_) {
     (void)text.assign("Education needs a disk to keep the courses on.");
-  } else if (tabs_.selected_page() == kLearn && lesson_.channel && look_ == Look::Page && reader_.loading()) {
+  } else if (!note_.empty()) {
+    (void)text.assign(note_);
+  } else if (tabs_.selected_page() == kLearn && (lesson_.channel || !quiz_.empty()) && look_ == Look::Page && reader_.loading()) {
     (void)text.assign("Opening the lesson...");
   } else if (!s.job.empty()) {
     switch (s.phase) {
@@ -825,9 +905,20 @@ void EducationWindow::update_controls() {
   const bool shown = there && lesson_.channel.get() != nullptr, finished = shown && service_->study(lesson_).complete;
   set(&find_, nullptr, nullptr, there && !search_.text().trimmed().empty());
   set(&clear_, nullptr, nullptr, !words_.empty());
-  set(&home_, home_item_, nullptr, there && (place_ || !words_.empty()));
-  set(&up_, up_item_, nullptr, there && (place_ || !words_.empty()));
-  set(&open_, open_item_, list_open_item_, row && (row->folder || row->here));
+  set(&home_, home_item_, nullptr, there && (place_ || !plan_.empty() || !words_.empty()));
+  set(&up_, up_item_, nullptr, there && (place_ || !plan_.empty() || !words_.empty()));
+  set(&open_, open_item_, list_open_item_, row && (row->folder || row->quiz || row->here));
+  const PlanInfo* plan = classes_.plan();
+  set(nullptr, plan_item_, list_plan_item_, there && reading && row && row->lesson.channel && plan);
+  set(nullptr, give_item_, nullptr, there && classes_.can_give());
+  set(nullptr, plan_drop_item_, nullptr, there && plan);
+  set(nullptr, report_item_, nullptr, there && file_dialog_ && classes_.can_save());
+  String add_to(allocator_);
+  if (plan ? format_message(&add_to, "Add to \"%1\"", plan->title) : add_to.assign("Add to Lesson or Quiz")) {
+    if (plan_item_ && !(plan_item_->text == add_to.view())) (void)plan_item_->text.assign(add_to);
+    if (list_plan_item_ && !(list_plan_item_->text == add_to.view())) (void)list_plan_item_->text.assign(add_to);
+  }
+  if (give_item_ && !(give_item_->text == classes_.give_text())) (void)give_item_->text.assign(classes_.give_text());
   set(&next_, next_item_, nullptr, shown);
   set(&finish_, finish_item_, nullptr, shown);
   const StringView finish = finished ? StringView("Start Over") : StringView("Finished");
@@ -864,11 +955,12 @@ void EducationWindow::update_controls() {
 
 // --- Commands: Learn --------------------------------------------------------
 
-void EducationWindow::go_to(const SharedPointer<Channel>& channel, uint32_t topic, const Id& select) {
+void EducationWindow::go_to(const SharedPointer<Channel>& channel, uint32_t topic, const Id& select, const Id& plan) {
   {
     UiGuard lock(this);
     place_ = channel;
     topic_ = topic;
+    plan_ = plan;
     words_.clear();
     select_ = select;
     ++contents_serial_;
@@ -884,7 +976,7 @@ bool EducationWindow::go_home() {
   Id from;
   {
     UiGuard lock(this);
-    if (place_) from = place_->node(0).id;
+    from = place_ ? place_->node(0).id : plan_;
     (void)search_.set_text({});
   }
   go_to({}, 0, from);
@@ -894,16 +986,17 @@ bool EducationWindow::go_home() {
 bool EducationWindow::go_up() {
   SharedPointer<Channel> channel;
   uint32_t topic = 0;
-  bool searching = false;
+  bool searching = false, given = false;
   {
     UiGuard lock(this);
     channel = place_;
     topic = topic_;
     searching = !words_.empty();
+    given = !plan_.empty();
   }
   if (!service_) return false;
   if (searching) return clear_search(), true;
-  if (!channel) return false;
+  if (!channel) return given && go_home();
   const uint32_t above = channel->node(topic).parent;
   if (above == kNoNode) return go_home();
   go_to(channel, above, channel->node(topic).id);
@@ -912,7 +1005,8 @@ bool EducationWindow::go_up() {
 
 bool EducationWindow::open_selected() {
   Lesson lesson;
-  bool folder = false, here = false;
+  Id given;
+  bool folder = false, here = false, quiz = false;
   {
     UiGuard lock(this);
     const Row* row = chosen();
@@ -920,7 +1014,11 @@ bool EducationWindow::open_selected() {
     lesson = row->lesson;
     folder = row->folder;
     here = row->here;
+    quiz = row->quiz;
+    if (!lesson.channel) given = row->id;
   }
+  if (quiz) return open_quiz(given);
+  if (!given.empty()) return go_to({}, 0, Id(), given), true;
   if (folder) {
     go_to(lesson.channel, lesson.index, Id());
     return true;
@@ -930,10 +1028,30 @@ bool EducationWindow::open_selected() {
 
 bool EducationWindow::open_next() {
   Lesson lesson;
+  Id plan;
   {
     UiGuard lock(this);
     if (!service_ || !lesson_.channel) return false;
     lesson = lesson_;
+    plan = plan_;
+  }
+  // In a lesson of a teacher's: what comes next in it.
+  String title(allocator_);
+  List<Lesson> given(allocator_);
+  if (!plan.empty() && service_->lessons_of(plan, &title, &given)) {
+    bool behind = false, in = false;
+    for (const Lesson& l : given.view()) {
+      if (behind && service_->is_here(l)) {
+        go_to({}, 0, l.node().id, plan);
+        return open_lesson(l);
+      }
+      const bool it = l.node().id == lesson.node().id;
+      behind = behind || it, in = in || it;
+    }
+    if (in) {
+      tell(NoticeKind::Information, "This was the last thing in the lesson of your class.");
+      return false;
+    }
   }
   const bool teaching = service_->teaching();
   for (uint32_t i = lesson.index + 1; i < lesson.channel->nodes().size(); ++i) {
@@ -1022,8 +1140,40 @@ bool EducationWindow::finish_lesson() {
   return good;
 }
 
+bool EducationWindow::add_to_plan() {
+  Lesson lesson;
+  {
+    UiGuard lock(this);
+    const Row* row = chosen();
+    if (!service_ || !row || !row->lesson.channel || !classes_.plan()) return false;
+    lesson = row->lesson;
+  }
+  String said(allocator_);
+  const bool added = classes_.add(lesson, &said);
+  UiGuard lock(this);
+  if (!said.empty()) (void)note_.assign(said);
+  show_status();
+  return added;
+}
+
+void EducationWindow::classes_changed() { update_controls(); }
+
+void EducationWindow::ask_where_to_save(StringView name) {
+  static constexpr FileDialog::Filter kFilters[] = {{"Tables (*.csv)", "csv"}};
+  String path(allocator_);
+  if (file_dialog_ && manager() && path.assign(filesystem::layout::kDocuments) && path.push_back('/') && path.append(name))
+    (void)file_dialog_->show(*manager(), FileDialog::Mode::Save, "Save Report", kFilters, 1, path, {&EducationWindow::on_report_chosen, this});
+}
+
+void EducationWindow::on_report_chosen(void* self, Control&) {
+  EducationWindow& w = *static_cast<EducationWindow*>(self);
+  if (w.file_dialog_->accepted()) (void)w.classes_.write_report(w.file_dialog_->selected_path());
+}
+
 void EducationWindow::content_selected() {
   UiGuard lock(this);
+  note_.clear();
+  show_status();
   show_about();
   update_controls();
 }
@@ -1031,8 +1181,10 @@ void EducationWindow::content_selected() {
 void EducationWindow::learner_picked() {
   Id id;
   Lesson lesson;
+  bool quiz = false;
   {
     UiGuard lock(this);
+    quiz = !quiz_.empty();
     const int32_t i = learner_.selected_index();
     if (!service_ || i < 0 || static_cast<uint64_t>(i) >= learner_ids_.count()) return;
     id = learner_ids_[static_cast<uint64_t>(i)];
@@ -1040,6 +1192,7 @@ void EducationWindow::learner_picked() {
   }
   if (id == service_->learner() || !service_->choose_learner(id)) return;
   if (lesson.channel) (void)open_lesson(lesson);      // (with the progress of this one)
+  else if (quiz) leave_lesson();
 }
 
 // --- Commands: Library ------------------------------------------------------
@@ -1166,14 +1319,14 @@ bool EducationWindow::rename_learner() {
 
 bool EducationWindow::choose_learner() {
   Id id;
-  Lesson lesson;
+  bool open = false;
   {
     UiGuard lock(this);
     if (!service_ || !chosen_learner(&id)) return false;
-    lesson = lesson_;
+    open = lesson_.channel || !quiz_.empty();
   }
   if (id == service_->learner() || !service_->choose_learner(id)) return false;
-  if (lesson.channel) leave_lesson();      // (it shows the progress of another one)
+  if (open) leave_lesson();      // (it shows the progress of another one)
   refresh();
   return true;
 }
@@ -1217,23 +1370,29 @@ void EducationWindow::on_answer(void* self, Control&) {
   bool good = true;
   const StringView busy = "Not everything could be deleted: something is still in use. Stop the download or close the lesson, then try again.";
   Lesson shown;
+  bool quiz = false;
   {
     UiGuard lock(&w);
     shown = w.lesson_;
+    quiz = !w.quiz_.empty();
   }
   switch (question) {
     case Question::Download: (void)w.service_->download(*what.channel, what.index); break;
     case Question::DeleteFiles:
-      if (shown.channel) w.leave_lesson();
+      if (shown.channel || quiz) w.leave_lesson();
       good = w.service_->remove(*what.channel, what.index);
       break;
     case Question::DeleteCourse:
-      if (shown.channel && shown.channel->id() == w.asked_id_) w.leave_lesson();
+      if (quiz || (shown.channel && shown.channel->id() == w.asked_id_)) w.leave_lesson();
       good = w.service_->remove_channel(w.asked_id_);
       break;
     case Question::DeleteLearner:
-      if (shown.channel && w.asked_id_ == w.service_->learner()) w.leave_lesson();
+      if ((shown.channel || quiz) && w.asked_id_ == w.service_->learner()) w.leave_lesson();
       if (!w.service_->remove_learner(w.asked_id_)) w.tell(NoticeKind::Error, "The learner could not be deleted.");
+      break;
+    case Question::DeleteInClass:
+      if (quiz) w.leave_lesson();
+      w.classes_.delete_asked();
       break;
     case Question::Web: w.fire(w.open_web_handler_); break;
     case Question::None: break;
@@ -1245,6 +1404,7 @@ void EducationWindow::delete_chosen() {
   if (contents_.focused()) (void)ask_delete_selected();
   else if (courses_.focused()) (void)ask_delete_course();
   else if (people_.focused()) (void)ask_delete_learner();
+  else (void)classes_.delete_focused();
 }
 
 void EducationWindow::find() {
@@ -1307,6 +1467,7 @@ bool EducationWindow::on_key(const KeyArgs& args) {
     if (is('f')) return fire({&call<&W::find>, this}), true;
     if (is('o') && import_.enabled()) return fire({&call<&W::import_folder>, this}), true;
     if (is('n') && reading && next_.enabled()) return fire({&call<&W::open_next>, this}), true;
+    if (is('l') && plan_item_ && plan_item_->enabled()) return fire({&call<&W::add_to_plan>, this}), true;
     if (is('d') && reading && finish_.enabled()) return fire({&call<&W::finish_lesson>, this}), true;
   }
   if (alt && !control && reading) {
@@ -1320,7 +1481,7 @@ bool EducationWindow::on_key(const KeyArgs& args) {
     if (args.usage == 0x27 || args.usage == 0x62) return zoom_by(0), true;
   }
   if (!alt && !control) {
-    if (args.usage == key::kDelete && (contents_.focused() || courses_.focused() || people_.focused())) return fire({&call<&W::delete_chosen>, this}), true;
+    if (args.usage == key::kDelete && (contents_.focused() || courses_.focused() || people_.focused() || classes_.plans().focused() || classes_.report().focused())) return fire({&call<&W::delete_chosen>, this}), true;
     if (args.usage == key::kBackspace && contents_.focused() && up_.enabled()) return fire({&call<&W::go_up>, this}), true;
     if (args.usage == key::kF1) return fire({&call<&W::show_help>, this}), true;
     if (args.usage == key::kF1 + 4 && refresh_item_ && refresh_item_->enabled()) return fire({&call<&W::refresh_list>, this}), true;
@@ -1336,7 +1497,7 @@ bool EducationWindow::on_key(const KeyArgs& args) {
 
 Control* EducationWindow::initial_focus() {
   const int32_t page = tabs_.selected_page();
-  return page == kLibrary ? &courses_ : page == kLearners ? &people_ : &contents_;
+  return page == kLibrary ? &courses_ : page == kLearners ? &people_ : page == kClasses ? classes_.initial_focus() : &contents_;
 }
 
 // The lesson goes, and the sounds and scripts it runs with it.
@@ -1364,6 +1525,8 @@ void EducationWindow::layout() {
   place(tabs_, rect(area.x, area.y + kMenuBar + kGap, width, height - kMenuBar - kLabel - 2 * kGap));
   const Rect2D inside = tabs_.page_rect();
   PagePanel* const pages[] = {&learn_page_, &library_page_, &learners_page_};
+  place(classes_, inside);
+  if (classes_.visible()) classes_.layout();
   for (PagePanel* p : pages) {
     place(*p, inside);
     if (p->visible()) p->layout();

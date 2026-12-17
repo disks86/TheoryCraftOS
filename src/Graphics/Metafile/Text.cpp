@@ -115,7 +115,11 @@ bool TextEngine::shape(StringView utf8, List<ShapedChar>* out) {
     c.glyph = g.glyph;
     c.codepoint = g.codepoint;
     c.advance = glyph_advance(g.face, g.glyph);
-    if (i + 1 < run.glyphs.count() && run.glyphs[i + 1].face == g.face) {
+    c.x_offset = static_cast<double>(g.x_offset) / kShapeSize;
+    c.y_offset = static_cast<double>(g.y_offset) / kShapeSize;
+    if (g.flags || g.face == font::FontSet::kFaceNone) {   // (marks and the two halves of a lam-alef: the shaper's word counts, not the font's)
+      c.advance = static_cast<double>(g.advance) / kShapeSize;
+    } else if (i + 1 < run.glyphs.count() && run.glyphs[i + 1].face == g.face) {
       if (const font::TrueTypeFont* f = fonts_->font_of(g.face))
         if (f->units_per_em()) c.advance += static_cast<double>(f->kerning_units(g.glyph, run.glyphs[i + 1].glyph)) / f->units_per_em();
     }
@@ -125,6 +129,7 @@ bool TextEngine::shape(StringView utf8, List<ShapedChar>* out) {
 }
 
 bool TextEngine::outline(uint32_t face, uint32_t glyph, const Matrix& m, double tolerance, Polygons* out) {
+  if (face == font::FontSet::kFaceNone) return true;   // (the letter before it shows it)
   const font::TrueTypeFont* f = fonts_ ? fonts_->font_of(face) : nullptr;
   if (!f || !f->units_per_em()) {
     // The missing glyph: a box of the em's lower half and a half em wide.
@@ -359,7 +364,7 @@ bool TextEngine::layout(StringView text, const LayoutParams& p, List<PlacedGlyph
       const double a = advance_of(q, pen);
       const ShapedChar& c = chars[q];
       if (c.codepoint != '\t' && !is_space(c.codepoint) && c.codepoint >= 0x20)
-        if (!glyphs->push_back(PlacedGlyph{c.face, c.glyph, x + pen, baseline, a, c.underline})) [[unlikely]] return false;
+        if (!glyphs->push_back(PlacedGlyph{c.face, c.glyph, x + pen + c.x_offset, baseline - c.y_offset, a, c.underline})) [[unlikely]] return false;
       pen += a;
     }
     if (ellipsis) {

@@ -136,14 +136,20 @@ Page::Page(allocators::IAllocator& allocator, IPageEnvironment& environment, Str
       focus_value_(allocator),
       invalid_text_(allocator),
       style_cache_(allocator),
+      canvas_wanted_(allocator),
+      web_fonts_(allocator),
       sockets_(allocator),
       rtc_ids_(allocator),
       rtc_sources_(allocator),
       workers_(allocator),
       computed_cache_(allocator),
       geometry_(allocator),
-      hit_map_(allocator) {
+      hit_map_(allocator),
+      scroll_offsets_(allocator),
+      scroll_areas_(allocator),
+      scrolled_(allocator) {
   address_.assign(address);
+  objects_.set_canvas_fonts(this);
   style_cache_media_ = media;
   hub_id_ = env_.page_hub().add_page();
   hub_seen_ = env_.page_hub().serial();
@@ -685,7 +691,9 @@ void Page::fetch_pending_styles() {
     if (sheets_.count() >= kMaxStyleSheets || !pending_style_link(n, &href)) continue;
     Fetched f(allocator_);
     f.serial = n->serial;
-    if (resolve(href, &f.address)) fetch_text_via_sw(f.address.view(), "style", kMaxStyleSheetBytes, &f.text);
+    String text(allocator_);
+    if (resolve(href, &f.address) && fetch_text_via_sw(f.address.view(), "style", kMaxStyleSheetBytes, &text) &&
+        !rebase_css_urls(allocator_, text.view(), f.address.view(), &f.text)) [[unlikely]] note_error("Out of memory reading a style sheet");
     sheets_.push_back(util::move(f));   // (even an empty answer: it is not asked for again)
   }
 }
@@ -709,6 +717,8 @@ const StyleSheet& Page::style_sheet() {
       computed_cache_.clear();
       style_cache_.clear();
       collect_style_sheets(doc_, options, &style_cache_);
+      canvas_wanted_.clear();
+      if (!web_fonts_.declare(style_cache_, address_.view())) [[unlikely]] note_error("Out of memory reading the page's @font-face rules");
       style_sources_ = sources;
     }
     style_cache_.set_container_sizes(this);
@@ -845,7 +855,7 @@ bool Page::render(HtmlDocument* out) {
   fetch_pending_styles();
   sync_frames();
   objects_.set_now(env_.now_ms());
-  objects_.sync(doc_, object_environment(), address_.view(), media_);
+  objects_.sync(doc_, object_environment(), address_.view(), media_, this);
   RenderOptions options;
   options.media = media_;
   options.styles = this;
@@ -877,44 +887,60 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
   lap(&phase_.styles_fetch);
   sync_frames();
   objects_.set_now(env_.now_ms());
-  objects_.sync(doc_, object_environment(), address_.view(), media_);
+  objects_.sync(doc_, object_environment(), address_.view(), media_, this);
   start_whole_styles();
   style_cache_.set_viewport(media_.width, media_.height);
   lap(&phase_.styles);
   layout::BuildOptions build;
   build.objects = &objects_;
-  layout::FontMeasurer measurer(fonts, &style_cache_);
-  bool ok = layout::build_box_tree(doc_, style_cache_, build, &out->tree);
-  lap(&phase_.boxes);
-  if (ok) {
-    layout::LayoutOptions layout_options;
-    layout_options.viewport_width = layout::LayoutUnit::from_px(media_.width);
-    layout_options.viewport_height = layout::LayoutUnit::from_px(media_.height);
-    layout_options.measurer = &measurer;
-    layout_options.sheet = &style_cache_;
-    ok = layout::layout_tree(out->tree, layout_options);
+  bool ok = false;
+  find_scroll_target();
+  // Once for a page without fonts of its own. With them, the first pass says which of them its text is drawn with, and the next one measures with them (a font can
+  // turn out not to have a character another one of the family is for).
+  for (uint32_t pass = 0; pass < 4; ++pass) {
+    out->tree.clear();
+    out->list.clear();
+    if (!fonts.use_web_fonts(web_fonts_.list())) [[unlikely]] note_error("Out of memory taking up the page's fonts");
+    layout::FontMeasurer measurer(fonts, &style_cache_);
+    ok = layout::build_box_tree(doc_, style_cache_, build, &out->tree);
+    lap(&phase_.boxes);
+    if (ok) {
+      layout::LayoutOptions layout_options;
+      layout_options.viewport_width = layout::LayoutUnit::from_px(media_.width);
+      layout_options.viewport_height = layout::LayoutUnit::from_px(media_.height);
+      layout_options.measurer = &measurer;
+      layout_options.sheet = &style_cache_;
+      ok = layout::layout_tree(out->tree, layout_options) && settle_scrolling(out->tree);
+    }
+    lap(&phase_.layout);
+    if (ok) {
+      paint::PaintOptions paint_options;
+      paint_options.measurer = &measurer;
+      paint_options.sheet = &style_cache_;
+      paint_options.doc = &doc_;
+      paint_options.focus = focus_;
+      paint_options.caret_hidden = !caret_visible_;
+      paint_options.scroll_areas = scroll_areas_.view();
+      ok = paint::build_display_list(out->tree, paint_options, &out->list);
+    }
+    if (!ok || !load_wanted_fonts(out->list, fonts)) break;
   }
-  lap(&phase_.layout);
-  if (ok) {
-    paint::PaintOptions paint_options;
-    paint_options.measurer = &measurer;
-    paint_options.sheet = &style_cache_;
-    paint_options.doc = &doc_;
-    paint_options.focus = focus_;
-    paint_options.caret_hidden = !caret_visible_;
-    ok = paint::build_display_list(out->tree, paint_options, &out->list);
-  }
-  if (ok) resolve_scroll_target(out->tree);
+  out->fonts = web_fonts_.list();
+  out->scroll_areas.clear();
+  for (const paint::ScrollArea& a : scroll_areas_) ok = out->scroll_areas.push_back(a) && ok;
   if (ok) fetch_css_images(out->list);
   if (ok) record_geometry(out->tree);
+  if (ok) resolve_scroll_target();
   if (ok && !hit_map_.build(out->list)) note_error("elementFromPoint: out of memory keeping the hit map");
   lap(&phase_.paint);
   out->document = &doc_;
   out->viewport_width = media_.width;
   rendered_version_ = doc_.version();
   caret_dirty_ = false;
+  scroll_dirty_ = false;
   rendered_media_ = media_;
   deliver_object_events();
+  fire_scroll_events();
   if (ok && bindings_) {   // (what is on screen has changed: intersection observers look again)
     bindings_->call_hook("__ro_run", nullptr, 0);   // (resize observers first, then intersection observers)
     lap(&phase_.observers);
@@ -1449,6 +1475,7 @@ void Page::record_geometry(const layout::BoxTree& tree) {
   geometry_ready_ = true;
   geometry_version_ = doc_.version();
   geometry_serials_ = doc_.node_count();
+  geometry_scrolled_ = false;
   if (tree.empty()) return;
   struct Pending {
     layout::BoxId id;
@@ -1461,6 +1488,7 @@ void Page::record_geometry(const layout::BoxTree& tree) {
     stack.remove_at(stack.count() - 1);
     const layout::Box& b = tree.box(p.id);
     const int64_t x = p.x100 + b.x.to_px100(), y = p.y100 + b.y.to_px100();
+    if (b.fragments.count() != 0) record_inline_boxes(tree, b, x, y);   // (before the inline boxes themselves come up)
     if (b.node != 0 && !geometry_.contains(b.node)) {
       BoxRect r;
       r.x = static_cast<double>(x) / 100.0;
@@ -1493,6 +1521,7 @@ void Page::refresh_geometry(bool force) {
   style_cache_.set_viewport(media_.width, media_.height);
   layout::BuildOptions build;
   build.objects = &objects_;
+  if (!layout_fonts_->use_web_fonts(web_fonts_.list())) [[unlikely]] note_error("Out of memory taking up the page's fonts");
   layout::FontMeasurer measurer(*layout_fonts_, &style_cache_);
   layout::BoxTree tree(allocator_);
   bool ok = layout::build_box_tree(doc_, style_cache_, build, &tree);
@@ -1502,7 +1531,7 @@ void Page::refresh_geometry(bool force) {
     layout_options.viewport_height = layout::LayoutUnit::from_px(media_.height);
     layout_options.measurer = &measurer;
     layout_options.sheet = &style_cache_;
-    ok = layout::layout_tree(tree, layout_options);
+    ok = layout::layout_tree(tree, layout_options) && settle_scrolling(tree);
   }
   if (ok) record_geometry(tree);
   geometry_done_us_ = env_.monotonic_us();
@@ -1510,9 +1539,96 @@ void Page::refresh_geometry(bool force) {
   geometry_busy_ = false;
 }
 
+// The inline boxes whose pieces are on the lines of `container`, whose border box is at (x100, y100) in hundredths of a pixel: each covers all its pieces.
+void Page::record_inline_boxes(const layout::BoxTree& tree, const layout::Box& container, int64_t x100, int64_t y100) {
+  for (const layout::Fragment& f : container.fragments.view()) {
+    if (f.box == layout::kNoBox) continue;
+    const layout::Box& b = tree.box(f.box);
+    if (b.kind != layout::BoxKind::Inline || b.node == 0) continue;
+    BoxRect piece;
+    piece.pieces = true;
+    piece.x = static_cast<double>(x100 + f.x.to_px100()) / 100.0;
+    piece.y = static_cast<double>(y100 + f.y.to_px100()) / 100.0;
+    piece.width = static_cast<double>(f.width.to_px100()) / 100.0;
+    piece.height = static_cast<double>(f.height.to_px100()) / 100.0;
+    if (const BoxRect* known = geometry_.find(b.node)) {
+      if (!known->pieces) continue;
+      const double right = known->x + known->width > piece.x + piece.width ? known->x + known->width : piece.x + piece.width;
+      const double bottom = known->y + known->height > piece.y + piece.height ? known->y + known->height : piece.y + piece.height;
+      piece.x = known->x < piece.x ? known->x : piece.x;
+      piece.y = known->y < piece.y ? known->y : piece.y;
+      piece.width = right - piece.x;
+      piece.height = bottom - piece.y;
+    }
+    geometry_.put(b.node, piece);
+  }
+}
+
+// --- Boxes that scroll ----------------------------------------------------------------------------------------------------------------
+
+bool Page::settle_scrolling(layout::BoxTree& tree) {
+  const dom::Node* html = doc_.document_element();
+  const dom::Node* body = doc_.body();
+  bool ok = true;
+  if (scroll_target_ != 0) ok = paint::scroll_into_view(tree, scroll_target_, true, &scroll_offsets_);
+  if (ok && reveal_node_ != 0) ok = paint::scroll_into_view(tree, reveal_node_, false, &scroll_offsets_);
+  return ok && paint::apply_scrolling(tree, html ? html->serial : 0, body ? body->serial : 0, &scroll_offsets_, &scroll_areas_);
+}
+
+bool Page::scroll_box(dom::Node* node, ScrollBox* out) {
+  if (!node || !geometry_ready_) return false;
+  if (geometry_version_ != doc_.version()) refresh_geometry();
+  for (const paint::ScrollArea& a : scroll_areas_) {
+    if (a.node != node->serial) continue;
+    *out = {a.x, a.y, a.max_x, a.max_y, a.view.width, a.view.height};
+    return true;
+  }
+  return false;
+}
+
+void Page::scroll_box_to(dom::Node* node, int32_t x, int32_t y) {
+  if (!node) return;
+  ScrollBox box;
+  const bool known = scroll_box(node, &box);
+  // (a box that does not scroll, and does not need to as far as is known, stays; one that was not laid out yet goes there when it is)
+  const bool laid_out = geometry_ready_ && geometry_.contains(node->serial);
+  if (!known && laid_out) return;
+  x = x < 0 ? 0 : known && x > box.max_x ? box.max_x : x;
+  y = y < 0 ? 0 : known && y > box.max_y ? box.max_y : y;
+  if (known && x == box.x && y == box.y) return;
+  if (!scroll_offsets_.put(node->serial, {x, y})) [[unlikely]] return;
+  for (paint::ScrollArea& a : scroll_areas_)
+    if (a.node == node->serial) a.x = x, a.y = y;
+  scroll_dirty_ = geometry_scrolled_ = true;
+  bool told = false;
+  for (const uint32_t n : scrolled_) told = told || n == node->serial;
+  if (!told) scrolled_.push_back(node->serial);
+}
+
+void Page::scroll_area_to(uint32_t node, int32_t x, int32_t y) { scroll_box_to(doc_.by_serial(node), x, y); }
+
+void Page::fire_scroll_events() {
+  if (scrolled_.count() == 0) return;
+  List<uint32_t> nodes(allocator_);   // (a listener may scroll again: that is heard of after the next picture)
+  for (const uint32_t n : scrolled_) nodes.push_back(n);
+  scrolled_.clear();
+  if (!bindings_) return;
+  for (const char* type : {"scroll", "scrollend"})
+    for (const uint32_t serial : nodes.view()) {
+      dom::Node* n = doc_.by_serial(serial);
+      if (!n) continue;
+      EventInit init;
+      init.bubbles = false;
+      init.cancelable = false;
+      bindings_->dispatch(n, type, init);
+    }
+  flush_errors();
+}
+
 bool Page::node_rect(dom::Node* node, double* rect8) {
   if (!node || !geometry_ready_ || !dom::is_connected(node)) return false;
   if (geometry_version_ != doc_.version()) refresh_geometry();
+  if (geometry_scrolled_) refresh_geometry(true);   // (a script scrolled a box and asks where things are now)
   const BoxRect* r = geometry_.find(node->serial);
   if (!r && node->serial > geometry_serials_) {   // (an element made since the last layout has no box in it yet: the budget would make it 0 x 0, and
     refresh_geometry(true);                      // YouTube's grid, reading its width as 0, then waits for a resize that never comes)
@@ -1581,6 +1697,53 @@ void Page::fetch_css_images(const paint::DisplayList& list) {
   objects_.fetch_css_images(object_environment(), address_.view());
 }
 
+font::FontSet* Page::canvas_fonts() {
+  if (layout_fonts_ && !layout_fonts_->use_web_fonts(web_fonts_.list())) [[unlikely]] note_error("Out of memory taking up the page's fonts");
+  return layout_fonts_;
+}
+
+void Page::want_glyphs(font::FontHandle font, StringView text) {
+  if (web_fonts_.list() && layout_fonts_ && !layout_fonts_->find_wanted(font, text, &canvas_wanted_)) [[unlikely]] note_error("Out of memory looking for the page's fonts");
+}
+
+bool Page::load_wanted_fonts(const paint::DisplayList& list, font::FontSet& fonts) {
+  if (!web_fonts_.list()) return false;
+  List<font::FontHandle> handles(allocator_);
+  bool ok = true;
+  for (uint32_t i = 0; i < list.font_count(); ++i) {
+    const paint::FontSpec& spec = list.font_spec(i);
+    font::FontQuery query;
+    query.families = spec.families.view();
+    query.weight = spec.weight;
+    query.style = spec.style;
+    query.stretch = spec.stretch;
+    query.size = spec.size;
+    query.default_generic = spec.default_generic;
+    ok = handles.push_back(fonts.match(query)) && ok;
+  }
+  List<uint32_t> wanted(allocator_);
+  for (const uint32_t face : canvas_wanted_.view()) ok = wanted.push_back(face) && ok;
+  canvas_wanted_.clear();
+  for (uint64_t i = 0; i < list.count() && ok; ++i) {
+    const paint::Op& op = list.op(i);
+    if (op.kind == paint::OpKind::Text && op.font < handles.count()) ok = fonts.find_wanted(handles[op.font], list.text(op), &wanted);
+  }
+  class Source final : public IFontSource {
+   public:
+    explicit Source(Page& page) : page_(page) {}
+    void prefetch_font(StringView address) override { page_.env_.prefetch(address); }
+    bool fetch_font(StringView address, uint64_t limit, ByteBuffer* out) override { return page_.sw_fetch_bytes(address, "font", limit, out); }
+
+   private:
+    Page& page_;
+  } source(*this);
+  if (!ok || !web_fonts_.load(wanted.view(), source)) [[unlikely]] {
+    note_error("Out of memory loading the page's fonts");
+    return false;
+  }
+  return wanted.count() != 0;
+}
+
 // :target is the element the fragment of the address names.
 void Page::mark_target(dom::Node* target) {
   dom::Node* old = target_node_ ? doc_.by_serial(target_node_) : nullptr;
@@ -1596,7 +1759,7 @@ void Page::mark_target(dom::Node* target) {
   target_node_ = target ? target->serial : 0;
 }
 
-void Page::resolve_scroll_target(const layout::BoxTree& tree) {
+void Page::find_scroll_target() {
   dom::Node* target = nullptr;
   bool top = false;
   if (scroll_node_) {
@@ -1629,18 +1792,22 @@ void Page::resolve_scroll_target(const layout::BoxTree& tree) {
   }
   fragment_pending_ = false;
   scroll_node_ = 0;
-  if (!target) {
-    if (top) scroll_request_ = 0;
-    return;
+  scroll_target_ = target ? target->serial : 0;
+  scroll_target_top_ = !target && top;
+}
+
+// The page itself goes to it, once the boxes it is in have scrolled.
+void Page::resolve_scroll_target() {
+  const BoxRect* r = scroll_target_ ? geometry_.find(scroll_target_) : nullptr;
+  if (scroll_target_top_) scroll_request_ = 0;
+  else if (r) scroll_request_ = r->y < 0 ? 0 : r->y > 100000000 ? 100000000 : static_cast<int32_t>(r->y + 0.5);
+  if (const BoxRect* shown = reveal_node_ ? geometry_.find(reveal_node_) : nullptr) {   // (just far enough)
+    const double top = shown->y, bottom = shown->y + shown->height;
+    if (top < scroll_y_ || shown->height > media_.height) scroll_request_ = top < 0 ? 0 : static_cast<int32_t>(top);
+    else if (bottom > static_cast<double>(scroll_y_) + media_.height) scroll_request_ = static_cast<int32_t>(bottom - media_.height + 0.999);
   }
-  for (uint64_t i = 0; i < tree.count(); ++i) {
-    const layout::Box& b = tree.box(static_cast<layout::BoxId>(i));
-    if (b.node != target->serial) continue;
-    int64_t y = 0;
-    for (layout::BoxId id = static_cast<layout::BoxId>(i); id != layout::kNoBox; id = tree.box(id).parent) y += tree.box(id).y.round();
-    scroll_request_ = y < 0 ? 0 : y > 100000000 ? 100000000 : static_cast<int32_t>(y);
-    return;
-  }
+  scroll_target_ = reveal_node_ = 0;
+  scroll_target_top_ = false;
 }
 
 // --- Picture-in-Picture ------------------------------------------------------------------------------------------------------------
@@ -1719,7 +1886,7 @@ void Page::sync_fullscreen_media() {
 
 void Page::clear_fullscreen() {
   for (uint64_t i = 0; i < fullscreen_stack_.count(); ++i)
-    if (dom::Node* n = doc_.by_serial(fullscreen_stack_[i])) n->form_state &= static_cast<uint8_t>(~dom::kFormFullscreen);
+    if (dom::Node* n = doc_.by_serial(fullscreen_stack_[i])) n->form_state &= static_cast<uint16_t>(~dom::kFormFullscreen);
   fullscreen_stack_.clear();
   doc_.touch();
   sync_fullscreen_media();
@@ -1745,7 +1912,7 @@ bool Page::fullscreen_request(dom::Node* element) {
 // exitFullscreen(): the innermost element goes back; the window when it was the last.
 void Page::fullscreen_exit() {
   if (fullscreen_stack_.empty()) return;
-  if (dom::Node* n = doc_.by_serial(fullscreen_stack_[fullscreen_stack_.count() - 1])) n->form_state &= static_cast<uint8_t>(~dom::kFormFullscreen);
+  if (dom::Node* n = doc_.by_serial(fullscreen_stack_[fullscreen_stack_.count() - 1])) n->form_state &= static_cast<uint16_t>(~dom::kFormFullscreen);
   fullscreen_stack_.remove_at(fullscreen_stack_.count() - 1);
   doc_.touch();
   if (fullscreen_stack_.empty()) env_.set_fullscreen(false);
@@ -1772,7 +1939,7 @@ void Page::prune_fullscreen() {
   for (uint64_t i = fullscreen_stack_.count(); i-- > 0;) {
     dom::Node* n = doc_.by_serial(fullscreen_stack_[i]);
     if (n && dom::is_connected(n)) continue;
-    if (n) n->form_state &= static_cast<uint8_t>(~dom::kFormFullscreen);
+    if (n) n->form_state &= static_cast<uint16_t>(~dom::kFormFullscreen);
     gone = n;
     fullscreen_stack_.remove_at(i);
     changed = true;
@@ -1899,7 +2066,7 @@ void Page::show_dialog(dom::Node* dialog, bool modal) {
   if (!dialog->is_tag("dialog") || dom::has_attribute(dialog, "open")) return;
   dom::set_attribute(dialog, "open", "");
   if (modal) dialog->form_state |= dom::kFormModal;
-  else dialog->form_state &= static_cast<uint8_t>(~dom::kFormModal);
+  else dialog->form_state &= static_cast<uint16_t>(~dom::kFormModal);
   dom::Node* target = nullptr;
   for (dom::Node* d = dialog->first_child; d && !target; d = dom::next_in_tree(d, dialog))
     if (d->is_element() && dom::is_focusable(d) && (dom::has_attribute(d, "autofocus") || !target)) target = d;
@@ -1910,7 +2077,7 @@ void Page::show_dialog(dom::Node* dialog, bool modal) {
 void Page::close_dialog_text(dom::Node* dialog, StringView value) {
   if (!dialog->is_tag("dialog") || !dom::has_attribute(dialog, "open")) return;
   dom::remove_attribute(dialog, "open");
-  dialog->form_state &= static_cast<uint8_t>(~dom::kFormModal);
+  dialog->form_state &= static_cast<uint16_t>(~dom::kFormModal);
   if (!value.empty()) dialog->data.assign(value);
   if (dom::Node* f = focused())
     if (dom::contains(dialog, f)) set_focus(nullptr);
@@ -2007,7 +2174,7 @@ void Page::set_focus(dom::Node* control) {
   dom::Node* old = focused();
   if (next == old) return;
   if (old) {
-    old->form_state &= static_cast<uint8_t>(~dom::kFormFocused);
+    old->form_state &= static_cast<uint16_t>(~(dom::kFormFocused | dom::kFormFocusRing));
     if (open_select_ == old->serial) open_select_ = 0;
     String now(allocator_);
     dom::get_value(old, &now);
@@ -2019,7 +2186,7 @@ void Page::set_focus(dom::Node* control) {
   }
   if (next) {
     next->caret = next->anchor = 0xFFFF;
-    next->form_state |= dom::kFormFocused;
+    next->form_state |= static_cast<uint16_t>(dom::kFormFocused | (keys_used_ ? dom::kFormFocusRing : 0));
     focus_ = next->serial;
     dom::get_value(next, &focus_value_);
     fire(next, "focus", false);
@@ -2080,9 +2247,10 @@ void Page::choose_option(dom::Node* option) {
 // A click (or Space / Enter) on a control or label or option. False if the node is none of those (the focus then leaves the form).
 // The press of the pointer on a node moves the focus to the control under it (or out of the form, if it is on something else); labels and options leave it.
 void Page::press_focus(dom::Node* node) {
+  keys_used_ = false;
   for (dom::Node* p = node; p && p->is_element(); p = p->parent) {
     if (p->is_tag("option") || p->is_tag("label")) return;
-    if (p->is_tag("summary") && dom::is_focusable(p)) {
+    if (dom::is_focusable(p)) {   // (a link and what has a tabindex too)
       set_focus(p);
       return;
     }
@@ -2107,7 +2275,8 @@ bool Page::activate_control(dom::Node* node) {
   }
   dom::Node* done = bindings_ ? bindings_->take_pre_activated() : nullptr;
   if (!c) {
-    if (focus_ && !press_prevented_) set_focus(nullptr);
+    const dom::Node* kept = focused();   // (it stays on what was pressed)
+    if (kept && !press_prevented_ && !dom::contains(kept, node)) set_focus(nullptr);
     return false;
   }
   if (done == c) return true;   // (a checkbox or radio button that its click event already changed)
@@ -2158,7 +2327,7 @@ bool Page::activate_control(dom::Node* node) {
       return true;
     }
     if (t == dom::InputType::Checkbox) {
-      c->form_state &= static_cast<uint8_t>(~dom::kFormIndeterminate);
+      c->form_state &= static_cast<uint16_t>(~dom::kFormIndeterminate);
       dom::set_checked(c, !dom::is_checked(c));
       input_changed(c, true);
       return true;
@@ -2327,26 +2496,46 @@ void Page::send_form(dom::Node* form, dom::Node* submitter) {
 }
 
 // Tab and Shift+Tab: the next control (or the one before), and out of the form after the last one.
-void Page::move_focus(int32_t direction) {
+// Can the user see the element, as far as its styles say? (What is not there cannot be stepped to.)
+bool Page::shows(const dom::Node* n) {
+  Style s;
+  if (!computed_style(n, &s) || s.visibility != Visibility::Visible) return false;
+  for (const dom::Node* p = n; p && p->is_element(); p = p->parent)
+    if (!computed_style(p, &s) || s.display == Display::None) return false;
+  return true;
+}
+
+bool Page::move_focus(int32_t direction) {
   List<dom::Node*> order(allocator_);
   dom::Node* modal = modal_dialog();
   for (dom::Node* n = doc_.root(); n; n = dom::next_in_tree(n, doc_.root()))
-    if (n->is_element() && dom::is_focusable(n) && (!modal || dom::contains(modal, n))) order.push_back(n);
-  if (order.count() == 0) return;
+    if (n->is_element() && dom::is_focusable(n) && dom::tab_order(n) >= 0 && (!modal || dom::contains(modal, n)) && shows(n)) order.push_back(n);
+  // (the positive tabindex values come first; among equals it is the order of the document)
+  const auto key_of = [](const dom::Node* n) { return dom::tab_order(n) > 0 ? dom::tab_order(n) : INT32_MAX; };
+  for (uint64_t i = 1; i < order.count(); ++i)
+    for (uint64_t k = i; k > 0 && key_of(order[k - 1]) > key_of(order[k]); --k) {
+      dom::Node* later = order[k - 1];
+      order[k - 1] = order[k];
+      order[k] = later;
+    }
+  if (order.count() == 0) return false;
   int64_t at = -1;
   for (uint64_t i = 0; i < order.count(); ++i)
     if (order[i]->serial == focus_) at = static_cast<int64_t>(i);
   int64_t next = at < 0 ? (direction > 0 ? 0 : static_cast<int64_t>(order.count()) - 1) : at + direction;
   if (next < 0 || next >= static_cast<int64_t>(order.count())) {
     set_focus(nullptr);
-    return;
+    return false;
   }
   set_focus(order[static_cast<uint64_t>(next)]);
+  reveal_node_ = focus_;
+  return true;
 }
 
 bool Page::key(FormKey k, char character, uint8_t modifiers) {
   for (uint64_t i = 0; i < frames_.count(); ++i)
     if (frames_[i]->page && frames_[i]->page->has_focus()) return frames_[i]->page->key(k, character, modifiers);
+  keys_used_ = true;
   dom::Node* n = focused();
   dom::Node* target = n;
   if (!n) {
@@ -2413,8 +2602,7 @@ bool Page::key_without_focus(FormKey k, char character, uint8_t modifiers) {
     return false;
   }
   if (k != FormKey::Tab) return false;
-  move_focus((modifiers & 1) ? -1 : 1);
-  return true;
+  return move_focus((modifiers & 1) ? -1 : 1);
 }
 
 bool Page::press_key(dom::Node* n, FormKey k, char ch, uint8_t modifiers) {
@@ -2427,8 +2615,7 @@ bool Page::press_key(dom::Node* n, FormKey k, char ch, uint8_t modifiers) {
     }
   }
   if (k == FormKey::Tab) {
-    move_focus(shift ? -1 : 1);
-    return true;
+    return move_focus(shift ? -1 : 1);
   }
   if (k == FormKey::Escape) {
     dom::Node* modal = open_select_ ? nullptr : modal_dialog();
@@ -2481,7 +2668,9 @@ bool Page::press_key(dom::Node* n, FormKey k, char ch, uint8_t modifiers) {
         return true;
       }
       if (k == FormKey::Left || k == FormKey::Right) {
-        dom::move_caret(n, k == FormKey::Left ? -1 : 1, shift);
+        Style style;   // (in text from right to left, what is further on is to the left)
+        const bool rtl = computed_style(n, &style) && style.direction == Direction::Rtl;
+        dom::move_caret(n, (k == FormKey::Left) != rtl ? -1 : 1, shift);
         return true;
       }
       if (k == FormKey::Home || k == FormKey::End) {
@@ -2640,6 +2829,19 @@ bool Page::press_key(dom::Node* n, FormKey k, char ch, uint8_t modifiers) {
     }
     return false;
   }
+  if (n->is_tag("a") || n->is_tag("area")) {   // (Enter follows a link)
+    if (k != FormKey::Enter) return false;
+    StringView href;
+    if (!dom::get_attribute(n, "href", &href)) return false;
+    if (!bindings_) {
+      click(n->serial, 0, 0);
+      return true;
+    }
+    EventInit init;
+    if (bindings_->dispatch(n, "click", init)) bindings_->activate(n);
+    flush_errors();
+    return true;
+  }
   if (n->is_tag("select")) {
     if (k == FormKey::Enter || space) {
       if (!dom::select_is_list(n)) toggle_list(n);
@@ -2667,7 +2869,7 @@ bool Page::press_key(dom::Node* n, FormKey k, char ch, uint8_t modifiers) {
 // --- Frames ------------------------------------------------------------------------------------------------------------------------
 
 bool Page::changed() const {
-  if (doc_.version() != rendered_version_ || media_ != rendered_media_ || fragment_pending_ || scroll_node_ || caret_dirty_) return true;
+  if (doc_.version() != rendered_version_ || media_ != rendered_media_ || fragment_pending_ || scroll_node_ || reveal_node_ || scroll_dirty_ || caret_dirty_) return true;
   for (uint64_t i = 0; i < frames_.count(); ++i)
     if (frames_[i]->page && frames_[i]->page->changed()) return true;
   return false;

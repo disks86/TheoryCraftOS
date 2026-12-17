@@ -32,7 +32,11 @@ void LayoutContext::apply_relative(Box& b) {
   if (b.style.position == Position::Sticky) return;   // (a sticky box sits where the flow puts it until scrolling is involved)
   const browser::Style& s = b.style;
   LayoutUnit v, dx, dy;
-  if (resolve_in(s.inset[3], b, false, &v)) dx = v;
+  LayoutUnit right;
+  // (with both given, the one at the start of the containing block's lines counts)
+  const bool rtl = b.parent != kNoBox && tree_.box(b.parent).style.direction == browser::Direction::Rtl && resolve_in(s.inset[1], b, false, &right);
+  if (rtl) dx = -right;
+  else if (resolve_in(s.inset[3], b, false, &v)) dx = v;
   else if (resolve_in(s.inset[1], b, false, &v)) dx = -v;
   if (resolve_in(s.inset[0], b, true, &v)) dy = v;
   else if (resolve_in(s.inset[2], b, true, &v)) dy = -v;
@@ -40,12 +44,13 @@ void LayoutContext::apply_relative(Box& b) {
   b.y += dy;
 }
 
-void LayoutContext::register_absolute(BoxId id, BoxId container, LayoutUnit static_x, LayoutUnit static_y) {
+void LayoutContext::register_absolute(BoxId id, BoxId container, LayoutUnit static_x, LayoutUnit static_y, bool from_right) {
   PendingAbsolute p;
   p.box = id;
   p.container = container;
   p.static_x = static_x;
   p.static_y = static_y;
+  p.from_right = from_right;
   p.containing_block = tree_.root();
   if (tree_.box(id).style.position != Position::Fixed) {
     for (BoxId cur = container; cur != kNoBox; cur = tree_.box(cur).parent) {
@@ -161,9 +166,10 @@ void LayoutContext::layout_absolute(const PendingAbsolute& pending) {
     }
   }
   LayoutUnit x;
-  if (!left_auto) x = cb_left + left + ml;
+  const bool rtl = cb.style.direction == browser::Direction::Rtl;   // (too much given: the side at the start of its lines counts)
+  if (!left_auto && (right_auto || !rtl)) x = cb_left + left + ml;
   else if (!right_auto) x = cb_left + cb_w - right - mr - p.width;
-  else x = static_x + ml;
+  else x = pending.from_right ? static_x - mr - p.width : static_x + ml;
   LayoutUnit y;
   if (!top_auto) y = cb_top + top + fixed_mt;
   else if (!bottom_auto) y = cb_top + cb_h - bottom - fixed_mb - p.height;

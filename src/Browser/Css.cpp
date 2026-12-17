@@ -1461,6 +1461,7 @@ bool color_value(StringView text, const ColorContext& ctx, int depth, uint32_t* 
 
 enum Prop : uint16_t {
   pNone, pCustom,
+  pSvg,   // a property only drawings (SVG) look at: kept by name like a custom one (StyleSheet::each_svg_declaration)
   // longhands
   pColor, pBackgroundColor, pFontSize, pFontWeight, pFontStyle, pLineHeight, pTextAlign, pTextIndent, pTextTransform, pTextDecorationLine, pWhiteSpace, pWordBreak,
   pOverflowWrap, pTextOverflow, pVerticalAlign, pListStyleType, pListStylePosition, pVisibility, pOpacity, pDisplay, pPosition, pTop, pRight, pBottom, pLeft, pZIndex,
@@ -1479,7 +1480,7 @@ enum Prop : uint16_t {
   pCursor, pPointerEvents, pUserSelect, pAspectRatio, pObjectFit, pObjectPosition, pListStyleImage, pColumnRuleWidth, pColumnRuleStyle, pColumnRuleColor,
   pTransitionProperty, pTransitionDuration, pTransitionTimingFunction, pTransitionDelay, pTransitionBehavior,
   pAnimationName, pAnimationDuration, pAnimationTimingFunction, pAnimationDelay, pAnimationIterationCount, pAnimationDirection, pAnimationFillMode, pAnimationPlayState,
-  pFilter, pBackdropFilter, pClipPath, pWritingMode, pDirection, pColorScheme, pScrollSnapType, pScrollSnapAlign, pScrollSnapStop, pOverscrollBehaviorX, pOverscrollBehaviorY,
+  pFilter, pBackdropFilter, pClipPath, pWritingMode, pDirection, pUnicodeBidi, pColorScheme, pScrollSnapType, pScrollSnapAlign, pScrollSnapStop, pOverscrollBehaviorX, pOverscrollBehaviorY,
   pScrollBehavior, pContainerType, pContainerName, pQuotes, pTabSize, pMixBlendMode, pContain, pAccentColor, pAppearance, pWillChange,
   pMaskImage, pMaskSize, pMaskPosition, pMaskRepeat,
   // logical longhands: they mean a physical side given the direction and the writing mode (see physical_of)
@@ -1487,7 +1488,7 @@ enum Prop : uint16_t {
   pInsetBlockStart, pInsetBlockEnd, pInsetInlineStart, pInsetInlineEnd, pInlineSize, pBlockSize, pMinInlineSize, pMinBlockSize, pMaxInlineSize, pMaxBlockSize,
   pLastLonghand,
   // shorthands
-  pBackground, pFont, pTextDecoration, pListStyle, pMargin, pPadding, pBorder, pBorderTop, pBorderRight, pBorderBottom, pBorderLeft, pBorderWidthAll, pBorderStyleAll,
+  pBackground, pFont, pTextDecoration, pListStyle, pMargin, pPadding, pBorder, pBorderTop, pBorderRight, pBorderBottom, pBorderLeft, pBorderInlineStart, pBorderInlineEnd, pBorderWidthAll, pBorderStyleAll,
   pBorderColorAll, pOverflow, pInset, pFlex, pFlexFlow, pGap, pGridColumn, pGridRow, pGridArea, pGridTemplate, pGrid, pPlaceContent, pPlaceItems, pPlaceSelf, pColumns,
   pBorderRadius, pOutline, pColumnRule, pTransition, pAnimation, pOverscrollBehavior, pFontVariant, pContainer, pAll, pMask,
 };
@@ -1512,7 +1513,7 @@ const PropertyName kProperties[] = {
     {"padding-right", pPaddingRight}, {"padding-bottom", pPaddingBottom}, {"padding-left", pPaddingLeft}, {"padding-block-start", pPaddingBlockStart},
     {"padding-block-end", pPaddingBlockEnd}, {"padding-inline-start", pPaddingInlineStart}, {"padding-inline-end", pPaddingInlineEnd}, {"border", pBorder}, {"border-top", pBorderTop},
     {"border-right", pBorderRight}, {"border-bottom", pBorderBottom}, {"border-left", pBorderLeft}, {"border-block-start", pBorderTop}, {"border-block-end", pBorderBottom},
-    {"border-inline-start", pBorderLeft}, {"border-inline-end", pBorderRight}, {"border-width", pBorderWidthAll}, {"border-style", pBorderStyleAll},
+    {"border-inline-start", pBorderInlineStart}, {"border-inline-end", pBorderInlineEnd}, {"border-width", pBorderWidthAll}, {"border-style", pBorderStyleAll},
     {"border-color", pBorderColorAll}, {"border-top-width", pBorderTopWidth}, {"border-right-width", pBorderRightWidth}, {"border-bottom-width", pBorderBottomWidth},
     {"border-left-width", pBorderLeftWidth}, {"border-top-style", pBorderTopStyle}, {"border-right-style", pBorderRightStyle}, {"border-bottom-style", pBorderBottomStyle},
     {"border-left-style", pBorderLeftStyle}, {"border-top-color", pBorderTopColor}, {"border-right-color", pBorderRightColor}, {"border-bottom-color", pBorderBottomColor},
@@ -1546,7 +1547,9 @@ const PropertyName kProperties[] = {
     {"animation-timing-function", pAnimationTimingFunction}, {"animation-delay", pAnimationDelay}, {"animation-iteration-count", pAnimationIterationCount},
     {"animation-direction", pAnimationDirection}, {"animation-fill-mode", pAnimationFillMode}, {"animation-play-state", pAnimationPlayState},
     {"filter", pFilter}, {"-webkit-filter", pFilter}, {"backdrop-filter", pBackdropFilter}, {"-webkit-backdrop-filter", pBackdropFilter}, {"clip-path", pClipPath},
-    {"-webkit-clip-path", pClipPath}, {"writing-mode", pWritingMode}, {"direction", pDirection}, {"color-scheme", pColorScheme}, {"scroll-snap-type", pScrollSnapType},
+    {"fill", pSvg}, {"stroke", pSvg}, {"stroke-width", pSvg}, {"fill-opacity", pSvg}, {"stroke-opacity", pSvg}, {"stroke-miterlimit", pSvg}, {"stroke-dashoffset", pSvg},
+    {"stroke-linecap", pSvg}, {"stroke-linejoin", pSvg}, {"fill-rule", pSvg}, {"stroke-dasharray", pSvg}, {"text-anchor", pSvg}, {"stop-color", pSvg}, {"stop-opacity", pSvg},
+    {"-webkit-clip-path", pClipPath}, {"writing-mode", pWritingMode}, {"direction", pDirection}, {"unicode-bidi", pUnicodeBidi}, {"color-scheme", pColorScheme}, {"scroll-snap-type", pScrollSnapType},
     {"scroll-snap-align", pScrollSnapAlign}, {"scroll-snap-stop", pScrollSnapStop}, {"overscroll-behavior", pOverscrollBehavior}, {"overscroll-behavior-x", pOverscrollBehaviorX},
     {"overscroll-behavior-y", pOverscrollBehaviorY}, {"scroll-behavior", pScrollBehavior}, {"container", pContainer}, {"container-type", pContainerType}, {"container-name", pContainerName}, {"all", pAll}, {"quotes", pQuotes}, {"tab-size", pTabSize}, {"-moz-tab-size", pTabSize}, {"mix-blend-mode", pMixBlendMode},
     {"contain", pContain}, {"accent-color", pAccentColor}, {"appearance", pAppearance}, {"-webkit-appearance", pAppearance}, {"will-change", pWillChange},
@@ -1592,7 +1595,7 @@ uint32_t longhands_of(Prop p, Prop* out) {
     case pBorderTop: add(pBorderTopWidth); add(pBorderTopStyle); add(pBorderTopColor); break;
     case pBorderRight: add(pBorderRightWidth); add(pBorderRightStyle); add(pBorderRightColor); break;
     case pBorderBottom: add(pBorderBottomWidth); add(pBorderBottomStyle); add(pBorderBottomColor); break;
-    case pBorderLeft: add(pBorderLeftWidth); add(pBorderLeftStyle); add(pBorderLeftColor); break;
+    case pBorderLeft: case pBorderInlineStart: add(pBorderLeftWidth); add(pBorderLeftStyle); add(pBorderLeftColor); break;
     case pBorderWidthAll: sides(pBorderTopWidth); break;
     case pBorderStyleAll: sides(pBorderTopStyle); break;
     case pBorderColorAll: sides(pBorderTopColor); break;
@@ -1760,6 +1763,7 @@ void copy_property(Prop p, const Style& from, Style* to) {
     case pClipPath: to->clip_path = from.clip_path; break;
     case pWritingMode: to->writing_mode = from.writing_mode; break;
     case pDirection: to->direction = from.direction; break;
+    case pUnicodeBidi: to->unicode_bidi = from.unicode_bidi; break;
     case pColorScheme: to->color_scheme = from.color_scheme; break;
     case pScrollSnapType: to->scroll_snap_type = from.scroll_snap_type; break;
     case pScrollSnapAlign: to->scroll_snap_align = from.scroll_snap_align; break;
@@ -1794,6 +1798,8 @@ Prop physical_of(Prop p, Direction direction, WritingMode mode) {
     case pInsetBlockEnd: return static_cast<Prop>(pTop + opposite(block_start));
     case pInsetInlineStart: return static_cast<Prop>(pTop + inline_start);
     case pInsetInlineEnd: return static_cast<Prop>(pTop + opposite(inline_start));
+    case pBorderInlineStart: return static_cast<Prop>(pBorderTop + inline_start);
+    case pBorderInlineEnd: return static_cast<Prop>(pBorderTop + opposite(inline_start));
     case pInlineSize: return vertical ? pHeight : pWidth;
     case pBlockSize: return vertical ? pWidth : pHeight;
     case pMinInlineSize: return vertical ? pMinHeight : pMinWidth;
@@ -2865,11 +2871,21 @@ struct CssApply {
   const dom::Node* element;
   EvalContext eval;
   const Style initial;   // the style with every property at its initial value
-  const Style ua_start;  // the style the cascade began with (what the browser's own style sheet gave): what `revert` goes back to
+  Style ua_start;        // the style the cascade began with (what the browser's own style sheet gave): what `revert` goes back to
   Style layer_start;     // the style before the declarations of the layer being applied: what `revert-layer` goes back to
   uint32_t inherited_scope;   // the custom property scope the style started with (what the parent passed on)
 
   CssApply(const StyleSheet& s, const Style& p, Style* st, const dom::Node* el) : sheet(s), parent(p), style(st), element(el), ua_start(*st), layer_start(*st), inherited_scope(st->custom_scope) { refresh(); }
+
+  // The element runs the other way than its defaults were made for: what they put at the start of a line (the room for a list's markers, the indent of a quotation)
+  // goes to the other side.
+  void turn_round(Style* s) const {
+    const Length margin = s->margin[1], padding = s->padding[1];
+    s->margin[1] = s->margin[3];
+    s->margin[3] = margin;
+    s->padding[1] = s->padding[3];
+    s->padding[3] = padding;
+  }
 
   void refresh() {
     eval.font_px = style->font_px;
@@ -3198,7 +3214,7 @@ struct CssApply {
   // --- applying
   void declare(Prop p, StringView value) {
     value = value.trimmed();
-    if (value.empty() || p == pNone) return;
+    if (value.empty() || p == pNone || p == pSvg) return;
     p = physical_of(p, style->direction, style->writing_mode);
     String substituted(sheet.allocator_);
     if (has_function(value, p != pContent)) {
@@ -3212,8 +3228,8 @@ struct CssApply {
     if (p == pAll) {   // all: every property but the custom ones takes the keyword
       const int which = eq(value, "inherit") ? 0 : eq(value, "initial") ? 1 : eq(value, "unset") ? 2 : eq(value, "revert") ? 3 : eq(value, "revert-layer") ? 4 : -1;
       if (which >= 0)
-        for (uint32_t q = pCustom + 1; q < pLastLonghand; ++q)
-          if (q != pDirection && q != pWritingMode) apply_wide(static_cast<Prop>(q), which);
+        for (uint32_t q = pSvg + 1; q < pLastLonghand; ++q)
+          if (q != pDirection && q != pUnicodeBidi && q != pWritingMode) apply_wide(static_cast<Prop>(q), which);
       return;
     }
     if (eq(value, "inherit")) apply_wide(p, 0);
@@ -3456,6 +3472,8 @@ struct CssApply {
   }
 
   void apply_value(Prop p, StringView v);
+  // Which of the line's ends is on the left, or on the right, for float and clear.
+  const char* inline_side(bool right) const { return right == (style->direction == Direction::Rtl) ? "inline-start" : "inline-end"; }
 
   // --- the pixel engine's properties
   bool font_weight_number(StringView v, uint16_t* out) const;
@@ -3494,6 +3512,10 @@ void CssApply::apply_value(Prop p, StringView value) {
   uint32_t c;
   switch (p) {
     case pColor:
+      if (eq(value, "currentcolor")) {   // (what it inherits, alpha and all)
+        copy_property(pColor, parent, style);
+        break;
+      }
       if (parse_color(value, &c) && c != 0) style->color = c;
       {
         uint32_t argb;
@@ -3617,6 +3639,12 @@ void CssApply::apply_value(Prop p, StringView value) {
       else if (eq(value, "right") || eq(value, "end") || eq(value, "-webkit-right")) { style->align = 2; style->justify = false; }
       else if (eq(value, "left") || eq(value, "start") || eq(value, "-webkit-left") || eq(value, "match-parent")) { style->align = 0; style->justify = false; }
       else if (eq(value, "justify") || eq(value, "justify-all")) { style->align = 0; style->justify = true; }
+      if (style->text_align_kw == 3) {   // match-parent: as the parent, with start and end made the side they are there
+        const uint8_t side = parent.line_side(parent.direction == Direction::Rtl);
+        style->align = side;
+        style->justify = parent.justify;
+        style->text_align_kw = parent.justify ? 0 : side == 0 ? 4 : 0;
+      }
       break;
     }
     case pTextIndent:
@@ -3705,11 +3733,11 @@ void CssApply::apply_value(Prop p, StringView value) {
       else if (evaluate_number(value, eval, &n)) { style->z_index = static_cast<int32_t>(n); style->z_index_auto = false; }
       break;
     }
-    case pFloat:
-      style->float_side = eq(value, "left") || eq(value, "inline-start") ? Float::Left : eq(value, "right") || eq(value, "inline-end") ? Float::Right : Float::None;
+    case pFloat:   // (round 1 has found the direction)
+      style->float_side = eq(value, "left") || eq(value, inline_side(false)) ? Float::Left : eq(value, "right") || eq(value, inline_side(true)) ? Float::Right : Float::None;
       break;
     case pClear:
-      style->clear = eq(value, "left") || eq(value, "inline-start") ? Clear::Left : eq(value, "right") || eq(value, "inline-end") ? Clear::Right : eq(value, "both") ? Clear::Both : Clear::None;
+      style->clear = eq(value, "left") || eq(value, inline_side(false)) ? Clear::Left : eq(value, "right") || eq(value, inline_side(true)) ? Clear::Right : eq(value, "both") ? Clear::Both : Clear::None;
       break;
     case pOverflow: {
       uint64_t at = 0;
@@ -4276,6 +4304,13 @@ void CssApply::apply_value(Prop p, StringView value) {
       if (eq(value, "ltr")) style->direction = Direction::Ltr;
       else if (eq(value, "rtl")) style->direction = Direction::Rtl;
       break;
+    case pUnicodeBidi: {
+      static const KeywordValue kValues[] = {{"normal", 0}, {"embed", 1}, {"isolate", 2}, {"-webkit-isolate", 2}, {"bidi-override", 3}, {"isolate-override", 4}, {"-webkit-isolate-override", 4},
+                                             {"plaintext", 5}, {"-webkit-plaintext", 5}};
+      int k;
+      if (KEYWORD(value, kValues, &k)) style->unicode_bidi = static_cast<UnicodeBidi>(k);
+      break;
+    }
     case pColorScheme: {
       uint64_t at = 0;
       StringView part;
@@ -5144,6 +5179,8 @@ bool css_value_valid_impl(StringView name, StringView value) {
       {"overflow-x", " visible hidden scroll auto clip "},
       {"overflow-y", " visible hidden scroll auto clip "},
       {"text-align", " left right center justify start end match-parent "},
+      {"direction", " ltr rtl "},
+      {"unicode-bidi", " normal embed isolate bidi-override isolate-override plaintext "},
       {"font-style", " normal italic oblique "},
       {"text-transform", " none capitalize uppercase lowercase full-width "},
       {"white-space", " normal nowrap pre pre-wrap pre-line break-spaces "},
@@ -5854,7 +5891,7 @@ bool StyleSheet::add_declaration_run(StringView body, uint32_t* first, uint32_t*
     d.important = important;
     d.value_length = static_cast<uint32_t>(value.size());
     d.name_offset = d.name_length = 0;
-    if (p == pCustom) {
+    if (p == pCustom || p == pSvg) {
       d.name_length = static_cast<uint32_t>(name.size());
       ok = keep(name, &d.name_offset);
     }
@@ -6408,7 +6445,7 @@ bool StyleSheet::keyframe_declaration(uint32_t rule, uint32_t index, uint32_t k,
   if (k >= stop.declaration_count) return false;
   const Declaration& d = declarations_[stop.first_declaration + k];
   *value = span_text(Span{d.value_offset, d.value_length});
-  if (d.property == pCustom) {
+  if (d.property == pCustom || d.property == pSvg) {
     *name = span_text(Span{d.name_offset, d.name_length});
     return true;
   }
@@ -6751,9 +6788,21 @@ void StyleSheet::for_candidates(const dom::Node* element, bool (*visit)(void*, u
   }
 }
 
-void StyleSheet::apply(const dom::Node* element, StringView inline_style, const Style& parent, Style* style, PseudoElement pseudo) const {
-  uint32_t matched[kMaxMatches];
+// The rules that apply to an element, in the order their declarations are applied in.
+struct StyleSheet::Matches {
+  uint32_t ordered[2][kMaxMatches];   // of the ordinary declarations, and of the !important ones
   uint32_t count = 0;
+};
+
+// The place of a selector's layer in the order of the layers (rules in none come last).
+uint32_t StyleSheet::rank_of(uint32_t selector) const {
+  const uint32_t layer = rules_[selectors_.tag(selector)].layer;
+  return layer == 0 || layer > layer_rank_.count() ? static_cast<uint32_t>(layers_.count() + 1) : layer_rank_[layer - 1];
+}
+
+void StyleSheet::match(const dom::Node* element, PseudoElement pseudo, Matches* out) const {
+  uint32_t matched[kMaxMatches];
+  uint32_t& count = out->count;
   uint32_t element_scope, host_scope, slot_scope;
   element_scopes(element, &element_scope, &host_scope, &slot_scope);
   struct Visit {
@@ -6775,11 +6824,7 @@ void StyleSheet::apply(const dom::Node* element, StringView inline_style, const 
   }, &visit);
   // The order the declarations are applied in (the last one wins): by layer, then specificity, then where it came from. Normal declarations: later layers win and
   // unlayered rules win over layers; !important ones go the other way round.
-  auto rank_of = [&](uint32_t selector) {
-    const uint32_t layer = rules_[selectors_.tag(selector)].layer;
-    return layer == 0 || layer > layer_rank_.count() ? static_cast<uint32_t>(layers_.count() + 1) : layer_rank_[layer - 1];
-  };
-  uint32_t ordered[2][kMaxMatches];
+  auto& ordered = out->ordered;
   for (int which = 0; which < 2; ++which) {
     for (uint32_t m = 0; m < count; ++m) {
       uint32_t k = m;
@@ -6797,6 +6842,56 @@ void StyleSheet::apply(const dom::Node* element, StringView inline_style, const 
       }
     }
   }
+}
+
+void StyleSheet::each_svg_declaration(const dom::Node* element, StringView inline_style, const Style& style, void* context, SvgDeclaration each) const {
+  Matches matches;
+  match(element, PseudoElement::None, &matches);
+  Style scratch = style;
+  const CssApply a(*this, style, &scratch, element);
+  const auto tell = [&](Prop p, StringView name, StringView value) {
+    switch (p) {
+      case pSvg: break;
+      case pColor: name = "color"; break;
+      case pOpacity: name = "opacity"; break;
+      case pVisibility: name = "visibility"; break;
+      case pDisplay: name = "display"; break;
+      case pFontSize: name = "font-size"; break;
+      case pFontWeight: name = "font-weight"; break;
+      case pFontStyle: name = "font-style"; break;
+      case pFontFamily: name = "font-family"; break;
+      case pFont: name = "font"; break;
+      default: return;
+    }
+    value = value.trimmed();
+    String text(allocator_);
+    if (CssApply::has_function(value, true)) {
+      if (!a.substitute(value, &text, 0, true)) return;
+      value = text.view().trimmed();
+    }
+    if (!value.empty()) each(context, name, value);
+  };
+  for (int pass = 0; pass < 2; ++pass) {
+    const bool important = pass == 1;
+    for (uint32_t m = 0; m < matches.count; ++m) {
+      const Rule& rule = rules_[selectors_.tag(matches.ordered[pass][m])];
+      for (uint32_t d = 0; d < rule.declaration_count; ++d) {
+        const Declaration& decl = declarations_[rule.first_declaration + d];
+        if (decl.important == important) tell(static_cast<Prop>(decl.property), span_text(Span{decl.name_offset, decl.name_length}), span_text(Span{decl.value_offset, decl.value_length}));
+      }
+    }
+    if (inline_style.empty()) continue;
+    for_each_declaration(inline_style, [&](StringView name, StringView value, bool is_important) {
+      if (is_important == important) tell(property_from_name(name), name, value);
+    });
+  }
+}
+
+void StyleSheet::apply(const dom::Node* element, StringView inline_style, const Style& parent, Style* style, PseudoElement pseudo) const {
+  Matches matches;
+  match(element, pseudo, &matches);
+  const uint32_t count = matches.count;
+  const auto& ordered = matches.ordered;
   CssApply a(*this, parent, style, element);
   const bool is_root = !element->parent || !element->parent->is_element();
   // Three rounds over the same declarations: custom properties first (so that var() has its values), then the font size and colour scheme (em, rem and light-dark()
@@ -6852,6 +6947,13 @@ void StyleSheet::apply(const dom::Node* element, StringView inline_style, const 
           a.declare(p, value);
         }
       });
+    }
+    if (round == 1 && style->direction != a.ua_start.direction) {
+      a.turn_round(style);
+      const Direction was = a.ua_start.direction;
+      a.turn_round(&a.ua_start);
+      a.ua_start.direction = was;
+      a.layer_start = *style;
     }
     if (round == 1 && is_root) {   // rem is the size of the root element's font
       style->root_font_px = style->font_px;

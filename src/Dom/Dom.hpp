@@ -68,7 +68,7 @@ struct Node {
   bool template_content = false;   // a fragment: it is the content of a <template> (its nodes belong to a document of their own as far as scripts can tell)
   bool shadow_closed = false;    // a shadow root made with mode "closed
   uint16_t caret = 0xFFFF, anchor = 0xFFFF;   // a text control: where the caret is and the other end of the selection (0xFFFF: at the end)
-  uint8_t form_state = 0;    // elements: what the user (or a script) changed in a form control, and whether it is focused (FormState bits, Form.hpp)
+  uint16_t form_state = 0;    // elements: what the user (or a script) changed in a form control, and whether it is focused (FormState bits, Form.hpp)
   uint8_t ui_state = 0;      // elements: kUiHover while the pointer is over it (or a descendant), kUiActive while it is pressed
   // The document's style clock (Document::style_clock) when a change was made that may alter the computed style of this node and of everything under it (an
   // attribute of an element; the children of an element, fragment or the document; the text of a child), and when an attribute of one of its children changed
