@@ -140,6 +140,9 @@ class Control {
   virtual void on_mouse_down(const MouseArgs&) {}
   virtual void on_mouse_up(const MouseArgs&) {}
   virtual void on_mouse_wheel(const MouseArgs&) {}
+  // The wheel was pushed sideways (MouseArgs::wheel_x). For a control that scrolls sideways now (scrolls_sideways()), turning it with Shift held comes here too.
+  virtual void on_mouse_wheel_x(const MouseArgs&) {}
+  virtual bool scrolls_sideways() const { return false; }
   // True for a control that does nothing with the wheel itself (a label, a meter, a plain panel): the wheel then goes to its parent, so a scrolling container
   // scrolls wherever the pointer is over it.
   virtual bool wheel_to_parent() const { return false; }

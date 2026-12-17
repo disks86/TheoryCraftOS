@@ -354,10 +354,10 @@ void RemoteScreenView::on_mouse_up(const MouseArgs& args) {
 }
 
 void RemoteScreenView::on_mouse_wheel(const MouseArgs& args) {
-  if (!session_ || session_->view_only() || !args.wheel) return;
+  if (!session_ || session_->view_only() || (!args.wheel && !args.wheel_x)) return;
   int32_t x = 0, y = 0;
   if (!to_remote(args.x, args.y, &x, &y)) return;
-  session_->wheel(x, y, buttons_, args.wheel, 0);
+  session_->wheel(x, y, buttons_, args.wheel, args.wheel_x);
 }
 
 CursorShape RemoteScreenView::cursor_shape(int32_t, int32_t) const {

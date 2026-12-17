@@ -405,7 +405,7 @@ bool ConsumerDecoder::decode(ConstByteView data, KeyboardState* out) const {
 // ------------------------------------------------------------------ pointers
 
 bool PointerDecoder::init(const InputReport& report) {
-  valid_ = has_wheel_ = false;
+  valid_ = has_wheel_ = has_pan_ = false;
   relative_ = true;
   for (bool& b : has_button_) b = false;
   bool has_x = false, has_y = false;
@@ -436,6 +436,12 @@ bool PointerDecoder::init(const InputReport& report) {
         else continue;
         if (one.bit_offset + one.bit_size > end) end = one.bit_offset + one.bit_size;
       }
+    } else if (f.page == kPageConsumer && f.variable && !has_pan_ && kUsageAcPan >= f.usage_min && kUsageAcPan - f.usage_min < f.count) {
+      pan_ = f;
+      pan_.bit_offset = f.bit_offset + (kUsageAcPan - f.usage_min) * f.bit_size;
+      pan_.count = 1;
+      has_pan_ = true;
+      if (pan_.bit_offset + pan_.bit_size > end) end = pan_.bit_offset + pan_.bit_size;
     }
   }
   valid_ = has_x && has_y;
@@ -462,6 +468,7 @@ bool PointerDecoder::decode(ConstByteView data, MouseEvent* out) const {
     out->max_y = max_y();
   }
   if (has_wheel_) out->wheel = extract_bits(data, wheel_.bit_offset, wheel_.bit_size, wheel_.logical_min < 0);
+  if (has_pan_) out->wheel_x = extract_bits(data, pan_.bit_offset, pan_.bit_size, pan_.logical_min < 0);
   return true;
 }
 

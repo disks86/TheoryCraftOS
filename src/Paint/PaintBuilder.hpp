@@ -38,8 +38,8 @@ namespace paint {
 // The page of an <iframe>, drawn already.
 struct FramePicture {
   const DisplayList* list = nullptr;
-  int32_t scroll_y = 0;       // how far it is scrolled
-  bool user_scroll = true;    // the wheel and a scroll bar scroll it, if it is higher than the frame
+  ScrollOffset scroll;        // how far it is scrolled
+  bool user_x = true, user_y = true;   // the wheel and a scroll bar scroll it, if it is larger than the frame
   uint32_t root = 0;          // the element that answers where no other is (its <html>)
 };
 class IFramePictures {

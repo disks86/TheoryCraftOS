@@ -28,6 +28,8 @@
 #include <vector>
 #include "FakeClassicDevice.hpp"
 #include "Hardware/Bluetooth/BluetoothService.hpp"
+#include "Hardware/Bus/Usb/Hid/HidReportParser.hpp"
+#include "Hardware/Hid/HidDescriptor.hpp"
 #include "Hardware/Bluetooth/HciBluetoothAdapter.hpp"
 #include "Hardware/Bluetooth/HidpHost.hpp"
 #include "Hardware/Bluetooth/Sdp.hpp"
@@ -667,8 +669,43 @@ static void test_pad() {
   CHECK(r.pads->count() == 0);
 }
 
+// A mouse whose wheel tilts: the Consumer page's AC Pan beside the wheel.
+static void test_sideways_wheel() {
+  static const uint8_t kMap[] = {0x05, 0x01, 0x09, 0x02, 0xA1, 0x01, 0x09, 0x01, 0xA1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02,
+                                 0x95, 0x01, 0x75, 0x05, 0x81, 0x03, 0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x03, 0x81, 0x06,
+                                 0x05, 0x0C, 0x0A, 0x38, 0x02, 0x95, 0x01, 0x81, 0x06, 0xC0, 0xC0};
+  const ConstByteView map(kMap, sizeof kMap);
+  const uint8_t data[] = {0x01, 5, 0xFD, 0xFF, 2}, left[] = {0x00, 0, 0, 0, 0xFE};
+  // the decoder of the Bluetooth mice
+  hid::ReportMap parsed;
+  hid::PointerDecoder decoder;
+  MouseEvent e;
+  CHECK(hid::parse_report_map(map, &parsed) && parsed.find(0) && decoder.init(*parsed.find(0)));
+  CHECK(decoder.decode(ConstByteView(data, 5), &e) && e.dx == 5 && e.dy == -3 && e.wheel == -1 && e.wheel_x == 2 && e.buttons == 1);
+  CHECK(decoder.decode(ConstByteView(left, 5), &e) && e.wheel == 0 && e.wheel_x == -2);
+  CHECK(!decoder.decode(ConstByteView(data, 4), &e));   // (cut short)
+  // the one of USB and I2C mice
+  HidPointerLayout layout;
+  CHECK(parse_hid_pointer(map, &layout) && layout.pan.valid && layout.pan.bit_offset == 32 && layout.pan.bit_size == 8);
+  CHECK(hid_extract(ConstByteView(data, 5), layout.pan, 0) == 2 && hid_extract(ConstByteView(left, 5), layout.pan, 0) == -2 && hid_extract(ConstByteView(data, 4), layout.pan, 0) == 0);
+  // damaged maps: nothing is read outside of them
+  for (size_t cut = 0; cut < sizeof kMap; ++cut) (void)(parse_hid_pointer(map.first(cut), &layout) && hid_extract(ConstByteView(data, 5), layout.pan, 0));
+  for (size_t bit = 0; bit < sizeof kMap * 8; ++bit) {
+    std::vector<uint8_t> bent(kMap, kMap + sizeof kMap);
+    bent[bit / 8] ^= static_cast<uint8_t>(1u << (bit % 8));
+    const ConstByteView damaged(bent.data(), bent.size());
+    if (parse_hid_pointer(damaged, &layout)) (void)hid_extract(ConstByteView(data, 5), layout.pan, layout.report_id);
+    if (hid::parse_report_map(damaged, &parsed))
+      for (const hid::InputReport& r : parsed.reports) {
+        hid::PointerDecoder d;
+        if (d.init(r)) (void)d.decode(ConstByteView(data, 5), &e);
+      }
+  }
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
+  test_sideways_wheel();
   test_sdp_elements();
   test_bond_file();
   test_keyboard_just_works();

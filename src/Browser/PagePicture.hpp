@@ -86,9 +86,9 @@ class PagePicture {
     }
     return false;
   }
-  // What is at a place of the list while the page is scrolled to `window_y`: an element of the page or of one in a frame.
-  bool hit(int32_t x, int32_t y, int32_t window_y, paint::HitResult* out) const {
-    if (!paint::hit_test(list, nullptr, x, y, out, window_y)) return false;
+  // What is at a place of the list while the page is scrolled to `window`: an element of the page or of one in a frame.
+  bool hit(int32_t x, int32_t y, paint::ScrollOffset window, paint::HitResult* out) const {
+    if (!paint::hit_test(list, nullptr, x, y, out, window)) return false;
     paint::find_element(document_of(out->node), out);
     return true;
   }

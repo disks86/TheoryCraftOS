@@ -723,7 +723,7 @@ struct FakeEnvironment : IPageEnvironment {
   }
   std::map<std::string, std::string> files;
   std::vector<std::string> fetched, navigations, alerts, console_lines, hashes, states;
-  std::vector<int> scrolls;
+  std::vector<int> scrolls, scrolls_x;
   int reloads = 0, history_moves = 0;
   bool confirm_answer = false;
   uint64_t clock = 1700000000000ull;
@@ -861,7 +861,7 @@ struct FakeEnvironment : IPageEnvironment {
   }
   void alert(StringView t) override { alerts.push_back(std::string(t.data(), t.size())); }
   bool confirm(StringView) override { return confirm_answer; }
-  void scroll_to(int32_t line) override { scrolls.push_back(line); }
+  void scroll_to(int32_t x, int32_t y) override { scrolls.push_back(y), scrolls_x.push_back(x); }
   bool can_pip = true;
   int pip_opened = 0, pip_closed = 0;
   uint32_t pip_w = 0, pip_h = 0, pip_video = 0;
@@ -912,6 +912,12 @@ struct FakeEnvironment : IPageEnvironment {
 };
 
 // Loads a page and returns what its scripts logged, one line per console call; "ERR: ..." for an error.
+// The row the page asked to be scrolled to, or -1.
+static int asked_row(Page& page) {
+  paint::ScrollOffset to;
+  return page.take_scroll_request(&to) ? to.y : -1;
+}
+
 static std::string run_page(const char* html, const char* address = "http://example.com/dir/page.html", int width = 640, int height = 480, bool dark = false) {
   TestAllocator a;
   std::string out;
@@ -4888,7 +4894,7 @@ static void test_navigation() {
         page.load((std::string("<body style='margin:0'><div style='height:1000px'></div><h1 id=t style='margin:0'>x</h1><div style='height:500px'></div><a name=old>y</a><script>") + script + "</script>").c_str());
         PagePicture picture(a);
         CHECK(page.render_picture(&picture, fonts));
-        return page.take_scroll_request();
+        return asked_row(page);
       };
       const int32_t t = scroll_for("https://app.example/p#t", "");
       CHECK(t >= 1000 && t < 1010);
@@ -4905,8 +4911,8 @@ static void test_navigation() {
       page.load("<body style='margin:0'><div style='height:1000px'></div><h1 id=t style='margin:0'>x</h1><script>location.hash = '#t'</script>");
       PagePicture picture(a);
       CHECK(page.render_picture(&picture, fonts));
-      CHECK(page.take_scroll_request() == t);
-      CHECK(page.take_scroll_request() == -1);
+      CHECK(asked_row(page) == t);
+      CHECK(asked_row(page) == -1);
     }
     CHECK(a.live == 0);
   }
@@ -4927,7 +4933,7 @@ static void test_navigation() {
         CHECK(page.render_picture(&picture, fonts));
         page.run_due_timers(1e12);
         for (int32_t y : scrolls) {
-          page.set_scroll(y);
+          page.set_scroll({0, y});
           page.run_due_timers(1e12);
         }
         return std::string(page.log().data(), page.log().size());
@@ -4979,7 +4985,7 @@ static void test_navigation() {
         PagePicture picture(a);
         CHECK(page.render_picture(&picture, fonts));
         page.run_due_timers(1e12);
-        page.set_scroll(scroll);
+        page.set_scroll({0, scroll});
         page.run_due_timers(1e12);
         return std::string(page.log().data(), page.log().size());
       };
@@ -5014,7 +5020,7 @@ static void test_navigation() {
         PagePicture picture(a);
         CHECK(page.render_picture(&picture, fonts));
         page.run_due_timers(1e12);
-        page.set_scroll(10);
+        page.set_scroll({0, 10});
         CHECK(page.render_picture(&picture, fonts));
         page.run_due_timers(2e12);
         return std::string(page.log().data(), page.log().size());
@@ -5722,7 +5728,7 @@ static void test_page_fonts() {
     CHECK(picture.fonts && picture.fonts->faces.count() == 3 && picture.fonts->faces[0]->file && !picture.fonts->faces[1]->file && picture.fonts->faces[2]->failed);
     CHECK(count("lib/fonts/mine.woff") == 2 && count("broken.ttf") == 1 && count("lost.woff") == 1 && count("bold.woff") == 0 && count("eot") == 0 && count("woff2") == 1);
     CHECK(count("lib/pics/dot.png") == 1 && count("not/this") == 0);
-    page.set_scroll(1);
+    page.set_scroll({0, 1});
     page.run_due_timers(1e12);
     CHECK(std::string(page.log().data(), page.log().size()) == "true true true\n");
     PagePicture again(a);
@@ -5900,7 +5906,7 @@ static void test_inner_scrolling_with(TestAllocator& a) {
     PagePicture picture(a);
     CHECK(page.render_picture(&picture, fonts));
     CHECK(picture.scroll_areas.count() == 2 && picture.scroll_areas[0].y == 30 && picture.scroll_areas[1].y == 70 && picture.height() == 380);
-    CHECK(page.take_scroll_request() == 330);
+    CHECK(asked_row(page) == 330);
     picture.set_zoom(200);
     CHECK(picture.scroll_areas[1].y == 140 && picture.scroll_areas[1].max_y == 180 && picture.scroll_areas[1].view.height == 100);
     const paint::ScrollArea& inner = picture.scroll_areas[1];
@@ -6075,15 +6081,15 @@ static void test_sticky_wheel_direction_with(TestAllocator& a) {
       return std::make_pair(atoi(s.c_str()), atoi(s.substr(s.rfind(',') + 1).c_str()));
     };
     CHECK(tops() == std::make_pair(50, 180));   // (the second is held at the bottom: its place is at 380)
-    page.set_scroll(100);
+    page.set_scroll({0, 100});
     CHECK(page.changed());
     CHECK(tops() == std::make_pair(10, 180));
     CHECK(page.render_picture(&picture, fonts) && !page.changed() && tops() == std::make_pair(10, 180));
-    page.set_scroll(300);
+    page.set_scroll({0, 300});
     CHECK(tops() == std::make_pair(10, 80) && page.render_picture(&picture, fonts));
-    page.set_scroll(530);   // (what it is in ends at 550: it goes with it)
+    page.set_scroll({0, 530});   // (what it is in ends at 550: it goes with it)
     CHECK(tops() == std::make_pair(-10, -150) && page.render_picture(&picture, fonts));
-    page.set_scroll(0);
+    page.set_scroll({0, 0});
     CHECK(tops() == std::make_pair(50, 180) && talk.run("console.log(scrolls)") == "4\n");
   }
   {   // a page with nothing that sticks is not drawn again for scrolling
@@ -6093,7 +6099,7 @@ static void test_sticky_wheel_direction_with(TestAllocator& a) {
     page.load("<!doctype html><p style='height:2000px'>x</p>");
     PagePicture picture(a);
     CHECK(page.render_picture(&picture, fonts));
-    page.set_scroll(100);
+    page.set_scroll({0, 100});
     CHECK(!page.changed() && page.wheel_interest() == browser::WheelInterest::None);
   }
   const auto interest = [&](const char* html) {
@@ -6190,7 +6196,7 @@ struct WindowPixels {
     renderer.set_blend(graphics::BlendMode::Alpha);
     (void)fonts.use_web_fonts(picture.fonts);
     paint::DisplayPainter painter(a, fonts, objects);
-    painter.paint(renderer, picture.list, 0, -scroll, whole, scroll);
+    painter.paint(renderer, picture.list, 0, -scroll, whole, {0, scroll});
   }
   uint32_t at(int32_t x, int32_t y) const { return image.frame(0)[y * width + x] & 0xFFFFFFu; }
 };
@@ -6218,20 +6224,20 @@ static void test_fixed_boxes_with(TestAllocator& a) {
                "<div style='height:2000px'></div><script>1</script>").c_str());
     PagePicture picture(a);
     CHECK(page.render_picture(&picture, fonts) && !page.changed());
-    page.set_scroll(40);
+    page.set_scroll({0, 40});
     CHECK(!page.changed());   // (nothing to lay out again: scrolling costs a painting)
-    page.set_scroll(0);
+    page.set_scroll({0, 0});
     const auto id = [&](const char* name) { return serial_with_id(page, name); };
     const auto rect = [&](const char* name) {
       return talk.run((std::string("var r = document.getElementById('") + name + "').getBoundingClientRect(); console.log(r.x, r.y, r.width, r.height)").c_str());
     };
     const auto hit = [&](int32_t x, int32_t y, int32_t scroll) {
       paint::HitResult r;
-      return paint::hit_test(picture.list, &page.document(), x, y + scroll, &r, scroll) ? r : paint::HitResult();
+      return paint::hit_test(picture.list, &page.document(), x, y + scroll, &r, {0, scroll}) ? r : paint::HitResult();
     };
     CHECK(picture.height() > 2000 && picture.height() < 2300);
     for (const int32_t scroll : {0, 77, 1500}) {
-      page.set_scroll(scroll);
+      page.set_scroll({0, scroll});
       const WindowPixels shown(a, picture, fonts, nullptr, 400, 200, scroll);
       CHECK(shown.at(300, 10) == 0xFF0000 && shown.at(395, 183) == 0x00FF00 && shown.at(210, 110) == 0x0000FF && shown.at(210, 125) == 0xFFFFFF);
       CHECK((shown.at(110, 160) & 0xFF) - 0x7F <= 1);
@@ -6244,7 +6250,7 @@ static void test_fixed_boxes_with(TestAllocator& a) {
       snprintf(held, sizeof(held), "30 %d 40 20\n", 90 + 5 + 10 - scroll);   // (90: the margin and the box before it; 10 and 5: the transform)
       CHECK(rect("held") == held);
     }
-    page.set_scroll(0);
+    page.set_scroll({0, 0});
     {
       const WindowPixels shown(a, picture, fonts, nullptr, 400, 200, 0);
       CHECK(shown.at(35, 110) == 0xFFFF00 && hit(35, 110, 0).node == id("held"));
@@ -6253,15 +6259,15 @@ static void test_fixed_boxes_with(TestAllocator& a) {
     }
     // (a script that scrolls and measures at once sees the box where it stays)
     CHECK(talk.run("scrollTo(0, 400); console.log(inner.getBoundingClientRect().y, box.getBoundingClientRect().y)") == "100 -370\n");
-    page.set_scroll(400);
+    page.set_scroll({0, 400});
     // the box around it scrolls: it stays
     page.scroll_area_to(id("box"), 0, 50);
     CHECK(page.render_picture(&picture, fonts) && rect("inner") == "200 100 40 20\n");
     CHECK(WindowPixels(a, picture, fonts, nullptr, 400, 200, 400).at(210, 110) == 0x0000FF);
     // going to it does not move the page; a click has its place in the window
-    (void)page.take_scroll_request();
+    (void)asked_row(page);
     (void)talk.run("inner.scrollIntoView(); inner.onclick = function (e) { console.log(e.clientX, e.clientY, e.offsetX, e.offsetY, e.pageY); }");
-    CHECK(page.render_picture(&picture, fonts) && page.take_scroll_request() == -1);
+    CHECK(page.render_picture(&picture, fonts) && asked_row(page) == -1);
     page.click(id("inner"), 210, 515);
     CHECK(talk.said() == "210 115 10 15 515\n");
   }
@@ -6280,14 +6286,14 @@ static void test_fixed_boxes_with(TestAllocator& a) {
     words = static_cast<uint32_t>(all.find("words"));
     paint::IRect at;
     CHECK(text.area_of(picture->list, fonts, {words, words + 5}, &at) && at.y >= 50 && at.y < 60);
-    text.set_window(1000);
+    text.set_window({0, 1000});
     CHECK(text.area_of(picture->list, fonts, {words, words + 5}, &at) && at.y >= 1050 && at.y < 1060);
     uint32_t place = 0;
     CHECK(text.position_at(picture->list, fonts, at.x + 1, at.y + 2, &place) && place == words);
     picture->set_zoom(200);
     paint::HitResult r;
-    CHECK(paint::hit_test(picture->list, &page.document(), 150, 700 + 190, &r, 700) && r.node == serial_with_id(page, "tall"));
-    CHECK(!(paint::hit_test(picture->list, &page.document(), 150, 190, &r, 700) && r.node == serial_with_id(page, "tall")));
+    CHECK(paint::hit_test(picture->list, &page.document(), 150, 700 + 190, &r, {0, 700}) && r.node == serial_with_id(page, "tall"));
+    CHECK(!(paint::hit_test(picture->list, &page.document(), 150, 190, &r, {0, 700}) && r.node == serial_with_id(page, "tall")));
   }
 }
 static void test_fixed_boxes() {
@@ -6322,7 +6328,7 @@ static void test_frame_pictures_with(TestAllocator& a) {
   };
   const auto hit = [](const PagePicture& picture, int32_t x, int32_t y, int32_t scroll = 0) {
     paint::HitResult r;
-    return picture.hit(x, y + scroll, scroll, &r) ? r : paint::HitResult();
+    return picture.hit(x, y + scroll, {0, scroll}, &r) ? r : paint::HitResult();
   };
   const auto area_of = [](const PagePicture& picture, uint32_t node) -> const paint::ScrollArea* {
     for (const paint::ScrollArea& area : picture.scroll_areas)
@@ -6439,7 +6445,7 @@ static void test_frame_pictures_with(TestAllocator& a) {
     PagePicture picture(a);
     CHECK(draw(page, &picture) && picture.frames.count() == 4);
     for (const int32_t scroll : {0, 500}) {
-      page.set_scroll(scroll);
+      page.set_scroll({0, scroll});
       CHECK(WindowPixels(a, picture, fonts, nullptr, 400, 300, scroll).at(325, 115) == 0x00FF00);
       const paint::HitResult r = hit(picture, 325, 115, scroll);
       const PagePicture::Frame* in = picture.frame_of(r.node);
@@ -6449,7 +6455,7 @@ static void test_frame_pictures_with(TestAllocator& a) {
       pointer(page, Kind::Up, r.node, 325, 115 + scroll, 0);
       CHECK(talk.said() == "deep 5 5\n");
     }
-    page.set_scroll(0);
+    page.set_scroll({0, 0});
     CHECK(WindowPixels(a, picture, fonts, nullptr, 400, 300, 0).at(98, 38) == 0x00FF00);
     const uint32_t deep = hit(picture, 90, 30).node;
     pointer(page, Kind::Down, deep, 90, 30, 1);
@@ -6591,9 +6597,9 @@ static void test_transformed_geometry_with(TestAllocator& a) {
   CHECK(talk.run("var t = text.getBoundingClientRect(), p = text.parentNode.getBoundingClientRect(); console.log(t.x === p.x, Math.abs(t.width - 2 * text.offsetWidth) < 1.1)") == "true true\n");
   // a box fixed to the window stays there, transformed or not; the others go with the page
   CHECK(rect("window") == "13 254 40 20\n" && rect("inwindow") == "14 256 20 10\n");
-  page.set_scroll(30);
+  page.set_scroll({0, 30});
   CHECK(rect("window") == "13 254 40 20\n" && rect("inwindow") == "14 256 20 10\n" && rect("moved") == "110 -20 40 20\n" && rect("inner") == "40 0 40 80\n");
-  page.set_scroll(0);
+  page.set_scroll({0, 0});
   // what is measured is what is drawn there
   CHECK(talk.run("console.log([[41, 31], [79, 109], [111, 11], [230, 120], [238, 102], [261, 1]].map(function (p) { var e = document.elementFromPoint(p[0], p[1]); return e.id || e.tagName }).join())") ==
         "inner,inner,moved,turned,DIV,mirror\n");
@@ -6624,9 +6630,9 @@ static void test_transformed_geometry_with(TestAllocator& a) {
     if (area.node == serial_with_id(page, "scroller")) found = area.view.x == 60 && area.view.y == 720 && area.view.width == 50 && area.visible.x == 60 && area.visible.y == 720;
   CHECK(found);
   // scrollIntoView() goes to where the element is drawn
-  (void)page.take_scroll_request();
+  (void)asked_row(page);
   (void)talk.run("plain.style.cssText = 'top:400px;transform:translateY(100px)'; plain.scrollIntoView()");
-  CHECK(page.render_picture(&picture, fonts) && page.take_scroll_request() == 500);
+  CHECK(page.render_picture(&picture, fonts) && asked_row(page) == 500);
 }
 static void test_transformed_geometry() {
   TestAllocator a;
@@ -6674,8 +6680,8 @@ static void test_kept_layout_with(TestAllocator& a) {
   page.scroll_area_to(serial_with_id(page, "f"), 0, 10);
   CHECK(page.changed() && draw() == 0 && pixels().at(5, 12) == 0x00FF00 && pixels().at(5, 8) == 0x654321);
   paint::HitResult hit;
-  CHECK(picture.hit(5, 12, 0, &hit) && dom::frame_tag_of(hit.node) == 2);
-  CHECK(picture.hit(5, 70, 0, &hit) && dom::frame_tag_of(hit.node) == 0);
+  CHECK(picture.hit(5, 12, {}, &hit) && dom::frame_tag_of(hit.node) == 2);
+  CHECK(picture.hit(5, 70, {}, &hit) && dom::frame_tag_of(hit.node) == 0);
   // the caret blinks: no layout; typing, and moving it, is one
   page.click(serial_with_id(page, "i"), 5, 65);
   CHECK(draw() == 1);
@@ -6692,7 +6698,7 @@ static void test_kept_layout_with(TestAllocator& a) {
   MediaEnvironment narrow = media;
   narrow.width = 390;
   page.set_media(narrow);
-  CHECK(draw() == 1 && picture.width() == 390);
+  CHECK(draw() == 1 && picture.viewport_width == 390 && picture.width() == 400);   // (#d is wider than the window)
   (void)talk.run("m.src = 'dot.png'");
   CHECK(draw() == 1);
   // a script that measures in between leaves nothing behind that does not fit
@@ -6701,7 +6707,7 @@ static void test_kept_layout_with(TestAllocator& a) {
   // a sticky box goes where the window is, also when a frame changes at the same time
   (void)talk.run("d.style.cssText = 'position:sticky;top:0;height:10px;width:400px;background:#00f'");
   CHECK(draw() == 1);
-  page.set_scroll(200);
+  page.set_scroll({0, 200});
   page.run_due_timers(start + 350);
   CHECK(draw() == 1 && pixels(200).at(200, 5) == 0x0000FF);
   page.run_due_timers(start + 450);
@@ -6710,6 +6716,203 @@ static void test_kept_layout_with(TestAllocator& a) {
 static void test_kept_layout() {
   TestAllocator a;
   test_kept_layout_with(a);
+  CHECK(a.live == 0);
+}
+
+// A page wider than the window: how far it goes, where scripts and events see it, and what stays at the side of the window.
+static void test_sideways_with(TestAllocator& a) {
+  MediaEnvironment media;
+  media.width = 400;
+  media.height = 300;
+  font::FontSet fonts(a);
+  fonts.add_bundled_fonts();
+  const auto wide_of = [&](const char* html) {
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, true);
+    page.set_layout_fonts(&fonts);
+    page.load(html);
+    PagePicture picture(a);
+    CHECK(page.render_picture(&picture, fonts));
+    return picture.width();
+  };
+  // what makes a page wide, and what does not
+  CHECK(wide_of("<!doctype html><body style='margin:0'><div style='width:1000px;height:10px'></div>") == 1000);
+  CHECK(wide_of("<!doctype html><p>short") == 400);
+  CHECK(wide_of("<!doctype html><body style='margin:0'><div style='position:absolute;left:-500px;width:100px;height:10px'></div>") == 400);
+  CHECK(wide_of("<!doctype html><body style='margin:0'><div style='position:fixed;left:900px;width:100px;height:10px'></div>") == 400);
+  CHECK(wide_of("<!doctype html><body style='margin:0'><div style='position:absolute;left:50%;width:300px;height:10px;transform:translateX(-50%)'></div>") == 400);
+  CHECK(wide_of("<!doctype html><body style='margin:0'><div style='width:100px;height:10px;transform:translateX(700px)'></div>") == 800);
+  CHECK(wide_of("<!doctype html><body style='margin:0;overflow-x:hidden'><div style='width:1000px;height:10px'></div>") == 400);
+  CHECK(wide_of("<!doctype html><html style='overflow-x:hidden'><body style='margin:0'><div style='width:1000px;height:10px'></div>") == 400);
+  CHECK(wide_of("<!doctype html><body style='margin:0'><div style='overflow:auto'><div style='width:1000px;height:10px'></div></div>") == 400);
+
+  FakeEnvironment env(a);
+  Page page(a, env, "http://example.com/", media, true);
+  page.set_layout_fonts(&fonts);
+  PageTalk talk{page};
+  page.load((std::string("<!doctype html><style>body{margin:0}</style>") + kRunner +
+             "<div id=w style='position:absolute;left:0;top:0;width:1000px;height:20px;background:#00f'></div><div id=far style='position:absolute;left:900px;top:100px;width:50px;height:20px;background:#f00'></div>"
+             "<div id=fix style='position:fixed;left:10px;top:200px;width:20px;height:20px;background:#0f0'></div>"
+             "<div style='position:absolute;left:0;top:240px;width:1000px;height:20px'><div id=st style='position:sticky;left:5px;width:20px;height:20px;background:#ff0'></div></div>"
+             "<script>var n = 0; onscroll = function () { ++n }; far.onmousedown = function (e) { console.log(e.clientX, e.pageX, e.offsetX, e.pageY) }</script>").c_str());
+  PagePicture picture(a);
+  const auto draw = [&] { return page.render_picture(&picture, fonts); };
+  CHECK(draw() && picture.width() == 1000);
+  CHECK(talk.run("console.log(document.documentElement.scrollWidth, document.documentElement.clientWidth, scrollX, pageXOffset, document.scrollingElement.scrollLeft)") == "1000 400 0 0 0\n");
+  // a script scrolls, and no further than the page goes
+  env.scrolls.clear(), env.scrolls_x.clear();
+  CHECK(talk.run("scrollTo(250, 0); console.log(scrollX, scrollY, far.getBoundingClientRect().left, fix.getBoundingClientRect().left)") == "250 0 650 10\n");
+  CHECK(talk.run("scrollBy({left: 5000}); console.log(scrollX)") == "600\n");
+  CHECK(talk.run("scrollBy(-100, 0); console.log(scrollX); scrollTo({top: 0}); console.log(scrollX)") == "500\n500\n");
+  CHECK(talk.run("document.documentElement.scrollLeft = 70; console.log(scrollX, document.documentElement.scrollLeft); scrollTo(-5, 0); console.log(scrollX)") == "70 70\n0\n");
+  CHECK(talk.run("scrollTo(NaN, 0); console.log(scrollX); scrollTo(Infinity, 0); console.log(scrollX)") == "0\n0\n");
+  CHECK(env.scrolls_x.size() >= 7 && env.scrolls_x[0] == 250 && env.scrolls_x[1] == 600);
+  CHECK(talk.run("far.scrollIntoView(); console.log('asked')") == "asked\n");
+  paint::ScrollOffset to;
+  CHECK(draw() && page.take_scroll_request(&to) && to.x == 550 && !page.take_scroll_request(&to));   // (as far as it needs to go)
+  // the user does
+  page.set_scroll({600, 0});
+  CHECK(talk.run("console.log(scrollX, n > 0, st.getBoundingClientRect().left, fix.getBoundingClientRect().left, document.elementFromPoint(305, 105).id, document.elementFromPoint(15, 205).id)") ==
+        "600 true 5 10 far fix\n");
+  CHECK(draw());
+  paint::HitResult hit;
+  CHECK(picture.hit(600 + 15, 205, {600, 0}, &hit) && hit.node == serial_with_id(page, "fix"));
+  CHECK(picture.hit(600 + 8, 245, {600, 0}, &hit) && hit.node == serial_with_id(page, "st"));
+  CHECK(picture.hit(905, 105, {600, 0}, &hit) && hit.node == serial_with_id(page, "far"));
+  Page::PointerInput down;
+  down.kind = Page::PointerInput::Kind::Down;
+  down.buttons = 1;
+  down.node = serial_with_id(page, "far");
+  down.x = 905, down.y = 105;
+  talk.said();
+  page.pointer(down);
+  CHECK(talk.said() == "305 905 5 105\n");
+
+  // a page in a frame that is wider than the frame
+  FakeEnvironment around(a);
+  Page outer(a, around, "http://example.com/", media, true);
+  outer.set_layout_fonts(&fonts);
+  PageTalk say{outer};
+  outer.load((std::string("<!doctype html><style>body{margin:0}</style>") + kRunner +
+              "<iframe id=f style='position:absolute;left:100px;top:50px;border:0;width:100px;height:60px' srcdoc=\"<!doctype html><style>body{margin:0}</style><div id=x "
+              "style='margin-left:200px;width:50px;height:20px;background:#f00'></div><script>1</script>\"></iframe><script>1</script>").c_str());
+  PagePicture all(a);
+  CHECK(outer.render_picture(&all, fonts) && all.width() == 400 && all.scroll_areas.count() == 1 && all.scroll_areas[0].max_x == 150 && all.scroll_areas[0].max_y == 0 && all.scroll_areas[0].user_x);
+  outer.scroll_area_to(serial_with_id(outer, "f"), 5000, 0);
+  CHECK(outer.render_picture(&all, fonts) && all.scroll_areas[0].x == 150 && all.scroll_areas[0].y == 0);
+  CHECK(say.run("console.log(f.contentWindow.scrollX, f.contentDocument.getElementById('x').getBoundingClientRect().left)") == "150 50\n");
+  CHECK(all.hit(160, 60, {}, &hit) && dom::frame_tag_of(hit.node) != 0);
+}
+
+// <iframe loading=lazy>: loads when it comes near the window, and not before.
+static void test_lazy_frames_with(TestAllocator& a) {
+  MediaEnvironment media;
+  media.width = 400;
+  media.height = 300;
+  font::FontSet fonts(a);
+  fonts.add_bundled_fonts();
+  struct Case {
+    Case(TestAllocator& a, const MediaEnvironment& media, font::FontSet& fonts, const std::string& body, bool scripts = true, bool geometry = true)
+        : env(a), page(a, env, "http://example.com/", media, scripts), picture(a), fonts(fonts) {
+      for (const char* name : {"one", "two", "three", "inner"}) env.files[std::string("http://example.com/") + name] = std::string("<!doctype html><title>") + name + "</title><p>" + name + "<script>1</script>";
+      env.files["http://example.com/holder"] = "<!doctype html><body style='margin:0'><div style='height:2000px'></div><iframe src=inner loading=lazy></iframe><script>1</script>";
+      if (geometry) page.set_layout_fonts(&fonts);
+      page.load(("<!doctype html><style>body{margin:0} iframe{border:0;display:block;width:100px;height:60px}</style>" + std::string(kRunner) + "<script>var told = []; function on(e) { told.push(e.target.id || 'window') } addEventListener('load', on)</script>" + body).c_str());
+      page.load_frames_all();
+    }
+    // Draws until there is nothing left to do.
+    bool draw() {
+      for (int i = 0; i < 12; ++i) {
+        if (!page.render_picture(&picture, fonts)) return false;
+        if (!page.changed()) return true;
+      }
+      return false;
+    }
+    size_t asked(const char* name) const { return static_cast<size_t>(std::count(env.fetched.begin(), env.fetched.end(), std::string("http://example.com/") + name)); }
+    std::string run(const char* code) { return PageTalk{page}.run(code); }
+    FakeEnvironment env;
+    Page page;
+    PagePicture picture;
+    font::FontSet& fonts;
+  };
+  const std::string below = "<div style='height:3000px'></div>";
+  {
+    Case c(a, media, fonts, "<iframe id=n src=one loading=lazy onload='on(event)'></iframe>" + below + "<iframe id=f src=two loading=LAZY onload='on(event)'></iframe><iframe id=e src=three onload='on(event)'></iframe>");
+    CHECK(c.asked("one") == 0 && c.asked("two") == 0 && c.asked("three") == 1);   // (nothing is laid out yet: nobody knows what is near)
+    CHECK(c.run("console.log(told.join(), f.contentDocument.URL, f.loading, f.src)") == "window,e about:blank lazy http://example.com/two\n");   // (`load` of the window did not wait)
+    CHECK(c.page.render_picture(&c.picture, fonts) && c.page.frames_due() && c.page.changed());
+    CHECK(c.draw() && c.asked("one") == 1 && c.asked("two") == 0 && !c.page.frames_due());
+    CHECK(c.run("console.log(told.join(), n.contentDocument.title)") == "window,e,n one\n");
+    CHECK(c.draw());
+    c.page.set_scroll({0, 1300});   // (its top is 1460 below the window's)
+    CHECK(!c.page.changed() && c.draw() && c.asked("two") == 0);
+    c.page.set_scroll({0, 1600});
+    CHECK(c.page.changed() && c.draw() && c.asked("two") == 1);
+    CHECK(c.run("console.log(told.join(), f.contentDocument.title)") == "window,e,n,f two\n");
+    c.page.set_scroll({0, 0});
+    CHECK(c.draw());
+    c.page.set_scroll({0, 2500});
+    CHECK(c.draw() && c.asked("one") == 1 && c.asked("two") == 1);   // (once)
+    // another address, far away again: what was there stays until it is near
+    c.page.set_scroll({0, 0});
+    CHECK(c.run("f.src = 'three'; console.log(f.contentDocument.title)") == "two\n" && c.draw() && c.asked("three") == 1);
+    c.page.set_scroll({0, 2500});
+    CHECK(c.draw() && c.asked("three") == 2 && c.run("console.log(f.contentDocument.title)") == "three\n");
+  }
+  {   // no longer lazy, pointed somewhere by a script, and the address it has by then
+    Case c(a, media, fonts, below + "<iframe id=x src=one loading=lazy></iframe><iframe id=y src=two loading=lazy></iframe><iframe id=z src=one loading=lazy></iframe>");
+    CHECK(c.draw() && c.asked("one") == 0 && c.asked("two") == 0);
+    (void)c.run("x.loading = 'eager'");
+    CHECK(c.draw() && c.asked("one") == 1 && c.asked("two") == 0);
+    (void)c.run("y.contentWindow.location.href = 'http://example.com/three'");
+    CHECK(c.draw() && c.asked("three") == 1 && c.asked("two") == 0);
+    (void)c.run("z.src = 'two'");
+    CHECK(c.draw() && c.asked("two") == 0);
+    (void)c.run("z.removeAttribute('loading')");
+    CHECK(c.draw() && c.asked("two") == 1 && c.asked("one") == 1);
+  }
+  {   // in boxes that clip: one that scrolls has a margin too, one that does not has none; without a box it is nowhere; srcdoc waits as well
+    Case c(a, media, fonts, "<div id=s style='height:100px;overflow:auto'>" + below + "<iframe src=one loading=lazy></iframe></div><div id=h style='height:50px;overflow:hidden;position:relative'>"
+                            "<iframe src=two loading=lazy style='position:absolute;left:-150px;height:40px'></iframe></div><iframe id=d src=three loading=lazy style='display:none'></iframe>" + below +
+                            "<iframe id=q loading=lazy srcdoc='<title>q</title>'></iframe>");
+    CHECK(c.draw() && c.asked("one") == 0 && c.asked("two") == 0 && c.asked("three") == 0);
+    CHECK(c.run("console.log(q.contentDocument.title === '')") == "true\n");
+    (void)c.run("s.scrollTop = 2500");
+    CHECK(c.draw() && c.asked("one") == 1);
+    (void)c.run("h.style.overflow = 'visible'");
+    CHECK(c.draw() && c.asked("two") == 1);
+    (void)c.run("d.style.display = ''");
+    CHECK(c.draw() && c.asked("three") == 1);
+    c.page.set_scroll({0, 3000});
+    CHECK(c.draw() && c.run("console.log(q.contentDocument.title)") == "q\n");
+  }
+  {   // in a frame: near the window is near the window of the whole page
+    Case c(a, media, fonts, "<iframe id=o src=holder style='height:2100px'></iframe><iframe id=p src=holder></iframe>");
+    CHECK(c.draw() && c.asked("inner") == 0);
+    c.page.set_scroll({0, 900});
+    CHECK(c.draw() && c.asked("inner") == 1);
+    c.page.scroll_area_to(serial_with_id(c.page, "p"), 0, 1900);
+    CHECK(c.draw() && c.asked("inner") == 2);
+  }
+  {   // a wide page: sideways counts the same
+    Case c(a, media, fonts, "<iframe src=one loading=lazy style='position:absolute;left:3000px;top:0'></iframe>");
+    CHECK(c.draw() && c.asked("one") == 0);
+    c.page.set_scroll({1500, 0});
+    CHECK(c.draw() && c.asked("one") == 1);
+  }
+  {   // without scripts, and where pages are not laid out, they load at once
+    Case c(a, media, fonts, below + "<iframe src=one loading=lazy></iframe>", false);
+    CHECK(c.draw() && c.asked("one") == 1);
+    Case t(a, media, fonts, below + "<iframe src=one loading=lazy></iframe>", true, false);
+    CHECK(t.asked("one") == 1);
+  }
+}
+
+static void test_sideways_and_lazy_frames() {
+  TestAllocator a;
+  test_sideways_with(a);
+  CHECK(a.live == 0);
+  test_lazy_frames_with(a);
   CHECK(a.live == 0);
 }
 
@@ -6742,7 +6945,7 @@ static void test_many_frames_with(TestAllocator& a) {
     for (int32_t i = 0; i < 300; ++i) {
       const int32_t x = i % 40 * 10 + 5, y = i / 40 * 10 + 5;
       paint::HitResult r;
-      const bool hit = picture.hit(x, y, 0, &r) && r.link != 0;
+      const bool hit = picture.hit(x, y, {}, &r) && r.link != 0;
       StringView href;
       char number[8];
       snprintf(number, sizeof(number), "%d", i);
@@ -6753,7 +6956,7 @@ static void test_many_frames_with(TestAllocator& a) {
     (void)talk.run("all.lastChild.contentWindow.onclick = function (e) { console.log('last', e.clientX, e.clientY); e.preventDefault() }");
     CHECK(settle(page));
     paint::HitResult last;
-    CHECK(picture.hit(195, 75, 0, &last) && dom::frame_tag_of(last.node) >= 300);
+    CHECK(picture.hit(195, 75, {}, &last) && dom::frame_tag_of(last.node) >= 300);
     page.click(last.node, 195, 75);
     CHECK(talk.said() == "last 5 5\n");
     // they go and others come, over and over: the numbers do not run out
@@ -6764,7 +6967,7 @@ static void test_many_frames_with(TestAllocator& a) {
       CHECK(settle(page) && picture.frames.count() == 300);
       if (g_failed) break;
     }
-    CHECK(picture.hit(195, 75, 0, &last) && dom::frame_tag_of(last.node) != 0);
+    CHECK(picture.hit(195, 75, {}, &last) && dom::frame_tag_of(last.node) != 0);
   }
   {   // no more than a window can have
     FakeEnvironment env(a);
@@ -6789,7 +6992,7 @@ static void test_many_frames_with(TestAllocator& a) {
     CHECK(settle(page) && picture.frames.count() == 10);
     CHECK(WindowPixels(a, picture, fonts, &page.object_painter(), 400, 300, 0).at(30, 30) == 0x0000FF);
     paint::HitResult r;
-    CHECK(picture.hit(30, 30, 0, &r) && picture.inside(r.node, serial_with_id(page, "none")) == false);
+    CHECK(picture.hit(30, 30, {}, &r) && picture.inside(r.node, serial_with_id(page, "none")) == false);
     page.click(r.node, 30, 30);
     CHECK(talk.said() == "deep 12 12\n");
   }
@@ -6905,7 +7108,7 @@ static void test_keyboard_focus_with(TestAllocator& a) {
     if (i == 0) CHECK(!page.key(Page::FormKey::Enter, 0, 0));
   }
   CHECK(talk.said() == "click\nown\nkey Enter\nkey Tab\nlast\nfar\n");
-  CHECK(page.take_scroll_request() > 700);
+  CHECK(asked_row(page) > 700);
   CHECK(talk.run("document.getElementById('minus').focus(); console.log(document.activeElement.id, document.getElementById('odd').tabIndex)") == "minus\nminus -1\n");
   for (uint32_t serial = 1; page.document().by_serial(serial); ++serial) {   // (a press of the pointer on it: the focus, no ring)
     StringView id;
@@ -9516,6 +9719,7 @@ int main(int argc, char** argv) {
     test_frame_pictures();
     test_transformed_geometry();
     test_kept_layout();
+    test_sideways_and_lazy_frames();
     test_many_frames();
     printf(g_failed ? "%d check(s) failed\n" : "sticky, wheel and direction tests passed\n", g_failed);
     return g_failed ? 1 : 0;
@@ -9580,6 +9784,7 @@ int main(int argc, char** argv) {
   test_frame_pictures();
   test_transformed_geometry();
   test_kept_layout();
+  test_sideways_and_lazy_frames();
   test_many_frames();
   test_styled_svg();
   test_svg_filters_and_text();

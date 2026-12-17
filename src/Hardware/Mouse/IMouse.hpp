@@ -35,6 +35,7 @@ struct MouseEvent {
   bool absolute;      // true: x/y below are positions, dx/dy are 0
   uint32_t x, y;      // positions, 0..max_x / 0..max_y (absolute events only)
   uint32_t max_x, max_y;  // the producing device's range (absolute events only)
+  int32_t wheel_x = 0;  // +1 per notch to the right (a wheel that tilts, a second wheel, two fingers on a touchpad)
 };
 
 // A mouse or tablet. Relative devices (mice) report movement; absolute devices

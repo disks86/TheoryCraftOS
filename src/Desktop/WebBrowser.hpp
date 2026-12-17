@@ -61,6 +61,7 @@
 #include "Desktop/RefreshPacing.hpp"
 #include "Gui/NoticeDialog.hpp"
 #include "Gui/Windows/Frame.hpp"
+#include "Utility/Optional.hpp"
 
 namespace desktop {
 
@@ -327,7 +328,7 @@ class WebBrowser : public gui::Frame {
     }
     void alert(StringView text) override;
     bool confirm(StringView) override { return false; }
-    void scroll_to(int32_t line) override;
+    void scroll_to(int32_t x, int32_t y) override;
     bool fullscreen_supported() override { return !owner_.viewer(); }
     bool pip_supported() override { return true; }
     bool open_pip(uint32_t video_serial, uint32_t width, uint32_t height, browser::PageObjects& objects) override;
@@ -500,7 +501,7 @@ class WebBrowser : public gui::Frame {
   Request leave_kind_ = Request::None;
   String leave_target_;
   bool leave_confirmed_ = false;
-  int32_t restore_scroll_ = -1;     // where Back / Forward / Reload scrolls the page to once it is drawn
+  Optional<paint::ScrollOffset> restore_scroll_;     // where Back / Forward / Reload scrolls the page to once it is drawn
   String pending_referrer_, referrer_;
   bool replace_next_ = false;       // the next page replaces the history entry (a <meta refresh> without a delay)
   bool refresh_armed_ = false, refresh_replace_ = false;
@@ -587,7 +588,8 @@ class WebBrowser : public gui::Frame {
   browser::MediaEnvironment media_;
   // what the page asked for while it ran, done when it has returned
   bool defer_reload_ = false;
-  int32_t defer_history_ = 0, defer_scroll_ = -1;
+  int32_t defer_history_ = 0;
+  Optional<paint::ScrollOffset> defer_scroll_;
   String defer_go_;
   bool want_go_ = false, want_post_ = false;
   PictureInPictureWindow pip_window_;   // (the window of a video in Picture-in-Picture)

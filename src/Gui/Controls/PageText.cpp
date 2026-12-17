@@ -78,14 +78,17 @@ void PageText::clear() {
   folded_.clear();
   places_.clear();
   is_folded_ = any_fixed_ = false;
-  window_y_ = 0;
+  window_ = paint::ScrollOffset();
 }
 
-void PageText::set_window(int32_t y) {
-  const int32_t by = y - window_y_;
-  window_y_ = y;
-  if (!any_fixed_ || by == 0) return;
-  for (Run& r : runs_) r.area.y += r.fixed ? by : 0;
+void PageText::set_window(paint::ScrollOffset to) {
+  const paint::ScrollOffset by{to.x - window_.x, to.y - window_.y};
+  window_ = to;
+  if (!any_fixed_ || by == paint::ScrollOffset()) return;
+  for (Run& r : runs_) {
+    r.area.x += r.fixed ? by.x : 0;
+    r.area.y += r.fixed ? by.y : 0;
+  }
 }
 
 bool PageText::build(const paint::DisplayList& list) {
@@ -110,7 +113,7 @@ bool PageText::build(const paint::DisplayList& list) {
         }
         Around next = stack[depth];
         if (op.kind == OpKind::PushTransform) {
-          next.matrix = next.matrix * list.transform(op.data, 0);
+          next.matrix = next.matrix * list.transform(op.data, paint::ScrollOffset());
           next.moved = true;
           next.fixed = next.fixed || op.data == paint::kWindowTransform;
         } else if (op.kind == OpKind::PushClip) {

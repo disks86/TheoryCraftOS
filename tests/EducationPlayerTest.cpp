@@ -100,7 +100,7 @@ struct Environment final : IPageEnvironment {
   void push_state(StringView, StringView, bool, bool) override {}
   void alert(StringView) override {}
   bool confirm(StringView) override { return false; }
-  void scroll_to(int32_t) override {}
+  void scroll_to(int32_t, int32_t) override {}
   uint64_t now_ms() override { return clock; }
   uint64_t monotonic_us() override { return clock * 1000; }
   void console(int, StringView) override {}

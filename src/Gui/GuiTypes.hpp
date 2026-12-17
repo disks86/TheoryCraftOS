@@ -62,7 +62,8 @@ enum class MouseButton : uint8_t { None, Left, Right, Middle };
 struct MouseArgs {
   int32_t x = 0, y = 0;
   MouseButton button = MouseButton::None;
-  int32_t wheel = 0;
+  int32_t wheel = 0;     // notches, away from the user is positive
+  int32_t wheel_x = 0;   // notches of a wheel that is pushed sideways (or of two fingers on a touchpad), to the right is positive
 };
 
 struct KeyArgs {

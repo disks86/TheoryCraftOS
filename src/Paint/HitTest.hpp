@@ -37,8 +37,8 @@ struct HitResult {
 
 // Looks for what is at page position (x, y). `doc` finds the element a text belongs to and the link around it (nullptr: neither is looked for).
 // False if there is nothing there.
-// `window_y`: how far the page is scrolled (where the content that is fixed to the window is).
-bool hit_test(const DisplayList& list, const dom::Document* doc, int32_t x, int32_t y, HitResult* out, int32_t window_y = 0);
+// `window`: how far the page is scrolled (where the content that is fixed to the window is).
+bool hit_test(const DisplayList& list, const dom::Document* doc, int32_t x, int32_t y, HitResult* out, ScrollOffset window = ScrollOffset());
 
 // For a result found without a document: the element a text belongs to and the link around it, in the document of the page it is in.
 void find_element(const dom::Document* doc, HitResult* result);
@@ -58,7 +58,7 @@ class HitMap {
 
   // The serials of the nodes whose ops are under page position (x, y), front to back (each once; a text answers with the serial of its text node, which the
   // caller maps to its element). Clips and transforms are honoured as for hit_test(). False if memory ran out.
-  [[nodiscard]] bool nodes_at(int32_t x, int32_t y, List<uint32_t>* out, int32_t window_y = 0) const;
+  [[nodiscard]] bool nodes_at(int32_t x, int32_t y, List<uint32_t>* out, ScrollOffset window = ScrollOffset()) const;
 
  private:
   struct Entry {

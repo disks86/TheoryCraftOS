@@ -678,11 +678,8 @@ Value attributes_value(DomBindings::Impl& c, dom::Node* n) {
 void scroll_element(DomBindings::Impl& c, dom::Node* n, const double* x, const double* y) {
   const auto whole = [](double v) { return !(v > 0) || v - v != 0 ? 0 : v > 100000000 ? 100000000 : static_cast<int32_t>(v + 0.5); };
   if (n == (c.doc.quirks_mode ? c.doc.body() : c.doc.document_element())) {
-    if (!y || whole(*y) == c.scroll_line) return;
-    c.scroll_line = whole(*y);
-    c.host.scroll_to(c.scroll_line);
-    update_metrics(c);
-    return;
+    if ((!x || whole(*x) == c.scroll_x) && (!y || whole(*y) == c.scroll_y)) return;
+    return scroll_window(c, x ? *x : c.scroll_x, y ? *y : c.scroll_y);
   }
   IDomHost::ScrollBox at;
   c.host.scroll_box(n, &at);   // (one that is not laid out yet: from the start)
@@ -908,7 +905,8 @@ bool node_get(Vm& vm, JsObject* o, JsString* key, Value* out) {
       const MediaEnvironment& view = c.host.media();
       const bool width = IS("clientWidth") || IS("scrollWidth");
       double size = width ? view.width : view.height;
-      if ((IS("scrollWidth") || IS("scrollHeight")) && c.host.node_rect(n, box) && (width ? box[2] : box[3]) > size) size = width ? box[2] : box[3];
+      int32_t across = 0, down = 0;
+      if ((IS("scrollWidth") || IS("scrollHeight")) && c.host.page_extent(&across, &down) && (width ? across : down) > size) size = width ? across : down;
       *out = num_value(static_cast<double>(static_cast<int64_t>(size + 0.5)));
       return true;
     }
@@ -919,7 +917,7 @@ bool node_get(Vm& vm, JsObject* o, JsString* key, Value* out) {
     }
     if (element && (IS("scrollTop") || IS("scrollLeft"))) {
       const bool down = IS("scrollTop");
-      if (viewport_element) *out = num_value(down ? c.scroll_line : 0);
+      if (viewport_element) *out = num_value(down ? c.scroll_y : c.scroll_x);
       else if (c.host.scroll_box(n, &scrolls)) *out = num_value(down ? scrolls.y : scrolls.x);
       return true;
     }
@@ -950,7 +948,8 @@ bool node_get(Vm& vm, JsObject* o, JsString* key, Value* out) {
         x -= parent_box[0] + (styled ? border_px(style, 3) : 0);
         y -= parent_box[1] + (styled ? border_px(style, 0) : 0);
       } else if (Style style; !parent && c.host.computed_style(n, &style) && style.position == Position::Fixed) {
-        y -= c.scroll_line;   // (from the top of the window)
+        x -= c.scroll_x;   // (from the top left of the window)
+        y -= c.scroll_y;
       }
       const double v = IS("offsetLeft") ? x : y;
       *out = num_value(static_cast<double>(static_cast<int64_t>(v < 0 ? v - 0.5 : v + 0.5)));
@@ -1848,7 +1847,7 @@ NATIVE(el_rect) {
   IDomHost::NodeBox box;
   dom::Node* n = node_of(self);
   if (!n || !impl(vm).host.node_bounds(n, &box)) box = IDomHost::NodeBox();
-  else box.y -= impl(vm).scroll_line;
+  else box.x -= impl(vm).scroll_x, box.y -= impl(vm).scroll_y;
   JsObject* r = vm.new_plain();
   const double v[8] = {box.x, box.y, box.width, box.height, box.y, box.x, box.x + box.width, box.y + box.height};
   const char* names[8] = {"x", "y", "width", "height", "top", "left", "right", "bottom"};
@@ -1868,8 +1867,8 @@ NATIVE(el_client_rects) {
   for (const IDomHost::NodeBox& b : boxes.view()) {
     JsObject* r = vm.new_plain();
     vm.array_push(list, Value::make_object(r));
-    vm.define_named(r, "x", num_value(b.x));
-    vm.define_named(r, "y", num_value(b.y - impl(vm).scroll_line));
+    vm.define_named(r, "x", num_value(b.x - impl(vm).scroll_x));
+    vm.define_named(r, "y", num_value(b.y - impl(vm).scroll_y));
     vm.define_named(r, "width", num_value(b.width));
     vm.define_named(r, "height", num_value(b.height));
   }
@@ -1904,8 +1903,8 @@ bool scroll_element_by_args(Vm& vm, const Value& self, const Value* args, uint32
     IDomHost::ScrollBox at;
     const bool viewport = n == (c.doc.quirks_mode ? c.doc.body() : c.doc.document_element());
     if (!viewport && !c.host.scroll_box(n, &at)) return true;
-    x += viewport ? 0 : at.x;
-    y += viewport ? c.scroll_line : at.y;
+    x += viewport ? c.scroll_x : at.x;
+    y += viewport ? c.scroll_y : at.y;
   }
   scroll_element(c, n, has_x ? &x : nullptr, has_y ? &y : nullptr);
   return true;

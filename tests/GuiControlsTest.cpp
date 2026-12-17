@@ -1660,7 +1660,7 @@ static void test_page_view_layer() {
     view.invalidate_objects(ArrayView<const uint32_t>(unknown, 1));
     w.render();
     CHECK(objects.calls[1] == 3 && objects.calls[2] == 2);
-    view.scroll_to_y(5);   // (scrolled: all of it, moved)
+    view.scroll_to(0, 5);   // (scrolled: all of it, moved)
     w.render();
     CHECK(objects.calls[1] == 4 && objects.calls[2] == 3);
     view.set_object_painter(nullptr);
@@ -1711,10 +1711,62 @@ static void test_page_view_wheel() {
     heard = 0;
     w.mouse_wheel(50, 60, -1);
     CHECK(view.scroll_y() == 48 && heard == 1 && view.take_mouse(&m) && m.waits && m.wheel < 0 && m.x == 50 && m.y == 108 && m.view_x == 50 && m.view_y == 60);
-    view.wheel_scroll(m.view_x, m.view_y, m.wheel);
+    view.wheel_scroll(m.view_x, m.view_y, m.wheel, m.wheel_x);
     CHECK(view.scroll_y() == 96);
     for (int i = 0; i < 40; ++i) w.mouse_wheel(50, 60, -1);   // (a page that does not answer does not keep the wheel: it scrolls when no more are kept)
     CHECK(view.scroll_y() > 96);
+    // Sideways: nothing to do on a page that fits. One that is too wide gets a bar along the bottom, which takes its height from the page.
+    while (view.take_mouse(&m)) {}
+    view.set_wheel_interest(0);
+    ScrollBar* across = nullptr;
+    for (uint32_t i = 0; i < view.child_count(); ++i)
+      if (auto* bar = static_cast<ScrollBar*>(view.child(i)); bar->scrolls_sideways()) across = bar;
+    CHECK(across && !across->visible());
+    w.mouse_wheel_x(50, 60, 1);
+    CHECK(view.scroll_x() == 0);
+    picture = two_videos(a);
+    picture->list.set_extent(1000, 4000);
+    const int32_t tall = view.viewport_height();
+    int resized = 0;
+    view.on_resized(Handler::immediate([](void* n, Control&) { ++*static_cast<int*>(n); }, &resized));
+    view.set_picture(util::move(picture));
+    w.render();
+    CHECK(across->visible() && resized == 1 && view.viewport_height() == tall - ScrollBar::kThickness && across->bounds().y == 160 - ScrollBar::kThickness && view.scroll_x() == 0);
+    w.mouse_wheel_x(50, 60, 1);
+    CHECK(view.scroll_x() == 48 && view.scroll_y() == 0 && across->value() == 48);
+    w.mouse_wheel_x(50, 60, -1);
+    CHECK(view.scroll_x() == 0);
+    w.set_held_modifiers(hardware::modifier::kLeftShift);   // (Shift: down goes to the right)
+    w.mouse_wheel(50, 60, -1);
+    CHECK(view.scroll_x() == 48 && view.scroll_y() == 0);
+    w.set_held_modifiers(0);
+    w.mouse_wheel(50, 60, -1);
+    CHECK(view.scroll_x() == 48 && view.scroll_y() == 48);
+    const int32_t end = 1000 - (220 - ScrollBar::kThickness);
+    view.scroll_to(100000, 48);
+    CHECK(view.scroll_x() == end && across->value() == end);
+    w.mouse_wheel(50, across->bounds().y + 3, 1);   // (over the bar along the bottom the wheel moves that)
+    CHECK(view.scroll_x() < end && view.scroll_y() == 48);
+    KeyArgs k;
+    k.usage = hardware::key::kLeft;
+    w.set_focus(&view);
+    view.scroll_to(100, 48);
+    CHECK(view.scroll_key(k) && view.scroll_x() == 60);
+    k.usage = hardware::key::kRight;
+    CHECK(view.scroll_key(k) && view.scroll_x() == 100);
+    // what is at a place on the screen is what is drawn there
+    w.render();
+    CHECK(screen.px(99, 20) == 0xFF202020u && screen.px(101, 20) != 0xFF202020u);   // (the background is 200 wide)
+    // the page's scripts hear both directions
+    view.set_wheel_interest(2);
+    while (view.take_mouse(&m)) {}
+    w.mouse_wheel_x(50, 60, 1);
+    CHECK(view.scroll_x() == 100 && view.take_mouse(&m) && m.wheel_x == 1 && m.wheel == 0 && m.waits && m.x == 150);
+    view.wheel_scroll(m.view_x, m.view_y, m.wheel, m.wheel_x);
+    CHECK(view.scroll_x() == 148);
+    // a page that fits again: the bar goes
+    view.set_picture(two_videos(a));
+    CHECK(!across->visible() && view.scroll_x() == 0 && view.viewport_height() == tall && resized == 2);
   }
   CHECK(a.live == 0);
 }

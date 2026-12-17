@@ -103,10 +103,10 @@ static void test_keys_and_replace() {
     // dropping the forward entries forgets their keys
     CHECK(h.go_to(1) && h.navigate("http://a/new", 9) && h.find_key(k3) == -1 && h.find_key(k4) == -1 && h.find_key(k2) == 1 && h.count() == 3);
     // what a page left behind
-    h.current()->scroll = 480;
+    h.current()->scroll = {30, 480};
     h.current()->scroll_saved = true;
     h.current()->title.assign("Title");
-    CHECK(h.current()->scroll == 480 && h.current()->scroll_saved && !h.current()->manual_scroll && std::string(h.current()->title.c_str()) == "Title");
+    CHECK(h.current()->scroll == paint::ScrollOffset{30, 480} && h.current()->scroll_saved && !h.current()->manual_scroll && std::string(h.current()->title.c_str()) == "Title");
     CHECK(!h.at(0).scroll_saved);
   }
   CHECK(a.live == 0);

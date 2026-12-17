@@ -20,7 +20,7 @@
 
 namespace hardware {
 
-void VBoxMouse::push_position(int32_t wheel) {
+void VBoxMouse::push_position(int32_t wheel, int32_t wheel_x) {
   MouseEvent m{};
   m.absolute = true;
   m.x = x_;
@@ -29,6 +29,7 @@ void VBoxMouse::push_position(int32_t wheel) {
   m.max_y = max_y();
   m.buttons = buttons_;
   m.wheel = wheel;
+  m.wheel_x = wheel_x;
   push(m);
 }
 
@@ -47,13 +48,13 @@ void VBoxMouse::fetch() {
   while (ps2_.poll(&e)) {
     buttons_ = e.buttons;
     if (absolute) {
-      if (moved && !reported) { push_position(0); reported = true; }   // the move comes before the click that followed it
-      push_position(e.wheel);
+      if (moved && !reported) { push_position(0, 0); reported = true; }   // the move comes before the click that followed it
+      push_position(e.wheel, e.wheel_x);
     } else {
       push(e);
     }
   }
-  if (absolute && moved && !reported) push_position(0);
+  if (absolute && moved && !reported) push_position(0, 0);
 }
 
 }  // namespace hardware

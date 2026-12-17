@@ -33,7 +33,7 @@ namespace hardware {
 namespace hid {
 
 constexpr uint16_t kPageGenericDesktop = 0x01, kPageKeyboard = 0x07, kPageLed = 0x08, kPageButton = 0x09, kPageConsumer = 0x0C;
-constexpr uint16_t kUsagePointer = 0x01, kUsageMouse = 0x02, kUsageKeyboard = 0x06, kUsageX = 0x30, kUsageY = 0x31, kUsageWheel = 0x38;
+constexpr uint16_t kUsagePointer = 0x01, kUsageMouse = 0x02, kUsageKeyboard = 0x06, kUsageX = 0x30, kUsageY = 0x31, kUsageWheel = 0x38, kUsageAcPan = 0x0238;
 
 // A run of input bits with one meaning. A variable field of `count` elements has usages usage_min..usage_max (one per element); an array field's elements each select one usage from
 // that range (0 meaning none), the range being what the array can name.
@@ -165,7 +165,7 @@ class ConsumerDecoder {
 
 class PointerDecoder {
  public:
-  // Finds the buttons, the X and Y axes and the wheel in a pointing device's report.
+  // Finds the buttons, the X and Y axes and the wheel (with its sideways one) in a pointing device's report.
   bool init(const InputReport& report);
   bool valid() const { return valid_; }
   bool absolute() const { return !relative_; }
@@ -175,8 +175,8 @@ class PointerDecoder {
   bool decode(ConstByteView data, MouseEvent* out) const;
 
  private:
-  bool valid_ = false, relative_ = true, has_wheel_ = false;
-  InputField x_, y_, wheel_;
+  bool valid_ = false, relative_ = true, has_wheel_ = false, has_pan_ = false;
+  InputField x_, y_, wheel_, pan_;
   InputField buttons_[3];
   bool has_button_[3] = {};
   uint32_t min_bytes_ = 0;

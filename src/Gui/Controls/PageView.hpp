@@ -55,8 +55,9 @@ class PageView : public Control {
   // Everything the view says and is told about the page (its size, where it is scrolled to, where a click was) is in CSS pixels, whatever the zoom.
   int32_t viewport_width() const { return to_css(viewport_w_, zoom_); }
   int32_t viewport_height() const { return to_css(viewport_h_, zoom_); }
-  int32_t scroll_y() const { return to_css(scroll_y_, picture_zoom()); }
-  void scroll_to_y(int32_t y) { scroll_to_row(from_css(y)); }
+  int32_t scroll_x() const { return to_css(scroll_.x, picture_zoom()); }
+  int32_t scroll_y() const { return to_css(scroll_.y, picture_zoom()); }
+  void scroll_to(int32_t x, int32_t y) { scroll_to_pixel({from_css(x), from_css(y)}); }
 
   // --- Zoom: how large a CSS pixel is, in percent. A new one changes the viewport, which fires the resize handler: whoever lays the page out then does so
   // again and gives the view a picture of that zoom (PagePicture::set_zoom). The picture on show stays until then.
@@ -117,14 +118,14 @@ class PageView : public Control {
     uint8_t modifiers = 0, clicks = 1;                     // modifier:: bits; the how manieth press in a row
     uint32_t node = 0;
     int32_t x = 0, y = 0;
-    int32_t wheel = 0;                                     // a Wheel: the way it turned (up is positive) ...
+    int32_t wheel = 0, wheel_x = 0;                        // a Wheel: the way it turned (up is positive) or was pushed (right is positive) ...
     bool waits = false;                                    // ... and whether nothing has scrolled yet: whoever reads it calls wheel_scroll() if the page lets it
     int32_t view_x = 0, view_y = 0;                        // where in the control
   };
   // What the page does about the wheel: nothing (0), its scripts hear of it (1), or they may prevent the scrolling, which then waits for them (2).
   void set_wheel_interest(uint8_t interest) { UiGuard lock(this); wheel_interest_ = interest; }
-  // Scrolls what is at a place in the control (a box that scrolls, or the page) as the wheel does.
-  void wheel_scroll(int32_t x, int32_t y, int32_t wheel);
+  // Scrolls what is at a place in the control (a box that scrolls, or the page) as the wheel does: `wheel` notches up, `wheel_x` to the right.
+  void wheel_scroll(int32_t x, int32_t y, int32_t wheel, int32_t wheel_x);
   void on_mouse_input(Handler handler) { UiGuard lock(this); mouse_handler_ = handler; }
   bool take_mouse(MouseInput* out);
   // The page took the press that is going on for itself (preventDefault() of mousedown): it selects no text.
@@ -139,7 +140,7 @@ class PageView : public Control {
   int32_t clicked_y() const { return clicked_y_; }
   // Fires when the number of columns or rows that fit changes (the window was resized), also the first time it is known.
   void on_resized(Handler handler) { UiGuard lock(this); resize_handler_ = handler; }
-  // Fires when the page is scrolled (the wheel, the scroll bar, the keys or scroll_to_y()); scroll_y() is where it is now.
+  // Fires when the page is scrolled (the wheel, the scroll bars, the keys or scroll_to()); scroll_x() and scroll_y() are where it is now.
   void on_scrolled(Handler handler) { UiGuard lock(this); scroll_handler_ = handler; }
 
   // --- Boxes on the page that scroll by themselves (PagePicture::scroll_areas)
@@ -199,6 +200,8 @@ class PageView : public Control {
   void layout() override;
   void paint(Painter& painter) override;
   void on_mouse_wheel(const MouseArgs& args) override;
+  void on_mouse_wheel_x(const MouseArgs& args) override;
+  bool scrolls_sideways() const override { return picture_mode_; }
   void on_mouse_down(const MouseArgs& args) override;
   void on_mouse_move(const MouseArgs& args) override;
   void on_mouse_up(const MouseArgs& args) override;
@@ -214,24 +217,29 @@ class PageView : public Control {
  private:
   // Scroll areas, in pixels of the picture.
   int32_t area_bar() const { return paint::kScrollBarThickness * static_cast<int32_t>(picture_zoom()) / 100; }
-  int32_t origin_of(const paint::ScrollArea& a) const { return a.fixed ? 0 : scroll_y_; }      // the place in its coordinates of the top of the control
+  paint::ScrollOffset origin_of(const paint::ScrollArea& a) const { return a.fixed ? paint::ScrollOffset() : scroll_; }      // the place in its coordinates of the top left of the control
   paint::ScrollArea* area_of(uint32_t node);
   paint::ScrollArea* area_at(int32_t x, int32_t y, bool bar, bool* vertical);   // the innermost one (whose scroll bar is) at a place of the control
   bool is_in_area(uint32_t node, uint32_t area) const;                            // is that element inside that one?
   bool move_area(paint::ScrollArea* area, int32_t x, int32_t y);                  // false: it is there already
-  bool scroll_area_by(int32_t x, int32_t y, int32_t pixels);
+  bool scroll_area_by(int32_t x, int32_t y, int32_t across, int32_t down);   // (one of them is 0)
+  void turn_wheel(const MouseArgs& args);
   bool area_key(const KeyArgs& args);
   bool press_area_bar(int32_t x, int32_t y);
   void drag_area_bar(int32_t x, int32_t y);
   static int32_t to_css(int32_t pixels, uint32_t zoom) { return zoom == 100 ? pixels : static_cast<int32_t>(int64_t{pixels} * 100 / zoom); }
   uint32_t picture_zoom() const { return picture_ ? picture_->zoom : zoom_; }
-  int32_t from_css(int32_t y) const {      // (rounded up, so that scroll_y() gives the same again)
+  int32_t from_css(int32_t y) const {      // (rounded up, so that scroll_x() and scroll_y() give the same again)
     const uint32_t zoom = picture_zoom();
     return zoom == 100 || y <= 0 ? y : y >= INT32_MAX / 4 ? INT32_MAX / 4 : static_cast<int32_t>((int64_t{y} * zoom + 99) / 100);
   }
   // The same in pixels of the screen.
-  void scroll_to_row(int32_t y);
-  void scroll_by_y(int32_t dy) { scroll_to_row(scroll_y_ + dy); }
+  void scroll_to_pixel(paint::ScrollOffset to);
+  void scroll_to_row(int32_t y) { scroll_to_pixel({scroll_.x, y}); }
+  void scroll_by_y(int32_t dy) { scroll_to_row(scroll_.y + dy); }
+  void scroll_by_x(int32_t dx) { scroll_to_pixel({scroll_.x + dx, scroll_.y}); }
+  paint::ScrollOffset furthest() const;   // how far the picture goes
+  void settle_bars();   // does the page need a scroll bar along the bottom? Tells the page its size when that changed.
   // The text of the picture on show (made when it is first wanted); nullptr: there is none.
   PageText* page_text();
   TextRange selection() const { return anchor_ < caret_ ? TextRange{anchor_, caret_} : TextRange{caret_, anchor_}; }
@@ -241,6 +249,7 @@ class PageView : public Control {
   void drag_selection(int32_t x, int32_t y);
   bool selection_key(const KeyArgs& args);
   void reveal(TextRange range);
+  void reveal_area(const paint::IRect& area);
   void search_page();      // found_ from find_words_
   void go_to_found(uint64_t index);
   void paint_marks(graphics::IRenderer2D& r, const Painter& painter, int32_t left, int32_t top, uint32_t paper);
@@ -274,10 +283,10 @@ class PageView : public Control {
   static void raster_ready(void* self);
 
   SharedPointer<browser::PagePicture> picture_;   // (shared with the drawing thread, which may still be drawing the one before)
-  // The retained layer: its key (unique to this view), the content it holds (content_version_ and scroll_y_ when drawn), and the objects that changed since.
+  // The retained layer: its key (unique to this view), the content it holds (content_version_ and scroll_ when drawn), and the objects that changed since.
   uint64_t layer_key_ = 0;
   uint64_t content_version_ = 1, drawn_version_ = 0;
-  int32_t drawn_scroll_ = 0;
+  paint::ScrollOffset drawn_scroll_;
   static constexpr uint32_t kMaxChangedObjects = 16;
   uint32_t changed_objects_[kMaxChangedObjects] = {};
   uint32_t changed_object_count_ = 0;
@@ -285,7 +294,7 @@ class PageView : public Control {
   PageRasterizer raster_;
   bool raster_tried_ = false, layers_unsupported_ = false;
   uint64_t asked_version_ = 0;
-  int32_t asked_scroll_ = 0;
+  paint::ScrollOffset asked_scroll_;
   uint32_t asked_w_ = 0, asked_h_ = 0;
   List<paint::ScrollArea> areas_;      // the picture's, with where the user has moved them since
   struct AreaRequest {
@@ -312,12 +321,16 @@ class PageView : public Control {
   List<TextRange> found_;
   uint64_t found_at_ = 0;
   Handler selection_handler_;
-  int32_t scroll_y_ = 0, viewport_w_ = 1, viewport_h_ = 1, notified_w_ = 0, notified_h_ = 0;
+  paint::ScrollOffset scroll_;
+  bool wide_ = false;            // the page is wider than the view: there is a scroll bar along the bottom ...
+  uint8_t wide_flips_ = 0;       // ... and how often that changed since the view got its size (a page can be wide only as long as there is no bar)
+  uint32_t settled_w_ = 0, settled_h_ = 0;
+  int32_t viewport_w_ = 1, viewport_h_ = 1, notified_w_ = 0, notified_h_ = 0;
   uint32_t hovered_link_node_ = 0;
   int32_t cursor_x_ = -1, cursor_y_ = -1;
   UniquePointer<browser::HtmlDocument> document_;
   browser::PageLayout layout_;
-  ScrollBar scroll_bar_;
+  ScrollBar scroll_bar_, across_bar_;
   uint32_t rows_ = 1, top_ = 0;
   bool stale_ = true, syncing_ = false;
   int32_t hover_ = -1, press_link_ = -1;

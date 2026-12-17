@@ -93,6 +93,7 @@ void I2cHidPointer::push(int32_t dx, int32_t dy, int32_t wheel, uint8_t buttons,
   e.dx = dx;
   e.dy = dy;
   e.wheel = wheel;
+  e.wheel_x = 0;
   e.buttons = buttons;
   e.absolute = abs;
   e.x = x;
@@ -100,6 +101,12 @@ void I2cHidPointer::push(int32_t dx, int32_t dy, int32_t wheel, uint8_t buttons,
   e.max_x = abs ? range_x_ : 0;
   e.max_y = abs ? range_y_ : 0;
   ++count_;
+}
+
+void I2cHidPointer::push_wheel(int32_t wheel, int32_t wheel_x) {
+  if (count_ >= kQueue) return;
+  push(0, 0, wheel, buttons_);
+  queue_[(head_ + count_ - 1) % kQueue].wheel_x = wheel_x;
 }
 
 bool I2cHidPointer::pop(MouseEvent* out) {
@@ -179,7 +186,9 @@ void I2cHidPointer::process_mouse(ConstByteView report) {
   const ArrayView<const HidField> b = pointer_.buttons();
   for (uint32_t i = 0; i < b.size() && i < 3; ++i)
     if (b[i].valid && hid_extract(report, b[i], id) != 0) buttons = static_cast<uint8_t>(buttons | (1u << i));
+  const bool queued = count_ < kQueue;
   push(dx, dy, wheel, buttons);
+  if (queued) queue_[(head_ + count_ - 1) % kQueue].wheel_x = hid_extract(report, pointer_.pan, id);
 }
 
 void I2cHidPointer::collect(ConstByteView report) {
@@ -291,7 +300,8 @@ void I2cHidPointer::touchpad_frame(const Contact* active, uint32_t n, bool butto
     session_travel_mm_ = 0;
     session_fingers_ = 0;
     session_clicked_ = false;
-    scroll_mm_ = 0;
+    scroll_mm_ = scroll_x_mm_ = 0;
+    scroll_way_ = ScrollWay::Unknown;
     remainder_x_ = remainder_y_ = 0;
   }
   if (session_ && n > session_fingers_) session_fingers_ = n;
@@ -330,22 +340,27 @@ void I2cHidPointer::touchpad_frame(const Contact* active, uint32_t n, bool butto
       if (ix != 0 || iy != 0) push(ix, iy, 0, buttons_);
     }
   } else if (n == 2 && previous_count_ == 2) {
-    float sum = 0;
+    float sum = 0, sum_x = 0;
     uint32_t matched = 0;
     for (uint32_t i = 0; i < n; ++i)
       if (const Track* p = before(active[i].id)) {
         sum += static_cast<float>(active[i].y - p->y) * mm_per_y_;
+        sum_x += static_cast<float>(active[i].x - p->x) * mm_per_x_;
         ++matched;
       }
     if (matched > 0) {
-      const float mean = sum / static_cast<float>(matched);
-      session_travel_mm_ += absolute(mean);
+      const float mean = sum / static_cast<float>(matched), mean_x = sum_x / static_cast<float>(matched);
+      session_travel_mm_ += absolute(mean) + absolute(mean_x);
       scroll_mm_ += mean;
-      const int32_t notches = static_cast<int32_t>(scroll_mm_ / kScrollMm);
-      if (notches != 0) {
-        scroll_mm_ -= static_cast<float>(notches) * kScrollMm;
-        push(0, 0, notches, buttons_);
-      }
+      scroll_x_mm_ += mean_x;
+      // The first few millimetres say which way it goes; what the fingers stray the other way after that is not meant.
+      if (scroll_way_ == ScrollWay::Unknown && absolute(scroll_mm_) + absolute(scroll_x_mm_) >= kScrollMm / 2) scroll_way_ = absolute(scroll_x_mm_) > absolute(scroll_mm_) ? ScrollWay::Across : ScrollWay::Down;
+      const int32_t notches = static_cast<int32_t>(scroll_mm_ / kScrollMm), across = static_cast<int32_t>(scroll_x_mm_ / kScrollMm);
+      scroll_mm_ -= static_cast<float>(notches) * kScrollMm;
+      scroll_x_mm_ -= static_cast<float>(across) * kScrollMm;
+      // (the content goes with the fingers: down with them shows what is above, to the right what is at the left)
+      const int32_t wheel = scroll_way_ == ScrollWay::Down ? notches : 0, wheel_x = scroll_way_ == ScrollWay::Across ? -across : 0;
+      if (wheel != 0 || wheel_x != 0) push_wheel(wheel, wheel_x);
     }
   }
 

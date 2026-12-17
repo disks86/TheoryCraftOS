@@ -263,7 +263,7 @@ void fill_event(DomBindings::Impl& c, JsObject* e, StringView type, const EventI
   vm.define_named(e, "detail", num_value(init.detail));
   vm.define_named(e, "clientX", num_value(init.client_x));
   vm.define_named(e, "clientY", num_value(init.client_y));
-  vm.define_named(e, "pageX", num_value(init.client_x));
+  vm.define_named(e, "pageX", num_value(init.client_x + init.scroll_x));
   vm.define_named(e, "pageY", num_value(init.client_y + init.scroll_y));
   vm.define_named(e, "screenX", num_value(init.client_x));
   vm.define_named(e, "screenY", num_value(init.client_y));

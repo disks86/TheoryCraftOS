@@ -251,13 +251,17 @@ done:
   wake();
 }
 
-void Server::mouse_wheel(int32_t notches) {
+void Server::mouse_wheel(int32_t notches) { turn_wheel(0, -notches); }      // (away from the user, +: content up, which is a negative axis value)
+void Server::mouse_wheel_x(int32_t notches) { turn_wheel(1, notches); }
+
+// `axis`: wl_pointer.axis, 0 vertical (down is positive), 1 horizontal (to the right is).
+void Server::turn_wheel(uint32_t axis, int32_t notches) {
   {
     kernel::ScopedMutex lock(mutex_);
     Surface* s = pointer_focus_;
     Client* c = s ? client_of(s->client) : nullptr;
     if (!c || notches == 0) return;
-    const int32_t n = max32(-64, min32(-notches, 64));      // (away from the user, +: content up, which is a negative axis value)
+    const int32_t n = max32(-64, min32(notches, 64));
     const uint32_t time = now();
     ObjectCursor cursor;
     for (bool more = c->objects.first(&cursor); more; more = c->objects.next(&cursor)) {
@@ -271,16 +275,16 @@ void Server::mouse_wheel(int32_t notches) {
       }
       if (v >= 8) {
         Event value120(kv->key, 9);
-        value120.u(0).i(n * 120);
+        value120.u(axis).i(n * 120);
         send(*c, value120);
       } else if (v >= 5) {
         Event discrete(kv->key, 8);
-        discrete.u(0).i(n);
+        discrete.u(axis).i(n);
         send(*c, discrete);
       }
-      Event axis(kv->key, 4);
-      axis.u(time).u(0).fixed(n * 15);
-      send(*c, axis);
+      Event moved(kv->key, 4);
+      moved.u(time).u(axis).fixed(n * 15);
+      send(*c, moved);
     }
     pointer_frame(*c);
   }

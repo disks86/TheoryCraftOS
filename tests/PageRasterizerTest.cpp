@@ -161,7 +161,7 @@ static void test_drawing_and_damage() {
   r.set_object_painter(&objects);
   CHECK(r.start(&ready, nullptr));
   CHECK(!take(r).got);   // (nothing drawn yet)
-  r.request(page(a), 1, 0, 120, 100, 0xFFFFFFFFu, ArrayView<const uint32_t>());
+  r.request(page(a), 1, {0, 0}, 120, 100, 0xFFFFFFFFu, ArrayView<const uint32_t>());
   CHECK(r.wait_idle(5000000));
   Taken t = take(r);
   CHECK(t.got && t.damage.x == 0 && t.damage.y == 0 && t.damage.width == 120 && t.damage.height == 100);   // the first drawing: all of it
@@ -170,7 +170,7 @@ static void test_drawing_and_damage() {
   // a new frame of video 1: only its rectangle is drawn again, and is the damage
   __atomic_store_n(&objects.colors[1], 0xFFFF0000u, __ATOMIC_RELEASE);
   const uint32_t one[1] = {1};
-  r.request(page(a), 1, 0, 120, 100, 0xFFFFFFFFu, ArrayView<const uint32_t>(one, 1));
+  r.request(page(a), 1, {0, 0}, 120, 100, 0xFFFFFFFFu, ArrayView<const uint32_t>(one, 1));
   CHECK(r.wait_idle(5000000));
   t = take(r);
   CHECK(t.got && t.damage.x == 10 && t.damage.y == 10 && t.damage.width == 40 && t.damage.height == 30);
@@ -179,12 +179,12 @@ static void test_drawing_and_damage() {
   t = take(r, true);
   CHECK(t.got && t.damage.width == 120 && t.damage.height == 100 && t.px[0] == 0xFFFF0000u);
   // scrolled: all of it again, moved
-  r.request(page(a), 1, 50, 120, 100, 0xFFFFFFFFu, ArrayView<const uint32_t>());
+  r.request(page(a), 1, {0, 50}, 120, 100, 0xFFFFFFFFu, ArrayView<const uint32_t>());
   CHECK(r.wait_idle(5000000));
   t = take(r);
   CHECK(t.got && t.damage.height == 100 && t.px[0] == 0xFF0000FFu);   // (video 2, at 60..90, is at 10..40 now)
   // another size: all of it, in buffers of that size
-  r.request(page(a), 1, 0, 100, 80, 0xFFFFFFFFu, ArrayView<const uint32_t>());
+  r.request(page(a), 1, {0, 0}, 100, 80, 0xFFFFFFFFu, ArrayView<const uint32_t>());
   CHECK(r.wait_idle(5000000));
   bool sized = false;
   r.take(false, [&](const graphics::Surface& front, const graphics::Rect2D& damage) { sized = front.width == 100 && front.height == 80 && damage.width == 100; });
@@ -202,12 +202,12 @@ static void test_slow_page_blocks_nobody() {
   PageRasterizer r(a);
   r.set_object_painter(&objects);
   CHECK(r.start(&ready, nullptr));
-  r.request(page(a), 1, 0, 120, 100, 0xFFFFFFFFu, ArrayView<const uint32_t>());
+  r.request(page(a), 1, {0, 0}, 120, 100, 0xFFFFFFFFu, ArrayView<const uint32_t>());
   CHECK(r.wait_idle(5000000));
   CHECK(take(r).got);
   __atomic_store_n(&objects.delay_us, uint64_t{300000}, __ATOMIC_RELEASE);   // 0.3 s per object: a page that takes 0.6 s to draw
   const uint64_t drawings = r.drawings();
-  r.request(page(a), 2, 0, 120, 100, 0xFFFFFFFFu, ArrayView<const uint32_t>());   // (a new picture: drawn whole, slowly)
+  r.request(page(a), 2, {0, 0}, 120, 100, 0xFFFFFFFFu, ArrayView<const uint32_t>());   // (a new picture: drawn whole, slowly)
   kernel::sleep_us(50000);   // (it has begun)
   uint64_t slowest = 0;
   for (int i = 0; i < 20; ++i) {   // the render thread's frames while it draws
@@ -221,7 +221,7 @@ static void test_slow_page_blocks_nobody() {
   // requests while it draws: coalesced into one more drawing
   const uint32_t one[1] = {1}, two[1] = {2};
   __atomic_store_n(&objects.delay_us, uint64_t{0}, __ATOMIC_RELEASE);
-  for (int i = 0; i < 10; ++i) r.request(page(a), 2, 0, 120, 100, 0xFFFFFFFFu, ArrayView<const uint32_t>(i % 2 ? one : two, 1));
+  for (int i = 0; i < 10; ++i) r.request(page(a), 2, {0, 0}, 120, 100, 0xFFFFFFFFu, ArrayView<const uint32_t>(i % 2 ? one : two, 1));
   // changing the painter waits for the drawing in progress: once it returns, the old painter is never called again
   Objects other;
   r.set_object_painter(&other);
@@ -245,7 +245,7 @@ static void test_picture_outlives_its_owner() {
   CHECK(r.start(&ready, nullptr));
   for (uint64_t v = 1; v <= 5; ++v) {
     SharedPointer<browser::PagePicture> p = page(a);
-    r.request(p, v, 0, 120, 100, 0xFFFFFFFFu, ArrayView<const uint32_t>());
+    r.request(p, v, {0, 0}, 120, 100, 0xFFFFFFFFu, ArrayView<const uint32_t>());
   }   // (every reference here is gone)
   CHECK(r.wait_idle(10000000));
   CHECK(take(r).got);

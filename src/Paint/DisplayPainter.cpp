@@ -60,8 +60,8 @@ font::FontHandle DisplayPainter::font_of(const DisplayList& list, uint32_t index
   return resolved_[index];
 }
 
-bool DisplayPainter::paint(graphics::IRenderer2D& r, const DisplayList& list, int32_t dx, int32_t dy, const graphics::Rect2D& view, int32_t window_y) {
-  window_y_ = window_y;
+bool DisplayPainter::paint(graphics::IRenderer2D& r, const DisplayList& list, int32_t dx, int32_t dy, const graphics::Rect2D& view, ScrollOffset window) {
+  window_ = window;
   resolved_.clear();   // (the font table belongs to this list: match its fonts again)
   have_.clear();
   r.set_blend(graphics::BlendMode::Alpha);

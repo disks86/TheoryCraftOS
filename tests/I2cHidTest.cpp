@@ -525,6 +525,8 @@ static int32_t sum_dx(const MouseEvent* e, uint32_t n) { int32_t s = 0; for (uin
 static int32_t sum_dy(const MouseEvent* e, uint32_t n) { int32_t s = 0; for (uint32_t i = 0; i < n; ++i) s += e[i].dy; return s; }
 static int32_t sum_wheel(const MouseEvent* e, uint32_t n) { int32_t s = 0; for (uint32_t i = 0; i < n; ++i) s += e[i].wheel; return s; }
 
+static int32_t sum_wheel_x(const MouseEvent* e, uint32_t n) { int32_t s = 0; for (uint32_t i = 0; i < n; ++i) s += e[i].wheel_x; return s; }
+
 static void test_touchpad() {
   MouseEvent ev[64];
   {
@@ -555,8 +557,20 @@ static void test_touchpad() {
       rig.send(two, 2, 2);
     }
     n = rig.drain(ev, 64);
-    CHECK(sum_wheel(ev, n) == 2 && sum_dx(ev, n) == 0 && sum_dy(ev, n) == 0);
+    CHECK(sum_wheel(ev, n) == 2 && sum_wheel_x(ev, n) == 0 && sum_dx(ev, n) == 0 && sum_dy(ev, n) == 0);
     // lifting
+    rig.send(nullptr, 0, 0);
+    rig.drain(ev, 64);
+    // both move 12 mm to the left (4096 / 120.8 mm: 407 units), straying a little downwards: two notches to the right, none up
+    two[0].x = 2000, two[1].x = 3000;
+    two[0].y = two[1].y = 1000;
+    rig.send(two, 2, 2);
+    for (int i = 0; i < 6; ++i) {
+      for (Touch& finger : two) finger.x -= 69, finger.y += 20;
+      rig.send(two, 2, 2);
+    }
+    n = rig.drain(ev, 64);
+    CHECK(sum_wheel_x(ev, n) == 2 && sum_wheel(ev, n) == 0 && sum_dx(ev, n) == 0 && sum_dy(ev, n) == 0);
     rig.send(nullptr, 0, 0);
     rig.drain(ev, 64);
   }

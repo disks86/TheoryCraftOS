@@ -144,6 +144,7 @@ class Server final : public desktop::IWindowsSession {
   void mouse_position(int32_t x, int32_t y) override;
   void mouse_button(uint32_t button, bool down) override;
   void mouse_wheel(int32_t notches) override;
+  void mouse_wheel_x(int32_t notches) override;
   void cursor(int32_t* x, int32_t* y) override;
   bool cursor_confined() override;
   uint32_t capture_window() override;
@@ -406,6 +407,7 @@ class Server final : public desktop::IWindowsSession {
   void pointer_moved();                                       // the pointer's window again (Enter / Leave when it changed)
   void motion();                                              // MotionNotify where the pointer is
   void press(uint8_t xbutton, bool down);
+  void click_wheel(uint8_t xbutton, int32_t notches);
   void crossing(Window* from, Window* to, uint8_t mode);
   void crossing_event(Window& w, uint8_t type, uint8_t detail, uint8_t mode, Window* child);
   bool propagate(uint8_t type, uint8_t detail, uint32_t wanted, Window* source, Window* stop, uint8_t only_client);

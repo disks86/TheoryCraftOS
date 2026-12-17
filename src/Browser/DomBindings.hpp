@@ -153,7 +153,9 @@ class IDomHost {
   [[nodiscard]] virtual bool elements_at_point(double x, double y, List<dom::Node*>* out) { (void)x; (void)y; (void)out; return false; }
   virtual void alert(StringView text) = 0;
   virtual bool confirm(StringView text) = 0;
-  virtual void scroll_to(int32_t y) = 0;   // scrollTo(): the vertical position in CSS pixels
+  virtual void scroll_to(int32_t x, int32_t y) = 0;   // scrollTo(): the position in CSS pixels
+  // How large the page is with all that is on it. False while there is nothing to lay it out with.
+  virtual bool page_extent(int32_t* width, int32_t* height) { (void)width; (void)height; return false; }
   // Fullscreen API: can the window do it; the element shown fullscreen (nullptr: none); make an element fullscreen (false if the window would not); leave it.
   // Picture-in-Picture: can the browser do it; the video shown in the window (nullptr: none); put a video in it (0 done, 1 not supported, 2 invalid state: the video has
   // nothing to show yet or is not a video, 3 not allowed: disablePictureInPicture; `width` and `height` get the window's size); take it out.
@@ -321,7 +323,7 @@ struct EventInit {
   // Pointer and mouse events: the buttons held (1 left, 2 right, 4 middle), where in the page (clientX / clientY plus how far it is scrolled), how far the
   // pointer moved since the last event, and the element it came from or goes to (relatedTarget of over, out, enter and leave).
   int buttons = 0;
-  double scroll_y = 0, movement_x = 0, movement_y = 0;
+  double scroll_x = 0, scroll_y = 0, movement_x = 0, movement_y = 0;
   dom::Node* related = nullptr;
   double offset_x = 0, offset_y = 0;   // offsetX / offsetY: where in the target's box, when has_offset (else: as clientX / clientY)
   bool has_offset = false;
@@ -398,8 +400,9 @@ class DomBindings {
   void set_ready_state(StringView state);
   // document.hidden / visibilityState before any script runs (no event); later changes go through the page's __page_visibility hook.
   void set_hidden(bool hidden);
-  // The page was scrolled (by the user or a script) to this vertical position: window.scrollY follows.
-  void set_scroll(int32_t y);
+  // The page was scrolled (by the user or a script) to this position: window.scrollX and window.scrollY follow.
+  void set_scroll(int32_t x, int32_t y);
+  int32_t scroll_x() const;
   int32_t scroll_y() const;
   void update_window_metrics();
   // Looks at the media queries that matchMedia gave out: those whose answer changed get their change listeners called. Returns how many changed.

@@ -201,6 +201,7 @@ class Server final : public desktop::IWindowsSession {
   void mouse_position(int32_t x, int32_t y) override;
   void mouse_button(uint32_t button, bool down) override;
   void mouse_wheel(int32_t notches) override;
+  void mouse_wheel_x(int32_t notches) override;
   void mouse_left() override;
   // Touches (wl_touch): a Down over a surface whose client has a wl_touch is taken (down, then the contact's motion and up go to that client, each with
   // a frame); else refused (the desktop moves the pointer with it). Cancel: the client is told its touches are cancelled.
@@ -584,6 +585,7 @@ class Server final : public desktop::IWindowsSession {
   void pointer_moved(bool motion);
   void set_pointer_focus(Surface* s, int32_t lx, int32_t ly);
   void pointer_frame(Client& c);
+  void turn_wheel(uint32_t axis, int32_t notches);
   void set_keyboard_focus(Surface* s);
   void send_modifiers(Client& c);
   void keyboard_enter(Client& c, Resource& keyboard, uint32_t keyboard_id, Surface& s);

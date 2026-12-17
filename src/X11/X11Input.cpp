@@ -261,8 +261,9 @@ void Server::mouse_position(int32_t x, int32_t y) {
 }
 
 void Server::press(uint8_t xbutton, bool down) {
-  const uint16_t bit = static_cast<uint16_t>(state::kButton1 << (xbutton - 1));
-  if (down == ((buttons_ & bit) != 0)) return;
+  // (the state has a bit for the first five buttons only: a sideways notch, 6 or 7, is never seen held)
+  const uint16_t bit = xbutton <= 5 ? static_cast<uint16_t>(state::kButton1 << (xbutton - 1)) : 0;
+  if (bit != 0 && down == ((buttons_ & bit) != 0)) return;
   Window* under = find_window(pointer_window_);
   if (down) {
     device_event(event::kButtonPress, xbutton, mask::kButtonPress, under, nullptr, false);
@@ -286,17 +287,20 @@ void Server::mouse_button(uint32_t button, bool down) {
   wake();
 }
 
-void Server::mouse_wheel(int32_t notches) {
+// A notch of the wheel is a click of a button of its own.
+void Server::click_wheel(uint8_t xbutton, int32_t notches) {
   {
     kernel::ScopedMutex lock(mutex_);
-    const uint8_t b = notches > 0 ? 4 : 5;      // (away from the user: button 4)
-    for (int32_t n = notches > 0 ? notches : -notches; n > 0 && n < 64; --n) {
-      press(b, true);
-      press(b, false);
+    for (int32_t n = notches; n > 0 && n < 64; --n) {
+      press(xbutton, true);
+      press(xbutton, false);
     }
   }
   wake();
 }
+
+void Server::mouse_wheel(int32_t notches) { click_wheel(notches > 0 ? 4 : 5, notches > 0 ? notches : -notches); }        // (away from the user: button 4)
+void Server::mouse_wheel_x(int32_t notches) { click_wheel(notches > 0 ? 7 : 6, notches > 0 ? notches : -notches); }      // (to the right: button 7)
 
 void Server::cursor(int32_t* x, int32_t* y) {
   kernel::ScopedMutex lock(mutex_);

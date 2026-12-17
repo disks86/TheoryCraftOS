@@ -63,7 +63,7 @@ not one of its own, so the compositor can send `wl_pointer.leave`.
   its window is hidden or minimized. A cursor surface's are answered at its commit.
 - **Pointer.** Focus is the surface under the pointer, subsurfaces and input regions included. While a button is held it stays with the surface the
   press went to (the implicit grab), and `capture_window` keeps the desktop sending the pointer there. Buttons are `BTN_LEFT`, `BTN_RIGHT` and
-  `BTN_MIDDLE`; a wheel notch is `axis_source` wheel, `axis_value120` 120 (`axis_discrete` 1 before version 8) and `axis` 15. `set_cursor` from the
+  `BTN_MIDDLE`; a wheel notch is `axis_source` wheel, `axis_value120` 120 (`axis_discrete` 1 before version 8) and `axis` 15, on the horizontal axis when the wheel is pushed sideways. `set_cursor` from the
   client the pointer is over becomes the desktop's pointer picture (un-premultiplied); a null surface hides it.
 - **Keyboard.** Focus is the active toplevel, or its topmost grabbing popup. Key codes are evdev codes (HID usage mapped as Linux's hid-input does).
   The keymap is a complete US xkb_v1 text, with no includes, in a sealed file in memory that every client maps read-only. Modifier masks are the

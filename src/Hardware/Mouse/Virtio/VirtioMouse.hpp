@@ -45,7 +45,7 @@ class VirtioMouse final : public MouseBase {
 
   VirtioInputDevice device_;
   // Values accumulate until the device sends its sync marker.
-  int32_t dx_ = 0, dy_ = 0, wheel_ = 0;
+  int32_t dx_ = 0, dy_ = 0, wheel_ = 0, wheel_x_ = 0;
   uint32_t x_ = 0, y_ = 0;
   uint8_t buttons_ = 0;
 };

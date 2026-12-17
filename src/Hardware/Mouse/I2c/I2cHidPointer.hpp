@@ -21,7 +21,7 @@
 // the touchscreen (the same contacts, reported as a tablet) or a mouse-mode HID pointer. Read when its attention line (the interrupt pin, a GPIO) says there is a report; without
 // the line it is read at most every 8 ms (which some devices answer with stale reports; the machine always has the line).
 //
-// The touchpad becomes a relative mouse: one finger moves the pointer (16 counts to the millimetre), two fingers scroll (a wheel notch for each 6 mm), a tap clicks (one finger:
+// The touchpad becomes a relative mouse: one finger moves the pointer (16 counts to the millimetre), two fingers scroll, up and down or sideways (a wheel notch for each 6 mm), a tap clicks (one finger:
 // left, two: right, three: middle; a touch shorter than 220 ms that moves less than 2.5 mm), the pad's own button clicks (the bottom right quarter is the right button). A touch
 // the device marks as not confident (a palm) is ignored. The touchscreen is a touch device (touch(): its contacts as touch events) and, while its pointer emulation
 // is on, also an absolute pointer: the first finger down is the left button at its position.
@@ -107,6 +107,7 @@ class I2cHidPointer final : public IMouse, public IHidFunctionHost {
   void touchpad_frame(const Contact* active, uint32_t n, bool button);
   void touchscreen_frame(const Contact* active, uint32_t n);
   void push(int32_t dx, int32_t dy, int32_t wheel, uint8_t buttons, bool absolute = false, uint32_t x = 0, uint32_t y = 0);
+  void push_wheel(int32_t wheel, int32_t wheel_x);
   bool pop(MouseEvent* out);
 
   I2cHidDevice device_;
@@ -146,7 +147,8 @@ class I2cHidPointer final : public IMouse, public IHidFunctionHost {
   float session_travel_mm_ = 0;
   uint32_t session_fingers_ = 0;
   bool session_clicked_ = false;
-  float scroll_mm_ = 0;
+  float scroll_mm_ = 0, scroll_x_mm_ = 0;
+  enum class ScrollWay : uint8_t { Unknown, Down, Across } scroll_way_ = ScrollWay::Unknown;   // a gesture goes one way
   float remainder_x_ = 0, remainder_y_ = 0;
   uint8_t buttons_ = 0;
   bool button_down_ = false;

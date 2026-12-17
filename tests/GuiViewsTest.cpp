@@ -1089,6 +1089,16 @@ static void test_list_view() {
     const int32_t per = list.body_rect().height / ListView::kRowHeight;
     CHECK(per >= 3 && list.item_rect(0, &a0) && list.item_rect(1, &a1) && list.item_rect(static_cast<uint32_t>(per), &a4));
     CHECK(a1.x == a0.x && a1.y - a0.y == ListView::kRowHeight && a4.x > a0.x && a4.y == a0.y);
+    w.mouse_wheel_x(60, 60, 1);
+    const int32_t pushed = list.scroll_x();
+    CHECK(pushed > 0);
+    w.mouse_wheel_x(60, 60, -1);
+    CHECK(list.scroll_x() == 0);
+    w.set_held_modifiers(hardware::modifier::kLeftShift);
+    w.mouse_wheel(60, 60, -1);
+    w.set_held_modifiers(0);
+    CHECK(list.scroll_x() == pushed);
+    w.mouse_wheel_x(60, 60, -1);
     list.select_item(0);
     press(w, key::kRight);
     CHECK(list.selected_item() == per);
@@ -10034,6 +10044,7 @@ static void test_web_browser() {
     std::string many = "<title>Long</title>";
     for (int i = 0; i < 100; ++i) many += "<p>paragraph " + std::to_string(i) + "</p>";
     make_file(fs, "/long.html", many.c_str());
+    make_file(fs, "/wide.html", "<title>Wide</title><body style='margin:0'><div style='width:3000px;height:20px'>wide</div><div style='height:3000px'></div></body>");
     Screen screen(a, 800, 600);
     Theme theme;
     Window w(a, screen.renderer, theme, {800, 600});
@@ -10176,6 +10187,16 @@ static void test_web_browser() {
     w.mouse_wheel(origin.x + 100, origin.y + 100, -1);
     CHECK(b.page().scroll_y() == 48);
     w.render();
+    // A page wider than the window goes sideways too, and comes back to where it was.
+    const int32_t tall = b.page().viewport_height();
+    CHECK(b.navigate("/wide.html") && b.page().picture()->width() == 3000 && b.page().viewport_height() < tall && b.page().scroll_x() == 0);
+    w.mouse_wheel_x(origin.x + 100, origin.y + 100, 1);
+    CHECK(b.page().scroll_x() == 48 && b.page().scroll_y() == 0);
+    b.page().scroll_to(500, 200);
+    CHECK(b.navigate("/long.html") && b.page().scroll_x() == 0 && b.page().viewport_height() == tall);
+    CHECK(b.go_back() && b.page().scroll_x() == 500 && b.page().scroll_y() == 200);
+    CHECK(b.navigate("/long.html"));
+    w.set_focus(&b.page());
 
     // Ctrl+L goes to the address box, the menu opens files.
     press(w, key::kA + 11, hardware::modifier::kLeftControl);
@@ -10340,13 +10361,13 @@ static void test_web_navigation() {
 
     // Back comes back to where the page was left; a page that asked for "manual" is left to the page (it starts at the top)
     CHECK(b->navigate("http://scroll.test/") && b->page().picture()->height() > 2500);
-    b->page().scroll_to_y(900);
+    b->page().scroll_to(0, 900);
     CHECK(b->page().scroll_y() == 900);
     CHECK(b->navigate("http://one.test/") && b->page().scroll_y() == 0);
     CHECK(b->go_back() && b->address().equals("http://scroll.test/") && b->page().scroll_y() == 900);
     CHECK(b->go_forward() && b->address().equals("http://one.test/"));
     CHECK(b->navigate("http://manual.test/"));
-    b->page().scroll_to_y(700);
+    b->page().scroll_to(0, 700);
     CHECK(b->navigate("http://one.test/next") && b->go_back() && b->address().equals("http://manual.test/") && b->page().scroll_y() == 0);
     // A box on the page that scrolls by itself: the wheel over it moves it, and the page once it is at its end; the bar; the keys
     CHECK(b->navigate("http://boxes.test/") && b->page().picture()->scroll_areas.count() == 1);
@@ -10357,10 +10378,10 @@ static void test_web_navigation() {
       CHECK(area().y > 0 && area().y < area().max_y && b->page().scroll_y() == 0);
       for (int i = 0; i < 40; ++i) w.mouse_wheel(at.x + 50, at.y + 50, -1);
       CHECK(area().y == area().max_y && b->page().scroll_y() > 0);
-      b->page().scroll_to_y(0);
+      b->page().scroll_to(0, 0);
       w.mouse_wheel(at.x + 400, at.y + 50, -1);
       CHECK(area().y == area().max_y && b->page().scroll_y() > 0);
-      b->page().scroll_to_y(0);
+      b->page().scroll_to(0, 0);
       const paint::IRect track = area().track(true, paint::kScrollBarThickness), thumb = area().thumb(true, paint::kScrollBarThickness);
       w.mouse_move(at.x + thumb.x + 5, at.y + thumb.y + 5);
       w.mouse_button(at.x + thumb.x + 5, at.y + thumb.y + 5, MouseButton::Left, true);
@@ -10407,7 +10428,7 @@ static void test_web_navigation() {
       CHECK(area().y > 0 && area().y < area().max_y && b->page().scroll_y() == 0);
       for (int i = 0; i < 40; ++i) w.mouse_wheel(at.x + 50, at.y + 150, -1);
       CHECK(area().y == area().max_y && b->page().scroll_y() > 0);
-      b->page().scroll_to_y(0);
+      b->page().scroll_to(0, 0);
       const paint::IRect track = area().track(true, paint::kScrollBarThickness), thumb = area().thumb(true, paint::kScrollBarThickness);
       w.mouse_move(at.x + thumb.x + 5, at.y + thumb.y + 5);
       w.mouse_button(at.x + thumb.x + 5, at.y + thumb.y + 5, MouseButton::Left, true);
@@ -10420,10 +10441,10 @@ static void test_web_navigation() {
       CHECK(b->go_back() && b->address().equals("http://manual.test/"));
     }
     // Reload keeps the place too
-    b->page().scroll_to_y(500);
+    b->page().scroll_to(0, 500);
     CHECK(b->reload() && b->page().scroll_y() == 0);   // (manual: the page decides)
     CHECK(b->navigate("http://scroll.test/"));
-    b->page().scroll_to_y(400);
+    b->page().scroll_to(0, 400);
     CHECK(b->reload() && b->page().scroll_y() == 400);
 
     // The list under Back names the pages (by their titles once they were left)

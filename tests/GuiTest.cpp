@@ -752,6 +752,22 @@ static void test_input_pump() {
     mouse.move(-500, 500, 0);
     pump.pump();
     CHECK(pump.cursor().x == 0 && pump.cursor().y == 99);
+    // The wheel pushed sideways reaches the control under the pointer.
+    struct Across final : Control {
+      explicit Across(allocators::IAllocator& a) : Control(a) {}
+      void on_mouse_wheel_x(const MouseArgs& args) override { pushed += args.wheel_x; }
+      void on_mouse_wheel(const MouseArgs& args) override { turned += args.wheel; }
+      int32_t pushed = 0, turned = 0;
+    } across(a);
+    across.set_bounds({0, 80, 20, 20});
+    w.add(&across);
+    mouse.move(0, 0, 0);
+    mouse.events[mouse.tail - 1].wheel_x = -2;
+    mouse.move(0, 0, 0);
+    mouse.events[mouse.tail - 1].wheel = 1;
+    pump.pump();
+    CHECK(across.pushed == -2 && across.turned == 1);
+    w.remove(&across);
     // Absolute (tablet): scaled to the window; clicking the text box focuses it, then keys type.
     mouse.absolute = true;
     mouse.at(16384, 6000, 0);   // a position only
@@ -1809,6 +1825,7 @@ struct FakeWindowsSession final : desktop::IWindowsSession {
     return true;
   }
   void mouse_wheel(int32_t notches) override { note("wheel", notches, 0); }
+  void mouse_wheel_x(int32_t notches) override { note("wheel across", notches, 0); }
   // text input: window `text_window` takes composed text while text_on
   bool text_on = false;
   uint32_t text_window = 0;

@@ -51,6 +51,8 @@ class ScrollBar : public Control {
   void on_mouse_move(const MouseArgs& args) override;
   void on_mouse_up(const MouseArgs& args) override;
   void on_mouse_wheel(const MouseArgs& args) override;
+  void on_mouse_wheel_x(const MouseArgs& args) override;
+  bool scrolls_sideways() const override { return orientation_ == Orientation::Horizontal; }
 
   // The thumb in this control's coordinates (empty when everything fits); for painting and tests.
   Rect2D thumb_rect() const;

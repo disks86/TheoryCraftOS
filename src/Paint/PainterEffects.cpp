@@ -487,7 +487,7 @@ bool DisplayPainter::paint_group(graphics::IRenderer2D& r, const DisplayList& li
   Affine t;
   if (op.kind == OpKind::PushTransform) {
     // (page coordinates to target coordinates: the group's matrix works on page positions, the offset is applied around it)
-    t = Affine::translation(dx, dy) * list.transform(op.data, window_y_) * Affine::translation(-dx, -dy);
+    t = Affine::translation(dx, dy) * list.transform(op.data, window_) * Affine::translation(-dx, -dy);
     if (t.is_translation()) {
       const double ix = t.e < 0 ? t.e - 0.5 : t.e + 0.5, iy = t.f < 0 ? t.f - 0.5 : t.f + 0.5;
       const double tx = static_cast<double>(static_cast<int64_t>(ix > 1e8 ? 1e8 : ix < -1e8 ? -1e8 : ix)), ty = static_cast<double>(static_cast<int64_t>(iy > 1e8 ? 1e8 : iy < -1e8 ? -1e8 : iy));

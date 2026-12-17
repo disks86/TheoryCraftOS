@@ -21,7 +21,7 @@
 namespace hardware {
 
 namespace {
-constexpr uint16_t kRelX = 0, kRelY = 1, kRelWheel = 8;
+constexpr uint16_t kRelX = 0, kRelY = 1, kRelHWheel = 6, kRelWheel = 8;
 constexpr uint16_t kAbsX = 0, kAbsY = 1;
 constexpr uint16_t kBtnLeft = 0x110, kBtnRight = 0x111, kBtnMiddle = 0x112;
 }  // namespace
@@ -34,6 +34,7 @@ void VirtioMouse::fetch() {
         if (e.code == kRelX) dx_ += static_cast<int32_t>(e.value);
         else if (e.code == kRelY) dy_ += static_cast<int32_t>(e.value);
         else if (e.code == kRelWheel) wheel_ += static_cast<int32_t>(e.value);
+        else if (e.code == kRelHWheel) wheel_x_ += static_cast<int32_t>(e.value);
         break;
       case kEvAbs:
         if (e.code == kAbsX) x_ = e.value;
@@ -51,6 +52,7 @@ void VirtioMouse::fetch() {
         MouseEvent m{};
         m.buttons = buttons_;
         m.wheel = wheel_;
+        m.wheel_x = wheel_x_;
         if (is_absolute()) {
           m.absolute = true;
           m.x = x_;
@@ -60,7 +62,7 @@ void VirtioMouse::fetch() {
           m.dy = dy_;
         }
         push(m);
-        dx_ = dy_ = wheel_ = 0;
+        dx_ = dy_ = wheel_ = wheel_x_ = 0;
         break;
       }
       default: break;

@@ -590,6 +590,21 @@ class Vm {
   // limits
   uint64_t budget_ = 0, instructions_ = 0;
   uint32_t native_depth_ = 0, pass_depth_ = 0;   // (natives being called; those of them that only pass the call on)
+  // A hook of a host object is a native too: it can run script (reading contentDocument loads a frame, whose load handler runs), which must not take the stack
+  // for an idle one, nor collect what the hook holds.
+  struct InHost {
+    explicit InHost(Vm& vm) : vm_(vm) { ++vm_.native_depth_; }
+    ~InHost() { --vm_.native_depth_; }
+    InHost(const InHost&) = delete;
+    InHost& operator=(const InHost&) = delete;
+
+   private:
+    Vm& vm_;
+  };
+  HostClass::Set host_set(JsObject* o, JsString* key, const Value& value) {
+    const InHost inside(*this);
+    return o->host->set(*this, o, key, value);
+  }
   uint64_t random_state_ = 88172645463325252ull;
   double skew_ms_ = 0;
   void* user_ = nullptr;

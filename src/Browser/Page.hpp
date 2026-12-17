@@ -89,7 +89,7 @@ class IPageEnvironment : public IObjectEnvironment {
   virtual void close_window() {}
   virtual void alert(StringView text) = 0;
   virtual bool confirm(StringView text) = 0;
-  virtual void scroll_to(int32_t y) = 0;   // the page asked for a vertical position, in CSS pixels
+  virtual void scroll_to(int32_t x, int32_t y) = 0;   // the page asked for a position, in CSS pixels
   // The Fullscreen API: can the window go fullscreen, and make it so (true) or put it back (false). Returns whether the window did. The window may also leave
   // fullscreen by itself (Escape, another page): Page::fullscreen_left() then says so.
   virtual bool fullscreen_supported() { return false; }
@@ -191,6 +191,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   void set_layout_fonts(font::FontSet* fonts) { layout_fonts_ = fonts; }
   // Has the tree changed, or the display (set_media()), since the last render()?
   bool changed() const;
+  // True while frames with loading="lazy" have come near the window and are to be loaded when the page is drawn next.
+  bool frames_due() const;
   // How often the boxes of this page were laid out for a picture (a picture that only shows something new in its frames needs no layout).
   uint64_t layouts() const { return layouts_; }
   // Did something visible change that is not in the tree (a canvas drawn on, a video frame)? Then the view only needs painting again.
@@ -244,7 +246,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
 
   // --- Frames
   Page* root() { return parent_ ? parent_->root() : worker_owner_ ? worker_owner_->root() : this; }   // (a worker is in the tree of the page that owns it: its message ports are numbered and routed there)
-  // This page is the content of the <iframe> with that node serial in `parent` (set before load()). Frames are nested up to 3 deep, 8 to a page.
+  // This page is the content of the <iframe> with that node serial in `parent` (set before load()). How deep and how many: kMaxFrameDepth, kMaxFrames.
   void set_parent(Page* parent, uint32_t frame_serial, uint32_t depth) {
     parent_ = parent;
     frame_serial_ = frame_serial;
@@ -283,16 +285,16 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool run_due_timers(double now_ms);
   // When the next timer is due (host clock); false if none is waiting.
   bool next_timer(double* due_ms);
-  // Where the page is scrolled to (a script called scrollTo): the vertical position in pixels it asked for, or -1 if it did not since the last call.
-  int32_t take_scroll_request();
+  // Where the page asked to be scrolled to (a script called scrollTo, or the address has a fragment), in CSS pixels. False if it did not since the last call.
+  bool take_scroll_request(paint::ScrollOffset* to);
   // The address of the page that led here (document.referrer); set before load().
   void set_referrer(StringView referrer) { referrer_.assign(referrer); }
   // Leaving the page: fires `beforeunload`; true if a listener asked for a confirmation (preventDefault() or a returnValue).
   bool before_unload();
   // The page is going away: `visibilitychange` (hidden), `pagehide`, `unload`.
   void unload();
-  // The page was scrolled (by the user or a script): window.scrollY follows, `scroll` fires and intersection observers look again. `y` is in CSS pixels.
-  void set_scroll(int32_t y);
+  // The page was scrolled (by the user or a script): window.scrollX and scrollY follow, `scroll` fires and intersection observers look again. In CSS pixels.
+  void set_scroll(paint::ScrollOffset to);
   // The user scrolled a box on the page (PagePicture::scroll_areas) to (x, y), in CSS pixels.
   void scroll_area_to(uint32_t node, int32_t x, int32_t y);
   // The page is shown to the user (true) or not - its tab is in the background, its window minimized: document.hidden / visibilityState follow, `visibilitychange` fires
@@ -359,7 +361,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool fetch_classic_script(StringView address, String* text) override { return fetch_text_via_sw(address, "script", kMaxScriptBytes, text); }
   bool layout_ready() override { return pictured_; }
   bool confirm(StringView text) override { return env_.confirm(text); }
-  void scroll_to(int32_t y) override;
+  void scroll_to(int32_t x, int32_t y) override;
+  bool page_extent(int32_t* width, int32_t* height) override;
   bool pip_supported() override { return env_.pip_supported(); }
   dom::Node* pip_element() override;
   int pip_request(dom::Node* video, uint32_t* width, uint32_t* height) override;
@@ -489,7 +492,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   void resolve_scroll_target();
   // Moves what is inside the boxes of `tree` (just laid out) that are scrolled (and scrolls the ones a target is in to it). Keeps where they are. False if memory
   // ran out.
-  bool settle_scrolling(layout::BoxTree& tree, layout::FontMeasurer& measurer, int32_t window_y);
+  bool settle_scrolling(layout::BoxTree& tree, layout::FontMeasurer& measurer, paint::ScrollOffset window);
   uint32_t caret_shown_in_ = 0, caret_shown_at_ = 0;   // the text control whose caret was last made to show, and where it was
   void fire_scroll_events();
   // The url() pictures the display list draws (background and mask layers) are fetched before it is painted.
@@ -506,6 +509,9 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   class FrameEnv;
   friend class FrameEnv;
   bool sync_frames();   // true when a frame was loaded
+  // loading="lazy": finds the frames, here and in the pages in frames, that wait and have come near what the window shows. They load at the next sync_frames().
+  void look_for_lazy_frames();
+  bool near_window(const Frame& frame);
   // What a page that is in a frame does when it was loaded or changed, whether it is drawn or not: its style sheets, frames and pictures are fetched.
   void settle();
   uint64_t settled_version_ = 0;   // the document's version at the last settle()
@@ -531,7 +537,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   // A place on this page, as one on the page in a frame.
   void into_frame(const Frame& frame, int32_t* x, int32_t* y) const;
   MediaEnvironment frame_media(int32_t width, int32_t height) const;
-  bool user_scrolls();   // (a frame: is its page not kept from scrolling by overflow: hidden?)
+  void user_scrolls(bool* x, bool* y);   // (a frame: is its page not kept from scrolling by overflow: hidden?)
   // Drawing the frames: their pages are drawn before this one is laid out (their scripts may run, and change it), in the sizes the last layout gave them.
   void draw_frames(font::FontSet& fonts);
   bool measure_frames(const layout::BoxTree& tree);   // true: the size of one is not the one it was drawn in
@@ -631,7 +637,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   uint64_t rendered_version_ = 0;
   bool caret_visible_ = true, caret_dirty_ = false;   // the blink phase, and whether it changed since the last render
   bool loading_ = true, engine_failed_ = false, running_deferred_ = false;
-  int32_t scroll_request_ = -1;
+  bool scroll_asked_ = false;
+  paint::ScrollOffset scroll_request_;   // ... for this
   String referrer_;
   bool fragment_pending_ = false;
   bool hidden_ = false;   // see set_visible()
@@ -677,12 +684,13 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool load_told_ = false;           // `load` was fired, or is about to be
   bool objects_early_ = false;       // ... and the pictures fetched, before that, because a script measured
   uint64_t early_layout_us_ = 0;     // the time layouts took before the first picture
-  int32_t scroll_y_ = 0;
-  bool page_sticks_ = false;   // a box of the page sticks to the window: where it is depends on scroll_y_
+  paint::ScrollOffset scroll_;
+  int32_t extent_w_ = 0, extent_h_ = 0;   // the size of the page with all that is on it, as it was last laid out
+  bool page_sticks_ = false;   // a box of the page sticks to the window: where it is depends on scroll_
   void record_geometry(const layout::BoxTree& tree);
   void record_inline_boxes(const layout::BoxTree& tree, const layout::Box& container, int64_t x100, int64_t y100, bool window, uint32_t place);
   // How far the page is scrolled as its scripts see it (window.scrollTo() holds for them at once, before the window has followed).
-  int32_t window_y() const { return bindings_ ? bindings_->scroll_y() : scroll_y_; }
+  paint::ScrollOffset window_scroll() const { return bindings_ ? paint::ScrollOffset{bindings_->scroll_x(), bindings_->scroll_y()} : scroll_; }
   void mark_target(dom::Node* target);
   uint32_t target_node_ = 0;   // the element the fragment of the address names (:target)
   // The boxes on the page that scroll: where each was scrolled to, what the last layout made of them, and the elements that are to hear of it (`scroll`).

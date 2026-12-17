@@ -95,7 +95,7 @@ struct DomBindings::Impl {
   String first_error;
   List<CustomValidity> custom_validity;   // setCustomValidity() messages of controls
   uint32_t own_keydown = 0;               // of the window's keydown listeners, how many are the browser's own
-  int32_t scroll_line = 0;
+  int32_t scroll_x = 0, scroll_y = 0;   // how far the page is scrolled, in CSS pixels
   // Listeners for `wheel` the page ever added: ones that may prevent scrolling, ones that only hear of it, and ones that use its old name, mousewheel.
   bool wheel_asked = false, wheel_told = false, wheel_old_name = false;
   uint32_t pointer_capture = 0;   // the serial of the element that captured the pointer (0: none)
@@ -122,6 +122,7 @@ using namespace script;
 extern const HostClass kNodeHostClass;
 // What the interface's attribute does for a node, whatever the prototypes in front of the interfaces say (__host_get / __host_set: the interfaces' accessors).
 void update_metrics(DomBindings::Impl& c);   // scrollY and the like after a scroll
+void scroll_window(DomBindings::Impl& c, double x, double y);   // the page, as far as it goes
 bool node_interface_get(Vm& vm, JsObject* o, JsString* key, Value* out);
 HostClass::Set node_interface_set(Vm& vm, JsObject* o, JsString* key, const Value& value);
 

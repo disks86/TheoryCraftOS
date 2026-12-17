@@ -34,12 +34,12 @@ struct HidField {
 };
 
 // What a pointing device's report descriptor says about its input reports:
-// button bits plus X, Y and wheel fields. Works for relative mice and for
+// button bits plus X, Y and wheel fields (`pan`: the wheel pushed sideways). Works for relative mice and for
 // absolute tablets alike.
 struct HidPointerLayout {
   bool valid = false;  // has at least X and Y
   uint8_t report_id = 0;  // 0 = reports carry no ID byte
-  HidField x, y, wheel;
+  HidField x, y, wheel, pan;
   HidField button_storage[3];  // left, right, middle
   ArrayView<HidField> buttons() { return ArrayView<HidField>(button_storage); }
   ArrayView<const HidField> buttons() const { return ArrayView<const HidField>(button_storage); }

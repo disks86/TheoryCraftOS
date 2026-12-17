@@ -87,7 +87,8 @@ single selection is the norm) needs to earn its place.
   The exception is auto-repeat (scroll arrows, spin buttons), which acts while held.
 - Do not use chords (two buttons at once) or triple-clicks for basic operations.
 - The middle button and extra buttons have no basic meaning. Use them only for a redundant shortcut.
-- The wheel scrolls the scrollable area under the pointer.
+- The wheel scrolls the scrollable area under the pointer. Pushed sideways (a tilting wheel, two fingers on a touchpad), or turned with Shift held, it scrolls that
+  area horizontally: down is to the right. A control that can scroll sideways overrides `on_mouse_wheel_x()` and `scrolls_sideways()`.
 
 ### 3.2 Pointer shapes
 

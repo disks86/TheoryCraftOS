@@ -142,6 +142,11 @@ void ScrollBar::on_mouse_wheel(const MouseArgs& args) {
   else if (args.wheel < 0) set_value(value_ + 3 * step_);
 }
 
+void ScrollBar::on_mouse_wheel_x(const MouseArgs& args) {
+  if (args.wheel_x > 0) set_value(value_ + 3 * step_);
+  else if (args.wheel_x < 0) set_value(value_ - 3 * step_);
+}
+
 void ScrollBar::describe(ControlDescription* out) const {
   out->is("scroll bar");
   out->plumbing = true;

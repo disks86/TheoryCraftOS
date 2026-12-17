@@ -187,7 +187,7 @@ class BrowserAudioClip final : public browser::IVideoClip {
     "<li>Ctrl+F: find words on the page</li><li>F3, Shift+F3: the next place, the one before</li>" \
     "<li>Ctrl+Plus, Ctrl+Minus, Ctrl+0: larger, smaller, actual size</li>" \
     "<li>Ctrl+A: select the page</li><li>Ctrl+C: copy what is selected</li>" \
-    "<li>Space, Page Up, Page Down, Home, End: scroll</li><li>F10: the menus</li><li>F1: this page</li></ul>" \
+    "<li>Space, Page Up, Page Down, Home, End: scroll</li><li>Shift and the wheel, Left, Right: scroll a wide page sideways</li><li>F10: the menus</li><li>F1: this page</li></ul>" \
     "<p>A place to start: <a href=\"http://example.com/\">http://example.com/</a></p>" \
     "</body></html>"
 const char kWelcome[] = "<html><head><title>New Tab</title></head><body>" BROWSER_HELP_BODY;
@@ -1114,7 +1114,8 @@ void WebBrowser::load(Request kind, StringView target) {
     else if (kind != Request::Reload) referrer_.clear();
     pending_referrer_.clear();
     const browser::SessionHistory::Entry* entry = history_.current();
-    restore_scroll_ = (kind == Request::Back || kind == Request::Forward || kind == Request::Reload) && entry && entry->scroll_saved && !entry->manual_scroll ? entry->scroll : -1;
+    restore_scroll_.reset();
+    if ((kind == Request::Back || kind == Request::Forward || kind == Request::Reload) && entry && entry->scroll_saved && !entry->manual_scroll) restore_scroll_ = entry->scroll;
   }
   show(page);
 }
@@ -1286,12 +1287,13 @@ bool WebBrowser::traverse_in_place(int32_t delta) {
     UiGuard lock(this);
     if (!live_ || !history_.can_go(delta)) return false;
     browser::SessionHistory::Entry& leaving = *history_.current();   // (where the page was scrolled to, for when it comes back)
-    leaving.scroll = page_.scroll_y();
+    leaving.scroll = {page_.scroll_x(), page_.scroll_y()};
     leaving.scroll_saved = true;
     leaving.manual_scroll = manual;
     history_.go(delta);
     const browser::SessionHistory::Entry& entry = *history_.current();
-    restore_scroll_ = entry.scroll_saved && !entry.manual_scroll ? entry.scroll : -1;
+    restore_scroll_.reset();
+    if (entry.scroll_saved && !entry.manual_scroll) restore_scroll_ = entry.scroll;
     address.assign(entry.address.view());
     state.assign(entry.state.view());
     has_state = entry.has_state;
@@ -1349,7 +1351,7 @@ void WebBrowser::show(Fetched& page) {
     reported_errors_ = 0;
     defer_reload_ = want_go_ = want_post_ = false;
     defer_history_ = 0;
-    defer_scroll_ = -1;
+    defer_scroll_.reset();
     next_due_ms_ = 0;
   }
   // Text and files that cannot be shown are pages too: a <pre> of the text, a line of explanation
@@ -1446,17 +1448,14 @@ void WebBrowser::present(UniquePointer<browser::PagePicture> picture, bool keep_
   if (picture) picture->set_zoom(static_cast<uint32_t>((media_.resolution_dpi * 100 + 48) / 96));      // (what the page was laid out for)
   page_.set_picture(util::move(picture), keep_scroll);
   find_bar_.update();
-  int32_t scroll = defer_scroll_;
-  defer_scroll_ = -1;
-  if (live_) {
-    const int32_t asked = live_->take_scroll_request();
-    if (asked >= 0) scroll = asked;
-  }
-  if (restore_scroll_ >= 0) {   // Back / Forward / Reload: where the page was left wins over what the page asks for
+  Optional<paint::ScrollOffset> scroll = defer_scroll_;
+  defer_scroll_.reset();
+  if (paint::ScrollOffset asked; live_ && live_->take_scroll_request(&asked)) scroll = asked;
+  if (restore_scroll_.has_value()) {   // Back / Forward / Reload: where the page was left wins over what the page asks for
     scroll = restore_scroll_;
-    restore_scroll_ = -1;
+    restore_scroll_.reset();
   }
-  if (scroll >= 0) page_.scroll_to_y(scroll);
+  if (scroll.has_value()) page_.scroll_to(scroll.value().x, scroll.value().y);
   uint32_t errors = 0;
   String first_error(allocator());
   {
@@ -1579,7 +1578,7 @@ void WebBrowser::settle() {
   page_.set_wheel_interest(static_cast<uint8_t>(live_->wheel_interest()));
   const uint64_t now_ms = __atomic_load_n(&uptime_ms_, __ATOMIC_ACQUIRE);
   const bool shown = __atomic_load_n(&page_shown_, __ATOMIC_ACQUIRE);
-  const bool must = defer_scroll_ >= 0 || restore_scroll_ >= 0;
+  const bool must = defer_scroll_.has_value() || restore_scroll_.has_value();
   if (live_->changed() || must) {
     if (!must && (!shown || (in_timers_ && now_ms < __atomic_load_n(&next_refresh_ms_, __ATOMIC_ACQUIRE)))) {   // (a timer made it too soon, or nobody looks: tick comes back for it; a click or key is drawn at once)
       __atomic_store_n(&refresh_deferred_, true, __ATOMIC_RELEASE);
@@ -1587,6 +1586,7 @@ void WebBrowser::settle() {
       __atomic_store_n(&refresh_deferred_, false, __ATOMIC_RELEASE);
       const uint64_t started_ms = hardware::uptime_us() / 1000;
       refresh(true);
+      if (live_->frames_due()) __atomic_store_n(&refresh_deferred_, true, __ATOMIC_RELEASE);   // (lazy frames came near: tick comes back to load them)
       // (the drawing of a big page takes a few hundred milliseconds: the timers that keep changing it get their share before the next one)
       __atomic_store_n(&next_refresh_ms_, next_refresh_after(started_ms, hardware::uptime_us() / 1000, kMinRefreshGapMs, kMaxRefreshWaitMs), __ATOMIC_RELEASE);
     }
@@ -1799,7 +1799,7 @@ void WebBrowser::on_mouse(void* self, Control& sender) {
   while (b->page_.take_mouse(&m)) {
     using From = PageView::MouseInput::Kind;
     if (!b->live_) {
-      if (m.kind == From::Wheel && m.waits) b->page_.wheel_scroll(m.view_x, m.view_y, m.wheel);
+      if (m.kind == From::Wheel && m.waits) b->page_.wheel_scroll(m.view_x, m.view_y, m.wheel, m.wheel_x);
       continue;
     }
     using To = browser::Page::PointerInput;
@@ -1816,9 +1816,10 @@ void WebBrowser::on_mouse(void* self, Control& sender) {
     input.y = m.y;
     any = true;
     if (m.kind == From::Wheel) {
-      input.wheel_y = m.wheel > 0 ? -kWheelStep : kWheelStep;
+      input.wheel_x = m.wheel_x > 0 ? kWheelStep : m.wheel_x < 0 ? -kWheelStep : 0;
+      input.wheel_y = m.wheel > 0 ? -kWheelStep : m.wheel < 0 ? kWheelStep : 0;
       input.waits = m.waits;
-      if (b->live_->pointer(input) && m.waits) b->page_.wheel_scroll(m.view_x, m.view_y, m.wheel);
+      if (b->live_->pointer(input) && m.waits) b->page_.wheel_scroll(m.view_x, m.view_y, m.wheel, m.wheel_x);
       continue;
     }
     if (!b->live_->pointer(input)) b->page_.drop_press();
@@ -1855,12 +1856,12 @@ void WebBrowser::on_area_scrolled(void* self, Control&) {
 void WebBrowser::on_view_scrolled(void* self, Control&) {
   auto* b = static_cast<WebBrowser*>(self);
   if (!b->live_) return;
-  int32_t y;
+  paint::ScrollOffset to;
   {
     UiGuard lock(&b->page_);
-    y = b->page_.scroll_y();
+    to = {b->page_.scroll_x(), b->page_.scroll_y()};
   }
-  b->live_->set_scroll(y);
+  b->live_->set_scroll(to);
   b->in_timers_ = true;   // (boxes that stick to the window move while it scrolls: they are drawn as often as a timer may, not for every step)
   b->settle();
   b->in_timers_ = false;
@@ -2226,7 +2227,7 @@ void WebBrowser::Env::push_state(StringView address, StringView state_json, bool
 }
 
 void WebBrowser::Env::alert(StringView text) { owner_.notify(NoticeKind::Information, text); }
-void WebBrowser::Env::scroll_to(int32_t line) { owner_.defer_scroll_ = line; }
+void WebBrowser::Env::scroll_to(int32_t x, int32_t y) { owner_.defer_scroll_ = paint::ScrollOffset{x, y}; }
 bool WebBrowser::Env::open_pip(uint32_t video_serial, uint32_t width, uint32_t height, browser::PageObjects& objects) {
   gui::WindowManager* m = owner_.manager();
   if (!m) return false;
@@ -2284,7 +2285,7 @@ void WebBrowser::apply_hash(StringView hash) {
   }
   address_.set_text(current_.view());
   update_buttons();
-  if (hash.size() <= 1 || hash.equals_ignore_case("#top")) defer_scroll_ = 0;
+  if (hash.size() <= 1 || hash.equals_ignore_case("#top")) defer_scroll_ = paint::ScrollOffset();
 }
 
 // --- Keys -------------------------------------------------------------------------------------------
@@ -2405,7 +2406,7 @@ void WebBrowser::leave_current() {
   UiGuard lock(this);
   browser::SessionHistory::Entry* e = history_.current();
   if (!e) return;
-  e->scroll = page_.scroll_y();
+  e->scroll = {page_.scroll_x(), page_.scroll_y()};
   e->scroll_saved = true;
   e->manual_scroll = manual;
   e->title.assign(title.view());

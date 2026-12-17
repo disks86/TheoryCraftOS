@@ -40,7 +40,7 @@ class VBoxMouse final : public MouseBase {
 
  private:
   void fetch() override;
-  void push_position(int32_t wheel);
+  void push_position(int32_t wheel, int32_t wheel_x);
 
   VmmDev& vmm_;
   IMouse& ps2_;

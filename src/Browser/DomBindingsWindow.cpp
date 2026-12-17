@@ -415,42 +415,29 @@ NATIVE(win_queue_microtask) {
   return true;
 }
 
+// What scrollTo() and scrollBy() are given: (x, y), or { left, top }. What is missing stays as it is.
+bool scroll_arguments(Vm& vm, const Value* args, uint32_t argc, double* x, double* y) {
+  const Value a0 = arg_at(args, argc, 0);
+  if (!a0.is_object()) return (argc < 1 || vm.to_number(a0, x)) && (argc < 2 || vm.to_number(args[1], y));
+  Value v;
+  if (!vm.get_named(a0, "left", &v) || (!v.is_undefined() && !vm.to_number(v, x))) return false;
+  return vm.get_named(a0, "top", &v) && (v.is_undefined() || vm.to_number(v, y));
+}
+
 NATIVE(win_scroll_to) {
   DomBindings::Impl& c = impl(vm);
-  double top = c.scroll_line;   // (pixels: the field keeps its old name)
-  const Value a0 = arg_at(args, argc, 0);
-  if (a0.is_object()) {
-    Value v;
-    vm.get_named(a0, "top", &v);
-    if (v.is_number()) top = v.u.number;
-  } else if (argc > 1) {
-    if (!vm.to_number(args[1], &top)) return false;
-  }
-  if (top != top || top < 0) top = 0;
-  c.scroll_line = top > 100000000 ? 100000000 : static_cast<int32_t>(top);
-  c.host.scroll_to(c.scroll_line);
-  update_metrics(c);
+  double x = c.scroll_x, y = c.scroll_y;
+  if (!scroll_arguments(vm, args, argc, &x, &y)) return false;
+  scroll_window(c, x, y);
   return true;
 }
 
 NATIVE(win_scroll_by) {
   DomBindings::Impl& c = impl(vm);
-  double dy = 0;
-  const Value a0 = arg_at(args, argc, 0);
-  if (a0.is_object()) {
-    Value v;
-    vm.get_named(a0, "top", &v);
-    if (v.is_number()) dy = v.u.number;
-  } else if (argc > 1) {
-    if (!vm.to_number(args[1], &dy)) return false;
-  }
-  if (dy != dy) dy = 0;
-  int64_t line = c.scroll_line + static_cast<int64_t>(dy);
-  if (line < 0) line = 0;
-  if (line > 100000000) line = 100000000;
-  c.scroll_line = static_cast<int32_t>(line);
-  c.host.scroll_to(c.scroll_line);
-  update_metrics(c);
+  double x = 0, y = 0;
+  if (!scroll_arguments(vm, args, argc, &x, &y)) return false;
+  const auto finite = [](double v) { return v - v == 0 ? v : 0; };
+  scroll_window(c, c.scroll_x + finite(x), c.scroll_y + finite(y));
   return true;
 }
 
@@ -1277,6 +1264,20 @@ NATIVE(fs_element) {
 
 }  // namespace
 
+// Scrolls the page. NaN and the infinities count as 0. It goes no further to the right than there is something; how far down it goes is for the window to say.
+void scroll_window(DomBindings::Impl& c, double x, double y) {
+  const auto whole = [](double v) { return !(v > 0) || v - v != 0 ? 0 : v > 100000000 ? 100000000 : static_cast<int32_t>(v + 0.5); };
+  int32_t to_x = whole(x), width = 0, height = 0;
+  if (to_x > 0) {
+    const int32_t most = c.host.page_extent(&width, &height) && width > c.host.media().width ? width - c.host.media().width : 0;
+    to_x = to_x > most ? most : to_x;
+  }
+  c.scroll_x = to_x;
+  c.scroll_y = whole(y);
+  c.host.scroll_to(c.scroll_x, c.scroll_y);
+  update_metrics(c);
+}
+
 void update_metrics(DomBindings::Impl& c) {
   Vm& vm = c.vm;
   JsObject* g = vm.global();
@@ -1285,10 +1286,10 @@ void update_metrics(DomBindings::Impl& c) {
   vm.define_named(g, "innerHeight", num_value(env.height));
   vm.define_named(g, "outerWidth", num_value(env.width));
   vm.define_named(g, "outerHeight", num_value(env.height));
-  vm.define_named(g, "scrollX", num_value(0));
-  vm.define_named(g, "pageXOffset", num_value(0));
-  vm.define_named(g, "scrollY", num_value(c.scroll_line));
-  vm.define_named(g, "pageYOffset", num_value(c.scroll_line));
+  vm.define_named(g, "scrollX", num_value(c.scroll_x));
+  vm.define_named(g, "pageXOffset", num_value(c.scroll_x));
+  vm.define_named(g, "scrollY", num_value(c.scroll_y));
+  vm.define_named(g, "pageYOffset", num_value(c.scroll_y));
   vm.define_named(g, "devicePixelRatio", num_value(env.resolution_dpi / 96.0));
   Value screen;
   if (vm.get_named(Value::make_object(g), "screen", &screen) && screen.is_object()) {
@@ -1573,12 +1574,14 @@ uint32_t DomBindings::pointer_capture() const { return impl_->pointer_capture; }
 void DomBindings::clear_pointer_capture() { impl_->pointer_capture = 0; }
 void DomBindings::set_pointer_buttons(int buttons) { impl_->pointer_buttons = buttons; }
 
-void DomBindings::set_scroll(int32_t y) {
-  impl_->scroll_line = y < 0 ? 0 : y;
+void DomBindings::set_scroll(int32_t x, int32_t y) {
+  impl_->scroll_x = x < 0 ? 0 : x;
+  impl_->scroll_y = y < 0 ? 0 : y;
   bind::update_metrics(*impl_);
 }
 
-int32_t DomBindings::scroll_y() const { return impl_->scroll_line; }
+int32_t DomBindings::scroll_x() const { return impl_->scroll_x; }
+int32_t DomBindings::scroll_y() const { return impl_->scroll_y; }
 
 void DomBindings::update_window_metrics() { bind::update_metrics(*impl_); }
 

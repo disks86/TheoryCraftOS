@@ -33,12 +33,12 @@ int32_t floor_to_int(double v) {
 // Reads a display list for the walk below.
 struct ListSource {
   const DisplayList& list;
-  int32_t window_y;
+  ScrollOffset window;
   uint64_t count() const { return list.count(); }
   OpKind kind(uint64_t i) const { return list.op(i).kind; }
   const IRect& rect(uint64_t i) const { return list.op(i).rect; }
   uint32_t node(uint64_t i) const { return list.op(i).node; }
-  Affine transform(uint64_t i) const { return list.transform(list.op(i).data, window_y); }
+  Affine transform(uint64_t i) const { return list.transform(list.op(i).data, window); }
   const ClipShape& shape(uint64_t i) const { return list.shape(list.op(i).data); }
 };
 
@@ -109,14 +109,14 @@ bool walk(const Source& source, int32_t x, int32_t y, OnHit&& on_hit) {
 // Reads a hit map for the walk.
 struct HitMapSource {
   const HitMap& map;
-  int32_t window_y;
+  ScrollOffset window;
   uint64_t count() const { return map.entries_.count(); }
   OpKind kind(uint64_t i) const { return map.entries_[i].kind; }
   const IRect& rect(uint64_t i) const { return map.entries_[i].rect; }
   uint32_t node(uint64_t i) const { return map.entries_[i].node; }
   Affine transform(uint64_t i) const {
     const uint32_t index = map.entries_[i].data;
-    return index == kWindowTransform ? Affine::translation(0, window_y) : map.transforms_[index];
+    return index == kWindowTransform ? Affine::translation(window.x, window.y) : map.transforms_[index];
   }
   const ClipShape& shape(uint64_t i) const { return map.shapes_[map.entries_[i].data]; }
 };
@@ -135,11 +135,11 @@ void find_element(const dom::Document* doc, HitResult* result) {
     }
 }
 
-bool hit_test(const DisplayList& list, const dom::Document* doc, int32_t x, int32_t y, HitResult* out, int32_t window_y) {
+bool hit_test(const DisplayList& list, const dom::Document* doc, int32_t x, int32_t y, HitResult* out, ScrollOffset window) {
   uint64_t best = 0;
   int32_t at_x = 0, at_y = 0;
   bool found = false;
-  (void)walk(ListSource{list, window_y}, x, y, [&](uint64_t i, int32_t px, int32_t py) {
+  (void)walk(ListSource{list, window}, x, y, [&](uint64_t i, int32_t px, int32_t py) {
     best = i;
     at_x = px, at_y = py;
     found = true;
@@ -182,7 +182,7 @@ bool HitMap::build(const DisplayList& list) {
       e.data = kWindowTransform;
     } else if (op.kind == OpKind::PushTransform) {
       e.data = static_cast<uint32_t>(transforms_.count());
-      ok = transforms_.push_back(list.transform(op.data, 0));
+      ok = transforms_.push_back(list.transform(op.data, paint::ScrollOffset()));
     } else if (op.kind == OpKind::PushClipPath) {
       e.data = static_cast<uint32_t>(shapes_.count());
       ok = shapes_.push_back(list.shape(op.data));
@@ -195,10 +195,10 @@ bool HitMap::build(const DisplayList& list) {
   return true;
 }
 
-bool HitMap::nodes_at(int32_t x, int32_t y, List<uint32_t>* out, int32_t window_y) const {
+bool HitMap::nodes_at(int32_t x, int32_t y, List<uint32_t>* out, ScrollOffset window) const {
   out->clear();
   List<uint32_t> back_to_front(allocator_);
-  if (!walk(HitMapSource{*this, window_y}, x, y, [&](uint64_t i, int32_t, int32_t) { return back_to_front.push_back(entries_[i].node); })) return false;
+  if (!walk(HitMapSource{*this, window}, x, y, [&](uint64_t i, int32_t, int32_t) { return back_to_front.push_back(entries_[i].node); })) return false;
   for (uint64_t i = back_to_front.count(); i > 0; --i) {   // (reverse walk: the index itself is needed)
     const uint32_t node = back_to_front[i - 1];
     bool seen = false;

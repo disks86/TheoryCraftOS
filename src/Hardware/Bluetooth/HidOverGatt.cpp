@@ -204,6 +204,7 @@ void BluetoothHidMouse::deliver(const MouseEvent& event) {
     last.dx += event.dx;
     last.dy += event.dy;
     last.wheel += event.wheel;
+    last.wheel_x += event.wheel_x;
     last.buttons = event.buttons;
     if (event.absolute) { last.x = event.x; last.y = event.y; }
     return;
@@ -235,7 +236,7 @@ void BluetoothHidMouse::on_release_all() {
   if (last_.buttons == 0) return;
   MouseEvent e = last_;
   e.buttons = 0;
-  e.dx = e.dy = e.wheel = 0;
+  e.dx = e.dy = e.wheel = e.wheel_x = 0;
   last_ = e;
   push(e);
 }

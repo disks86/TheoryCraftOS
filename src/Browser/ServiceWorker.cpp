@@ -168,7 +168,7 @@ struct ServiceWorkerHub::Runtime final : IPageEnvironment {
   void push_state(StringView, StringView, bool, bool) override {}
   void alert(StringView) override {}
   bool confirm(StringView) override { return false; }
-  void scroll_to(int32_t) override {}
+  void scroll_to(int32_t, int32_t) override {}
   uint64_t now_ms() override { return hub.host_->now_ms(); }
   void console(int level, StringView text) override { hub.host_->console(level, text); }
   StorageHub& local_storage_hub() override { return hub.host_->local_storage_hub(); }

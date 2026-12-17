@@ -603,6 +603,7 @@ void DesktopBridge::mouse_position(int32_t x, int32_t y) {
 }
 void DesktopBridge::mouse_button(uint32_t button, bool down) { user::inject_mouse_button(button, down); }
 void DesktopBridge::mouse_wheel(int32_t notches) { user::inject_mouse_wheel(notches * 120, false); }      // (WHEEL_DELTA per notch)
+void DesktopBridge::mouse_wheel_x(int32_t notches) { user::inject_mouse_wheel(notches * 120, true); }
 void DesktopBridge::cursor(int32_t* x, int32_t* y) {
   user::cursor_position(x, y);
   const int32_t cx = *x, cy = *y;

@@ -61,7 +61,12 @@ Boxes with `position: fixed` need neither. They are laid out in the coordinates 
 with each box what the transforms of the element and of those around it do to it (`paint::box_transform`, which the painter uses too). `offsetWidth`, `clientWidth`,
 `ResizeObserver` and the computed `width` measure the layout, before that, as the standards have it. 3D transforms are flattened, for drawing and measuring alike.
 
-Not there: the wheel only scrolls vertically.
+A page that is wider than the window scrolls both ways (`paint::ScrollOffset`, from `PageView` down to the painter and up to `scrollX`). `paint::apply_scrolling` makes the root
+box as wide as what is on the page, with transformed boxes where they are drawn. `PageView::settle_bars` is the one place that decides whether there is a bar along the
+bottom; since that bar takes height from the page, it may change its mind only a few times per size of the view. The wheel pushed sideways (`MouseArgs::wheel_x`), Shift with
+the wheel, Left and Right move what is under the pointer or the page, and a page hears the wheel with its `deltaX`.
+
+Not there: what a right-to-left page has beyond its left edge cannot be scrolled to, since positions start at 0 there.
 
 ## Frames
 
@@ -82,6 +87,12 @@ box, cut to it and scrolled. A frame without a background shows the page behind 
 - A page keeps the boxes of its last picture (`Page::KeptLayout`). When only the pages in its frames changed or scrolled, or the caret blinked, the next picture is
   painted from them without working out styles or the layout again. `Page::kept_layout_holds` says what else makes them stale; what is added to the layout that does not move
   the document's version has to be checked there.
+
+`loading="lazy"` on an `<iframe>` with a `src` or `srcdoc` leaves the frame empty (`about:blank`), or with the page it had, until its box is within 1250 pixels of what the
+window shows (`Page::near_window`). That distance also holds in boxes that scroll, and for the window around a frame; a box that cuts off without scrolling has none, and a frame
+that is not displayed is not loaded at all. `Page::look_for_lazy_frames` looks after each picture and each scroll, and `sync_frames` loads what it found, so the `load` of the
+window does not wait for them. A frame loads at once when `loading` changes to `eager`, when a link, a form or `location` points it somewhere, without scripts, and in the text engine.
+Lazy `<img>` is not told apart: pictures load with the page.
 
 A window has at most 1000 frames, those in frames included (as in Chromium), nested at most 16 deep: loading and drawing a frame runs inside of that of the page around
 it, on the same stack. Those beyond that stay empty. So does an `<iframe>` whose address is that of its own page or of one around it, as HTML asks.

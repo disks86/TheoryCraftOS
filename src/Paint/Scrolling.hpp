@@ -27,11 +27,14 @@
 #include "ObjectContainer/List.hpp"
 #include "Paint/DisplayList.hpp"
 
+namespace browser {
+class StyleSheet;
+}
+
 namespace paint {
 
-struct ScrollOffset {
-  int32_t x = 0, y = 0;   // pixels scrolled off at the left and at the top
-};
+struct FramePicture;   // (PaintBuilder.hpp)
+
 using ScrollOffsets = Dictionary<uint32_t, ScrollOffset>;   // by the serial of the element
 
 // One box that can scroll, in page pixels.
@@ -55,18 +58,21 @@ struct ScrollArea {
 };
 constexpr int32_t kScrollBarThickness = 10;
 
-// How the page of the <iframe> with that serial scrolls: it is shown in `view`, and is `height` pixels high.
-ScrollArea frame_scroll_area(uint32_t iframe, const IRect& view, int32_t height, int32_t scroll_y, bool user_scroll);
+// How the page of the <iframe> with that serial scrolls: it is shown in `view`.
+ScrollArea frame_scroll_area(uint32_t iframe, const IRect& view, const FramePicture& page);
 
 // Finds the boxes of `tree` (laid out, in page order: one inside another comes after it) and moves their content by `offsets`, which are held to what there is
 // (a box that is not there any more keeps its entry: it can come back). overflow on <html> and <body> belongs to the window, which scrolls the page: they are
 // not areas. False if memory ran out.
 // `window`: the part of the page it shows (none for a picture of the whole page): what the sticky boxes that are in no area are held in. `sticks` becomes true if
 // there are any, whose place then depends on how far the page is scrolled.
-[[nodiscard]] bool apply_scrolling(layout::BoxTree& tree, uint32_t html, uint32_t body, ScrollOffsets* offsets, List<ScrollArea>* areas, const IRect& window = IRect(), bool* sticks = nullptr);
+// The root box gets as large as what is on the page, which is how far that scrolls. `sheet` works out the transforms: what a transform moves counts where it is
+// drawn (none: where it is laid out).
+[[nodiscard]] bool apply_scrolling(layout::BoxTree& tree, uint32_t html, uint32_t body, ScrollOffsets* offsets, List<ScrollArea>* areas, const IRect& window = IRect(), bool* sticks = nullptr,
+                                   const browser::StyleSheet* sheet = nullptr);
 
 // Changes `offsets` (before apply_scrolling) so that the box of `node` shows in every box it is inside of: at the top of each (`to_start`), or just far enough.
 // False if memory ran out.
-[[nodiscard]] bool scroll_into_view(const layout::BoxTree& tree, uint32_t node, bool to_start, ScrollOffsets* offsets);
+[[nodiscard]] bool scroll_into_view(const layout::BoxTree& tree, uint32_t node, bool to_start, ScrollOffsets* offsets, const browser::StyleSheet* sheet = nullptr);
 
 }  // namespace paint

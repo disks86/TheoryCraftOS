@@ -37,9 +37,9 @@
 namespace gui {
 
 // Where the Object entries of the elements `nodes` are drawn when page position (0, 0) is at (dx, dy): the union of their rectangles (an object under a
-// transform counts with the box around it, one in a filter with the bounds of the outermost one, which is where it can show), inside `bounds`. `window_y` is how far the page is
+// transform counts with the box around it, one in a filter with the bounds of the outermost one, which is where it can show), inside `bounds`. `window` is how far the page is
 // scrolled (what is fixed to the window is there). False if none of them shows there.
-bool changed_objects_area(const paint::DisplayList& list, ArrayView<const uint32_t> nodes, int32_t dx, int32_t dy, int32_t window_y, const graphics::Rect2D& bounds,
+bool changed_objects_area(const paint::DisplayList& list, ArrayView<const uint32_t> nodes, int32_t dx, int32_t dy, paint::ScrollOffset window, const graphics::Rect2D& bounds,
                           graphics::Rect2D* area);
 
 class PageRasterizer {
@@ -58,9 +58,9 @@ class PageRasterizer {
   void stop();
   bool running() const { return __atomic_load_n(&thread_, __ATOMIC_ACQUIRE) != nullptr; }
 
-  // Asks for `picture` scrolled to `scroll_y`, `width` x `height` pixels on `paper`, to be drawn. `version` names the picture's content: a new one
+  // Asks for `picture` scrolled to `scroll`, `width` x `height` pixels on `paper`, to be drawn. `version` names the picture's content: a new one
   // (or another scroll or size) is drawn whole; with the same, only where the elements `nodes` are drawn (their pictures changed: a video's frame).
-  void request(SharedPointer<browser::PagePicture> picture, uint64_t version, int32_t scroll_y, uint32_t width, uint32_t height, uint32_t paper,
+  void request(SharedPointer<browser::PagePicture> picture, uint64_t version, paint::ScrollOffset scroll, uint32_t width, uint32_t height, uint32_t paper,
                ArrayView<const uint32_t> nodes);
 
   // Who draws the pictures, videos and canvases: waits until a drawing in progress is done, so the old one is not used after this returns.
@@ -88,7 +88,7 @@ class PageRasterizer {
   struct Request {
     SharedPointer<browser::PagePicture> picture;
     uint64_t version = 0;
-    int32_t scroll_y = 0;
+    paint::ScrollOffset scroll;
     uint32_t width = 0, height = 0, paper = 0;
     uint32_t nodes[kMaxChangedObjects] = {};
     uint32_t node_count = 0;
@@ -127,7 +127,7 @@ class PageRasterizer {
   graphics::Surface back_;
   UniquePointer<font::FontSet> fonts_;
   uint64_t drawn_version_ = 0;
-  int32_t drawn_scroll_ = 0;
+  paint::ScrollOffset drawn_scroll_;
   bool drawn_any_ = false;
 };
 

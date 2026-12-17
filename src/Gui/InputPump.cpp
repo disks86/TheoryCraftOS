@@ -78,6 +78,7 @@ void InputPump::deliver(const hardware::MouseEvent& m) {
     if (changed & b.mask) window_.mouse_button(x_, y_, b.button, (m.buttons & b.mask) != 0);
   buttons_ = m.buttons;
   if (m.wheel) window_.mouse_wheel(x_, y_, m.wheel);
+  if (m.wheel_x) window_.mouse_wheel_x(x_, y_, m.wheel_x);
 }
 
 uint32_t InputPump::pump() {

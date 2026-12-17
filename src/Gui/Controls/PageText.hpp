@@ -43,8 +43,8 @@ class PageText {
   void clear();
   // Reads `list` (what is clipped away or only a shadow is left out). False if memory ran out: there is no text then.
   [[nodiscard]] bool build(const paint::DisplayList& list);
-  // The page is scrolled to `y`: the text that is fixed to the window is there now.
-  void set_window(int32_t y);
+  // The page is scrolled to `to`: the text that is fixed to the window is there now.
+  void set_window(paint::ScrollOffset to);
   StringView text() const { return text_.view(); }
   uint32_t size() const { return static_cast<uint32_t>(text_.size()); }
 
@@ -95,7 +95,7 @@ class PageText {
   List<uint32_t> folded_, places_;
   bool is_folded_ = false;
   bool any_fixed_ = false;
-  int32_t window_y_ = 0;
+  paint::ScrollOffset window_;
   font::GlyphRun shaped_;
 };
 

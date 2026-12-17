@@ -111,6 +111,8 @@ class TextEditor : public Control {
   void on_mouse_up(const MouseArgs& args) override;
   void prepare_context_menu(int32_t x, int32_t y) override;
   void on_mouse_wheel(const MouseArgs& args) override;
+  void on_mouse_wheel_x(const MouseArgs& args) override { if (hscroll_.visible()) hscroll_.on_mouse_wheel_x(args); }
+  bool scrolls_sideways() const override { return hscroll_.visible(); }
   bool on_key(const KeyArgs& args) override;
   void describe(ControlDescription* out) const override;
 

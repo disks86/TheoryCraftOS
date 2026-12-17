@@ -23,7 +23,7 @@
 
 namespace gui {
 
-bool changed_objects_area(const paint::DisplayList& list, ArrayView<const uint32_t> nodes, int32_t dx, int32_t dy, int32_t window_y, const graphics::Rect2D& bounds,
+bool changed_objects_area(const paint::DisplayList& list, ArrayView<const uint32_t> nodes, int32_t dx, int32_t dy, paint::ScrollOffset window, const graphics::Rect2D& bounds,
                           graphics::Rect2D* area) {
   // The groups open around an entry: how they move it, and the bounds of the outermost filter (which is where anything in it can show).
   struct Around {
@@ -45,7 +45,7 @@ bool changed_objects_area(const paint::DisplayList& list, ArrayView<const uint32
       }
       Around next = open[depth];
       if (op.kind == paint::OpKind::PushTransform) {
-        next.matrix = next.matrix * list.transform(op.data, window_y);
+        next.matrix = next.matrix * list.transform(op.data, window);
       } else if (!next.filtered) {
         next.filtered = true;
         next.shown = transformed_bounds(next.matrix, op.rect);
@@ -134,7 +134,7 @@ void PageRasterizer::stop() {
   release_buffers();
 }
 
-void PageRasterizer::request(SharedPointer<browser::PagePicture> picture, uint64_t version, int32_t scroll_y, uint32_t width, uint32_t height,
+void PageRasterizer::request(SharedPointer<browser::PagePicture> picture, uint64_t version, paint::ScrollOffset scroll, uint32_t width, uint32_t height,
                              uint32_t paper, ArrayView<const uint32_t> nodes) {
   {
     kernel::ScopedMutex guard(mutex_);
@@ -145,7 +145,7 @@ void PageRasterizer::request(SharedPointer<browser::PagePicture> picture, uint64
     }
     r.picture = util::move(picture);
     r.version = version;
-    r.scroll_y = scroll_y;
+    r.scroll = scroll;
     r.width = width;
     r.height = height;
     r.paper = paper | 0xFF000000u;   // (the page is laid on as it is: opaque)
@@ -235,8 +235,8 @@ bool PageRasterizer::draw(const Request& r) {
   if (!ensure_buffers(r.width, r.height)) [[unlikely]] return false;
   const Rect2D whole{0, 0, r.width, r.height};
   Rect2D area = whole;
-  const bool full = !drawn_any_ || r.version != drawn_version_ || r.scroll_y != drawn_scroll_ || r.all_nodes;
-  if (!full && !changed_objects_area(r.picture->list, ArrayView<const uint32_t>(r.nodes, r.node_count), 0, -r.scroll_y, r.scroll_y, whole, &area)) return false;   // (nothing shown changed)
+  const bool full = !drawn_any_ || r.version != drawn_version_ || r.scroll != drawn_scroll_ || r.all_nodes;
+  if (!full && !changed_objects_area(r.picture->list, ArrayView<const uint32_t>(r.nodes, r.node_count), -r.scroll.x, -r.scroll.y, r.scroll, whole, &area)) return false;   // (nothing shown changed)
   {
     kernel::ScopedMutex guard(paint_mutex_);
     graphics::SoftwareRenderer2D renderer(back_, nullptr, &allocator_);
@@ -245,7 +245,7 @@ bool PageRasterizer::draw(const Request& r) {
     renderer.fill_rect(area, r.paper);
     fonts_->use_web_fonts(r.picture->fonts);   // (without the memory for them the text is drawn in the system's fonts)
     paint::DisplayPainter painter(allocator_, *fonts_, objects_);
-    painter.paint(renderer, r.picture->list, 0, -r.scroll_y, area, r.scroll_y);
+    painter.paint(renderer, r.picture->list, -r.scroll.x, -r.scroll.y, area, r.scroll);
   }
   {
     kernel::ScopedMutex guard(mutex_);
@@ -261,7 +261,7 @@ bool PageRasterizer::draw(const Request& r) {
   else copy_area(front_, back_, area);
   drawn_any_ = true;
   drawn_version_ = r.version;
-  drawn_scroll_ = r.scroll_y;
+  drawn_scroll_ = r.scroll;
   return true;
 }
 

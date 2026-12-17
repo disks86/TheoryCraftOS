@@ -59,6 +59,7 @@ class DesktopBridge final : public desktop::IWindowsSession, public user::IWindo
   void mouse_position(int32_t x, int32_t y) override;
   void mouse_button(uint32_t button, bool down) override;
   void mouse_wheel(int32_t notches) override;
+  void mouse_wheel_x(int32_t notches) override;
   void cursor(int32_t* x, int32_t* y) override;
   bool cursor_confined() override;
   uint32_t capture_window() override;

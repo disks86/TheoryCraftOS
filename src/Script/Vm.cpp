@@ -1902,7 +1902,10 @@ void Vm::sync_arguments(JsObject* o) {
 }
 
 bool Vm::get_own(JsObject* o, JsString* key, Value* out) {
-  if (o->host && o->host->get && o->host->get(*this, o, key, out)) return true;
+  if (o->host && o->host->get) {
+    const InHost inside(*this);
+    if (o->host->get(*this, o, key, out)) return true;
+  }
   if (o->okind == ObjKind::Primitive && o->bound_this.is_string() && !o->bound_this.as_string()->symbol) {   // new String('ab'): length and the characters
     JsString* s = o->bound_this.as_string();
     uint32_t i;
@@ -2180,7 +2183,7 @@ bool Vm::put_ex(const Value& base, JsString* key, const Value& value, bool stric
   JsObject* o = base.as_object();
   if (o->okind == ObjKind::Proxy) return proxy_set(o, key, value, base, strict);
   if (o->host && o->host->set) {
-    const HostClass::Set r = o->host->set(*this, o, key, value);
+    const HostClass::Set r = host_set(o, key, value);
     if (r == HostClass::Set::Threw) return false;
     if (r == HostClass::Set::Handled) {
       if (epilogue_pending_) run_epilogue();
@@ -2280,6 +2283,7 @@ bool Vm::delete_property(JsObject* o, JsString* key) {
   }
   if (o->host && o->host->remove) {
     bool deleted = true;
+    const InHost inside(*this);
     if (o->host->remove(*this, o, key, &deleted)) return deleted;
   }
   if (o->frozen || o->sealed) {
@@ -2330,7 +2334,10 @@ JsObject* Vm::own_keys(JsObject* o) {
       array_push(keys, Value::make_string(intern(text.view())));
     }
   }
-  if (o->host && o->host->keys) o->host->keys(*this, o, keys);
+  if (o->host && o->host->keys) {
+    const InHost inside(*this);
+    o->host->keys(*this, o, keys);
+  }
   push_property_keys(keys, o, true);
   return keys;
 }
@@ -3683,7 +3690,7 @@ reload:
       case Opc::SetGlobal: {
         JsString* name = code->constants[static_cast<uint32_t>(in.a)].as_string();
         if (global_->host && global_->host->set) {
-          const HostClass::Set r = global_->host->set(*this, global_, name, stack_[sp_ - 1]);
+          const HostClass::Set r = host_set(global_, name, stack_[sp_ - 1]);
           if (r == HostClass::Set::Threw) THROW_PENDING();
           if (r == HostClass::Set::Handled) break;
         }

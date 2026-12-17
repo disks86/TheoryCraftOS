@@ -22,6 +22,7 @@
 // (the page gets a `popstate` event instead); moving to an entry of another document loads that address again.
 #pragma once
 #include "ObjectContainer/List.hpp"
+#include "Paint/DisplayList.hpp"
 #include "Utility/String.hpp"
 
 namespace browser {
@@ -37,7 +38,7 @@ class SessionHistory {
     String state;             // JSON text; meaningful when has_state
     bool has_state = false;
     uint32_t document = 0;    // which document made this entry (0: unknown)
-    int32_t scroll = 0;       // the pixel row the page was scrolled to when it was left
+    paint::ScrollOffset scroll;   // where the page was scrolled to when it was left, in CSS pixels
     bool scroll_saved = false;   // (false: the entry was never left, there is nothing to scroll back to)
     uint64_t key = 0;         // the Navigation API's key: stays with the entry when it is replaced
     uint64_t id = 0;          // and its id: a replaced entry gets a new one

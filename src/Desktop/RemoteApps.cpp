@@ -310,6 +310,11 @@ void RemoteAppSession::mouse_wheel(int32_t notches) {
   if (model_) model_->wheel(x_, y_, buttons_, notches, 0);
 }
 
+void RemoteAppSession::mouse_wheel_x(int32_t notches) {
+  kernel::ScopedMutex lock(mutex_);
+  if (model_) model_->wheel(x_, y_, buttons_, 0, notches);
+}
+
 void RemoteAppSession::cursor(int32_t* x, int32_t* y) {
   kernel::ScopedMutex lock(mutex_);
   *x = x_, *y = y_;

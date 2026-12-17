@@ -147,6 +147,7 @@ class IWindowsSession {
   virtual void mouse_position(int32_t x, int32_t y) = 0;
   virtual void mouse_button(uint32_t button, bool down) = 0;                  // 1 left, 2 right, 3 middle
   virtual void mouse_wheel(int32_t notches) = 0;                              // + away from the user
+  virtual void mouse_wheel_x(int32_t notches) = 0;                            // sideways: + to the right
   virtual void mouse_left() {}
   // A finger on the screen, in the programs' screen coordinates (as the mouse's). Down names the session's window under it; the session answers
   // whether it takes the contact (its program reads touches: Wayland's wl_touch). A contact taken at Down gets its Motion and its Up (or Cancel) wherever

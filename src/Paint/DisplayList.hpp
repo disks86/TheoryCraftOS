@@ -124,7 +124,13 @@ struct Affine {
   bool is_translation() const { return axis_aligned() && a > 1 - 1e-9 && a < 1 + 1e-9 && d > 1 - 1e-9 && d < 1 + 1e-9; }
 };
 
-// The `data` of a PushTransform whose content is placed in the window and not on the page (position: fixed): it is drawn as far down the page as the page is scrolled.
+// How far something is scrolled: the pixels that are off at the left and at the top.
+struct ScrollOffset {
+  int32_t x = 0, y = 0;
+  bool operator==(const ScrollOffset&) const = default;
+};
+
+// The `data` of a PushTransform whose content is placed in the window and not on the page (position: fixed): it is drawn as far into the page as the page is scrolled.
 constexpr uint32_t kWindowTransform = UINT32_MAX;
 
 // One step of a filter chain (the filter property's functions).
@@ -293,8 +299,8 @@ class DisplayList {
   StringView text(const Op& op) const { return text_.view().substr(op.text_offset, op.text_length); }
   const GradientData& gradient(uint32_t index) const { return gradients_[index]; }
   uint64_t gradient_count() const { return gradients_.count(); }
-  // The matrix of a PushTransform. `window_y`: how far the page is scrolled (in the pixels of the list), which is where kWindowTransform puts its content.
-  Affine transform(uint32_t index, int32_t window_y) const { return index == kWindowTransform ? Affine::translation(0, window_y) : transforms_[index]; }
+  // The matrix of a PushTransform. `window`: how far the page is scrolled (in the pixels of the list), which is where kWindowTransform puts its content.
+  Affine transform(uint32_t index, ScrollOffset window) const { return index == kWindowTransform ? Affine::translation(window.x, window.y) : transforms_[index]; }
   const FilterData& filter(uint32_t index) const { return filters_[index]; }
   const ShadowData& shadow(uint32_t index) const { return shadows_[index]; }
   const ClipShape& shape(uint32_t index) const { return shapes_[index]; }
@@ -389,9 +395,9 @@ class DisplayList {
 
   // Appends the entries of `other`, the page of a frame of this one. `node_of` gives the number an element of it has in this list (never 0 for one that is not);
   // the tag in that also tells its fonts and its pictures from this page's. What is fixed to the window of that page goes where it is while it is
-  // scrolled to `window_y`. False if memory ran out.
+  // scrolled to `at`. False if memory ran out.
   template <class NodeOf>
-  [[nodiscard]] bool append(const DisplayList& other, int32_t window_y, NodeOf&& node_of) {
+  [[nodiscard]] bool append(const DisplayList& other, ScrollOffset at, NodeOf&& node_of) {
     if (other.text_.size() > UINT32_MAX - text_.size()) [[unlikely]] return false;
     const uint32_t texts = static_cast<uint32_t>(text_.size()), gradients = static_cast<uint32_t>(gradients_.count()), transforms = static_cast<uint32_t>(transforms_.count()),
                    filters = static_cast<uint32_t>(filters_.count()), shadows = static_cast<uint32_t>(shadows_.count()), shapes = static_cast<uint32_t>(shapes_.count()),
@@ -407,7 +413,7 @@ class DisplayList {
     ok = ok && append_all(gradients_, other.gradients_) && append_all(transforms_, other.transforms_) && append_all(filters_, other.filters_) && append_all(shadows_, other.shadows_) &&
          append_all(shapes_, other.shapes_) && append_all(images_, other.images_);
     uint32_t window = 0;
-    if (!ok || !add_transform(Affine::translation(0, window_y), &window)) [[unlikely]] return false;
+    if (!ok || !add_transform(Affine::translation(at.x, at.y), &window)) [[unlikely]] return false;
     for (const Op& from : other.ops_) {
       Op op = from;
       op.text_offset += texts;

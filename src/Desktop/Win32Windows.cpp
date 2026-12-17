@@ -790,6 +790,7 @@ void Win32Windows::tap_mouse(const hardware::MouseEvent& event, int32_t* x, int3
     if (changed & kMouseButtons[i]) session_->mouse_button(i + 1, (event.buttons & kMouseButtons[i]) != 0);
   buttons_ = static_cast<uint8_t>(event.buttons & 7);
   if (event.wheel != 0) session_->mouse_wheel(event.wheel);
+  if (event.wheel_x != 0) session_->mouse_wheel_x(event.wheel_x);
   // The pointer shows where the Windows cursor is (a program may have confined or moved it).
   int32_t cx = 0, cy = 0;
   session_->cursor(&cx, &cy);

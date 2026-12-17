@@ -1040,6 +1040,21 @@ static void test_input() {
   s.mouse_wheel(1);
   p = c.event(4);
   CHECK(!p.b.empty() && p.b[1] == 4);
+  // ... and sideways: 7 to the right, 6 to the left, each pressed and let go, with no button in the state
+  c.drain();
+  s.mouse_wheel_x(1);
+  p = c.event(4);
+  CHECK(!p.b.empty() && p.b[1] == 7 && p.u16(28) == 0);
+  p = c.event(5);
+  CHECK(!p.b.empty() && p.b[1] == 7 && p.u16(28) == 0);
+  s.mouse_wheel_x(-2);
+  for (int i = 0; i < 2; ++i) {
+    p = c.event(4);
+    CHECK(!p.b.empty() && p.b[1] == 6);
+    p = c.event(5);
+    CHECK(!p.b.empty() && p.b[1] == 6);
+  }
+  CHECK(s.capture_window() == 0);
   // keys go to the focus (the window got it when it was mapped); keycode = HID usage + 8
   c.drain();
   s.key(0x04, true, 0);

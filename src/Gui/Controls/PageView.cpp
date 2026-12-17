@@ -39,10 +39,14 @@ bool is_dark(uint32_t color) {
 }  // namespace
 
 PageView::PageView(allocators::IAllocator& allocator)
-    : Control(allocator), layout_(allocator), scroll_bar_(allocator, Orientation::Vertical), clicked_link_(allocator), hovered_link_(allocator), hovered_base_(allocator),
+    : Control(allocator), layout_(allocator), scroll_bar_(allocator, Orientation::Vertical), across_bar_(allocator, Orientation::Horizontal), clicked_link_(allocator), hovered_link_(allocator), hovered_base_(allocator),
       raster_(allocator), text_(allocator), find_words_(allocator), fallback_(allocator), found_(allocator), areas_(allocator), area_requests_(allocator) {
   scroll_bar_.on_value_changed(Handler::immediate(&PageView::scroll_changed, this));
+  across_bar_.on_value_changed(Handler::immediate(&PageView::scroll_changed, this));
+  across_bar_.set_step(40);
+  across_bar_.set_visible(false);
   add(&scroll_bar_);
+  add(&across_bar_);
   static uint64_t next_layer_key = 0;
   layer_key_ = __atomic_add_fetch(&next_layer_key, 1, __ATOMIC_RELAXED);   // (a layer of the renderer per view: never one an earlier view used)
 }
@@ -69,7 +73,7 @@ void PageView::raster_ready(void* self) { static_cast<PageView*>(self)->invalida
 
 void PageView::set_picture(UniquePointer<browser::PagePicture> picture, bool keep_scroll) {
   UiGuard lock(this);
-  const int64_t old_height = picture_ ? picture_->height() : 0;
+  const int64_t old_width = picture_ ? picture_->width() : 0, old_height = picture_ ? picture_->height() : 0;
   const uint32_t old_zoom = picture_zoom();
   String before(allocator());
   const bool had_selection = has_selection(), had_text = keep_scroll && had_selection && before.assign(text_.text());
@@ -77,7 +81,10 @@ void PageView::set_picture(UniquePointer<browser::PagePicture> picture, bool kee
   text_.clear();
   text_made_ = false;
   // (in another size, the same part of the page stays on show)
-  if (keep_scroll && picture_ && picture_->zoom != old_zoom && old_height > 0) scroll_y_ = static_cast<int32_t>(int64_t{scroll_y_} * picture_->height() / old_height);
+  if (keep_scroll && picture_ && picture_->zoom != old_zoom) {
+    if (old_width > 0) scroll_.x = static_cast<int32_t>(int64_t{scroll_.x} * picture_->width() / old_width);
+    if (old_height > 0) scroll_.y = static_cast<int32_t>(int64_t{scroll_.y} * picture_->height() / old_height);
+  }
   ++content_version_;
   changed_object_count_ = 0;
   document_ = UniquePointer<browser::HtmlDocument>();
@@ -87,7 +94,7 @@ void PageView::set_picture(UniquePointer<browser::PagePicture> picture, bool kee
     if (fonts_) fonts_->add_bundled_fonts();
   }
   if (fonts_ && picture_) fonts_->use_web_fonts(picture_->fonts);   // (without the memory for them the text is drawn in the system's fonts)
-  if (!keep_scroll) scroll_y_ = 0, key_area_ = 0, area_requests_.clear();
+  if (!keep_scroll) scroll_ = paint::ScrollOffset(), wide_flips_ = 0, key_area_ = 0, area_requests_.clear();
   areas_.clear();
   if (picture_) {
     for (paint::ScrollArea a : picture_->scroll_areas.view()) {
@@ -110,6 +117,7 @@ void PageView::set_picture(UniquePointer<browser::PagePicture> picture, bool kee
     fire(selection_handler_);
   }
   search_page();
+  settle_bars();
   measure();
   sync_scroll_bar();
   invalidate();
@@ -134,20 +142,35 @@ uint32_t PageView::next_zoom(uint32_t percent, bool larger) {
   return larger ? kMaxZoom : smaller;
 }
 
-void PageView::scroll_to_row(int32_t y) {
+paint::ScrollOffset PageView::furthest() const {
+  const int32_t width = picture_ ? picture_->width() : 0, height = picture_ ? picture_->height() : 0;
+  return {wide_ && width > viewport_w_ ? width - viewport_w_ : 0, height > viewport_h_ ? height - viewport_h_ : 0};
+}
+
+void PageView::scroll_to_pixel(paint::ScrollOffset to) {
   UiGuard lock(this);
-  const int32_t content = picture_ ? picture_->height() : 0;
-  const int32_t max_y = content > viewport_h_ ? content - viewport_h_ : 0;
-  const int32_t before = scroll_y_;
-  scroll_y_ = y < 0 ? 0 : y > max_y ? max_y : y;
+  const paint::ScrollOffset before = scroll_, most = furthest();
+  scroll_ = {to.x < 0 ? 0 : to.x > most.x ? most.x : to.x, to.y < 0 ? 0 : to.y > most.y ? most.y : to.y};
   sync_scroll_bar();
   invalidate();
-  if (scroll_y_ != before) fire(scroll_handler_);
+  if (scroll_ != before) fire(scroll_handler_);
+}
+
+void PageView::settle_bars() {
+  constexpr uint8_t kMostFlips = 4;
+  // (wider than what it was laid out for: after the view got another size the page that fits it is on its way)
+  const int64_t fits = !picture_ ? 0 : picture_->viewport_width > 0 ? int64_t{picture_->viewport_width} * picture_->zoom / 100 + 1 : int64_t{bounds_.width} - ScrollBar::kThickness;
+  const bool wide = picture_mode_ && picture_ && picture_->width() > fits && static_cast<int32_t>(bounds_.height) > 3 * ScrollBar::kThickness;
+  if (wide == wide_ || (!wide && picture_mode_ && wide_flips_ >= kMostFlips)) return;
+  wide_ = wide;
+  wide_flips_ += wide_flips_ < kMostFlips;
+  across_bar_.set_visible(wide);
+  layout();   // (which says how large the page can be now)
 }
 
 bool PageView::hit(int32_t x, int32_t y, paint::HitResult* result) const {
-  if (!picture_ || x < 0 || x >= viewport_w_ || y < 0) return false;
-  return picture_->hit(x, y + scroll_y_, scroll_y_, result);
+  if (!picture_ || x < 0 || x >= viewport_w_ || y < 0 || y >= viewport_h_) return false;
+  return picture_->hit(x + scroll_.x, y + scroll_.y, scroll_, result);
 }
 
 void PageView::set_hover_node(uint32_t link_node) {
@@ -174,6 +197,7 @@ void PageView::set_document(UniquePointer<browser::HtmlDocument> document, bool 
   hover_ = press_link_ = -1;
   press_node_ = 0;
   hovered_link_.clear();
+  settle_bars();
   measure();
   sync_scroll_bar();
   invalidate();
@@ -181,15 +205,13 @@ void PageView::set_document(UniquePointer<browser::HtmlDocument> document, bool 
 
 void PageView::measure() {
   {
-    const int32_t w = static_cast<int32_t>(bounds_.width) - ScrollBar::kThickness, h = static_cast<int32_t>(bounds_.height);
+    const int32_t w = static_cast<int32_t>(bounds_.width) - ScrollBar::kThickness, h = static_cast<int32_t>(bounds_.height) - (wide_ ? ScrollBar::kThickness : 0);
     viewport_w_ = w > 1 ? w : 1;
     viewport_h_ = h > 1 ? h : 1;
   }
   if (picture_mode_) {
-    const int32_t content = picture_ ? picture_->height() : 0;
-    const int32_t max_y = content > viewport_h_ ? content - viewport_h_ : 0;
-    if (scroll_y_ > max_y) scroll_y_ = max_y;
-    if (scroll_y_ < 0) scroll_y_ = 0;
+    const paint::ScrollOffset most = furthest();
+    scroll_ = {scroll_.x > most.x ? most.x : scroll_.x, scroll_.y > most.y ? most.y : scroll_.y};
     return;
   }
   const int32_t w = static_cast<int32_t>(bounds_.width) - ScrollBar::kThickness - 2 * kMargin, h = static_cast<int32_t>(bounds_.height);
@@ -209,7 +231,9 @@ void PageView::sync_scroll_bar() {
   if (picture_mode_) {
     scroll_bar_.set_step(40);
     scroll_bar_.set_metrics(picture_ ? picture_->height() : 0, viewport_h_);
-    scroll_bar_.set_value(scroll_y_);
+    scroll_bar_.set_value(scroll_.y);
+    across_bar_.set_metrics(picture_ ? picture_->width() : 0, viewport_w_);
+    across_bar_.set_value(scroll_.x);
     syncing_ = false;
     return;
   }
@@ -219,6 +243,11 @@ void PageView::sync_scroll_bar() {
 }
 
 void PageView::layout() {
+  if (bounds_.width != settled_w_ || bounds_.height != settled_h_) {
+    settled_w_ = bounds_.width;
+    settled_h_ = bounds_.height;
+    wide_flips_ = 0;
+  }
   measure();
   sync_scroll_bar();
   if (picture_mode_) {
@@ -233,7 +262,9 @@ void PageView::layout() {
     fire(resize_handler_);
   }
   const int32_t thick = ScrollBar::kThickness;
-  scroll_bar_.set_bounds({static_cast<int32_t>(bounds_.width) - thick, 0, static_cast<uint32_t>(thick), bounds_.height});
+  const int32_t below = wide_ ? thick : 0, w = static_cast<int32_t>(bounds_.width), h = static_cast<int32_t>(bounds_.height);
+  scroll_bar_.set_bounds({w - thick, 0, static_cast<uint32_t>(thick), static_cast<uint32_t>(h > below ? h - below : 0)});
+  across_bar_.set_bounds({0, h - below, static_cast<uint32_t>(w > thick ? w - thick : 0), static_cast<uint32_t>(below)});
   Control::layout();
 }
 
@@ -241,10 +272,10 @@ void PageView::scroll_changed(void* self, Control&) {
   auto* v = static_cast<PageView*>(self);
   if (v->syncing_) return;
   if (v->picture_mode_) {
-    const int32_t before = v->scroll_y_;
-    v->scroll_y_ = v->scroll_bar_.value();
+    const paint::ScrollOffset before = v->scroll_;
+    v->scroll_ = {v->across_bar_.value(), v->scroll_bar_.value()};
     v->invalidate();
-    if (v->scroll_y_ != before) v->fire(v->scroll_handler_);
+    if (v->scroll_ != before) v->fire(v->scroll_handler_);
     return;
   }
   v->top_ = static_cast<uint32_t>(v->scroll_bar_.value());
@@ -366,10 +397,10 @@ void PageView::note_mouse(MouseInput::Kind kind, const MouseArgs& args) {
   if (kind != Kind::Leave) {
     const uint32_t zoom = picture_zoom();
     m.node = node_at(args.x, args.y);
-    m.x = picture_mode_ ? to_css(args.x, zoom) : args.x - kMargin;
-    m.y = picture_mode_ ? to_css(args.y + scroll_y_, zoom) : args.y + static_cast<int32_t>(top_) * kLineHeight;
+    m.x = picture_mode_ ? to_css(args.x + scroll_.x, zoom) : args.x - kMargin;
+    m.y = picture_mode_ ? to_css(args.y + scroll_.y, zoom) : args.y + static_cast<int32_t>(top_) * kLineHeight;
   }
-  if (kind == Kind::Wheel) m.wheel = args.wheel, m.waits = wheel_interest_ == 2, m.view_x = args.x, m.view_y = args.y;
+  if (kind == Kind::Wheel) m.wheel = args.wheel, m.wheel_x = args.wheel_x, m.waits = wheel_interest_ == 2, m.view_x = args.x, m.view_y = args.y;
   MouseInput* last = mouse_count_ ? &mouse_queue_[(mouse_first_ + mouse_count_ - 1) % kMouseQueue] : nullptr;
   if (last && kind == Kind::Move && last->kind == Kind::Move) {
     *last = m;
@@ -411,13 +442,13 @@ paint::ScrollArea* PageView::area_at(int32_t x, int32_t y, bool bar, bool* verti
   const uint32_t under = node_at(x, y);
   for (uint64_t i = areas_.count(); i > 0; --i) {   // (the inner ones come last)
     paint::ScrollArea& a = areas_[i - 1];
-    const int32_t at_y = y + origin_of(a);
-    if (!a.visible.contains(x, at_y) || !(a.has_bar_x() || a.has_bar_y())) continue;
+    const int32_t at_x = x + origin_of(a).x, at_y = y + origin_of(a).y;
+    if (!a.visible.contains(at_x, at_y) || !(a.has_bar_x() || a.has_bar_y())) continue;
     if (under != 0 && !is_in_area(under, a.node)) continue;   // (something else lies over it)
     if (!bar) return &a;
     static constexpr bool kBothWays[] = {true, false};
     for (const bool down : kBothWays) {
-      if (!(down ? a.has_bar_y() : a.has_bar_x()) || !a.track(down, area_bar()).contains(x, at_y)) continue;
+      if (!(down ? a.has_bar_y() : a.has_bar_x()) || !a.track(down, area_bar()).contains(at_x, at_y)) continue;
       *vertical = down;
       return &a;
     }
@@ -455,40 +486,44 @@ bool PageView::take_area_scroll(uint32_t* node, int32_t* x, int32_t* y) {
 }
 
 // The innermost box at a place that can go that way goes; false if there is none.
-bool PageView::scroll_area_by(int32_t x, int32_t y, int32_t pixels) {
+bool PageView::scroll_area_by(int32_t x, int32_t y, int32_t across, int32_t down) {
   const paint::ScrollArea* inner = area_at(x, y, false, nullptr);
   if (!inner) return false;
   const uint32_t from = inner->node;
   for (uint64_t i = areas_.count(); i > 0; --i) {
     paint::ScrollArea& a = areas_[i - 1];
     if (a.node != from && !is_in_area(from, a.node)) continue;
-    if (a.has_bar_y() && (pixels < 0 ? a.y > 0 : a.y < a.max_y)) return move_area(&a, a.x, a.y + pixels);
+    const bool moves_x = a.has_bar_x() && (across < 0 ? a.x > 0 : across > 0 && a.x < a.max_x), moves_y = a.has_bar_y() && (down < 0 ? a.y > 0 : down > 0 && a.y < a.max_y);
+    if (moves_x || moves_y) return move_area(&a, a.x + (moves_x ? across : 0), a.y + (moves_y ? down : 0));
   }
   return false;
 }
 
-void PageView::wheel_scroll(int32_t x, int32_t y, int32_t wheel) {
+void PageView::wheel_scroll(int32_t x, int32_t y, int32_t wheel, int32_t wheel_x) {
   UiGuard lock(this);
-  const int32_t lines = wheel > 0 ? -3 : wheel < 0 ? 3 : 0;
-  if (lines != 0 && scroll_area_by(x, y, lines * kLineHeight)) return;
-  scroll_by(lines);
+  const int32_t lines = wheel > 0 ? -3 : wheel < 0 ? 3 : 0, across = wheel_x > 0 ? 3 * kLineHeight : wheel_x < 0 ? -3 * kLineHeight : 0;
+  if (lines != 0 && !scroll_area_by(x, y, 0, lines * kLineHeight)) scroll_by(lines);
+  if (across != 0 && picture_mode_ && !scroll_area_by(x, y, across, 0)) scroll_by_x(across);
 }
 
-void PageView::on_mouse_wheel(const MouseArgs& args) {
+void PageView::turn_wheel(const MouseArgs& args) {
   UiGuard lock(this);
-  if (args.wheel != 0 && wheel_interest_ != 0 && mouse_handler_.function && mouse_count_ < kMouseQueue) {   // (a page that does not answer does not keep the wheel)
+  if ((args.wheel != 0 || args.wheel_x != 0) && wheel_interest_ != 0 && mouse_handler_.function && mouse_count_ < kMouseQueue) {   // (a page that does not answer does not keep the wheel)
     note_mouse(MouseInput::Kind::Wheel, args);
     if (wheel_interest_ == 2) return;
   }
-  wheel_scroll(args.x, args.y, args.wheel);
+  wheel_scroll(args.x, args.y, args.wheel, args.wheel_x);
 }
+
+void PageView::on_mouse_wheel(const MouseArgs& args) { turn_wheel(args); }
+void PageView::on_mouse_wheel_x(const MouseArgs& args) { turn_wheel(args); }
 
 bool PageView::press_area_bar(int32_t x, int32_t y) {
   bool vertical = true;
   paint::ScrollArea* a = area_at(x, y, true, &vertical);
   if (!a) return false;
   const paint::IRect thumb = a->thumb(vertical, area_bar());
-  const int32_t at = vertical ? y + origin_of(*a) : x, start = vertical ? thumb.y : thumb.x, end = vertical ? thumb.bottom() : thumb.right();
+  const int32_t at = vertical ? y + origin_of(*a).y : x + origin_of(*a).x, start = vertical ? thumb.y : thumb.x, end = vertical ? thumb.bottom() : thumb.right();
   key_area_ = a->node;
   if (at >= start && at < end) {
     drag_area_ = a->node;
@@ -507,7 +542,7 @@ void PageView::drag_area_bar(int32_t x, int32_t y) {
     drag_area_ = 0;
     return;
   }
-  const int32_t to = a->offset_for_thumb(drag_vertical_, area_bar(), (drag_vertical_ ? y + origin_of(*a) : x) - drag_grab_);
+  const int32_t to = a->offset_for_thumb(drag_vertical_, area_bar(), (drag_vertical_ ? y + origin_of(*a).y : x + origin_of(*a).x) - drag_grab_);
   move_area(a, drag_vertical_ ? a->x : to, drag_vertical_ ? to : a->y);
 }
 
@@ -614,8 +649,8 @@ void PageView::on_mouse_up(const MouseArgs& args) {
   if (pressed_node != 0 && args.button == MouseButton::Left && node_at(args.x, args.y) == pressed_node) {
     clicked_node_ = pressed_node;
     const uint32_t zoom = picture_zoom();
-    clicked_x_ = picture_mode_ ? to_css(args.x, zoom) : args.x - kMargin;
-    clicked_y_ = picture_mode_ ? to_css(args.y + scroll_y_, zoom) : args.y + static_cast<int32_t>(top_) * kLineHeight;
+    clicked_x_ = picture_mode_ ? to_css(args.x + scroll_.x, zoom) : args.x - kMargin;
+    clicked_y_ = picture_mode_ ? to_css(args.y + scroll_.y, zoom) : args.y + static_cast<int32_t>(top_) * kLineHeight;
     clicked_object_ = 0;
     uint32_t piece_index;
     int32_t ox, oy;
@@ -665,7 +700,7 @@ CursorShape PageView::cursor_shape(int32_t x, int32_t y) const {
 PageText* PageView::page_text() {
   if (!picture_mode_ || !picture_ || !fonts_) return nullptr;
   if (!text_made_) text_made_ = text_.build(picture_->list);
-  text_.set_window(scroll_y_);
+  text_.set_window(scroll_);
   return text_made_ && text_.size() ? &text_ : nullptr;
 }
 
@@ -700,7 +735,7 @@ bool PageView::copy_selection() {
 }
 
 bool PageView::text_position(int32_t x, int32_t y, uint32_t* position) {
-  return page_text() && text_.position_at(picture_->list, *fonts_, x, y + scroll_y_, position);
+  return page_text() && text_.position_at(picture_->list, *fonts_, x + scroll_.x, y + scroll_.y, position);
 }
 
 // Anywhere but on a picture or something that is worked with the mouse or typed in.
@@ -721,6 +756,8 @@ void PageView::drag_selection(int32_t x, int32_t y) {
   selecting_ = true;
   if (y < 0) scroll_by_y(y < -40 ? -40 : y);
   else if (y >= viewport_h_) scroll_by_y(y - viewport_h_ > 39 ? 40 : y - viewport_h_ + 1);
+  if (x < 0) scroll_by_x(x < -40 ? -40 : x);
+  else if (x >= viewport_w_) scroll_by_x(x - viewport_w_ > 39 ? 40 : x - viewport_w_ + 1);
   uint32_t at = 0;
   if (text_position(x, y, &at)) select(anchor_, at);
 }
@@ -777,7 +814,14 @@ void PageView::reveal(TextRange range) {
   paint::IRect area;
   if (!page_text() || !text_.area_of(picture_->list, *fonts_, range, &area)) return;
   measure();
-  if (area.y < scroll_y_ || area.bottom() > scroll_y_ + viewport_h_) scroll_to_row(area.y + area.height / 2 - viewport_h_ / 2);
+  reveal_area(area);
+}
+
+void PageView::reveal_area(const paint::IRect& area) {
+  paint::ScrollOffset to = scroll_;
+  if (area.x < to.x || area.right() > to.x + viewport_w_) to.x = area.width > viewport_w_ ? area.x : area.x + area.width / 2 - viewport_w_ / 2;
+  if (area.y < to.y || area.bottom() > to.y + viewport_h_) to.y = area.y + area.height / 2 - viewport_h_ / 2;
+  if (to != scroll_) scroll_to_pixel(to);
 }
 
 void PageView::search_page() {
@@ -840,12 +884,12 @@ void PageView::stop_finding() {
 // What was found and what is selected, laid over the page.
 void PageView::paint_marks(graphics::IRenderer2D& r, const Painter& painter, int32_t left, int32_t top, uint32_t paper) {
   if ((found_.empty() && !has_selection()) || !page_text()) return;
-  const int32_t row = scroll_y_, end = scroll_y_ + viewport_h_;
+  const int32_t row = scroll_.y, end = scroll_.y + viewport_h_;
   const Rect2D view{left, top, static_cast<uint32_t>(viewport_w_), static_cast<uint32_t>(viewport_h_)};
   r.set_blend(graphics::BlendMode::Alpha);
   const auto mark = [&](TextRange range, uint32_t color) {
     text_.areas(picture_->list, *fonts_, range, row, end, [&](const paint::IRect& a) {
-      const Rect2D shown = intersect({left + a.x, top + a.y - row, static_cast<uint32_t>(a.width), static_cast<uint32_t>(a.height)}, view);
+      const Rect2D shown = intersect({left + a.x - scroll_.x, top + a.y - row, static_cast<uint32_t>(a.width), static_cast<uint32_t>(a.height)}, view);
       if (shown.width && shown.height) r.fill_rect(shown, color);
     });
   };
@@ -898,6 +942,8 @@ bool PageView::scroll_key(const KeyArgs& args) {
     switch (args.usage) {
       case kUp: scroll_by_y(-step); return true;
       case kDown: scroll_by_y(step); return true;
+      case hardware::key::kLeft: if (!wide_) return false; scroll_by_x(-step); return true;
+      case hardware::key::kRight: if (!wide_) return false; scroll_by_x(step); return true;
       case kPageUp: scroll_by_y(-screen); return true;
       case kPageDown: scroll_by_y(screen); return true;
       case kSpace: scroll_by_y(shift ? -screen : screen); return true;
@@ -925,7 +971,7 @@ bool PageView::update_layer(graphics::IRenderer2D& r, const graphics::Rect2D& la
   graphics::Rect2D area = layer;
   if (!full) {
     const bool any = changed_object_count_ != 0 &&
-                     changed_objects_area(picture_->list, ArrayView<const uint32_t>(changed_objects_, changed_object_count_), left, top - scroll_y_, scroll_y_, layer, &area);
+                     changed_objects_area(picture_->list, ArrayView<const uint32_t>(changed_objects_, changed_object_count_), left - scroll_.x, top - scroll_.y, scroll_, layer, &area);
     changed_object_count_ = 0;
     if (!any) return true;   // (nothing to draw again: the layer as it is)
   }
@@ -935,11 +981,11 @@ bool PageView::update_layer(graphics::IRenderer2D& r, const graphics::Rect2D& la
   r.set_blend(graphics::BlendMode::Alpha);
   r.fill_rect(area, paper);
   paint::DisplayPainter page_painter(allocator(), *fonts_, objects_);
-  page_painter.paint(r, picture_->list, left, top - scroll_y_, area, scroll_y_);
+  page_painter.paint(r, picture_->list, left - scroll_.x, top - scroll_.y, area, scroll_);
   r.end_retained();
   if (full || fresh) {
     drawn_version_ = content_version_;
-    drawn_scroll_ = scroll_y_;
+    drawn_scroll_ = scroll_;
     changed_object_count_ = 0;
   }
   return true;
@@ -953,10 +999,10 @@ bool PageView::paint_from_thread(graphics::IRenderer2D& r, const graphics::Rect2
     if (!raster_.start(&PageView::raster_ready, this)) return false;
   }
   // a drawing when something changed: a new picture, a scroll, a new size, or objects whose pictures changed
-  if (asked_version_ != content_version_ || asked_scroll_ != scroll_y_ || asked_w_ != layer.width || asked_h_ != layer.height || changed_object_count_) {
-    raster_.request(picture_, content_version_, scroll_y_, layer.width, layer.height, paper, ArrayView<const uint32_t>(changed_objects_, changed_object_count_));
+  if (asked_version_ != content_version_ || asked_scroll_ != scroll_ || asked_w_ != layer.width || asked_h_ != layer.height || changed_object_count_) {
+    raster_.request(picture_, content_version_, scroll_, layer.width, layer.height, paper, ArrayView<const uint32_t>(changed_objects_, changed_object_count_));
     asked_version_ = content_version_;
-    asked_scroll_ = scroll_y_;
+    asked_scroll_ = scroll_;
     asked_w_ = layer.width;
     asked_h_ = layer.height;
     changed_object_count_ = 0;
@@ -1003,6 +1049,7 @@ void PageView::paint(Painter& painter) {
     measure();
     sync_scroll_bar();
     if (!picture_ || !fonts_ || usable <= 0) return;
+    if (wide_) painter.fill({usable, viewport_h_, static_cast<uint32_t>(ScrollBar::kThickness), static_cast<uint32_t>(ScrollBar::kThickness)}, painter.theme().face);   // (between the bars)
     // the page is drawn in the area left of the scroll bar, clipped to what is visible of it
     const graphics::Rect2D clip = painter.clip_rect();
     const int32_t left = painter.origin_x(), top = painter.origin_y();
@@ -1010,15 +1057,15 @@ void PageView::paint(Painter& painter) {
     int32_t y0 = top > static_cast<int32_t>(clip.y) ? top : static_cast<int32_t>(clip.y);
     int32_t x1 = static_cast<int32_t>(clip.x + clip.width), y1 = static_cast<int32_t>(clip.y + clip.height);
     if (x1 > left + usable) x1 = left + usable;
-    if (y1 > top + static_cast<int32_t>(bounds_.height)) y1 = top + static_cast<int32_t>(bounds_.height);
+    if (y1 > top + viewport_h_) y1 = top + viewport_h_;
     if (x1 <= x0 || y1 <= y0) return;
     // The page is kept as a picture of its own between frames, drawn again only where it changed (all of it for a new picture or a scroll, the
     // rectangles of the objects whose pictures changed for a video frame), and laid on the frame; a renderer that keeps no layers gets it drawn straight.
     graphics::IRenderer2D& r = painter.renderer();
-    const graphics::Rect2D layer{left, top, static_cast<uint32_t>(usable), bounds_.height};
+    const graphics::Rect2D layer{left, top, static_cast<uint32_t>(usable), static_cast<uint32_t>(viewport_h_)};
     const uint32_t opaque_paper = paper | 0xFF000000u;   // (the layer is laid on as it is: it must be opaque)
     if (paint_from_thread(r, layer, opaque_paper)) return paint_marks(r, painter, left, top, opaque_paper);
-    const bool full = drawn_version_ != content_version_ || drawn_scroll_ != scroll_y_;
+    const bool full = drawn_version_ != content_version_ || drawn_scroll_ != scroll_;
     bool laid = false;
     if (update_layer(r, layer, left, top, opaque_paper, full)) {
       laid = r.draw_retained(layer_key_, layer);
@@ -1027,7 +1074,7 @@ void PageView::paint(Painter& painter) {
     if (laid) return paint_marks(r, painter, left, top, opaque_paper);
     graphics::Rect2D view{x0, y0, static_cast<uint32_t>(x1 - x0), static_cast<uint32_t>(y1 - y0)};
     paint::DisplayPainter page_painter(allocator(), *fonts_, objects_);
-    page_painter.paint(r, picture_->list, left, top - scroll_y_, view, scroll_y_);
+    page_painter.paint(r, picture_->list, left - scroll_.x, top - scroll_.y, view, scroll_);
     paint_marks(r, painter, left, top, opaque_paper);
     return;
   }
@@ -1102,7 +1149,7 @@ static uint32_t acting_element(const browser::PagePicture& picture, uint32_t ser
     if (what.empty()) continue;
     if (kind) *kind = what;
     if (element) *element = n;
-    return (serial & 0xFF000000u) | n->serial;
+    return dom::framed_serial(dom::frame_tag_of(serial), n->serial);
   }
   return 0;
 }
@@ -1121,7 +1168,7 @@ bool PageView::page_elements(List<PageElement>* elements, String* text) const {
     const paint::Op& op = list.op(i);
     if (op.kind == paint::OpKind::PushTransform) {
       const paint::Affine around = depth && depth <= 32 ? open[depth - 1] : paint::Affine();
-      if (depth < 32) open[depth] = around * list.transform(op.data, scroll_y_);
+      if (depth < 32) open[depth] = around * list.transform(op.data, scroll_);
       ++depth;
       if (op.data == paint::kWindowTransform && window_depth == 0) window_depth = depth;
       continue;
@@ -1143,7 +1190,7 @@ bool PageView::page_elements(List<PageElement>* elements, String* text) const {
       if (!(l > -1e8 && t > -1e8 && r < 1e8 && b < 1e8)) continue;
       area.x = static_cast<int32_t>(l), area.y = static_cast<int32_t>(t), area.width = static_cast<int32_t>(r - l), area.height = static_cast<int32_t>(b - t);
     }
-    if (words && area.y < scroll_y_ + viewport_h_ && area.bottom() > scroll_y_) {
+    if (words && area.y < scroll_.y + viewport_h_ && area.bottom() > scroll_.y && area.x < scroll_.x + viewport_w_ && area.right() > scroll_.x) {
       if (baseline != INT32_MIN && op.baseline != baseline && !text->append("\n")) [[unlikely]] return false;
       baseline = op.baseline;
       if (!text->append(list.text(op))) [[unlikely]] return false;
@@ -1194,7 +1241,7 @@ void PageView::reveal_part(uint32_t key) {
   String text(allocator());
   if (!picture_mode_ || !page_elements(&elements, &text)) return;
   for (const PageElement& e : elements)
-    if (e.node == key && !e.fixed) scroll_to_row(e.area.y + e.area.height / 2 - viewport_h_ / 2);
+    if (e.node == key && !e.fixed) scroll_to_pixel({e.area.x >= scroll_.x && e.area.right() <= scroll_.x + viewport_w_ ? scroll_.x : e.area.x + e.area.width / 2 - viewport_w_ / 2, e.area.y + e.area.height / 2 - viewport_h_ / 2});
 }
 
 void PageView::describe(ControlDescription* out) const {
@@ -1227,8 +1274,8 @@ void PageView::describe(ControlDescription* out) const {
     if (!out->wants_more()) break;
     // On show: where a click would find it (not what something covers, or a box around it hides).
     Rect2D area{};
-    const int64_t y = int64_t{e.area.y} - scroll_y_;
-    if (y < viewport_h_ && y + e.area.height > 0) area = intersect({e.area.x, static_cast<int32_t>(y), static_cast<uint32_t>(e.area.width), static_cast<uint32_t>(e.area.height)}, {0, 0, static_cast<uint32_t>(viewport_w_), static_cast<uint32_t>(viewport_h_)});
+    const int64_t x = int64_t{e.area.x} - scroll_.x, y = int64_t{e.area.y} - scroll_.y;
+    if (y < viewport_h_ && y + e.area.height > 0 && x < viewport_w_ && x + e.area.width > 0) area = intersect({static_cast<int32_t>(x), static_cast<int32_t>(y), static_cast<uint32_t>(e.area.width), static_cast<uint32_t>(e.area.height)}, {0, 0, static_cast<uint32_t>(viewport_w_), static_cast<uint32_t>(viewport_h_)});
     paint::HitResult found;
     const bool there = area.width && area.height && hit(area.x + static_cast<int32_t>(area.width / 2), area.y + static_cast<int32_t>(area.height / 2), &found) && acting_element(*picture_, found.node) == e.node;
     ControlDescription::Part* p = out->add(e.name.empty() ? e.text : e.name, there ? area : Rect2D{}, e.node, StringView(), e.kind);

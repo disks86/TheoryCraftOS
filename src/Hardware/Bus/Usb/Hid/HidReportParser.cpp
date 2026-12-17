@@ -27,6 +27,8 @@ constexpr uint16_t kPageButton = 0x09;
 constexpr uint16_t kUsageX = 0x30;
 constexpr uint16_t kUsageY = 0x31;
 constexpr uint16_t kUsageWheel = 0x38;
+constexpr uint16_t kPageConsumer = 0x0C;
+constexpr uint16_t kUsageAcPan = 0x0238;
 
 constexpr uint32_t kMaxUsages = 16;
 
@@ -128,6 +130,8 @@ bool parse_hid_pointer(ConstByteView descriptor, HidPointerLayout* out) {
               if (usage == kUsageX) assign(out->x, s, at, relative);
               else if (usage == kUsageY) assign(out->y, s, at, relative);
               else if (usage == kUsageWheel) assign(out->wheel, s, at, relative);
+            } else if (s.usage_page == kPageConsumer && usage == kUsageAcPan) {
+              assign(out->pan, s, at, relative);
             }
             if (s.report_id) out->report_id = s.report_id;
           }

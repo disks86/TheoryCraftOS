@@ -335,7 +335,7 @@ class Builder {
       switch (op.kind) {
         case OpKind::PushTransform: {
           // (what is fixed to the window can be anywhere on the page)
-          bounds = union_of(bounds, op.data == kWindowTransform ? kEverywhere : transformed_bounds(out_.transform(op.data, 0), op.rect));
+          bounds = union_of(bounds, op.data == kWindowTransform ? kEverywhere : transformed_bounds(out_.transform(op.data, ScrollOffset()), op.rect));
           const uint64_t close = out_.group_end(i);
           i = close < end ? close : end;
           break;
@@ -1306,14 +1306,14 @@ class Builder {
     Op move;
     move.kind = OpKind::PushTransform;
     move.node = iframe;
-    move.rect = {0, page.scroll_y, content.width, content.height};
-    failed_ |= !out_.add_transform(Affine::translation(content.x, content.y - page.scroll_y), &move.data);
+    move.rect = {page.scroll.x, page.scroll.y, content.width, content.height};
+    failed_ |= !out_.add_transform(Affine::translation(content.x - page.scroll.x, content.y - page.scroll.y), &move.data);
     add(move);
-    failed_ |= !out_.append(*page.list, page.scroll_y, [&](uint32_t node) { return options_.frames->frame_node(iframe, node); });
+    failed_ |= !out_.append(*page.list, page.scroll, [&](uint32_t node) { return options_.frames->frame_node(iframe, node); });
     Op back;
     back.kind = OpKind::PopTransform;
     add(back);
-    paint_scroll_bars(frame_scroll_area(iframe, content, page.list->height(), page.scroll_y, page.user_scroll));
+    paint_scroll_bars(frame_scroll_area(iframe, content, page));
     pop_clip();
   }
 

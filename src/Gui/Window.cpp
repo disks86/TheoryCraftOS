@@ -487,7 +487,10 @@ void Window::run_drop(void* window, Control& target) {
   target.on_drop(text.view(), at.x, at.y, source);
 }
 
-void Window::mouse_wheel(int32_t x, int32_t y, int32_t delta) {
+void Window::mouse_wheel(int32_t x, int32_t y, int32_t delta) { turn_wheel(x, y, delta, false); }
+void Window::mouse_wheel_x(int32_t x, int32_t y, int32_t delta) { turn_wheel(x, y, delta, true); }
+
+void Window::turn_wheel(int32_t x, int32_t y, int32_t delta, bool sideways) {
   UiGuard lock(this);
   Point origin;
   Control* target = target_at(x, y, &origin);
@@ -497,8 +500,16 @@ void Window::mouse_wheel(int32_t x, int32_t y, int32_t delta) {
   MouseArgs a;
   a.x = x - at.x;
   a.y = y - at.y;
-  a.wheel = delta;
-  target->on_mouse_wheel(a);
+  if (sideways) {
+    a.wheel_x = delta;
+    target->on_mouse_wheel_x(a);
+  } else if ((held_modifiers() & hardware::modifier::kShift) && target->scrolls_sideways()) {   // (down goes to the right)
+    a.wheel_x = -delta;
+    target->on_mouse_wheel_x(a);
+  } else {
+    a.wheel = delta;
+    target->on_mouse_wheel(a);
+  }
   mark_dirty();
 }
 

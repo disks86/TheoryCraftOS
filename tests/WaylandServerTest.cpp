@@ -1019,6 +1019,14 @@ static void test_seat() {
   CHECK(a.take(pa, 6).u(0) == 0);
   CHECK(a.take(pa, 9).i(1) == -120);
   CHECK(a.take(pa, 4).i(2) == -15 * 256);
+  // ... pushed sideways: the horizontal axis, to the right is positive
+  a.drop_events();
+  server.mouse_wheel_x(2);
+  CHECK(a.take(pa, 6).u(0) == 0);
+  auto step = a.take(pa, 9);
+  CHECK(step.u(0) == 1 && step.i(1) == 240);
+  step = a.take(pa, 4);
+  CHECK(step.u(1) == 1 && step.i(2) == 30 * 256);
   // the cursor a client sets
   desktop::IWindowsSession::Pointer ptr;
   server.pointer(&ptr);

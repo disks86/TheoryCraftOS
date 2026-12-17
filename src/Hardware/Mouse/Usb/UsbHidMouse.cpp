@@ -75,7 +75,7 @@ void UsbHidMouse::on_release_all() {
   if (last_.buttons == 0) return;
   MouseEvent e = last_;
   e.buttons = 0;
-  e.dx = e.dy = e.wheel = 0;
+  e.dx = e.dy = e.wheel = e.wheel_x = 0;
   last_ = e;
   push(e);
 }
@@ -103,6 +103,7 @@ void UsbHidMouse::fetch() {
       e.y = y < 0 ? 0 : static_cast<uint32_t>(y);
     }
     e.wheel = hid_extract(received, layout_.wheel, id);  // HID +wheel is away from the user
+    e.wheel_x = hid_extract(received, layout_.pan, id);  // ... and +pan to the right
     last_ = e;
     push(e);
   }

@@ -166,6 +166,7 @@ class Window final : public Control {
   void mouse_move(int32_t x, int32_t y);
   void mouse_button(int32_t x, int32_t y, MouseButton button, bool pressed);
   void mouse_wheel(int32_t x, int32_t y, int32_t delta);
+  void mouse_wheel_x(int32_t x, int32_t y, int32_t delta);   // sideways: to the right is positive
   // Where the pointer is, whether a button is held down on a control (or a drag runs), and the control a press at (x, y) would go to (null: none). UI lock.
   Point pointer() const { return cursor_; }
   bool pointer_busy() const { return captured_ || drag_source_; }
@@ -287,6 +288,7 @@ class Window final : public Control {
   Control* popup_owner_ = nullptr;
   KeyFilter key_filter_ = nullptr;
   void* key_filter_context_ = nullptr;
+  void turn_wheel(int32_t x, int32_t y, int32_t delta, bool sideways);
   uint8_t held_modifiers_ = 0;                  // (atomic: set by the input pump, read by controls)
   uint8_t lock_keys_ = hardware::lock_key::kInitial;   // (atomic: set by the input pump, read by controls)
   Control* drag_source_ = nullptr;
