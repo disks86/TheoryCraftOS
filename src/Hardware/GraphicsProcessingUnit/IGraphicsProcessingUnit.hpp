@@ -20,6 +20,7 @@
 #include <stdint.h>
 #include "Hardware/Bus/Pci/IPciBus.hpp"
 #include "Hardware/IHardware.hpp"
+#include "Utility/ArrayView.hpp"
 
 namespace hardware {
 
@@ -60,6 +61,9 @@ class IGraphicsProcessingUnit : public IHardware {
     for (uint32_t j = 0; j < h; ++j)
       for (uint32_t i = 0; i < w; ++i) put_pixel(x + i, y + j, pixels[uint64_t{j} * pitch_pixels + i]);
   }
+  // Reads the screen back: width() x height() pixels of 0xFFRRGGBB, row by row. False if the device cannot, or `out` is not exactly that large. Slow
+  // (video memory is not cached), and it may catch a frame half drawn: for pictures of the screen.
+  virtual bool read_screen(ArrayView<uint32_t> out) const { (void)out; return false; }
   // Makes everything drawn so far visible. Direct framebuffers show drawing at once; a GPU that
   // keeps its screen in separate memory (virtio-gpu) copies the changes over here.
   virtual void present() {}

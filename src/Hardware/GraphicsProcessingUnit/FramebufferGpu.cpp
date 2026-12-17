@@ -110,6 +110,19 @@ ArrayView<uint32_t> FramebufferGpu::row(uint32_t y) const {
   return memory_.subview(static_cast<uint64_t>(y) * pitch_, uint64_t{width_} * 4).cast<uint32_t>();
 }
 
+bool FramebufferGpu::read_screen(ArrayView<uint32_t> out) const {
+  const uint32_t width = width_, height = height_;
+  if (memory_.empty() || out.size() != uint64_t{width} * height) [[unlikely]] return false;
+  for (uint32_t y = 0; y < height; ++y) {
+    const ArrayView<uint32_t> to = out.subview(uint64_t{y} * width, width);
+    const ArrayView<const uint32_t> from = row(y);
+    if (bgr_) copy_pixels_masked(to, from, 0x00FFFFFF);
+    else copy_pixels_swapped(to, from);
+    for (uint32_t& pixel : to) pixel |= 0xFF000000;
+  }
+  return true;
+}
+
 void FramebufferGpu::put_pixel(uint32_t x, uint32_t y, uint32_t color) {
   if (memory_.empty() || x >= width_ || y >= height_) return;
   row(y)[x] = native(color);

@@ -449,6 +449,19 @@ struct MemoryAttributeProtocol {
   Status (*set_memory_attributes)(MemoryAttributeProtocol*, uint64_t base, uint64_t length, uint64_t attributes);     // sets the given bits
   Status (*clear_memory_attributes)(MemoryAttributeProtocol*, uint64_t base, uint64_t length, uint64_t attributes);   // clears the given bits
 };
+// EFI_CPU_ARCH_PROTOCOL (UEFI PI specification, volume 2, 12.3): the firmware's CPU driver. Only what is used here has a type.
+struct CpuArchProtocol {
+  void* flush_data_cache;
+  void* enable_interrupt;
+  void* disable_interrupt;
+  void* get_interrupt_state;
+  void* init;
+  void* register_interrupt_handler;
+  void* get_timer_value;
+  // Without a bit for the kind of caching, only the permissions change: to exactly those given (no kMemoryXp: executable, no kMemoryRo: writable).
+  Status (*set_memory_attributes)(CpuArchProtocol*, uint64_t base, uint64_t length, uint64_t attributes);
+};
+constexpr Guid kCpuArchGuid = {0x26baccb1, 0x6f42, 0x11d4, {0xbc, 0xe7, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81}};
 constexpr Guid kMemoryAttributeGuid = {
     0xf4560cf6, 0x40ec, 0x4b4a, {0xa1, 0x92, 0xbf, 0x1d, 0x57, 0xd0, 0xb1, 0x89}};
 

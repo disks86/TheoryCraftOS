@@ -87,6 +87,7 @@ static void test_commands() {
   };
   CHECK(feed("restart\n") == std::vector<HostCommand>{HostCommand::Restart});
   CHECK(feed("poweroff\r\nrestart\n") == (std::vector<HostCommand>{HostCommand::PowerOff, HostCommand::Restart}));
+  CHECK(feed("picture\npicture\npoweroff\n") == (std::vector<HostCommand>{HostCommand::Picture, HostCommand::Picture, HostCommand::PowerOff}));
   CHECK(feed("restart").empty());
   CHECK(feed("\nRESTART\nrestart now\n").empty());
   CHECK(feed(std::string(1000, 'x') + "restart\n").empty());                                                          // (too long: the whole line is dropped)

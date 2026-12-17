@@ -98,6 +98,7 @@ HostCommand HostCommandReader::take(char c) {
   const HostCommand command = overlong_                  ? HostCommand::None
                               : line_.view() == "restart"  ? HostCommand::Restart
                               : line_.view() == "poweroff" ? HostCommand::PowerOff
+                              : line_.view() == "picture"  ? HostCommand::Picture
                                                            : HostCommand::None;
   line_.clear();
   overlong_ = false;

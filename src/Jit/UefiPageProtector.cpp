@@ -26,9 +26,21 @@ UefiPageProtector::UefiPageProtector(efi::SystemTable* system_table) {
       system_table->boot_services->locate_protocol(&efi::kMemoryAttributeGuid, nullptr, reinterpret_cast<void**>(&protocol)) == efi::kSuccess && protocol &&
       protocol->set_memory_attributes && protocol->clear_memory_attributes)
     protocol_ = protocol;
+#if defined(__aarch64__)
+  efi::CpuArchProtocol* cpu = nullptr;
+  if (!protocol_ && system_table && system_table->boot_services &&
+      system_table->boot_services->locate_protocol(&efi::kCpuArchGuid, nullptr, reinterpret_cast<void**>(&cpu)) == efi::kSuccess && cpu && cpu->set_memory_attributes)
+    cpu_ = cpu;
+#endif
 }
 
 bool UefiPageProtector::protect(uint64_t base, uint64_t length, PageAccess access) {
+  if (cpu_) {
+    efi::CpuArchProtocol* cpu = cpu_;
+    efi::Status changed = efi::kSuccess;
+    kernel::firmware([&] { changed = cpu->set_memory_attributes(cpu, base, length, access == PageAccess::ReadExecute ? efi::kMemoryRo : efi::kMemoryXp); });
+    return changed == efi::kSuccess;
+  }
   if (!protocol_) return true;
   efi::MemoryAttributeProtocol* protocol = protocol_;
   // The order keeps W^X: to make code, "read-only" is set before "no-execute" is cleared; to make data, "no-execute" is set before "read-only" is cleared.

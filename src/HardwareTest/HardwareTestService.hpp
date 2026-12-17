@@ -18,7 +18,9 @@
 
 #pragma once
 #include <stdint.h>
+#include "Allocators/IAllocator.hpp"
 #include "FileSystem/IFileSystem.hpp"
+#include "Hardware/GraphicsProcessingUnit/IGraphicsProcessingUnit.hpp"
 #include "HardwareTest/HardwareTestRequest.hpp"
 #include "Kernel/Thread.hpp"
 #include "Network/NetworkStackSet.hpp"
@@ -34,6 +36,9 @@ namespace hardware_test {
 // The connection: the machine connects and sends "TCOS-HARDWARE-TEST 1 <token> <position>\n", then the log from that position on, with a NUL byte
 // once a second while it is alive (so the runner tells a quiet machine from a dead one). The runner may send a HostCommand line. A lost
 // connection is made again, from the last byte the runner acknowledged. The machine closes it in order when it shuts down.
+//
+// The command "picture" is answered on a second connection: "TCOS-HARDWARE-PICTURE 1 <token> <bytes>\n" and a PNG file of that size, read back from
+// the screen's own memory (0 bytes if that cannot be done). It comes from the thread that sends the log, so a hung desktop can be seen too.
 class Service {
  public:
   Service() = default;
@@ -51,6 +56,8 @@ class Service {
   // The network is up (DHCP may still be running): starts the thread that sends the log. The stacks must outlive stop_network().
   // Called by the main thread, whose call stack is logged whenever neither the log nor main_thread_alive() moved for kQuietUs; [image_low, image_high) is the kernel's image.
   [[nodiscard]] bool start_network(network::IStackProvider& stacks, uint64_t image_low, uint64_t image_high);
+  // The screen that pictures are taken of, and memory for them. Before start_network(); both must outlive stop_network().
+  void set_screen(const hardware::IGraphicsProcessingUnit* screen, allocators::IAllocator& allocator) { screen_ = screen; allocator_ = &allocator; }
   void main_thread_alive() { __atomic_fetch_add(&main_rounds_, 1, __ATOMIC_RELAXED); }   // (the desktop's loop, every round)
   // Sends what is left (for two seconds at most) and closes the connection.
   void stop_network();
@@ -70,9 +77,13 @@ class Service {
   // One connection, from connecting to its end; *position is where the next one goes on.
   void run_connection(network::INetworkStack& stack, uint64_t* position);
   void watch_main_thread(uint64_t now);
+  // Sends a picture of the screen over a connection of its own.
+  void send_picture(network::INetworkStack& stack);
   bool stopping() const { return __atomic_load_n(&stop_network_, __ATOMIC_ACQUIRE); }
 
   Optional<Request> request_;
+  const hardware::IGraphicsProcessingUnit* screen_ = nullptr;
+  allocators::IAllocator* allocator_ = nullptr;
   network::IStackProvider* stacks_ = nullptr;
   filesystem::IFileSystem* files_ = nullptr;
   kernel::Thread* network_thread_ = nullptr;

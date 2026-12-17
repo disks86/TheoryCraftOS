@@ -143,7 +143,7 @@ void smp_check() {
 struct JitHandles {
   jit::CodePool pool;
   jit::CrossCoreInstructionSync sync;
-  jit::UefiPageProtector protector;   // (the firmware's memory attribute protocol)
+  jit::UefiPageProtector protector;   // (through the firmware)
   jit::ProtectedCodeMemory memory;
   JitHandles(allocators::IAllocator& allocator, efi::SystemTable* st) : pool(allocator, 8), protector(st), memory(pool, protector, &sync) {}
 };
@@ -306,6 +306,9 @@ extern "C" efi::Status efi_main(efi::Handle image, efi::SystemTable* st) {
   // Before any driver of ours gives a device an address: devices reach only the memory meant for them.
   arch::DeviceProtection device_protection(st, acpi, ram, allocator, cpu);
   if (acpi_ok) device_protection.start();
+#ifdef TCOS_IOMMU_CHECK
+  device_protection.check();
+#endif
 
   hardware::GpuContext context{st, nullptr, {}, &allocator};
   hardware::UefiGopGpu gpu(context);
