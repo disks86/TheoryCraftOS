@@ -55,17 +55,22 @@ which functions are left.
   missing flush is found. Also damaged ACPI tables, units that stop answering, and several threads that allocate and free.
 - `tests/run_host_tests.sh IommuStreamTest`: the same for SMMUv3 and the RISC-V IOMMU. The simulated units act on each register access
   (`tests/simulated_mmio`) and check that the driver keeps the order the specifications ask for.
+- AArch64 and RISC-V in QEMU: build with `-DTCOS_IOMMU_CHECK=ON` and start the machine with `-device edu,dma_mask=0xffffffff`, and with
+  `-machine virt,iommu=smmuv3` or `-device riscv-iommu-pci`. At boot QEMU's `edu` device then tries to reach memory that is its own, is not, was
+  freed, and while the firmware has the device; the log says `IOMMU: check passed` or what went wrong. Passed with QEMU 10.0.13: SMMUv3 with stage 1
+  and with stage 2, at EL1 and EL2, GICv2 and GICv3 with ITS, 2 and 6 GiB; RISC-V with both stages and with either one. QEMU's RISC-V unit does not
+  show a missing flush of freed memory (its SMMUv3 does); only the simulated unit does.
 - QEMU (x86): `scripts/qemu-run.py ... -- -device intel-iommu` or `-device amd-iommu`. QEMU's virtio devices go around the IOMMU unless they have
   `iommu_platform=on,disable-legacy=on`. QEMU 10.0's AMD unit stops a refused request but did not log it, so there is no line for it there.
 
 ## Not done
 
-- **Never run on a real machine.** Only simulated units and QEMU's have been tried.
+- **Never run on a real machine.** Only simulated units and QEMU's have been tried, on all architectures. QEMU 10.0 gives RISC-V no RIMT, so that table was
+  only tried with simulated units.
 - Devices are not kept apart from each other: all share one set of device memory.
 - Interrupts: a device can send any interrupt message. Interrupt remapping is not used for protection.
 - Graphics cards that the firmware showed its picture with keep reaching all memory: their drivers copy from ordinary memory.
 - Units of PCI segments other than 0 are turned off.
-- **The AArch64 and RISC-V images with an IOMMU have never been booted**, not even in QEMU. Their units were only simulated.
 - SMMUv2 has no driver: it is turned off, and the log says so.
 - ARM and RISC-V machines that describe themselves with a device tree and not with ACPI: their units are not found.
 - Requests with a PASID. The AMD NPU driver uses PASID 0 only; if its device tags requests with it, they are refused.
