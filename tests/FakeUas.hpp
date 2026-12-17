@@ -45,6 +45,8 @@ struct FakeUasHost final : IUsbHostController {
   uint8_t alternate = 0;
   uint32_t set_interfaces = 0;
   bool fail_inquiry = false;
+  bool no_medium = false;          // an empty card reader: TEST UNIT READY says NOT READY, medium not present
+  int ready_asked = 0;             // TEST UNIT READY commands received
   uint64_t medium_error_lba = ~0ull;
   int unit_attentions = 0;
   uint64_t cancels = 0, commands_seen = 0;
@@ -91,7 +93,11 @@ struct FakeUasHost final : IUsbHostController {
       return fail(6);
     }
     switch (op) {
-      case 0x00: case 0x35: return o;   // TEST UNIT READY, SYNCHRONIZE CACHE
+      case 0x00:
+        ++ready_asked;
+        if (no_medium) return fail(2);
+        return o;
+      case 0x35: return o;   // TEST UNIT READY, SYNCHRONIZE CACHE
       case 0x25: o.data_in = true; o.bytes = 8; return o;
       case 0x28: case 0x2A: case 0x88: case 0x8A: {
         const bool sixteen = op == 0x88 || op == 0x8A;
@@ -138,6 +144,7 @@ struct FakeUasHost final : IUsbHostController {
       out[16] = 0x70;
       out[18] = key;
       out[23] = 10;
+      out[28] = key == 2 ? 0x3A : 0;   // (NOT READY here is always for want of a medium)
     }
     *moved = 16 + length;
   }

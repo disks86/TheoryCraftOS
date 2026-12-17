@@ -25,13 +25,16 @@
 
 namespace hardware {
 
-// Polls `done()` until it returns true or `timeout_ms` passes (firmware timer).
+// Polls `done()` until it returns true or `timeout_ms` passes. The time is the clock's: a sleep of 200 us takes a tick of the
+// scheduler (about 1 ms), so adding up what was asked for made a wait several times as long as it should be. The sum is a second
+// limit, for where the clock does not run yet (before delay_init() it stands at 0).
 template <class F>
 bool wait_for(efi::SystemTable* st, uint32_t timeout_ms, F&& done) {
   // Poll fast at first (most devices answer within microseconds), then back off
   // to sleeping so a slow device does not keep a core busy.
+  const uint64_t limit = uint64_t{timeout_ms} * 1000, start = uptime_us();
   uint64_t waited = 0;
-  while (waited < uint64_t{timeout_ms} * 1000) {
+  while (waited < limit && uptime_us() - start < limit) {
     if (done()) return true;
     const uint64_t step = waited < 2000 ? 10 : 200;
     delay_us(step);

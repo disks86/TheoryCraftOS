@@ -77,7 +77,7 @@ class UasStorageDevice final : public StorageDeviceBase {
     ByteView data;             // kSlotBytes, in one 64 KiB window
     uint32_t tokens[3] = {};   // status, data, command (submit_bulk)
     bool pending[3] = {};
-    uint8_t sense_key = 0;
+    scsi::Sense sense;
     uint8_t serial_result = 0;   // without streams: what the exchange done by start() gave (a Result), for finish
   };
 
@@ -86,8 +86,9 @@ class UasStorageDevice final : public StorageDeviceBase {
   Result finish(uint32_t t);
   // Without streams: the whole exchange, one command at a time (under mutex_).
   Result exchange_serial(uint32_t t, ConstByteView cdb, uint64_t bytes, bool data_in);
-  // A small command through tag `t`'s buffer (`data` at most kSlotBytes), retried while the device reports UNIT ATTENTION or NOT READY.
-  bool run(ConstByteView cdb, ByteView data, bool data_in);
+  // A small command through tag `t`'s buffer (`data` at most kSlotBytes), retried while the device reports UNIT ATTENTION or NOT READY
+  // (unless it is for want of a medium). `sense`, if given, gets the reason of the last failure.
+  bool run(ConstByteView cdb, ByteView data, bool data_in, scsi::Sense* sense = nullptr);
   Result command(uint32_t t, ConstByteView cdb, ByteView data, bool data_in);
   bool run_blocks(bool write, uint64_t lba, ByteView into, ConstByteView from);
   // The command on tag `t` with its data already in (or going to) the tag's buffer: queued (streams) or done at once (without; the
