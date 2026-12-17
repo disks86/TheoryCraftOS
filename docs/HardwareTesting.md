@@ -154,7 +154,7 @@ hardware's start uses `--until 'Boot: (hardware ready|[0-9]+ failures)'`.
 - Where those 31 seconds go (Framework Desktop, by the kernel's own clock): 21 until the runner has chosen the drive in the firmware's boot menu
   (it presses the key for 18 seconds and waits 2 more, however early the menu is there), 2.7 while the firmware loads the kernel, and 7 in the kernel:
   2.3 until the network is up (1.8 of them starting USB), 2.8 until the desktop is started, 7.0 until the last line (2.0 of them waiting for
-  the USB4 router, which does not answer). The runner counts from when it sees the machine on, about 3 seconds later than the processor does.
+  the USB4 router, which does not answer; since then that happens on a thread of its own, `ThunderboltStartup.hpp`, and the last line but its own comes at 5.0). The runner counts from when it sees the machine on, about 3 seconds later than the processor does.
 - The kernel may stop where QEMU never does. When neither the log nor the desktop's loop moves for 15 seconds, the log gets the main thread's
   call stack ("Main thread: quiet for 15 s, ...", five times at most), and the runner prints it with the names of the functions. Return
   addresses are picked off the stack, so a name may be a leftover of an earlier call.

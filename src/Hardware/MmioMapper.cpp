@@ -24,6 +24,7 @@ bool MmioMapper::add(uint64_t physical, uint64_t length, MmioKind kind, bool kep
   if (length == 0 || physical + length < physical) return false;
   const uint64_t start = physical & ~0xFFFull, end = (physical + length + 0xFFF) & ~0xFFFull;
   if (ram_.overlaps_memory(start, end - start)) return false;
+  kernel::ScopedMutex guard(mutex_);
   // the same window again, or one that clashes
   for (uint32_t i = 0; i < count_; ++i) {
     Mapping& m = mappings_[i];
@@ -51,6 +52,7 @@ bool MmioMapper::ensure_mapped(uint64_t physical, uint64_t length, MmioRegion* r
 
 void MmioMapper::release(const MmioRegion& region) {
   const uint64_t start = region.address() & ~0xFFFull, end = (region.address() + region.length() + 0xFFF) & ~0xFFFull;
+  kernel::ScopedMutex guard(mutex_);
   for (uint32_t i = 0; i < count_; ++i)
     if (mappings_[i].start == start && mappings_[i].end == end) {
       if (--mappings_[i].uses == 0) mappings_[i] = mappings_[--count_];
