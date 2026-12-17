@@ -19,6 +19,7 @@
 #include "Paint/PaintBuilder.hpp"
 #include "Dom/Form.hpp"
 #include "Font/BidiClass.hpp"
+#include "Browser/DatePicker.hpp"
 #include "Paint/ControlText.hpp"
 #include "Paint/Raster.hpp"
 #include "Paint/Tiling.hpp"
@@ -179,21 +180,22 @@ class Builder {
           ClipChain below = e.clips;
           if (inside.count > chain.count && below.count < kMaxClipRefs) below.refs[below.count++] = inside.refs[inside.count - 1];
           gather(cid, cx, cy, out, below);
-          add_bars(cid, from, e.clips, out);
+          add_bars(cid, cx, cy, from, e.clips, out);
         }
         continue;
       }
       if (c.floated || c.kind == BoxKind::InlineBlock || (c.kind == BoxKind::Replaced && c.is_inline_level())) continue;   // (painted as units, with what is in them)
       gather(cid, cx, cy, out, inside);
-      add_bars(cid, from, chain, out);
+      add_bars(cid, cx, cy, from, chain, out);
     }
   }
 
   // The scroll bars of `id` come after the contexts from `from` on that are inside it, whatever their z-index, and so below what comes over those.
-  void add_bars(BoxId id, uint64_t from, const ClipChain& clips, List<Entry>* out) {
-    if (!area_of(id)) return;
+  void add_bars(BoxId id, LayoutUnit ax, LayoutUnit ay, uint64_t from, const ClipChain& clips, List<Entry>* out) {
+    if (!area_of(id) && !has_handle(tree_.box(id))) return;
     Entry e;
     e.id = id;
+    e.ax = ax, e.ay = ay;
     e.bars = true;
     e.order = order_++;
     e.clips = clips;
@@ -213,7 +215,7 @@ class Builder {
   void paint_entry(const Entry& e) {
     for (uint32_t k = 0; k < e.clips.count; ++k) push_clip(tree_.box(e.clips.refs[k].id), e.clips.refs[k].ax, e.clips.refs[k].ay);
     if (e.bars) {
-      paint_scroll_bars(e.id);
+      paint_scroll_bars(e.id, e.ax, e.ay);
     } else {
       const uint64_t window_op = open_window(e.id);
       paint_context(e.id, e.ax, e.ay);
@@ -266,7 +268,7 @@ class Builder {
       if (e.z >= 0) paint_in_clip(e);
 
     if (b.look == layout::ControlLook::Field || b.look == layout::ControlLook::Area) paint_caret(id, ax, ay);
-    if (clipped && whole) paint_scroll_bars(id);   // (the context around a box that only is positioned paints them: add_bars)
+    if (clipped && whole) paint_scroll_bars(id, ax, ay);   // (the context around a box that only is positioned paints them: add_bars)
     if (clipped) pop_clip();
     paint_outline(id, ax, ay);
     if (layer && !failed_) {
@@ -662,6 +664,14 @@ class Builder {
       const IRect inner = snap(ax + b.content_left(), ay, b.content_width(), b.height);
       op.rect.x = inner.x;
       op.rect.width = inner.width;
+      if (has_picker(b)) {   // (and off the button)
+        const IRect outer = snap(ax, ay, b.width, b.height);
+        const bool rtl = b.style.direction == browser::Direction::Rtl;
+        int32_t over = rtl ? outer.x + browser::DatePicker::kButton - inner.x : inner.right() - (outer.right() - browser::DatePicker::kButton);
+        over = over < 0 ? 0 : over < op.rect.width ? over : op.rect.width;
+        op.rect.width -= over;
+        op.rect.x += rtl ? over : 0;
+      }
       op.radii = graphics::CornerRadii();
     }
     add(op);
@@ -669,9 +679,28 @@ class Builder {
   }
 
   // The scroll bars lie over the content at the right and the bottom: the strip, and the part that shows where the box is (grey on grey: seen on light and dark).
-  void paint_scroll_bars(BoxId id) {
+  void paint_scroll_bars(BoxId id, LayoutUnit ax, LayoutUnit ay) {
     if (const ScrollArea* area = area_of(id)) paint_scroll_bars(*area);
+    const Box& b = tree_.box(id);
+    if (!has_handle(b)) return;
+    // the handle that changes the size of the box: two slanted lines in the corner
+    const bool rtl = b.style.direction == browser::Direction::Rtl;
+    const IRect inner = snap(ax + b.border.left, ay + b.border.top, b.width - b.border.horizontal(), b.height - b.border.vertical());
+    if (inner.width < kResizeHandle || inner.height < kResizeHandle) return;
+    const IRect handle{rtl ? inner.x : inner.right() - kResizeHandle, inner.bottom() - kResizeHandle, kResizeHandle, kResizeHandle};
+    const int32_t corner = rtl ? handle.x + 2 : handle.right() - 2, way = rtl ? 1 : -1, bottom = handle.bottom() - 2;
+    constexpr int32_t kLines[] = {10, 5};
+    for (const int32_t far : kLines) stroke(corner + way * far, bottom, corner, bottom - far, 1, 0xFF767676u);
+    Op op;
+    op.kind = OpKind::Hit;
+    op.node = b.node;
+    op.rect = handle;
+    using browser::Cursor;
+    using browser::Resize;
+    op.cursor = static_cast<uint8_t>(b.style.resize == Resize::Horizontal ? Cursor::EwResize : b.style.resize == Resize::Vertical ? Cursor::NsResize : rtl ? Cursor::NeswResize : Cursor::NwseResize);
+    add(op);
   }
+  static bool has_handle(const Box& b) { return b.style.resize != browser::Resize::None && clips(b) && b.kind != BoxKind::Inline && b.kind != BoxKind::Root && b.node != 0; }
   void paint_scroll_bars(const ScrollArea& area) {
     for (const bool vertical : kBothWays) {
       if (vertical ? !area.has_bar_y() : !area.has_bar_x()) continue;
@@ -735,6 +764,7 @@ class Builder {
     if (!s.box_shadow.empty() && options_.sheet) paint_shadows(b, ax, ay, rect, radii, true);
     if (!native && !(b.look == layout::ControlLook::Fieldset && paint_fieldset_border(b, rect, radii))) paint_border(b, rect, radii);
     if (b.look == layout::ControlLook::Menu) paint_menu(id, ax, ay);
+    if (b.look == layout::ControlLook::Field) paint_picker_button(id, ax, ay);
     if (b.kind == BoxKind::Replaced) paint_replaced(id, ax, ay);
   }
 
@@ -1457,12 +1487,98 @@ class Builder {
     stroke(x + size, y + size, x + 2 * size, y, 2, ink);
   }
 
+  // Does the field open a calendar or a clock?
+  bool has_picker(const Box& b) const {
+    const dom::Node* n = b.look == layout::ControlLook::Field ? control_of(b) : nullptr;
+    return n && n->is_tag("input") && dom::is_date_type(dom::input_type(n));
+  }
+  // The button at the end of such a field: a small calendar, or a clock.
+  void paint_picker_button(BoxId id, LayoutUnit ax, LayoutUnit ay) {
+    const Box& b = tree_.box(id);
+    if (!has_picker(b)) return;
+    const dom::Node* n = control_of(b);
+    if (options_.picker && options_.picker->open_for() == b.node) popup_of_ = id, popup_x_ = ax, popup_y_ = ay, popup_in_window_ = in_window_;
+    const IRect rect = snap(ax, ay, b.width, b.height);
+    if (rect.width < 2 * browser::DatePicker::kButton || rect.height < 14) return;
+    const bool rtl = b.style.direction == browser::Direction::Rtl;
+    const int32_t size = 12, x = rtl ? rect.x + (browser::DatePicker::kButton - size) / 2 : rect.right() - (browser::DatePicker::kButton + size) / 2, y = rect.y + (rect.height - size) / 2;
+    const uint32_t ink = faded(ink_of(b.style), dom::is_disabled(n) || dom::is_read_only(n));
+    if (dom::input_type(n) == dom::InputType::Time) {
+      frame({x, y, size, size}, ink, size / 2.0f);
+      fill({x + size / 2, y + 3, 1, 4}, ink);
+      fill({x + size / 2, y + 6, 3, 1}, ink);
+      return;
+    }
+    frame({x, y + 1, size, size - 1}, ink, 1);
+    fill({x, y + 1, size, 3}, ink);
+    fill({x + 2, y - 1, 1, 2}, ink);
+    fill({x + size - 3, y - 1, 1, 2}, ink);
+    for (int32_t k = 0; k < 6; ++k) fill({x + 2 + k % 3 * 3, y + 6 + k / 3 * 3, 2, 2}, ink);
+  }
+
+  // The open calendar or clock, over everything else on the page.
+  void paint_picker(const Box& b, const dom::Node* field) {
+    constexpr uint32_t kChosen = 0xFF1967D2u, kQuiet = 0xFF6B6B6Bu, kOff = 0xFFB4B4B4u, kInk = 0xFF000000u;
+    browser::DatePicker& picker = *options_.picker;
+    Style text = b.style;
+    text.code = text.bold = text.italic = false;
+    text.font_weight = 400;
+    text.font_px = 13;
+    text.font_family = browser::TextRef();
+    text.control_font = true;
+    text.letter_spacing_px100 = text.word_spacing_px100 = 0;
+    const layout::TextMetrics m = measurer_.metrics(text);
+    const int32_t page_width = tree_.box(tree_.root()).width.ceil(), from = popup_in_window_ ? 0 : options_.window_y;
+    picker.place(snap(popup_x_, popup_y_, b.width, b.height), m.height().ceil() + 8, page_width, from, options_.window_height > 0 ? from + options_.window_height : INT32_MAX, popup_in_window_);
+    List<browser::DatePicker::Item> items(allocator());
+    if (!picker.items(&items)) [[unlikely]] {
+      failed_ = true;
+      return;
+    }
+    const IRect panel = picker.panel();
+    fill({panel.x + 2, panel.y + 2, panel.width, panel.height}, 0x30000000u, 4);
+    Op hit;
+    hit.kind = OpKind::Hit;
+    hit.node = field->serial;
+    hit.rect = panel;
+    hit.cursor = static_cast<uint8_t>(browser::Cursor::Default);
+    add(hit);
+    fill(panel, 0xFFFFFFFFu, 3);
+    frame(panel, kControlLine, 3);
+    using Role = browser::DatePicker::Role;
+    for (const browser::DatePicker::Item& item : items) {
+      const IRect& r = item.rect;
+      const bool button = item.role == Role::Title || item.role == Role::Clear || item.role == Role::Now || item.role == Role::Done;
+      const uint32_t ink = !item.enabled ? kOff : item.chosen ? 0xFFFFFFFFu : item.quiet ? kQuiet : button && item.role != Role::Title ? kChosen : kInk;
+      const IRect inner{r.x + 1, r.y + 1, r.width - 2, r.height - 2};
+      if (item.chosen) fill(inner, item.enabled ? kChosen : 0xFFE3E3E3u, 3);
+      else if (item.today) frame(inner, kQuiet, 3);
+      if (item.focused) frame(inner, kInk, 3), frame({inner.x + 1, inner.y + 1, inner.width - 2, inner.height - 2}, item.chosen ? 0xFFFFFFFFu : kInk, 2);
+      if (item.role == Role::Previous || item.role == Role::Next) {
+        const int32_t cx = r.x + r.width / 2, cy = r.y + r.height / 2, way = item.role == Role::Next ? 1 : -1;
+        stroke(cx - 2 * way, cy - 4, cx + 2 * way, cy, 2, ink);
+        stroke(cx + 2 * way, cy, cx - 2 * way, cy + 4, 2, ink);
+        continue;
+      }
+      const StringView words(item.text);
+      text.bold = item.role == Role::Title;
+      text.font_weight = text.bold ? 700 : 400;
+      const LayoutUnit wide = measurer_.width(text, words);
+      Box line(allocator());
+      line.style = text;
+      emit_text(line, words, LayoutUnit::from_px(r.x) + (LayoutUnit::from_px(r.width) - wide) / 2, LayoutUnit::from_px(r.y + (r.height - m.height().ceil()) / 2), wide, m.height(), field->serial, ink, TextJoint::Break,
+                font::TextOrder::LeftToRight);
+    }
+    popup_bottom_ = panel.bottom() + 4;
+  }
+
   // The list of an open select, over everything else on the page: below it, as wide as it is at least. The page gets longer if it has to.
   void paint_popup() {
     if (popup_of_ == kNoBox) return;
     const Box& b = tree_.box(popup_of_);
     const dom::Node* select = control_of(b);
     if (!select) return;
+    if (select->is_tag("input")) return paint_picker(b, select);
     Style text = b.style;
     text.color_argb = 0xFF000000u;
     text.color_argb_set = true;

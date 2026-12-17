@@ -219,6 +219,8 @@ class IDomHost {
   virtual void set_focus(dom::Node* control) = 0;
   // What a click does to a control, a label or an option (checks a box, presses a button, opens a list ...). True if the node was one of those.
   virtual bool activate_control(dom::Node* node) = 0;
+  // input.showPicker(): the calendar or clock of a date or time field, the list of a select, the file dialog. Nothing for a control that has none.
+  virtual void show_picker(dom::Node* control) { (void)control; }
   // Submits a form. `interactive`: as a click on a submit button does (the constraints are checked, `submit` fires and may stop it); otherwise as
   // form.submit() does (it just goes). Reports a constraint that is broken with `invalid` events and a message by the control.
   virtual void submit_form(dom::Node* form, dom::Node* submitter, bool interactive) = 0;
@@ -422,5 +424,8 @@ class DomBindings {
   script::Vm& vm_;
   Impl* impl_;
 };
+
+// Sets (or, for "", removes) one property of the style attribute of an element, as element.style.setProperty() does. False if memory ran out.
+[[nodiscard]] bool write_inline_style(allocators::IAllocator& allocator, dom::Node* element, StringView css_name, StringView value, StringView priority = StringView());
 
 }  // namespace browser

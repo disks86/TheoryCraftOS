@@ -17,6 +17,8 @@
  */
 
 #include "Browser/Objects.hpp"
+
+#include "Dom/Form.hpp"
 #include "Browser/MseClip.hpp"
 #include <initializer_list>
 #include "Browser/Url.hpp"
@@ -1043,6 +1045,11 @@ void PageObjects::sync_video(dom::Node* n, IObjectEnvironment& env, StringView b
 
 // --- The page's side -------------------------------------------------------------------------------------------------------------
 
+namespace {
+// An <img>, or an <input type=image>, which shows its src the same way.
+bool is_picture(const dom::Node* n) { return n->is_tag("img") || (n->is_tag("input") && dom::input_type(n) == dom::InputType::Image && dom::has_attribute(n, "src")); }
+}  // namespace
+
 void PageObjects::sync(dom::Document& doc, IObjectEnvironment& env, StringView base, const MediaEnvironment& media, ISvgStyles* styles) {
   Lock lock(*this);
   for (uint64_t i = 0; i < images_.count(); ++i) images_[i]->seen = false;
@@ -1052,7 +1059,7 @@ void PageObjects::sync(dom::Document& doc, IObjectEnvironment& env, StringView b
   for (uint32_t serial = 1; serial <= doc.node_count(); ++serial) {
     dom::Node* n = doc.by_serial(serial);
     if (!n || !n->is_element()) continue;
-    if (n->is_tag("img")) sync_image(n, env, base, media, nullptr);
+    if (is_picture(n)) sync_image(n, env, base, media, nullptr);
     else if (n->is_tag("video") || n->is_tag("audio")) sync_video(n, env, base, media, &video_fetches);
     else if (n->is_tag("svg")) sync_svg(doc, n, styles, env, base);
   }
@@ -1246,7 +1253,7 @@ bool PageObjects::object_info(const dom::Node* element, ObjectInfo* out) {
   *out = ObjectInfo();
   if (!element->is_element()) return false;
   Lock lock(*this);
-  if (element->is_tag("img")) {
+  if (is_picture(element)) {
     out->kind = ObjectKind::Image;
     const ImageSlot* s = find_image(element->serial);
     if (s && s->state == 1 && s->cache >= 0) {

@@ -61,10 +61,11 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     var list = this.__list;
     if (init instanceof URLSearchParams) {
       for (var i = 0; i < init.__list.length; i++) list.push([init.__list[i][0], init.__list[i][1]]);
-    } else if (Array.isArray(init)) {
-      for (var j = 0; j < init.length; j++) {
-        var pair = init[j];
-        if (!Array.isArray(pair) || pair.length !== 2) throw typeError("construct 'URLSearchParams'", "Each query pair must be an iterable [name, value] tuple");
+    } else if (typeof init === 'object' && init[Symbol.iterator] !== undefined && init[Symbol.iterator] !== null) {   // (an array, a Map, a FormData ...)
+      var rows = Array.from(init);
+      for (var j = 0; j < rows.length; j++) {
+        var pair = rows[j] !== null && typeof rows[j] === 'object' && rows[j][Symbol.iterator] ? Array.from(rows[j]) : null;
+        if (!pair || pair.length !== 2) throw typeError("construct 'URLSearchParams'", "Each query pair must be an iterable [name, value] tuple");
         list.push([String(pair[0]), String(pair[1])]);
       }
     } else if (typeof init === 'object') {
@@ -8631,6 +8632,13 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
       }
       return nativeAdd.apply(this, arguments);
     });
+    if (g.FormData) {   // (the built-in ones give arrays)
+      ['entries', 'keys', 'values'].forEach(function (op) {
+        var native = g.FormData.prototype[op];
+        method(g.FormData.prototype, op, function () { return native.call(this)[Symbol.iterator](); });
+      });
+      Object.defineProperty(g.FormData.prototype, Symbol.iterator, { value: g.FormData.prototype.entries, writable: true, configurable: true });
+    }
     // FormData: a Blob entry becomes a File (named 'blob' unless a file name is given)
     if (g.FormData && g.File && g.Blob) {
       var fdFile = function (name, value, filename, op) {
@@ -13480,6 +13488,35 @@ const char kFinishPrelude[] = R"JSPRELUDE((function (g) {
     relocate(from, 'ontouchstart ontouchend ontouchmove ontouchcancel', '');   // (a device with a touch screen has these; this one says it has none)
   });
   relocate('Document', 'ontouchstart ontouchend ontouchmove ontouchcancel', '');
+  // The value of a date or time field as a Date (null for the other types, and while the field has none).
+  (function () {
+    var types = ['date', 'month', 'week', 'time'], P = g.HTMLInputElement.prototype;
+    Object.defineProperty(P, 'valueAsDate', {
+      get: function () {
+        if (types.indexOf(this.type) < 0) return null;
+        var n = this.valueAsNumber;
+        return n !== n ? null : new Date(this.type === 'month' ? Date.UTC(1970, n, 1) : n);
+      },
+      set: function (v) {
+        if (types.indexOf(this.type) < 0) throw new DOMException("Failed to set the 'valueAsDate' property on 'HTMLInputElement': This input element does not support Date values.", 'InvalidStateError');
+        if (v !== null && !(v instanceof Date)) throw new TypeError("Failed to set the 'valueAsDate' property on 'HTMLInputElement': The provided value is not a Date.");
+        if (v === null || isNaN(v.getTime())) { this.value = ''; return; }
+        this.valueAsNumber = this.type === 'month' ? (v.getUTCFullYear() - 1970) * 12 + v.getUTCMonth() : this.type === 'time' ? (v.getTime() % 86400000 + 86400000) % 86400000 : v.getTime();
+      },
+      enumerable: true, configurable: true
+    });
+    [P, g.HTMLSelectElement.prototype].forEach(function (P) {
+      var open = P.showPicker;
+      Object.defineProperty(P, 'showPicker', {
+        value: function showPicker() {
+          if (this.matches(':disabled') || this.readOnly) throw new DOMException("Failed to execute 'showPicker': The element is disabled or read-only.", 'InvalidStateError');
+          if (!navigator.userActivation.isActive) throw new DOMException("Failed to execute 'showPicker': It requires a user gesture.", 'NotAllowedError');
+          open.call(this);
+        },
+        writable: true, enumerable: true, configurable: true
+      });
+    });
+  })();
   relocate('Element', 'click', 'HTMLElement');
   relocate('Node', 'getElementsByTagName getElementsByTagNameNS', 'Element Document');
   relocate('DocumentFragment', 'innerHTML', 'ShadowRoot');

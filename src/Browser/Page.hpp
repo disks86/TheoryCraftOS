@@ -28,6 +28,7 @@
 //   if (page.changed()) page.render(&document);
 #pragma once
 #include "Browser/CookieJar.hpp"
+#include "Browser/DatePicker.hpp"
 #include "Browser/DomBindings.hpp"
 #include "Browser/IRtcService.hpp"
 #include "Browser/HtmlDocument.hpp"
@@ -264,7 +265,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
 
   // --- Forms
   // The keys a form control understands. `modifiers`: 1 shift, 2 control, 4 alt.
-  enum class FormKey : uint8_t { Character, Enter, Backspace, Delete, Tab, Escape, Left, Right, Up, Down, Home, End };
+  enum class FormKey : uint8_t { Character, Enter, Backspace, Delete, Tab, Escape, Left, Right, Up, Down, Home, End, PageUp, PageDown, F4 };
   // A key pressed while the page has the focus. True if a control took it (typing, Tab, Enter ...); false if the view should do what it does with it
   // (scroll). With nothing focused only Tab is taken (it focuses the first control).
   bool key(FormKey key, char character, uint8_t modifiers);
@@ -440,6 +441,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   dom::Node* focused() override;
   void set_focus(dom::Node* control) override;
   bool activate_control(dom::Node* node) override;
+  void show_picker(dom::Node* control) override;
   void submit_form(dom::Node* form, dom::Node* submitter, bool interactive) override;
   void reset_form(dom::Node* form) override;
   bool report_validity(dom::Node* control) override;
@@ -598,6 +600,20 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   // `from`: the <iframe> that had it (0: the control that has it). false: there is nothing further that way, and nothing has the focus now.
   bool move_focus(int32_t direction, uint32_t from = 0);
   void toggle_list(dom::Node* select);
+  // The calendar or clock of a date or time field (DatePicker): opens it, or closes it if it is open. False if the field has none, or is disabled or read-only.
+  bool toggle_picker(dom::Node* field);
+  // The handle in the corner of a text area (or another box with `resize`): a press on it starts to change the size, and true is returned.
+  bool press_handle(dom::Node* under, int32_t x, int32_t y);
+  void drag_handle(int32_t x, int32_t y);
+  // Makes the border box of an element as large as that (where its `resize` allows it), through its style attribute as other browsers do.
+  void resize_element(dom::Node* element, const Style& style, double width, double height);
+  bool in_picker(int32_t x, int32_t y) const;        // is that place of the page in the open panel?
+  void picker_did(const DatePicker::Outcome& outcome);
+  bool picker_key(FormKey key, char character, uint8_t modifiers);
+  // Is the place of the click that is being worked off in the button at the end of the field?
+  bool on_picker_button(const dom::Node* field);
+  // Where a place of the page is in the border box of an element, transforms taken back. False if it has no box.
+  bool place_in_box(uint32_t node, double x, double y, double* inside_x, double* inside_y) const;
   void choose_option(dom::Node* option);
   bool press_key(dom::Node* n, FormKey key, char character, uint8_t modifiers);
   bool key_without_focus(FormKey key, char character, uint8_t modifiers);
@@ -735,6 +751,15 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool shows(const dom::Node* n);
   uint32_t reveal_node_ = 0;          // the control the Tab key went to: shown, if it is not
   uint32_t scroll_node_ = 0;   // an element scrollIntoView() was called on: its place is worked out when the page is drawn
+  DatePicker picker_;                                                 // forms: the open calendar or clock
+  struct Resizing {                                                   // the element whose handle is held, and where it and the pointer were then
+    uint32_t node = 0;
+    int32_t x = 0, y = 0;
+    double width = 0, height = 0;
+    Style style;
+  } resizing_;
+  bool clicking_ = false;                                             // a click of the pointer is being worked off, at ...
+  int32_t click_x_ = 0, click_y_ = 0;
   uint32_t focus_ = 0, open_select_ = 0, invalid_node_ = 0;   // forms: the focused control, the open list, the control a submit stopped at
   struct Message {
     explicit Message(allocators::IAllocator& a) : payload(a), origin(a), ports(a) {}

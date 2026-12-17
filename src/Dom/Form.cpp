@@ -140,6 +140,15 @@ void sanitize(const Node* n, StringView raw, String* out) {
       for (uint64_t i = 0; i < 7; ++i) out->push_back(raw[i] >= 'A' && raw[i] <= 'F' ? static_cast<char>(raw[i] + 32) : raw[i]);
       return;
     }
+    case InputType::Date:
+    case InputType::Month:
+    case InputType::Week:
+    case InputType::Time:
+      if (valid_date_text(t, raw)) out->assign(raw);
+      return;
+    case InputType::DateTimeLocal:   // (written the one way it can be: with a T, and no seconds that are 0)
+      if (int64_t number; date_number(t, raw, &number)) (void)date_text(t, number, out);
+      return;
     default:
       for (uint64_t i = 0; i < raw.size(); ++i)
         if (raw[i] != '\n' && raw[i] != '\r') out->push_back(raw[i]);
@@ -200,6 +209,8 @@ bool is_text_field(InputType t) {
     default: return false;
   }
 }
+
+bool is_date_type(InputType t) { return t == InputType::Date || t == InputType::Month || t == InputType::Week || t == InputType::Time || t == InputType::DateTimeLocal; }
 
 bool is_listed_control(const Node* n) {
   return n->is_element() && (n->is_tag("input") || n->is_tag("button") || n->is_tag("select") || n->is_tag("textarea") || n->is_tag("fieldset") || n->is_tag("output"));
@@ -577,7 +588,11 @@ bool form_entries(const Node* form, const Node* submitter, List<Entry>* out) {
         y.assign(name);
         x.append(name.empty() ? "x" : ".x");
         y.append(name.empty() ? "y" : ".y");
-        if (!add(x.view(), "0") || !add(y.view(), "0")) return false;
+        // (where it was clicked: Page::click keeps that in the caret and anchor, which a button has no other use for)
+        String across(a), down(a);
+        across.append_uint(n->caret == 0xFFFF ? 0 : n->caret);
+        down.append_uint(n->anchor == 0xFFFF ? 0 : n->anchor);
+        if (!add(x.view(), across.view()) || !add(y.view(), down.view())) return false;
         continue;
       }
       if (name.empty()) continue;
@@ -608,7 +623,7 @@ bool form_entries(const Node* form, const Node* submitter, List<Entry>* out) {
         continue;
       }
       String v(a);
-      get_value(n, &v);
+      get_settled_value(n, &v);
       if (t == InputType::Submit && !has_attribute(n, "value")) v.assign("Submit");
       if (!add(name, v.view())) return false;
       continue;
@@ -1106,98 +1121,151 @@ int64_t iso_week_start(int64_t year, int64_t week) {
   return jan4 - weekday + (week - 1) * 7;
 }
 
-bool parse_time(StringView s, uint64_t at, int64_t* minutes, int64_t* seconds) {
-  int64_t h, m, sec = 0;
+// A time (hh:mm, hh:mm:ss, hh:mm:ss.sss) that goes to the end of the text, in milliseconds.
+bool parse_time(StringView s, uint64_t at, int64_t* ms) {
+  int64_t h, m, sec = 0, fraction = 0;
   if (!digits(s, at, 2, &h) || at + 2 >= s.size() || s[at + 2] != ':' || !digits(s, at + 3, 2, &m)) return false;
   uint64_t end = at + 5;
   if (end < s.size() && s[end] == ':') {
     if (!digits(s, end + 1, 2, &sec)) return false;
     end += 3;
     if (end < s.size() && s[end] == '.') {
-      ++end;
-      while (end < s.size() && s[end] >= '0' && s[end] <= '9') ++end;
+      const uint64_t places = s.size() - end - 1;
+      if (places < 1 || places > 3 || !digits(s, end + 1, places, &fraction)) return false;
+      for (uint64_t i = places; i < 3; ++i) fraction *= 10;
+      end = s.size();
     }
   }
   if (end != s.size() || h > 23 || m > 59 || sec > 59) return false;
-  *minutes = h * 60 + m;
-  *seconds = sec;
+  *ms = ((h * 60 + m) * 60 + sec) * 1000 + fraction;
   return true;
 }
 
+constexpr int64_t kDayMs = 86400000;
+int64_t floor_div(int64_t a, int64_t b) { return a / b - (a % b < 0); }
 }  // namespace
 
-bool valid_date_text(InputType t, StringView s) {
-  int64_t y, m, d, w, mi, se;
+bool date_number(InputType t, StringView s, int64_t* out) {
+  int64_t y, m, d, w;
   switch (t) {
     case InputType::Date:
-      return s.size() == 10 && digits(s, 0, 4, &y) && s[4] == '-' && digits(s, 5, 2, &m) && s[7] == '-' && digits(s, 8, 2, &d) && m >= 1 && m <= 12 && d >= 1 && d <= days_in_month(y, m);
-    case InputType::Month: return s.size() == 7 && digits(s, 0, 4, &y) && s[4] == '-' && digits(s, 5, 2, &m) && m >= 1 && m <= 12;
-    case InputType::Week: return s.size() == 8 && digits(s, 0, 4, &y) && s[4] == '-' && s[5] == 'W' && digits(s, 6, 2, &w) && w >= 1 && w <= 53;
-    case InputType::Time: return parse_time(s, 0, &mi, &se);
+      if (s.size() != 10 || !digits(s, 0, 4, &y) || s[4] != '-' || !digits(s, 5, 2, &m) || s[7] != '-' || !digits(s, 8, 2, &d) || y < 1 || m < 1 || m > 12 || d < 1 || d > days_in_month(y, m)) return false;
+      *out = days_from_civil(y, m, d);
+      return true;
+    case InputType::Month:
+      if (s.size() != 7 || !digits(s, 0, 4, &y) || s[4] != '-' || !digits(s, 5, 2, &m) || y < 1 || m < 1 || m > 12) return false;
+      *out = (y - 1970) * 12 + m - 1;
+      return true;
+    case InputType::Week: {
+      if (s.size() != 8 || !digits(s, 0, 4, &y) || s[4] != '-' || s[5] != 'W' || !digits(s, 6, 2, &w) || y < 1 || w < 1 || w > 53) return false;
+      const int64_t monday = iso_week_start(y, w);
+      if (w == 53 && monday >= iso_week_start(y + 1, 1)) return false;   // (not every year has one)
+      *out = floor_div(monday + 3, 7);
+      return true;
+    }
+    case InputType::Time: return parse_time(s, 0, out);
     case InputType::DateTimeLocal:
-      return s.size() >= 16 && (s[10] == 'T' || s[10] == ' ') && valid_date_text(InputType::Date, s.first(10)) && parse_time(s, 11, &mi, &se);
-    default: return true;
+      if (s.size() < 16 || (s[10] != 'T' && s[10] != ' ') || !date_number(InputType::Date, s.first(10), &d) || !parse_time(s, 11, &m)) return false;
+      *out = d * kDayMs + m;
+      return true;
+    default: return false;
   }
+}
+
+bool date_text(InputType t, int64_t number, String* out) {
+  out->clear();
+  bool ok = true;
+  const auto put = [&](int64_t value, int width) {
+    char text[4];
+    for (int i = width; i-- > 0; value /= 10) text[i] = static_cast<char>('0' + value % 10);
+    ok = out->append(StringView(text, static_cast<uint64_t>(width))) && ok;
+  };
+  const auto mark = [&](char c) { ok = out->push_back(c) && ok; };
+  const auto put_time = [&](int64_t ms) {
+    put(ms / 3600000, 2), mark(':'), put(ms / 60000 % 60, 2);
+    if (ms % 60000) mark(':'), put(ms / 1000 % 60, 2);
+    if (ms % 1000) mark('.'), put(ms % 1000, 3);
+  };
+  int64_t y, m, d;
+  switch (t) {
+    case InputType::Date:
+      civil_from_days(number, &y, &m, &d);
+      if (y < 1 || y > 9999) return false;
+      put(y, 4), mark('-'), put(m, 2), mark('-'), put(d, 2);
+      return ok;
+    case InputType::Month:
+      y = 1970 + floor_div(number, 12);
+      if (y < 1 || y > 9999) return false;
+      put(y, 4), mark('-'), put(number - floor_div(number, 12) * 12 + 1, 2);
+      return ok;
+    case InputType::Week: {
+      const int64_t monday = number * 7 - 3;
+      civil_from_days(monday + 3, &y, &m, &d);   // (its year is the one its Thursday is in)
+      if (y < 1 || y > 9999) return false;
+      put(y, 4), mark('-'), mark('W'), put((monday - iso_week_start(y, 1)) / 7 + 1, 2);
+      return ok;
+    }
+    case InputType::Time: put_time(number - floor_div(number, kDayMs) * kDayMs); return ok;
+    case InputType::DateTimeLocal:
+      if (!date_text(InputType::Date, floor_div(number, kDayMs), out)) return false;
+      mark('T'), put_time(number - floor_div(number, kDayMs) * kDayMs);
+      return ok;
+    default: return false;
+  }
+}
+
+bool valid_date_text(InputType t, StringView s) {
+  int64_t number;
+  return !is_date_type(t) || date_number(t, s, &number);
+}
+
+int64_t date_step(const Node* n) {
+  const InputType t = input_type(n);
+  const bool time = t == InputType::Time || t == InputType::DateTimeLocal;
+  const StringView s = attr(n, "step").trimmed();
+  if (s.equals_ignore_case("any")) return 0;
+  double v;
+  if (s.empty() || !parse_number(s, &v) || !(v > 0)) return time ? 60000 : 1;
+  v = (v < 1e9 ? v : 1e9) * (time ? 1000 : 1) + 0.5;
+  return v < 1 ? 1 : static_cast<int64_t>(v);
+}
+
+double date_scale(InputType t) { return t == InputType::Date ? static_cast<double>(kDayMs) : t == InputType::Week ? 7.0 * static_cast<double>(kDayMs) : 1; }
+
+void get_settled_value(const Node* n, String* out) {
+  get_value(n, out);
+  if (!n->is_tag("input") || out->empty()) return;
+  const InputType t = input_type(n);
+  double v;
+  if (!valid_date_text(t, out->view()) || (t == InputType::Number && !parse_number(out->view(), &v))) out->clear();
 }
 
 bool step_date(Node* n, int32_t steps) {
   const InputType t = input_type(n);
-  if (t != InputType::Date && t != InputType::Month && t != InputType::Week && t != InputType::Time && t != InputType::DateTimeLocal) return false;
+  if (!is_date_type(t)) return false;
   String v(n->owner->allocator());
   get_value(n, &v);
-  if (v.empty()) {   // (from the minimum, else the start of the epoch)
-    v.assign(attr(n, "min").trimmed());
-    if (!valid_date_text(t, v.view())) {
-      v.assign(t == InputType::Date ? "1970-01-01" : t == InputType::Month ? "1970-01" : t == InputType::Week ? "1970-W01" : t == InputType::Time ? "00:00" : "1970-01-01T00:00");
-      steps = steps > 0 ? steps - 1 : steps;
-    }
+  int64_t lo = 0, hi = 0, now = 0, base = 0, step = date_step(n);
+  if (step == 0) step = t == InputType::Time || t == InputType::DateTimeLocal ? 60000 : 1;
+  const bool has_lo = date_number(t, attr(n, "min").trimmed(), &lo), has_hi = date_number(t, attr(n, "max").trimmed(), &hi);
+  if (!v.empty() && !date_number(t, v.view(), &now)) return false;
+  if (v.empty() && has_lo) now = lo, steps = steps > 0 ? steps - 1 : steps;   // (from the minimum, else the start of the epoch)
+  else if (v.empty()) steps = steps > 0 ? steps - 1 : steps;
+  if (has_lo) base = lo;
+  else (void)date_number(t, attr(n, "value").trimmed(), &base);
+  int64_t off = now - base - floor_div(now - base, step) * step;
+  if (steps > 0 && off != 0) now += step - off, --steps;   // (one that does not fit the steps goes to the next that does)
+  else if (steps < 0 && off != 0) now -= off, ++steps;
+  now += steps * step;
+  if (t == InputType::Time && !has_lo && !has_hi) now -= floor_div(now, kDayMs) * kDayMs;   // (round the clock)
+  if (t != InputType::Time || lo <= hi) {
+    if (has_lo && now < lo) now = lo;
+    if (has_hi && now > hi) now = hi - (hi - base - floor_div(hi - base, step) * step);
   }
-  if (!valid_date_text(t, v.view())) return false;
-  int64_t y = 0, m = 1, d = 1, minutes = 0, seconds = 0;
-  String out(n->owner->allocator());
-  auto put = [&](int64_t value, int width) {
-    String text(n->owner->allocator());
-    text.append_int(value);
-    for (int i = static_cast<int>(text.size()); i < width; ++i) out.push_back('0');
-    out.append(text.view());
-  };
-  if (t == InputType::Date || t == InputType::DateTimeLocal) {
-    digits(v.view(), 0, 4, &y), digits(v.view(), 5, 2, &m), digits(v.view(), 8, 2, &d);
-    if (t == InputType::DateTimeLocal) parse_time(v.view(), 11, &minutes, &seconds);
-    if (t == InputType::Date) {
-      civil_from_days(days_from_civil(y, m, d) + steps, &y, &m, &d);
-    } else {
-      int64_t total = days_from_civil(y, m, d) * 1440 + minutes + steps;
-      int64_t days = total >= 0 ? total / 1440 : -((-total + 1439) / 1440);
-      minutes = total - days * 1440;
-      civil_from_days(days, &y, &m, &d);
-    }
-    put(y, 4), out.push_back('-'), put(m, 2), out.push_back('-'), put(d, 2);
-    if (t == InputType::DateTimeLocal) {
-      out.push_back('T');
-      put(minutes / 60, 2), out.push_back(':'), put(minutes % 60, 2);
-    }
-  } else if (t == InputType::Month) {
-    digits(v.view(), 0, 4, &y), digits(v.view(), 5, 2, &m);
-    int64_t index = y * 12 + (m - 1) + steps;
-    y = index >= 0 ? index / 12 : -((-index + 11) / 12);
-    m = index - y * 12 + 1;
-    put(y, 4), out.push_back('-'), put(m, 2);
-  } else if (t == InputType::Week) {
-    int64_t w = 1;
-    digits(v.view(), 0, 4, &y), digits(v.view(), 6, 2, &w);
-    const int64_t start = iso_week_start(y, w) + 7 * steps;
-    // the ISO year of the date that is Thursday of that week
-    civil_from_days(start + 3, &y, &m, &d);
-    const int64_t first = iso_week_start(y, 1);
-    put(y, 4), out.append("-W"), put((start - first) / 7 + 1, 2);
-  } else {
-    parse_time(v.view(), 0, &minutes, &seconds);
-    minutes = ((minutes + steps) % 1440 + 1440) % 1440;
-    put(minutes / 60, 2), out.push_back(':'), put(minutes % 60, 2);
-  }
+  if (t == InputType::Time && (now < 0 || now >= kDayMs)) return false;
+  if (!date_text(t, now, &v)) return false;
   n->form_state |= kFormEdited;
-  return set_value(n, out.view(), false);
+  return set_value(n, v.view(), false);
 }
 
 // --- Regular expressions -----------------------------------------------------------------------------------------------------
@@ -1574,14 +1642,22 @@ uint32_t validity(const Node* n, const ValidityHooks* hooks) {
         if (diff < 0) diff = -diff;
         if (diff > 1e-7 * (q < 0 ? -q : q < 1 ? 1 : q)) flags |= kStepMismatch;
       }
-    } else {   // dates and times compare as text (they are written so that they sort)
-      if (!valid_date_text(t, value.view())) {
+    } else {
+      int64_t v, lo = 0, hi = 0;
+      if (!date_number(t, value.view(), &v)) {
         flags |= kBadInput;
         return flags;
       }
-      const StringView lo = attr(n, "min").trimmed(), hi = attr(n, "max").trimmed();
-      if (!lo.empty() && value.view().compare(lo) < 0) flags |= kRangeUnderflow;
-      if (!hi.empty() && value.view().compare(hi) > 0) flags |= kRangeOverflow;
+      const bool has_lo = date_number(t, attr(n, "min").trimmed(), &lo), has_hi = date_number(t, attr(n, "max").trimmed(), &hi);
+      if (t == InputType::Time && has_lo && has_hi && hi < lo) {   // (a span over midnight)
+        if (v < lo && v > hi) flags |= kRangeUnderflow | kRangeOverflow;
+      } else {
+        if (has_lo && v < lo) flags |= kRangeUnderflow;
+        if (has_hi && v > hi) flags |= kRangeOverflow;
+      }
+      int64_t base = lo;
+      if (!has_lo) (void)date_number(t, attr(n, "value").trimmed(), &base);
+      if (const int64_t step = date_step(n); step > 1 && (v - base) % step != 0) flags |= kStepMismatch;
     }
   }
   return flags;
@@ -1591,7 +1667,7 @@ bool validation_message(const Node* n, uint32_t flags, String* out) {
   out->clear();
   if (flags == 0) return true;
   const InputType t = n->is_tag("input") ? input_type(n) : InputType::Text;
-  if (flags & kBadInput) return out->assign("Please enter a number.");
+  if (flags & kBadInput) return out->assign(is_date_type(t) ? "Please enter a valid value. The field is incomplete or has an invalid date." : "Please enter a number.");
   if (flags & kValueMissing) {
     if (t == InputType::Checkbox) return out->assign("Please check this box if you want to proceed.");
     if (t == InputType::Radio) return out->assign("Please select one of these options.");
