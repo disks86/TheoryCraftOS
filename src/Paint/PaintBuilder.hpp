@@ -77,7 +77,8 @@ struct PaintOptions {
   uint32_t focus = 0;                             // the node serial of the control that has the focus (0 none): a text field shows its caret
   uint32_t open_select = 0;                       // the node serial of the select whose list is open (0 none): it is drawn over the page
   browser::DatePicker* picker = nullptr;          // the calendar or clock that is open (DatePicker::open_for): drawn over the page, and told where that is
-  int32_t window_y = 0, window_height = 0;        // the part of the page the window shows (height 0: not known)
+  ScrollOffset window;                            // the part of the page the window shows: from here ...
+  int32_t window_width = 0, window_height = 0;    // ... and this large (0: not known)
   bool caret_hidden = false;                      // the caret is in the hidden half of its blink: it is left out (nothing else moves)
   ArrayView<const ScrollArea> scroll_areas;       // the boxes that scroll (apply_scrolling): they get scroll bars
   const dom::Document* doc = nullptr;             // finds the links (their text is blue when the page does not say) and form controls

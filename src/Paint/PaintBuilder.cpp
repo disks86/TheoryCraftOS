@@ -1516,6 +1516,12 @@ class Builder {
     for (int32_t k = 0; k < 6; ++k) fill({x + 2 + k % 3 * 3, y + 6 + k / 3 * 3, 2, 2}, ink);
   }
 
+  // Where the open list or panel has to end at the right: at the window's edge, or the page's where the window is not known.
+  int32_t popup_right() const {
+    if (options_.window_width <= 0) return tree_.box(tree_.root()).width.ceil();
+    return (popup_in_window_ ? 0 : options_.window.x) + options_.window_width;
+  }
+
   // The open calendar or clock, over everything else on the page.
   void paint_picker(const Box& b, const dom::Node* field) {
     constexpr uint32_t kChosen = 0xFF1967D2u, kQuiet = 0xFF6B6B6Bu, kOff = 0xFFB4B4B4u, kInk = 0xFF000000u;
@@ -1528,8 +1534,8 @@ class Builder {
     text.control_font = true;
     text.letter_spacing_px100 = text.word_spacing_px100 = 0;
     const layout::TextMetrics m = measurer_.metrics(text);
-    const int32_t page_width = tree_.box(tree_.root()).width.ceil(), from = popup_in_window_ ? 0 : options_.window_y;
-    picker.place(snap(popup_x_, popup_y_, b.width, b.height), m.height().ceil() + 8, page_width, from, options_.window_height > 0 ? from + options_.window_height : INT32_MAX, popup_in_window_);
+    const int32_t from = popup_in_window_ ? 0 : options_.window.y;
+    picker.place(snap(popup_x_, popup_y_, b.width, b.height), m.height().ceil() + 8, popup_right(), from, options_.window_height > 0 ? from + options_.window_height : INT32_MAX, popup_in_window_);
     List<browser::DatePicker::Item> items(allocator());
     if (!picker.items(&items)) [[unlikely]] {
       failed_ = true;
@@ -1601,9 +1607,9 @@ class Builder {
       group = in;
     }
     if (rows == 0) rows = 1;
-    const int32_t page_width = tree_.box(tree_.root()).width.ceil();
+    const int32_t right = popup_right();
     IRect list{anchor.x, anchor.bottom(), width, rows * row + 2};
-    if (list.right() > page_width) list.x = page_width > width ? page_width - width : 0;
+    if (list.right() > right) list.x = right > width ? right - width : 0;
     fill({list.x + 2, list.y + 2, list.width, list.height}, 0x30000000u, 2);
     Op hit;
     hit.kind = OpKind::Hit;

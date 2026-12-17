@@ -1009,7 +1009,8 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
       paint_options.focus = focus_;
       paint_options.open_select = open_select_;
       paint_options.picker = picker_.open_for() ? &picker_ : nullptr;
-      paint_options.window_y = scroll_y_;
+      paint_options.window = scroll_;
+      paint_options.window_width = media_.width;
       paint_options.window_height = media_.height;
       paint_options.caret_hidden = !caret_visible_;
       paint_options.scroll_areas = scroll_areas_.view();
@@ -1399,7 +1400,7 @@ void Page::click(uint32_t node_serial, int32_t x, int32_t y, uint8_t object, int
     bool& prevented;
     ~PressEnds() { prevented = false; }
   } press_ends{press_prevented_};
-  if (in_picker(x, y)) return picker_did(picker_.click(allocator_, x, picker_.in_window() ? y - scroll_y_ : y));
+  if (in_picker(x, y)) return picker_did(picker_.in_window() ? picker_.click(allocator_, x - scroll_.x, y - scroll_.y) : picker_.click(allocator_, x, y));
   click_x_ = x, click_y_ = y;
   struct Click {
     bool& on;
@@ -2612,7 +2613,7 @@ void Page::show_picker(dom::Node* control) {
 bool Page::in_picker(int32_t x, int32_t y) const {
   if (!picker_.open_for()) return false;
   const paint::IRect& panel = picker_.panel();
-  if (picker_.in_window()) y -= scroll_y_;
+  if (picker_.in_window()) x -= scroll_.x, y -= scroll_.y;
   return x >= panel.x && x < panel.right() && y >= panel.y && y < panel.bottom();
 }
 
@@ -2688,7 +2689,7 @@ void Page::resize_element(dom::Node* n, const Style& style, double width, double
 bool Page::place_in_box(uint32_t node, double x, double y, double* inside_x, double* inside_y) const {
   const BoxRect* box = geometry_ready_ ? geometry_.find(node) : nullptr;
   if (!box) return false;
-  if (box->window) y -= scroll_y_;
+  if (box->window) x -= scroll_.x, y -= scroll_.y;
   if (paint::Affine back; box->place != 0 && places_[box->place].invert(&back)) {   // (in the box as it is before it is transformed)
     const double there = back.x_of(x, y);
     y = back.y_of(x, y);

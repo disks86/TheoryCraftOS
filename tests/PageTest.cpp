@@ -7288,6 +7288,28 @@ static void test_sideways_with(TestAllocator& a) {
   page.pointer(down);
   CHECK(talk.said() == "305 905 5 105\n");
 
+  {   // the list of a select and a calendar open inside the window, on a page that goes on beyond it
+    FakeEnvironment shop(a);
+    Page form(a, shop, "http://example.com/", media, true);
+    form.set_layout_fonts(&fonts);
+    form.load("<!doctype html><body style='margin:0'><div style='width:2000px;height:10px'></div><select id=s style='position:absolute;left:560px;top:20px;width:30px'><option>A rather long choice, longer than the field</select>"
+              "<input type=date id=d style='position:fixed;left:350px;top:80px;width:45px'><script>1</script>");
+    PagePicture shown(a);
+    CHECK(form.render_picture(&shown, fonts));
+    form.set_scroll({200, 0});
+    CHECK(form.render_picture(&shown, fonts));
+    form.click(serial_with_id(form, "s"), 575, 25);
+    CHECK(form.render_picture(&shown, fonts));
+    const auto in_list = [&](int32_t x) {
+      const dom::Node* at = shown.hit(x, 55, {200, 0}, &hit) ? form.document().by_serial(hit.node) : nullptr;
+      return at && at->is_tag("option");
+    };
+    CHECK(in_list(590) && in_list(480) && !in_list(605));
+    form.click(serial_with_id(form, "d"), 200 + 390, 90);   // (its button; it is fixed to the window)
+    CHECK(form.render_picture(&shown, fonts));
+    CHECK(shown.hit(200 + 300, 150, {200, 0}, &hit) && hit.node == serial_with_id(form, "d"));
+  }
+
   // a page in a frame that is wider than the frame
   FakeEnvironment around(a);
   Page outer(a, around, "http://example.com/", media, true);
