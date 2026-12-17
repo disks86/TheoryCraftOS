@@ -340,6 +340,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.server.keys.append(self.query["key"])
         self.answer({})
 
+    def post_hid_events_send_mouse_move(self):
+        self.server.keys.append(f"move {self.query['to_x']} {self.query['to_y']}")
+        self.answer({})
+
+    def post_hid_events_send_mouse_button(self):
+        self.server.keys.append(f"{self.query['button']} {self.query['state']}")
+        self.answer({})
+
     def post_hid_events_send_shortcut(self):
         self.server.keys.append(self.query["keys"])
         self.answer({})

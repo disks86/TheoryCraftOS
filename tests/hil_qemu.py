@@ -206,10 +206,10 @@ def case_fail():
 def case_late():
     with Case("late") as c:
         # (the pretend machine does not notice a drive that comes later, so nothing starts: this is about the order)
-        status, text = c.run("--until", "never logged", "--boot-menu", "wait:0.1 attach wait:0.1 ArrowDown Enter", "--connect-timeout", "6")
+        status, text = c.run("--until", "never logged", "--boot-menu", "wait:0.1 attach wait:0.1 click:25,50 Enter", "--connect-timeout", "6")
         check("nothing started", status == 5, text)
-        check("the drive came after the boot key and before the choice", c.kvm.keys[-2:] == ["ArrowDown", "Enter"] and
-              c.kvm.keys_before_attach == len(c.kvm.keys) - 2 and c.kvm.keys_before_attach > 0, f"{c.kvm.keys} {c.kvm.keys_before_attach}")
+        check("the drive came after the boot key and before the choice", c.kvm.keys[-4:] == ["move -16384 0", "left 1", "left 0", "Enter"] and
+              c.kvm.keys_before_attach == len(c.kvm.keys) - 4 and c.kvm.keys_before_attach > 0, f"{c.kvm.keys} {c.kvm.keys_before_attach}")
         c.check_put_back()
 
 
