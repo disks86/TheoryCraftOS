@@ -132,6 +132,7 @@ class FakeKvm(http.server.ThreadingHTTPServer):
         self.drive = {"image": None, "connected": False, "cdrom": False, "rw": False}
         self.watchers = 0
         self.keys = []
+        self.keys_before_attach = 0
         self.log = []
         os.makedirs(os.path.join(folder, "images"), exist_ok=True)
         certificate, key = os.path.join(folder, "kvm.crt"), os.path.join(folder, "kvm.key")
@@ -279,6 +280,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise Refused(400, "MsdUnknownImageError", "The image is not complete")
             kvm.machine.image = kvm.path_of(kvm.drive["image"])
             kvm.drive["connected"] = True
+            kvm.keys_before_attach = len(kvm.keys)
         else:
             if not kvm.drive["connected"]:
                 raise Refused(400, "MsdDisconnectedError", "MSD is disconnected from Server, but should be for this operation")
@@ -325,10 +327,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise Refused(500, "InternalError", "500 Internal Server Error")     # (so does a real GLKVM)
         if action == "on" and self.server.deaf_presses:
             self.server.deaf_presses -= 1
-        elif (action == "on" and not machine.on()) or (action == "reset_hard" and machine.on()):
+        elif (action == "on" and not machine.on()) or (action == "reset_hard" and machine.on() and not self.server.gl_board):
             machine.start()
-        elif action == "off_hard":
-            machine.stop()
+        elif action == "off_hard" or action == "reset_hard":
+            machine.stop()                # (the reset button of a real machine on a GLKVM switched it off and left it off)
         self.answer({})
 
     def get_hid(self):
