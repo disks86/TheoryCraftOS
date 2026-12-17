@@ -55,6 +55,9 @@ struct ScrollArea {
 };
 constexpr int32_t kScrollBarThickness = 10;
 
+// How the page of the <iframe> with that serial scrolls: it is shown in `view`, and is `height` pixels high.
+ScrollArea frame_scroll_area(uint32_t iframe, const IRect& view, int32_t height, int32_t scroll_y, bool user_scroll);
+
 // Finds the boxes of `tree` (laid out, in page order: one inside another comes after it) and moves their content by `offsets`, which are held to what there is
 // (a box that is not there any more keeps its entry: it can come back). overflow on <html> and <body> belongs to the window, which scrolls the page: they are
 // not areas. False if memory ran out.

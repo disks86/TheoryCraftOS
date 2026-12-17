@@ -271,6 +271,16 @@ class Scroller {
 
 }  // namespace
 
+ScrollArea frame_scroll_area(uint32_t iframe, const IRect& view, int32_t height, int32_t scroll_y, bool user_scroll) {
+  ScrollArea a;
+  a.node = iframe;
+  a.view = a.visible = view;
+  a.max_y = height > view.height ? height - view.height : 0;
+  a.y = held(scroll_y, 0, a.max_y);
+  a.user_y = user_scroll;
+  return a;
+}
+
 IRect ScrollArea::track(bool vertical, int32_t thickness) const {
   IRect r = view;
   // (where both bars are, the corner belongs to neither)

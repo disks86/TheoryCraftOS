@@ -1065,7 +1065,7 @@ void PageObjects::fetch_css_images(IObjectEnvironment& env, StringView base) {
   }
 }
 
-bool PageObjects::background_image_size(StringView url, int32_t* width, int32_t* height) {
+bool PageObjects::background_image_size(uint32_t, StringView url, int32_t* width, int32_t* height) {
   Lock lock(*this);
   const CssImage* c = find_css_image(url);
   if (!c || c->state != 1) return false;
@@ -1075,7 +1075,7 @@ bool PageObjects::background_image_size(StringView url, int32_t* width, int32_t*
   return true;
 }
 
-void PageObjects::paint_background_image(graphics::IRenderer2D& r, StringView url, int32_t x, int32_t y, uint32_t w, uint32_t h, const Rect2D& clip) {
+void PageObjects::paint_background_image(graphics::IRenderer2D& r, uint32_t, StringView url, int32_t x, int32_t y, uint32_t w, uint32_t h, const Rect2D& clip) {
   Lock lock(*this);
   CssImage* c = find_css_image(url);
   if (!c || c->state != 1) return;

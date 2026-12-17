@@ -35,6 +35,25 @@
 
 namespace paint {
 
+// The page of an <iframe>, drawn already.
+struct FramePicture {
+  const DisplayList* list = nullptr;
+  int32_t scroll_y = 0;       // how far it is scrolled
+  bool user_scroll = true;    // the wheel and a scroll bar scroll it, if it is higher than the frame
+  uint32_t root = 0;          // the element that answers where no other is (its <html>)
+};
+class IFramePictures {
+ public:
+  // False if the element shows none.
+  virtual bool frame_picture(uint32_t iframe, FramePicture* out) = 0;
+  // The number the element `node` of that page has in the list being built.
+  virtual uint32_t frame_node(uint32_t iframe, uint32_t node) = 0;
+
+ protected:
+  IFramePictures() = default;
+  ~IFramePictures() = default;
+};
+
 struct PaintOptions {
   layout::FontMeasurer* measurer = nullptr;       // required: the fonts of the text
   const browser::StyleSheet* sheet = nullptr;     // gradients, shadows (without it only colours and borders are drawn)
@@ -43,6 +62,7 @@ struct PaintOptions {
   bool caret_hidden = false;                      // the caret is in the hidden half of its blink: it is left out (nothing else moves)
   ArrayView<const ScrollArea> scroll_areas;       // the boxes that scroll (apply_scrolling): they get scroll bars
   const dom::Document* doc = nullptr;             // finds the links (their text is blue when the page does not say) and form controls
+  IFramePictures* frames = nullptr;               // the pages of the <iframe>s (nullptr: they stay empty)
 };
 
 // Builds the list for `tree` (replacing what `out` had). The page's extent is that of the root box. False if memory ran out or no measurer was given.

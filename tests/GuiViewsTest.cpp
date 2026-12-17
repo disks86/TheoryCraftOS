@@ -9953,6 +9953,10 @@ struct FakeLoader final : browser::IPageLoader {
     }
     if (address.equals("http://scroll.test/")) html = "<title>Scroll</title><div style='height:3000px'></div><p>end</p>";
     if (address.equals("http://boxes.test/")) html = "<title>Boxes</title><style>body{margin:0}</style><div style='width:200px;height:200px;overflow:auto'><div style='height:900px'></div></div><div style='height:2000px'></div>";
+    if (address.equals("http://frames.test/"))
+      html = "<title>Frames</title><style>body{margin:0}</style><iframe style='border:0;display:block;width:200px;height:200px' srcdoc=\"<!doctype html><body style='margin:0'><a href=x.html>linked</a>"
+             "<p id=p onclick='this.textContent = 1 + 1 + &quot; pressed&quot;'>press</p><input id=i style='display:block;width:100px'><div style='height:900px'></div><script>1</script>\"></iframe>"
+             "<div style='height:2000px'></div>";
     if (address.equals("http://manual.test/")) html = "<title>Manual</title><script>history.scrollRestoration = 'manual'</script><div style='height:3000px'></div><p>end</p>";
     if (address.equals("http://frag.test/") || address.equals("http://frag.test/#t")) html = "<title>Frag</title><div style='height:2000px'></div><h1 id=t>target</h1><div style='height:2000px'></div>";
     if (address.equals("http://leave.test/"))
@@ -10375,6 +10379,44 @@ static void test_web_navigation() {
       click(w, at.x + 400, at.y + 50);   // (beside it: the keys are the page's again)
       press(w, key::kDown);
       CHECK(area().y == 0 && b->page().scroll_y() > 0);
+      CHECK(b->go_back() && b->address().equals("http://manual.test/"));
+    }
+    // The page in a frame is used like the page: links, clicks, typing, the wheel, its bar and the keys
+    CHECK(b->navigate("http://frames.test/") && b->page().picture()->scroll_areas.count() == 1 && b->page().picture()->frames.count() == 1);
+    {
+      auto area = [&]() -> const paint::ScrollArea& { return b->page().picture()->scroll_areas[0]; };
+      const Point at = b->page().window_origin();
+      int32_t x = 0, y = 0;
+      CHECK(text_point(*b, "linked", &x, &y));
+      w.mouse_move(x, y);
+      CHECK(b->page().hovered_link().equals("x.html") && b->page().hovered_link_base().equals("http://frames.test/") && b->status_label().text().equals("x.html"));
+      CHECK(text_point(*b, "press", &x, &y));
+      click(w, x, y);
+      CHECK(run_contains(*b, "2 pressed") && b->page().hovered_link().empty());
+      const dom::Document* inside = b->page().picture()->frames[0].document.get();
+      uint32_t field = 0;
+      for (uint32_t serial = 1; const dom::Node* n = inside->by_serial(serial); ++serial) field = n->is_tag("input") ? serial : field;
+      for (uint64_t i = 0; i < b->page().picture()->list.count(); ++i) {
+        const paint::Op& op = b->page().picture()->list.op(i);
+        if (op.node == (b->page().picture()->frames[0].tag << 24 | field) && op.rect.width >= 100) x = at.x + op.rect.x + 20, y = at.y + op.rect.y + op.rect.height / 2;
+      }
+      click(w, x, y);
+      type_text(w, "hi");
+      CHECK(run_contains(*b, "hi"));
+      w.mouse_wheel(at.x + 50, at.y + 150, -1);
+      CHECK(area().y > 0 && area().y < area().max_y && b->page().scroll_y() == 0);
+      for (int i = 0; i < 40; ++i) w.mouse_wheel(at.x + 50, at.y + 150, -1);
+      CHECK(area().y == area().max_y && b->page().scroll_y() > 0);
+      b->page().scroll_to_y(0);
+      const paint::IRect track = area().track(true, paint::kScrollBarThickness), thumb = area().thumb(true, paint::kScrollBarThickness);
+      w.mouse_move(at.x + thumb.x + 5, at.y + thumb.y + 5);
+      w.mouse_button(at.x + thumb.x + 5, at.y + thumb.y + 5, MouseButton::Left, true);
+      w.mouse_move(at.x + thumb.x + 5, at.y + track.y + 5);
+      w.mouse_button(at.x + thumb.x + 5, at.y + track.y + 5, MouseButton::Left, false);
+      CHECK(area().y == 0);
+      click(w, at.x + 50, at.y + 150);   // (the keys scroll what was clicked in)
+      press(w, key::kDown);
+      CHECK(area().y == 40 && b->page().scroll_y() == 0);
       CHECK(b->go_back() && b->address().equals("http://manual.test/"));
     }
     // Reload keeps the place too

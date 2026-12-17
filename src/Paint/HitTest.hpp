@@ -40,6 +40,9 @@ struct HitResult {
 // `window_y`: how far the page is scrolled (where the content that is fixed to the window is).
 bool hit_test(const DisplayList& list, const dom::Document* doc, int32_t x, int32_t y, HitResult* out, int32_t window_y = 0);
 
+// For a result found without a document: the element a text belongs to and the link around it, in the document of the page it is in.
+void find_element(const dom::Document* doc, HitResult* result);
+
 // What document.elementFromPoint() looks through: the part of a display list hit testing needs (the clips, the transforms and the ops elements answer for, in
 // paint order), kept after the list itself has gone to the window. A few dozen bytes per op instead of the whole list.
 class HitMap {

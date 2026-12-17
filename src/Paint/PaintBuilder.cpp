@@ -621,6 +621,19 @@ class Builder {
     return r;
   }
 
+  // The corners of what is inside of the border (or the border and the padding), that much of each side.
+  graphics::CornerRadii inner_radii(const Box& b, LayoutUnit top, LayoutUnit right, LayoutUnit bottom, LayoutUnit left) const {
+    graphics::CornerRadii r = radii_of(b);
+    const auto px = [](LayoutUnit u) { return static_cast<float>(u.to_px100()) / 100.0f; };
+    const auto less = [](float v, float d) { return v > d ? v - d : 0.0f; };
+    const float t = px(top), rr = px(right), bb = px(bottom), l = px(left);
+    r.tl_x = less(r.tl_x, l); r.tl_y = less(r.tl_y, t);
+    r.tr_x = less(r.tr_x, rr); r.tr_y = less(r.tr_y, t);
+    r.br_x = less(r.br_x, rr); r.br_y = less(r.br_y, bb);
+    r.bl_x = less(r.bl_x, l); r.bl_y = less(r.bl_y, bb);
+    return r;
+  }
+
   static bool has_radius(const graphics::CornerRadii& r) {
     return r.tl_x > 0 || r.tl_y > 0 || r.tr_x > 0 || r.tr_y > 0 || r.br_x > 0 || r.br_y > 0 || r.bl_x > 0 || r.bl_y > 0;
   }
@@ -630,16 +643,7 @@ class Builder {
     Op op;
     op.kind = OpKind::PushClip;
     op.rect = snap(ax + b.border.left, ay + b.border.top, b.width - b.border.horizontal(), b.height - b.border.vertical());
-    graphics::CornerRadii r = radii_of(b);
-    // the padding edge: the outer radii less the border widths
-    const float bl = static_cast<float>(b.border.left.to_px100()) / 100.0f, br = static_cast<float>(b.border.right.to_px100()) / 100.0f;
-    const float bt = static_cast<float>(b.border.top.to_px100()) / 100.0f, bb = static_cast<float>(b.border.bottom.to_px100()) / 100.0f;
-    auto less = [](float v, float d) { return v > d ? v - d : 0.0f; };
-    r.tl_x = less(r.tl_x, bl); r.tl_y = less(r.tl_y, bt);
-    r.tr_x = less(r.tr_x, br); r.tr_y = less(r.tr_y, bt);
-    r.br_x = less(r.br_x, br); r.br_y = less(r.br_y, bb);
-    r.bl_x = less(r.bl_x, bl); r.bl_y = less(r.bl_y, bb);
-    op.radii = r;
+    op.radii = inner_radii(b, b.border.top, b.border.right, b.border.bottom, b.border.left);
     if (b.look == layout::ControlLook::Menu || b.look == layout::ControlLook::Field) {   // (the text in it stays off the arrow, and off the edge)
       const IRect inner = snap(ax + b.content_left(), ay, b.content_width(), b.height);
       op.rect.x = inner.x;
@@ -652,16 +656,17 @@ class Builder {
 
   // The scroll bars lie over the content at the right and the bottom: the strip, and the part that shows where the box is (grey on grey: seen on light and dark).
   void paint_scroll_bars(BoxId id) {
-    const ScrollArea* area = area_of(id);
-    if (!area) return;
+    if (const ScrollArea* area = area_of(id)) paint_scroll_bars(*area);
+  }
+  void paint_scroll_bars(const ScrollArea& area) {
     for (const bool vertical : kBothWays) {
-      if (vertical ? !area->has_bar_y() : !area->has_bar_x()) continue;
+      if (vertical ? !area.has_bar_y() : !area.has_bar_x()) continue;
       Op op;
       op.kind = OpKind::FillRect;
-      op.rect = area->track(vertical, kScrollBarThickness);
+      op.rect = area.track(vertical, kScrollBarThickness);
       op.color = 0x30808080u;
       add(op);
-      op.rect = area->thumb(vertical, kScrollBarThickness);
+      op.rect = area.thumb(vertical, kScrollBarThickness);
       op.rect.x += 2, op.rect.y += 2, op.rect.width -= 4, op.rect.height -= 4;
       op.color = 0xE0707070u;
       const float round = static_cast<float>(kScrollBarThickness - 4) / 2.0f;
@@ -1294,12 +1299,41 @@ class Builder {
     frame(rect, faded(kControlLine, disabled), radius);
   }
 
-  // The controls that are drawn as a whole (and frames, as a box).
+  // The page of an <iframe>, as its own list has it: moved to the box and cut to it. Where the page has no background, what is behind the frame shows.
+  void paint_frame(const Box& b, uint32_t iframe, const IRect& content) {
+    FramePicture page;
+    if (!options_.frames || content.empty() || !options_.frames->frame_picture(iframe, &page) || !page.list) return;
+    Op clip;
+    clip.kind = OpKind::PushClip;
+    clip.rect = content;
+    clip.radii = inner_radii(b, b.border.top + b.padding.top, b.border.right + b.padding.right, b.border.bottom + b.padding.bottom, b.border.left + b.padding.left);
+    add(clip);
+    if (page.list->background()) fill(content, page.list->background());
+    Op under;
+    under.kind = OpKind::Hit;
+    under.rect = content;
+    under.node = options_.frames->frame_node(iframe, page.root);
+    add(under);
+    Op move;
+    move.kind = OpKind::PushTransform;
+    move.node = iframe;
+    move.rect = {0, page.scroll_y, content.width, content.height};
+    failed_ |= !out_.add_transform(Affine::translation(content.x, content.y - page.scroll_y), &move.data);
+    add(move);
+    failed_ |= !out_.append(*page.list, page.scroll_y, [&](uint32_t node) { return options_.frames->frame_node(iframe, node); });
+    Op back;
+    back.kind = OpKind::PopTransform;
+    add(back);
+    paint_scroll_bars(frame_scroll_area(iframe, content, page.list->height(), page.scroll_y, page.user_scroll));
+    pop_clip();
+  }
+
+  // The controls that are drawn as a whole (and frames).
   void paint_control(const Box& b, const IRect& content) {
     using layout::ControlLook;
     const dom::Node* n = control_of(b);
     if (!n) return;
-    if (n->is_tag("iframe")) return fill(content, 0xFFFFFFFFu);
+    if (n->is_tag("iframe")) return paint_frame(b, n->serial, content);
     const bool disabled = dom::is_disabled(n);
     const uint32_t accent = faded(b.style.accent_color_argb ? b.style.accent_color_argb : kAccent, disabled);
     const uint32_t line = faded(kControlLine, disabled);

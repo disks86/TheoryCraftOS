@@ -128,11 +128,11 @@ bool next_family(StringView list, uint64_t* pos, String* name) {
 
 uint64_t fnv(uint64_t h, uint8_t byte) { return (h ^ byte) * 1099511628211ull; }
 
-uint64_t hash_query(StringView families, uint32_t weight, uint32_t style, uint32_t stretch, uint32_t generic) {
+uint64_t hash_query(StringView families, uint32_t weight, uint32_t style, uint32_t stretch, uint32_t generic, uint32_t scope) {
   uint64_t h = 1469598103934665603ull;
   for (const char c : families) h = fnv(h, static_cast<uint8_t>(c));
   h = fnv(h, 0);
-  const uint32_t values[4] = {weight, style, stretch, generic};
+  const uint32_t values[5] = {weight, style, stretch, generic, scope};
   for (const uint32_t v : values) {
     h = fnv(h, static_cast<uint8_t>(v));
     h = fnv(h, static_cast<uint8_t>(v >> 8));
@@ -387,7 +387,7 @@ FontSet::Instance* FontSet::instance_at(uint32_t index) {
 void FontSet::append_family_faces(Instance& instance, StringView family) {
   const uint32_t before = static_cast<uint32_t>(instance.group_faces.count());
   for (uint32_t i = 0; i < faces_.count(); ++i)
-    if (equals_ignore_case(faces_[i]->family.view(), family)) instance.group_faces.push_back(i);
+    if ((faces_[i]->web_index == kNone || faces_[i]->scope == instance.scope) && equals_ignore_case(faces_[i]->family.view(), family)) instance.group_faces.push_back(i);
   if (instance.group_faces.count() != before) instance.group_starts.push_back(before);
 }
 
@@ -450,6 +450,7 @@ bool FontSet::use_web_fonts(const SharedPointer<const WebFontList>& list) {
     face->stretch = web.stretch_min;
     face->stretch_max = web.stretch_max;
     face->web_index = i;
+    face->scope = i < list->scopes.count() ? list->scopes[i] : uint8_t{0};
     for (const CodepointRange& r : web.ranges.view()) ok = face->ranges.push_back(r) && ok;
     if (web.file) {
       face->loaded = UniquePointer<LoadedFont>::make(allocator_, allocator_);
@@ -512,9 +513,9 @@ FontHandle FontSet::match(const FontQuery& q) {
   handle.size = size;
   const uint16_t weight = q.weight < 1 ? 1 : q.weight > 1000 ? 1000 : q.weight;
   const uint16_t stretch = q.stretch < 50 ? 50 : q.stretch > 200 ? 200 : q.stretch;
-  const uint64_t h = hash_query(q.families, weight, static_cast<uint32_t>(q.style), stretch, static_cast<uint32_t>(q.default_generic));
+  const uint64_t h = hash_query(q.families, weight, static_cast<uint32_t>(q.style), stretch, static_cast<uint32_t>(q.default_generic), q.scope);
   auto same = [&](const Instance& i) {
-    return i.weight == weight && i.style == q.style && i.stretch == stretch && i.default_generic == q.default_generic && i.families.view().equals(q.families);
+    return i.weight == weight && i.style == q.style && i.stretch == stretch && i.default_generic == q.default_generic && i.scope == q.scope && i.families.view().equals(q.families);
   };
   if (const uint32_t* found = instance_index_.find(h)) {
     if (same(*instances_[*found])) {
@@ -536,6 +537,7 @@ FontHandle FontSet::match(const FontQuery& q) {
   instance->style = q.style;
   instance->stretch = stretch;
   instance->default_generic = q.default_generic;
+  instance->scope = q.scope;
   const uint32_t index = static_cast<uint32_t>(instances_.count());
   if (!instances_.push_back(static_cast<UniquePointer<Instance>&&>(instance))) return handle;
   instance_index_.put(h, index);

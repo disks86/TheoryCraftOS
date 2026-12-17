@@ -909,14 +909,14 @@ struct TestPictures final : browser::IObjectPainter {
   std::vector<Call> calls;
   void paint_object(graphics::IRenderer2D&, uint32_t, browser::ObjectKind, int32_t, int32_t, uint32_t, uint32_t, const browser::Rect2D&) override {}
   static std::string text(StringView v) { return std::string(v.data(), static_cast<size_t>(v.size())); }
-  bool background_image_size(StringView url, int32_t* w, int32_t* h) override {
+  bool background_image_size(uint32_t, StringView url, int32_t* w, int32_t* h) override {
     const std::string u = text(url);
     if (u == "tile.png") { *w = 8; *h = 8; return true; }
     if (u == "wide.png") { *w = 100; *h = 50; return true; }
     if (u == "pattern.png") { *w = 6; *h = 4; return true; }
     return false;
   }
-  void paint_background_image(graphics::IRenderer2D& r, StringView url, int32_t x, int32_t y, uint32_t w, uint32_t h, const browser::Rect2D& clip) override {
+  void paint_background_image(graphics::IRenderer2D& r, uint32_t, StringView url, int32_t x, int32_t y, uint32_t w, uint32_t h, const browser::Rect2D& clip) override {
     calls.push_back({text(url), x, y, w, h, clip});
     r.push_clip_rect(clip);
     if (text(url) == "pattern.png") {   // four colours, one in each quarter, and a translucent stripe

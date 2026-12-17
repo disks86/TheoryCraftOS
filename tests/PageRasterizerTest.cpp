@@ -20,7 +20,9 @@
 // takes what is finished, and is never held up by a drawing in progress, however long that takes. Also built with ThreadSanitizer.
 #include <stdio.h>
 #include <stdlib.h>
+#include <pthread.h>
 #include <time.h>
+#include "Browser/FramePainter.hpp"
 #include "Gui/Controls/PageRasterizer.hpp"
 #include "Kernel/Delay.hpp"
 #include "Kernel/Thread.hpp"
@@ -94,6 +96,63 @@ Taken take(PageRasterizer& r, bool all = false) {
   });
   return t;
 }
+// The pictures of frames: one thread draws while another one gives frames their numbers and drops them. Once forget() has returned, a frame is not drawn any more.
+struct FrameObjects final : browser::IObjectPainter {
+  bool alive = true;   // (plain: the sanitizer sees a drawing that is not over when the frame goes)
+  uint32_t drawn = 0, last = 0;
+  void paint_object(graphics::IRenderer2D&, uint32_t, browser::ObjectKind, int32_t, int32_t, uint32_t, uint32_t, const graphics::Rect2D&) override {}
+  bool background_image_size(uint32_t node, StringView, int32_t* width, int32_t* height) override {
+    if (!alive) return false;
+    ++drawn;
+    last = node;
+    *width = *height = 1;
+    return true;
+  }
+};
+struct FrameDrawing {
+  browser::FramePainter* painter;
+  bool stop = false;
+  uint32_t drawn = 0;
+  static void* run(void* p) {
+    auto* d = static_cast<FrameDrawing*>(p);
+    int32_t w = 0, h = 0;
+    while (!__atomic_load_n(&d->stop, __ATOMIC_ACQUIRE))
+      for (uint32_t tag = 1; tag <= 3; ++tag)
+        if (d->painter->background_image_size(tag << 24 | 7, "x", &w, &h)) __atomic_add_fetch(&d->drawn, 1, __ATOMIC_RELAXED);
+    return nullptr;
+  }
+};
+void test_frames_come_and_go() {
+  FrameObjects own, inner;
+  browser::FramePainter page(own), middle(inner);
+  int32_t w = 0, h = 0;
+  CHECK(page.background_image_size(7, "x", &w, &h) && own.last == 7 && !page.background_image_size(1u << 24 | 7, "x", &w, &h));
+  FrameDrawing drawing{&page};
+  pthread_t thread;
+  CHECK(pthread_create(&thread, nullptr, &FrameDrawing::run, &drawing) == 0);
+  for (uint32_t round = 0; round < 300; ++round) {
+    FrameObjects objects;
+    browser::FramePainter frame(objects);
+    middle.set(5, &frame, 0);   // (a frame in a frame)
+    page.set(1, &frame, 0);
+    page.set(2, &middle, 5);
+    page.set(0, &frame, 0);     // (no frame has these numbers)
+    page.set(256, &frame, 0);
+    if (round % 50 == 0) {
+      const uint32_t before = __atomic_load_n(&drawing.drawn, __ATOMIC_RELAXED);
+      while (__atomic_load_n(&drawing.drawn, __ATOMIC_RELAXED) < before + 4) kernel::sleep_us(50);
+    }
+    middle.forget(&frame);
+    page.forget(&frame);
+    page.forget(&middle);
+    objects.alive = false;
+    CHECK(objects.drawn == 0 || objects.last == 7);
+  }
+  __atomic_store_n(&drawing.stop, true, __ATOMIC_RELEASE);
+  pthread_join(thread, nullptr);
+  CHECK(drawing.drawn > 0 && own.drawn == 1 && inner.drawn == 0);
+}
+
 }  // namespace
 
 static void test_drawing_and_damage() {
@@ -200,6 +259,7 @@ int main() {
   test_drawing_and_damage();
   test_slow_page_blocks_nobody();
   test_picture_outlives_its_owner();
+  test_frames_come_and_go();
   if (g_failed) {
     printf("%d check(s) failed\n", g_failed);
     return 1;

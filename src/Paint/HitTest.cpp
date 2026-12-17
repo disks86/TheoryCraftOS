@@ -121,6 +121,20 @@ struct HitMapSource {
   const ClipShape& shape(uint64_t i) const { return map.shapes_[map.entries_[i].data]; }
 };
 
+void find_element(const dom::Document* doc, HitResult* result) {
+  const uint32_t page = result->node & 0xFF000000u;   // (which frame it is in: the serials in its document are without that)
+  const dom::Node* n = doc ? doc->by_serial(result->node & 0xFFFFFF) : nullptr;
+  if (n && n->type == dom::NodeType::Text) {
+    n = n->parent;
+    if (n) result->node = page | n->serial;
+  }
+  for (; n; n = n->parent)
+    if (n->is_tag("a") && dom::has_attribute(n, "href")) {
+      result->link = page | n->serial;
+      return;
+    }
+}
+
 bool hit_test(const DisplayList& list, const dom::Document* doc, int32_t x, int32_t y, HitResult* out, int32_t window_y) {
   uint64_t best = 0;
   int32_t at_x = 0, at_y = 0;
@@ -142,19 +156,7 @@ bool hit_test(const DisplayList& list, const dom::Document* doc, int32_t x, int3
     out->local_x = at_x - op.rect.x;
     out->local_y = at_y - op.rect.y;
     out->link = 0;
-    if (doc) {
-      const dom::Node* n = doc->by_serial(op.node);
-      if (n && n->type == dom::NodeType::Text) {
-        n = n->parent;
-        if (n) out->node = n->serial;
-      }
-      for (const dom::Node* a = n; a; a = a->parent) {
-        if (a->is_tag("a") && dom::has_attribute(a, "href")) {
-          out->link = a->serial;
-          break;
-        }
-      }
-    }
+    if (doc) find_element(doc, out);
     return true;
   }
 }

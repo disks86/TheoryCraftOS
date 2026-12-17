@@ -35,12 +35,14 @@
 #include "Browser/PageHub.hpp"
 #include "Browser/PagePicture.hpp"
 #include "Browser/Media.hpp"
+#include "Browser/FramePainter.hpp"
 #include "Browser/Objects.hpp"
 #include "Browser/Renderer.hpp"
 #include "Dom/Dom.hpp"
 #include "Dom/LegacyEncodings.hpp"
 #include "ObjectContainer/Dictionary.hpp"
 #include "Paint/HitTest.hpp"
+#include "Paint/PaintBuilder.hpp"
 #include "Font/FontSet.hpp"
 #include "Script/Engine.hpp"
 #include "Utility/UniquePointer.hpp"
@@ -162,7 +164,7 @@ class IPageEnvironment : public IObjectEnvironment {
   ~IPageEnvironment() = default;
 };
 
-class Page final : public script::IHost, public IDomHost, public dom::IScriptRunner, public IStyleSource, public IFrameSource, public IContainerSizes, private ISvgStyles, private ICanvasFonts {
+class Page final : public script::IHost, public IDomHost, public dom::IScriptRunner, public IStyleSource, public IFrameSource, public IContainerSizes, private ISvgStyles, private ICanvasFonts, private paint::IFramePictures {
  public:
   static constexpr uint32_t kMaxExternalScripts = 96, kMaxStyleSheets = 32;
   static constexpr uint64_t kMaxScriptBytes = 16u << 20, kMaxStyleSheetBytes = 8u << 20;   // (a big site's script bundle is 10 MB, its style sheet 4: what a fetch may return is capped at 16 MiB by the loader)
@@ -190,9 +192,11 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   // Has the tree changed, or the display (set_media()), since the last render()?
   bool changed() const;
   // Did something visible change that is not in the tree (a canvas drawn on, a video frame)? Then the view only needs painting again.
-  bool take_visual_change() { return objects_.take_dirty(); }
-  // What changed on screen without the page changing: see PageObjects::take_changes (the serials of the elements whose picture alone changed).
-  uint32_t take_visual_changes(ArrayView<uint32_t> nodes) { return objects_.take_changes(nodes); }
+  bool take_visual_change();
+  // What changed on screen without the page changing: see PageObjects::take_changes (the serials of the elements whose picture alone changed). Frames count too.
+  uint32_t take_visual_changes(ArrayView<uint32_t> nodes);
+  // Draws the objects of its pictures, those of the pages in its frames too (objects() has only its own).
+  IObjectPainter& object_painter() { return painter_; }
 
   // The display changed (the window was resized, the colour scheme was switched): the page's numbers and its matchMedia() lists follow, and `resize`
   // fires. A style sheet's @media rules are read again by the next render().
@@ -499,6 +503,38 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   class FrameEnv;
   friend class FrameEnv;
   bool sync_frames();   // true when a frame was loaded
+  // What a page that is in a frame does when it was loaded or changed, whether it is drawn or not: its style sheets, frames and pictures are fetched.
+  void settle();
+  uint64_t settled_version_ = 0;   // the document's version at the last settle()
+  Frame* frame_at(uint32_t iframe);
+  void drop_frame_page(Frame& frame);
+  // The number the elements of the page in `iframe` (of the pages in its frames: what it has for them as `inner`) have in the top byte of their serials here.
+  struct FrameTag {
+    uint32_t iframe = 0, inner = 0;
+  };
+  static constexpr uint32_t kMaxFrameTags = 254, kNoFrameTag = 255;
+  List<FrameTag> frame_tags_;
+  uint32_t frame_tag(uint32_t iframe, uint32_t inner);
+  // The frame an element is in (null: in none, or it is gone), and its serial in that page.
+  Frame* frame_of(uint32_t node, uint32_t* inside);
+  // A place on this page, as one on the page in a frame.
+  void into_frame(const Frame& frame, int32_t* x, int32_t* y) const;
+  MediaEnvironment frame_media(int32_t width, int32_t height) const;
+  bool user_scrolls();   // (a frame: is its page not kept from scrolling by overflow: hidden?)
+  // Drawing the frames: their pages are drawn before this one is laid out (their scripts may run, and change it), in the sizes the last layout gave them.
+  void draw_frames(font::FontSet& fonts);
+  bool measure_frames(const layout::BoxTree& tree);   // true: the size of one is not the one it was drawn in
+  // ... and what the picture says about them once they are in its list.
+  [[nodiscard]] bool describe_frames(PagePicture* out);
+  [[nodiscard]] bool merge_fonts(PagePicture* out);
+  bool frame_picture(uint32_t iframe, paint::FramePicture* out) override;
+  uint32_t frame_node(uint32_t iframe, uint32_t node) override;
+  struct FontPart {   // what merged_fonts_ was made of: the fonts of the page (scope 0) and of those in its frames
+    uint32_t scope = 0;
+    SharedPointer<const font::WebFontList> list;
+  };
+  List<FontPart> font_parts_;
+  SharedPointer<const font::WebFontList> merged_fonts_;
   void frame_navigate(uint32_t frame_serial, StringView address);
   void frame_post(uint32_t frame_serial, StringView address, StringView content_type, StringView body);
   void deliver_frame(uint32_t frame_serial, StringView address, const char* content_type, StringView body);
@@ -539,7 +575,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool fire(dom::Node* target, StringView type, bool bubbles = true, bool cancelable = false, dom::Node* submitter = nullptr);
   void send_form(dom::Node* form, dom::Node* submitter);
   void input_changed(dom::Node* control, bool final_change);
-  bool move_focus(int32_t direction);      // false: there is nothing further that way, and nothing has the focus now
+  // `from`: the <iframe> that had it (0: the control that has it). false: there is nothing further that way, and nothing has the focus now.
+  bool move_focus(int32_t direction, uint32_t from = 0);
   void toggle_list(dom::Node* select);
   void choose_option(dom::Node* option);
   bool press_key(dom::Node* n, FormKey key, char character, uint8_t modifiers);
@@ -560,7 +597,11 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool scripts_enabled_;
   MediaEnvironment media_, rendered_media_;
   String address_, log_, first_error_, title_text_, written_;
-  dom::Document doc_;
+  // (Shared with the pictures of the page around this one: they find the links of a frame in it, also when the frame has gone somewhere else. `no_doc_` stands in
+  // when there was no memory for it.)
+  SharedPointer<dom::Document> own_doc_;
+  dom::Document no_doc_;
+  dom::Document& doc_;
   List<UniquePointer<dom::Document>> extra_documents_;
   List<Fetched> scripts_, sheets_;
   struct Deferred {
@@ -568,6 +609,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   };
   List<Deferred> deferred_;              // scripts that wait for the end of the page
   PageObjects objects_;
+  FramePainter painter_{objects_};
   uint32_t errors_ = 0;
   // Time spent per phase of the load, in microseconds (see timing_summary).
   struct PhaseTimes {
@@ -692,9 +734,12 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   PageFonts web_fonts_;          // what its @font-face rules say (read with the rules)
   uint32_t pointer_node_ = 0;
   bool pointer_pressed_ = false;
-  // Pointer events: the element the pointer is over and the one that has captured it (serials), where it was last, the frame it is in (its index + 1) ...
+  // Pointer events: the element the pointer is over and the one that has captured it (serials), where it was last, the <iframe> it is in, and the one it was pressed in (whose
+  // page has it until the button is let go; kOwnPage: this page) ...
   uint32_t over_node_ = 0, captured_node_ = 0;
-  uint64_t pointer_frame_ = 0;
+  static constexpr uint32_t kOwnPage = UINT32_MAX;
+  uint32_t pointer_frame_ = 0, press_frame_ = 0;
+  uint32_t active_frame_ = 0;   // the <iframe> that was clicked in last (0: the page itself): keys go to its page
   int32_t pointer_x_ = 0, pointer_y_ = 0;
   bool pointer_seen_ = false;
   bool mouse_suppressed_ = false;      // the page prevented pointerdown: no mouse events until the button is let go

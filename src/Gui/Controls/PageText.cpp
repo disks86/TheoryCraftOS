@@ -222,16 +222,7 @@ uint64_t PageText::run_at(uint32_t position) const {
 }
 
 bool PageText::shape(const paint::DisplayList& list, font::FontSet& fonts, const Op& op) {
-  font::FontQuery q;
-  if (op.font < list.font_count()) {
-    const paint::FontSpec& spec = list.font_spec(op.font);
-    q.families = spec.families.view();
-    q.weight = spec.weight;
-    q.style = spec.style;
-    q.stretch = spec.stretch;
-    q.size = spec.size;
-    q.default_generic = spec.default_generic;
-  }
+  const font::FontQuery q = op.font < list.font_count() ? list.font_spec(op.font).query() : font::FontQuery();
   return fonts.shape(fonts.match(q), list.text(op), op.shape_options(), &shaped_) && shaped_.width > 0;
 }
 

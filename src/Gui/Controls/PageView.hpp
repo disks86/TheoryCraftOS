@@ -96,6 +96,8 @@ class PageView : public Control {
   // Fires when the pointer moves on to or off a link; hovered_link() is where it leads ("" off a link).
   void on_hover_changed(Handler handler) { UiGuard lock(this); hover_handler_ = handler; }
   StringView hovered_link() const { return hovered_link_.view(); }
+  // What it is relative to, for a link in a frame of the page (else "": the address of the page).
+  StringView hovered_link_base() const { return hovered_base_.view(); }
   // Where the link at a point of this control leads (false if there is none there).
   bool link_at(int32_t x, int32_t y, String* target) const;
 
@@ -319,7 +321,7 @@ class PageView : public Control {
   uint32_t rows_ = 1, top_ = 0;
   bool stale_ = true, syncing_ = false;
   int32_t hover_ = -1, press_link_ = -1;
-  String clicked_link_, hovered_link_;
+  String clicked_link_, hovered_link_, hovered_base_;
   uint32_t pointer_node_ = 0;
   bool pointer_pressed_ = false;
   Handler pointer_handler_;

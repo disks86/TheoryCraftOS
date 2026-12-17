@@ -39,7 +39,7 @@ bool is_dark(uint32_t color) {
 }  // namespace
 
 PageView::PageView(allocators::IAllocator& allocator)
-    : Control(allocator), layout_(allocator), scroll_bar_(allocator, Orientation::Vertical), clicked_link_(allocator), hovered_link_(allocator),
+    : Control(allocator), layout_(allocator), scroll_bar_(allocator, Orientation::Vertical), clicked_link_(allocator), hovered_link_(allocator), hovered_base_(allocator),
       raster_(allocator), text_(allocator), find_words_(allocator), fallback_(allocator), found_(allocator), areas_(allocator), area_requests_(allocator) {
   scroll_bar_.on_value_changed(Handler::immediate(&PageView::scroll_changed, this));
   add(&scroll_bar_);
@@ -99,6 +99,7 @@ void PageView::set_picture(UniquePointer<browser::PagePicture> picture, bool kee
   hover_ = -1;
   hovered_link_node_ = 0;
   hovered_link_.clear();
+  hovered_base_.clear();
   // (the same page drawn again - the press itself changed how it looks, as :active does - keeps the press: its node serials still mean the same, and the click is
   // decided when the button comes up)
   if (!keep_scroll) press_link_ = -1, press_node_ = 0, pressed_text_ = selecting_ = false;
@@ -146,17 +147,20 @@ void PageView::scroll_to_row(int32_t y) {
 
 bool PageView::hit(int32_t x, int32_t y, paint::HitResult* result) const {
   if (!picture_ || x < 0 || x >= viewport_w_ || y < 0) return false;
-  return paint::hit_test(picture_->list, picture_->document, x, y + scroll_y_, result, scroll_y_);
+  return picture_->hit(x, y + scroll_y_, scroll_y_, result);
 }
 
 void PageView::set_hover_node(uint32_t link_node) {
   if (link_node == hovered_link_node_) return;
   hovered_link_node_ = link_node;
   hovered_link_.clear();
-  if (link_node && picture_ && picture_->document) {
-    const dom::Node* n = picture_->document->by_serial(link_node);
+  hovered_base_.clear();
+  if (link_node && picture_) {
+    const dom::Node* n = picture_->node(link_node);
+    const browser::PagePicture::Frame* frame = picture_->frame_of(link_node);
     StringView href;
     if (n && dom::get_attribute(n, "href", &href)) hovered_link_.assign(href);
+    if (frame) hovered_base_.assign(frame->address.view());
   }
   fire(hover_handler_);
   invalidate();
@@ -399,10 +403,7 @@ paint::ScrollArea* PageView::area_of(uint32_t node) {
 }
 
 bool PageView::is_in_area(uint32_t node, uint32_t area) const {
-  const dom::Document* doc = picture_ ? picture_->document : nullptr;
-  for (const dom::Node* n = doc ? doc->by_serial(node) : nullptr; n; n = n->parent)
-    if (n->serial == area) return true;
-  return false;
+  return picture_ && picture_->inside(node, area);
 }
 
 paint::ScrollArea* PageView::area_at(int32_t x, int32_t y, bool bar, bool* vertical) {
@@ -708,7 +709,7 @@ bool PageView::selects_at(int32_t x, int32_t y) const {
   paint::HitResult r;
   if (!hit(x, y, &r)) return true;
   if (r.object) return false;
-  const dom::Node* n = picture_->document ? picture_->document->by_serial(r.node) : nullptr;
+  const dom::Node* n = picture_->node(r.node);
   for (; n; n = n->parent)
     if (n->is_tag("button") || n->is_tag("input") || n->is_tag("textarea") || n->is_tag("select")) return false;
   return true;
@@ -1085,8 +1086,8 @@ void PageView::paint(Painter& painter) {
 // --- What is on the page, for a program that works it ------------------------------------------------------
 
 // The element around a node (or itself) that does something when it is clicked or typed in (its serial; 0: none).
-static uint32_t acting_element(const dom::Document* document, uint32_t serial, StringView* kind = nullptr, const dom::Node** element = nullptr) {
-  const dom::Node* n = document ? document->by_serial(serial) : nullptr;
+static uint32_t acting_element(const browser::PagePicture& picture, uint32_t serial, StringView* kind = nullptr, const dom::Node** element = nullptr) {
+  const dom::Node* n = picture.node(serial);
   for (; n; n = n->parent) {
     StringView what, type;
     if (n->is_tag("a") && dom::has_attribute(n, "href")) what = "link";
@@ -1101,7 +1102,7 @@ static uint32_t acting_element(const dom::Document* document, uint32_t serial, S
     if (what.empty()) continue;
     if (kind) *kind = what;
     if (element) *element = n;
-    return n->serial;
+    return (serial & 0xFF000000u) | n->serial;
   }
   return 0;
 }
@@ -1150,7 +1151,7 @@ bool PageView::page_elements(List<PageElement>* elements, String* text) const {
     if (!op.node) continue;
     StringView kind;
     const dom::Node* element = nullptr;
-    const uint32_t node = last_node == op.node && last < elements->count() ? (*elements)[last].node : acting_element(picture_->document, op.node, &kind, &element);
+    const uint32_t node = last_node == op.node && last < elements->count() ? (*elements)[last].node : acting_element(*picture_, op.node, &kind, &element);
     if (!node) continue;
     if (last >= elements->count() || (*elements)[last].node != node) {
       last = elements->count();
@@ -1229,7 +1230,7 @@ void PageView::describe(ControlDescription* out) const {
     const int64_t y = int64_t{e.area.y} - scroll_y_;
     if (y < viewport_h_ && y + e.area.height > 0) area = intersect({e.area.x, static_cast<int32_t>(y), static_cast<uint32_t>(e.area.width), static_cast<uint32_t>(e.area.height)}, {0, 0, static_cast<uint32_t>(viewport_w_), static_cast<uint32_t>(viewport_h_)});
     paint::HitResult found;
-    const bool there = area.width && area.height && hit(area.x + static_cast<int32_t>(area.width / 2), area.y + static_cast<int32_t>(area.height / 2), &found) && acting_element(picture_->document, found.node) == e.node;
+    const bool there = area.width && area.height && hit(area.x + static_cast<int32_t>(area.width / 2), area.y + static_cast<int32_t>(area.height / 2), &found) && acting_element(*picture_, found.node) == e.node;
     ControlDescription::Part* p = out->add(e.name.empty() ? e.text : e.name, there ? area : Rect2D{}, e.node, StringView(), e.kind);
     if (!p) continue;
     if (!e.name.empty() && !e.text.empty()) (void)(p->text.append(": ") && p->text.append(e.text));

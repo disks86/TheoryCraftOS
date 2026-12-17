@@ -6296,6 +6296,262 @@ static void test_fixed_boxes() {
   CHECK(a.live == 0);
 }
 
+// The pages in <iframe>s, drawn by the engine that draws the page around them: where their pixels are, and that what happens there reaches them.
+static void test_frame_pictures_with(TestAllocator& a) {
+  MediaEnvironment media;
+  media.width = 400;
+  media.height = 300;
+  font::FontSet fonts(a);
+  fonts.add_bundled_fonts();
+  const auto draw = [&](Page& page, PagePicture* picture) {
+    if (!page.render_picture(picture, fonts)) return false;
+    return !page.changed();   // (nothing is left to do)
+  };
+  // The element with that id in any of the pages of the picture.
+  const auto find = [](const PagePicture& picture, const char* id) {
+    const auto in = [&](const dom::Document* d, uint32_t tag) -> uint32_t {
+      StringView v;
+      for (uint32_t serial = 1; const dom::Node* n = d->by_serial(serial); ++serial)
+        if (n->is_element() && dom::get_attribute(n, "id", &v) && v.equals(id)) return tag << 24 | serial;
+      return 0;
+    };
+    uint32_t found = in(picture.document, 0);
+    for (const PagePicture::Frame& f : picture.frames)
+      if (!found) found = in(f.document.get(), f.tag);
+    return found;
+  };
+  const auto hit = [](const PagePicture& picture, int32_t x, int32_t y, int32_t scroll = 0) {
+    paint::HitResult r;
+    return picture.hit(x, y + scroll, scroll, &r) ? r : paint::HitResult();
+  };
+  const auto area_of = [](const PagePicture& picture, uint32_t node) -> const paint::ScrollArea* {
+    for (const paint::ScrollArea& area : picture.scroll_areas)
+      if (area.node == node) return &area;
+    return nullptr;
+  };
+  const auto pointer = [](Page& page, Page::PointerInput::Kind kind, uint32_t node, int32_t x, int32_t y, uint8_t buttons = 0) {
+    Page::PointerInput in;
+    in.kind = kind;
+    in.node = node;
+    in.x = x;
+    in.y = y;
+    in.buttons = buttons;
+    return page.pointer(in);
+  };
+  using Kind = Page::PointerInput::Kind;
+  {   // pixels, clicks, focus and typing, scrolling
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, true);
+    page.set_layout_fonts(&fonts);
+    PageTalk talk{page};
+    page.load((std::string("<!doctype html>") + kRunner +
+               "<style>body{margin:0} iframe{position:absolute;border:5px solid #00f}</style><iframe id=f style='left:50px;top:30px;width:200px;height:100px' srcdoc=\""
+               "<!doctype html><style>body{margin:0} div{height:20px;width:40px} #red{background:#f00} #red:hover{background:#0f0}</style><div id=red></div><input id=i style='display:block;box-sizing:border-box;width:100px;height:20px'>"
+               "<a id=link href=next.html style='display:block;width:60px;height:20px'>next</a><div style='height:440px'></div><div id=end style='background:#f0f'></div><script>"
+               "var say = function (e) { parent.console.log(e.type, e.target.id, e.clientX, e.clientY, e.pageY) };"
+               "document.getElementById('red').onclick = say; document.getElementById('end').onclick = say; onscroll = function () { parent.console.log('scroll', scrollY) };"
+               "onmouseup = function (e) { parent.console.log('up', e.clientX, e.clientY) }; parent.console.log(innerWidth, innerHeight)</script>\"></iframe>"
+               "<button id=after style='position:absolute;left:0;top:200px'>after</button><div style='height:1000px'></div>").c_str());
+    PagePicture picture(a);
+    CHECK(draw(page, &picture) && talk.said() == "200 100\n");   // (its window is as large as the box from the start)
+    CHECK(picture.frames.count() == 1 && picture.frames[0].iframe == serial_with_id(page, "f") && picture.frames[0].address.view().equals("http://example.com/"));
+    const uint32_t frame = serial_with_id(page, "f"), red = find(picture, "red"), end = find(picture, "end"), input = find(picture, "i"), link = find(picture, "link");
+    CHECK(red >> 24 == 1 && end >> 24 == 1);
+    {
+      const WindowPixels shown(a, picture, fonts, &page.object_painter(), 400, 300, 0);
+      CHECK(shown.at(56, 36) == 0xFF0000 && shown.at(94, 54) == 0xFF0000 && shown.at(96, 36) == 0xFFFFFF && shown.at(54, 36) == 0x0000FF);   // (it has no background: the page shows)
+      CHECK(shown.at(56, 133) == 0xFFFFFF && shown.at(56, 136) == 0x0000FF && shown.at(56, 141) == 0xFFFFFF);   // (cut to the box)
+    }
+    CHECK(hit(picture, 60, 40).node == red && hit(picture, 60, 40).link == 0 && hit(picture, 60, 80).link == link && hit(picture, 20, 20).node >> 24 == 0);
+    CHECK(hit(picture, 200, 40).node >> 24 == 1 && hit(picture, 52, 40).node == frame);   // (where it is empty; its border is the page's)
+    CHECK(picture.inside(red, frame) && picture.inside(red, red) && !picture.inside(red, end) && !picture.inside(frame, red) && !picture.inside(serial_with_id(page, "after"), frame));
+    page.click(red, 60, 45);
+    CHECK(talk.said() == "click red 5 10 10\n");
+    page.set_pointer(red, false);
+    CHECK(page.changed() && draw(page, &picture) && WindowPixels(a, picture, fonts, nullptr, 400, 300, 0).at(56, 36) == 0x00FF00);
+    page.set_pointer(serial_with_id(page, "after"), false);
+    CHECK(draw(page, &picture) && WindowPixels(a, picture, fonts, nullptr, 400, 300, 0).at(56, 36) == 0xFF0000);
+    // typing
+    page.click(input, 60, 60);
+    CHECK(page.has_focus() && page.focused() == nullptr);
+    type_text(page, "abc");
+    CHECK(page.changed() && draw(page, &picture));
+    bool typed = false;
+    for (uint64_t i = 0; i < picture.list.count(); ++i) typed = typed || (picture.list.op(i).kind == paint::OpKind::Text && picture.list.op(i).node >> 24 == 1 && picture.list.text(picture.list.op(i)).equals("abc"));
+    CHECK(typed);
+    // scrolling: the frame is an area like any box that scrolls
+    const paint::ScrollArea* area = area_of(picture, frame);
+    CHECK(area && area->view.x == 55 && area->view.y == 35 && area->view.width == 200 && area->view.height == 100 && area->max_y == 420 && area->user_y && !area->fixed && area->y == 0);
+    page.scroll_area_to(frame, 0, 100000);
+    CHECK(page.changed() && draw(page, &picture));
+    page.run_due_timers(1e12);
+    CHECK(talk.said() == "scroll 420\n");
+    area = area_of(picture, frame);
+    CHECK(area && area->y == 420);
+    CHECK(WindowPixels(a, picture, fonts, nullptr, 400, 300, 0).at(60, 120) == 0xFF00FF && hit(picture, 60, 120).node == end);
+    CHECK(WindowPixels(a, picture, fonts, nullptr, 400, 300, 30).at(60, 90) == 0xFF00FF && hit(picture, 60, 90, 30).node == end);   // (the page around it scrolled as well)
+    page.click(end, 60, 120);
+    CHECK(talk.said() == "click end 5 85 505\n");
+    // a script of it, further than it goes
+    CHECK(talk.run("f.contentWindow.scrollTo(0, 70)") == "" && page.changed() && draw(page, &picture) && area_of(picture, frame)->y == 70);
+    (void)talk.run("f.contentWindow.scrollTo(0, 7000)");
+    CHECK(draw(page, &picture) && talk.run("console.log(f.contentWindow.scrollY)").find("420\n") != std::string::npos);
+    (void)talk.run("f.contentWindow.scrollTo(0, 0)");
+    CHECK(draw(page, &picture) && hit(picture, 60, 40).node == red);
+    // what is pressed in it is let go in it
+    talk.said();
+    CHECK(pointer(page, Kind::Down, red, 60, 45, 1) && pointer(page, Kind::Move, serial_with_id(page, "after"), 10, 210, 1) && pointer(page, Kind::Up, serial_with_id(page, "after"), 10, 210, 0));
+    CHECK(talk.said() == "up -45 175\n");
+    CHECK(pointer(page, Kind::Down, serial_with_id(page, "after"), 10, 210, 1) && pointer(page, Kind::Up, red, 60, 45, 0) && talk.said() == "");
+  }
+  {   // wheel events reach it, with its own coordinates; a frame that says it does not scroll
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, true);
+    page.set_layout_fonts(&fonts);
+    PageTalk talk{page};
+    page.load("<!doctype html><body style='margin:0'><iframe id=f style='border:0;display:block;margin-left:10px;width:100px;height:50px' srcdoc=\"<!doctype html><body style='margin:0'><div id=d style='height:300px'></div>"
+              "<script>addEventListener('wheel', function (e) { parent.console.log(e.target.id, e.deltaY, e.clientX); e.preventDefault() }, {passive: false})</script>\"></iframe>"
+              "<iframe id=g scrolling=no style='border:0;display:block;width:100px;height:50px' srcdoc=\"<p style='height:300px'>\"></iframe>"
+              "<iframe id=h style='border:0;display:block;width:100px;height:50px' srcdoc=\"<!doctype html><html style='overflow:hidden'><p style='height:300px'>\"></iframe><script>1</script>");
+    PagePicture picture(a);
+    CHECK(draw(page, &picture));
+    Page::PointerInput turn;
+    turn.kind = Kind::Wheel;
+    turn.node = find(picture, "d");
+    turn.x = 15, turn.y = 6;
+    turn.wheel_y = 100;
+    turn.waits = true;
+    CHECK(page.wheel_interest() != browser::WheelInterest::None && !page.pointer(turn) && talk.said() == "d 100 5\n");
+    const paint::ScrollArea *g = area_of(picture, serial_with_id(page, "g")), *h = area_of(picture, serial_with_id(page, "h"));
+    CHECK(area_of(picture, serial_with_id(page, "f"))->user_y && g && !g->user_y && h && !h->user_y);
+  }
+  {   // frames in frames, a box that scrolls in one, a frame that is fixed to the window, one that is turned and made larger
+    FakeEnvironment env(a);
+    env.files["http://example.com/sub/inner.html"] =
+        "<!doctype html><body style='margin:0'><a id=deep href=x.html style='display:block;width:30px;height:10px;background:#0f0'></a><div id=box style='width:40px;height:20px;overflow:auto'><div id=long style='height:90px'></div></div>"
+        "<script>document.getElementById('deep').onmousedown = function (e) { top.console.log('deep', e.clientX, e.clientY) }</script>";
+    env.files["http://example.com/mid.html"] = "<!doctype html><body style='margin:0'><iframe id=in src=sub/inner.html style='position:absolute;border:0;left:20px;top:10px;width:60px;height:40px'></iframe>";
+    Page page(a, env, "http://example.com/", media, true);
+    page.set_layout_fonts(&fonts);
+    PageTalk talk{page};
+    page.load("<!doctype html><body style='margin:0'><iframe id=fixed src=mid.html style='position:fixed;border:0;right:0;top:100px;width:100px;height:80px'></iframe>"
+              "<iframe id=big src=mid.html style='position:absolute;border:0;left:0;top:0;width:100px;height:80px;transform-origin:0 0;transform:scale(2)'></iframe><div style='height:2000px'></div><script>1</script>");
+    PagePicture picture(a);
+    CHECK(draw(page, &picture) && picture.frames.count() == 4);
+    for (const int32_t scroll : {0, 500}) {
+      page.set_scroll(scroll);
+      CHECK(WindowPixels(a, picture, fonts, nullptr, 400, 300, scroll).at(325, 115) == 0x00FF00);
+      const paint::HitResult r = hit(picture, 325, 115, scroll);
+      const PagePicture::Frame* in = picture.frame_of(r.node);
+      CHECK(r.link == r.node && in && in->address.view().equals("http://example.com/sub/inner.html") && in->iframe >> 24 != 0);
+      CHECK(picture.inside(r.node, serial_with_id(page, "fixed")) && !picture.inside(r.node, serial_with_id(page, "big")) && picture.inside(r.node, in->iframe));
+      pointer(page, Kind::Down, r.node, 325, 115 + scroll, 1);
+      pointer(page, Kind::Up, r.node, 325, 115 + scroll, 0);
+      CHECK(talk.said() == "deep 5 5\n");
+    }
+    page.set_scroll(0);
+    CHECK(WindowPixels(a, picture, fonts, nullptr, 400, 300, 0).at(98, 38) == 0x00FF00);
+    const uint32_t deep = hit(picture, 90, 30).node;
+    pointer(page, Kind::Down, deep, 90, 30, 1);
+    pointer(page, Kind::Up, deep, 90, 30, 0);
+    CHECK(talk.said() == "deep 25 5\n");
+    uint32_t boxes = 0;
+    for (const paint::ScrollArea& area : picture.scroll_areas) {
+      if (area.node >> 24 == 0) continue;
+      ++boxes;
+      CHECK(area.fixed ? area.view.x == 320 && area.view.y == 120 && area.view.height == 20 : area.view.x == 40 && area.view.y == 40 && area.view.height == 40);
+      page.scroll_area_to(area.node, 0, 30);
+    }
+    CHECK(boxes == 2 && page.changed() && draw(page, &picture));
+    for (const paint::ScrollArea& area : picture.scroll_areas) CHECK(area.node >> 24 == 0 || area.y == 30);
+  }
+  {   // pictures and fonts of a frame are its own; they come from its address
+    FakeEnvironment env(a);
+    const ConstByteView mono = font::bundled_mono_faces()[0].woff;
+    env.blobs["http://example.com/sub/mine.woff"] = std::string(reinterpret_cast<const char*>(mono.data()), mono.size());
+    env.blobs["http://example.com/sub/dot.png"] = make_picture(a, 10, 10, 0xFFFF0000u);
+    env.blobs["http://example.com/dot.png"] = make_picture(a, 10, 10, 0xFF0000FFu);
+    env.files["http://example.com/sub/page.html"] =
+        "<!doctype html><style>@font-face{font-family:Mine;src:url(mine.woff)} body{margin:0} #b{width:20px;height:20px;background:url(dot.png)} span{font:20px Mine,serif}</style><div id=b></div><img src=dot.png style='display:block'><span id=s>iiii</span>"
+        "<script>onscroll = function () { parent.console.log(document.getElementById('s').getBoundingClientRect().width > 40) }</script><div style='height:900px'></div>";
+    Page page(a, env, "http://example.com/", media, true);
+    page.set_layout_fonts(&fonts);
+    PageTalk talk{page};
+    page.load("<!doctype html><style>body{margin:0} iframe{border:0;display:block;width:100px;height:100px} span{font:20px Mine,serif}</style><div style='width:20px;height:20px;background:url(dot.png)'></div>"
+              "<iframe id=f src=sub/page.html></iframe><span id=s>iiii</span><script>1</script>");
+    PagePicture picture(a);
+    CHECK(page.render_picture(&picture, fonts));
+    page.step_objects(10);
+    CHECK(draw(page, &picture));
+    const WindowPixels shown(a, picture, fonts, &page.object_painter(), 400, 300, 0);
+    CHECK(shown.at(5, 5) == 0x0000FF && shown.at(5, 25) == 0xFF0000 && shown.at(15, 35) == 0xFF0000 && shown.at(5, 45) == 0xFF0000 && shown.at(5, 55) != 0xFF0000);
+    CHECK(picture.fonts && picture.fonts->faces.count() == 1 && picture.fonts->scopes.count() == 1 && picture.fonts->scopes[0] == 1);
+    const font::WebFontList* list = picture.fonts.get();
+    int32_t widths[2] = {};
+    (void)fonts.use_web_fonts(picture.fonts);
+    for (uint64_t i = 0; i < picture.list.count(); ++i) {
+      const paint::Op& op = picture.list.op(i);
+      if (op.kind == paint::OpKind::Text && picture.list.text(op).equals("iiii")) widths[op.node >> 24] = static_cast<int32_t>(fonts.measure(fonts.match(picture.list.font_spec(op.font).query()), "iiii"));
+    }
+    CHECK(widths[0] > 0 && widths[1] > widths[0]);   // (the page names the font too, and has none of that name)
+    page.scroll_area_to(serial_with_id(page, "f"), 0, 1);
+    page.run_due_timers(1e12);
+    CHECK(talk.said() == "true\n" && draw(page, &picture) && picture.fonts.get() == list);   // (the same list as before)
+    // the page in it goes: the old picture can still be drawn, without its pictures, and asked what was where
+    page.document().by_serial(serial_with_id(page, "f"));
+    for (uint32_t serial = serial_with_id(page, "f"); dom::Node* n = page.document().by_serial(serial); ++serial) {
+      dom::set_attribute(n, "srcdoc", "<body style='margin:0;background:#0f0'>");
+      break;
+    }
+    PagePicture next(a);
+    CHECK(page.changed() && draw(page, &next));
+    CHECK(hit(picture, 5, 25).node == find(picture, "b") && find(picture, "b") >> 24 == 1);
+    (void)WindowPixels(a, picture, fonts, &page.object_painter(), 400, 300, 0);
+    CHECK(WindowPixels(a, next, fonts, &page.object_painter(), 400, 300, 0).at(5, 25) == 0x00FF00 && !next.fonts);
+  }
+  {   // a frame that does not show: nothing is drawn, nothing is left to do; then it shows, changes its size, and goes
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, true);
+    page.set_layout_fonts(&fonts);
+    PageTalk talk{page};
+    page.load((std::string("<!doctype html><style>body{margin:0} iframe{border:0;width:50%;height:60px}</style>") + kRunner + "<iframe id=f style='display:none;position:absolute;left:0;top:50px' srcdoc=\"<!doctype html><body style='margin:0;background:#f00'>"
+               "<p id=p></p><script>onresize = function () { parent.console.log(innerWidth, innerHeight) }; setInterval(function () { document.getElementById('p').textContent += 'x' }, 50)</script>\"></iframe><script>1</script>").c_str());
+    PagePicture picture(a);
+    CHECK(draw(page, &picture) && picture.frames.count() == 0);
+    page.run_due_timers(200);
+    (void)page.changed();
+    CHECK(draw(page, &picture));
+    (void)talk.run("f.style.display = 'block'");
+    CHECK(draw(page, &picture) && picture.frames.count() == 1 && talk.said() == "200 60\n" && WindowPixels(a, picture, fonts, nullptr, 400, 300, 0).at(199, 109) == 0xFF0000);
+    MediaEnvironment narrow = media;
+    narrow.width = 300;
+    page.set_media(narrow);
+    CHECK(draw(page, &picture) && talk.said() == "150 60\n" && WindowPixels(a, picture, fonts, nullptr, 400, 300, 0).at(160, 100) == 0xFFFFFF);
+    (void)talk.run("f.parentNode.removeChild(f)");
+    CHECK(draw(page, &picture) && picture.frames.count() == 0 && WindowPixels(a, picture, fonts, nullptr, 400, 300, 0).at(20, 100) == 0xFFFFFF);
+  }
+  {   // the Tab key goes through a frame, both ways
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, true);
+    page.set_layout_fonts(&fonts);
+    PageTalk talk{page};
+    page.load("<!doctype html><button id=a>a</button><iframe srcdoc=\"<button id=x>x</button><div style='height:900px'></div><button id=y>y</button><script>addEventListener('focusin', function (e) { parent.console.log(e.target.id) })</script>\"></iframe>"
+              "<iframe srcdoc='<p>nothing to stop at</p>'></iframe><button id=b>b</button><script>addEventListener('focusin', function (e) { console.log(e.target.id) })</script>");
+    PagePicture picture(a);
+    CHECK(draw(page, &picture));
+    for (int i = 0; i < 4; ++i) CHECK(page.key(Page::FormKey::Tab, 0, 0));
+    CHECK(talk.said() == "a\nx\ny\nb\n");
+    CHECK(draw(page, &picture) && picture.scroll_areas.count() == 1 && picture.scroll_areas[0].y > 700);   // (the frame scrolled to where the focus was)
+    for (int i = 0; i < 3; ++i) CHECK(page.key(Page::FormKey::Tab, 0, 1));
+    CHECK(talk.said() == "y\nx\na\n" && !page.key(Page::FormKey::Tab, 0, 1) && !page.has_focus());
+  }
+}
+static void test_frame_pictures() {
+  TestAllocator a;
+  test_frame_pictures_with(a);
+  CHECK(a.live == 0);
+}
+
 static void test_control_looks() {
   TestAllocator a;
   test_control_looks_with(a);
@@ -8464,7 +8720,7 @@ static void test_webrtc() {
     for (uint64_t k = 0; k < picture.list.count(); ++k) mask |= picture.list.op(k).kind == paint::OpKind::PushMask && picture.list.text(picture.list.op(k)).equals("icon.png");
     CHECK(mask);
     int32_t w = 0, h = 0;
-    CHECK(page.objects().background_image_size("icon.png", &w, &h) && w == 8 && h == 8);
+    CHECK(page.objects().background_image_size(0, "icon.png", &w, &h) && w == 8 && h == 8);
   }
   {   // YouTube's icon loader: DOM lists are not arrays (it copies a list with concat only when `instanceof Array` is false), writing Attr.value changes the
       // attribute, and an svg keeps the case of its attribute names through setAttribute and cloneNode
@@ -8957,6 +9213,7 @@ int main(int argc, char** argv) {
   }
   if (getenv("ONLY_IFRAME")) {   // (just the frame tests)
     test_iframe();
+    test_frame_pictures();
     test_interface_surface();
     test_reference_surface();
     printf(g_failed ? "%d check(s) failed\n" : "frame tests passed\n", g_failed);
@@ -8987,6 +9244,7 @@ int main(int argc, char** argv) {
   if (getenv("ONLY_SMALL")) {
     test_sticky_wheel_direction();
     test_fixed_boxes();
+    test_frame_pictures();
     printf(g_failed ? "%d check(s) failed\n" : "sticky, wheel and direction tests passed\n", g_failed);
     return g_failed ? 1 : 0;
   }
@@ -9044,6 +9302,10 @@ int main(int argc, char** argv) {
   test_inner_scrolling();
   test_keyboard_focus();
   test_early_layout();
+  test_control_looks();
+  test_sticky_wheel_direction();
+  test_fixed_boxes();
+  test_frame_pictures();
   test_styled_svg();
   test_svg_filters_and_text();
   test_svg_web_font();
