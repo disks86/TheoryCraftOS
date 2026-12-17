@@ -910,7 +910,11 @@ bool PageView::on_key(const KeyArgs& args) {
                                (args.usage == hardware::key::kA || args.usage == hardware::key::kA + 2 || args.usage == hardware::key::kA + 21 || args.usage == hardware::key::kA + 23);
     // (F1, the menu key and such have no name for the page: they are commands of the window)
     const bool function_key = uint32_t{args.usage} - uint32_t{hardware::key::kF1} < 12 || args.usage == 0x65;
-    const bool wanted = capture_ == kCaptureAll ? (!held && !function_key) || edit_shortcut : capture_ == kCaptureHeard ? !held && !function_key : capture_ == kCaptureTab && args.usage == hardware::key::kTab;
+    // F4 and Alt+Up / Alt+Down open and close the list, the calendar or the clock of a field, and Alt+Shift with the arrows resizes a text area. (Alt+Left and Alt+Right are Back and Forward.)
+    const bool control = args.modifiers & hardware::modifier::kControl, shift = args.modifiers & hardware::modifier::kShift;
+    const bool field_key = !control && ((args.usage == hardware::key::kF1 + 3 && !held && !shift) || (held && (args.usage == kUp || args.usage == kDown)) ||
+                                        (held && shift && (args.usage == hardware::key::kLeft || args.usage == hardware::key::kRight)));
+    const bool wanted = capture_ == kCaptureAll ? (!held && !function_key) || edit_shortcut || field_key : capture_ == kCaptureHeard ? !held && !function_key : capture_ == kCaptureTab && args.usage == hardware::key::kTab;
     if (wanted && key_handler_.function && queued_ < 16) {
       queue_[queued_++] = args;
       fire(key_handler_);

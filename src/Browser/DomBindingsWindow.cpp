@@ -34,7 +34,7 @@ namespace {
 #define IS(text) k.equals(text)
 
 bool resolve_url(Vm& vm, DomBindings::Impl& c, StringView url, String* out) {
-  if (resolve_reference(vm.allocator(), c.host.address(), url, out)) return true;
+  if (resolve_reference(vm.allocator(), c.host.base_address(), url, out)) return true;
   out->assign(url);
   return true;
 }
@@ -227,9 +227,10 @@ bool state_impl(Vm& vm, const Value& self, const Value* args, uint32_t argc, boo
   if (!url.is_nullish()) {
     String target(vm.allocator());
     if (!arg_text(vm, url, &target)) return false;
-    WebUrl base(vm.allocator()), next(vm.allocator());
+    WebUrl base(vm.allocator()), next(vm.allocator()), relative_to(vm.allocator());
     if (WebUrl::parse(vm.allocator(), c.host.address(), nullptr, &base)) {
-      if (!WebUrl::parse(vm.allocator(), target.view(), &base, &next)) [[unlikely]] return throw_dom(vm, "SecurityError", "Failed to execute 'pushState' on 'History': A history state object with URL cannot be created.");
+      const bool based = WebUrl::parse(vm.allocator(), c.host.base_address(), nullptr, &relative_to);
+      if (!WebUrl::parse(vm.allocator(), target.view(), based ? &relative_to : &base, &next)) [[unlikely]] return throw_dom(vm, "SecurityError", "Failed to execute 'pushState' on 'History': A history state object with URL cannot be created.");
       const bool same_origin = base.is_file() ? (next.is_file() && base.path.equals(next.path.view())) : base.same_origin(next);
       if (!same_origin || !next.username.equals(base.username.view()) || !next.password.equals(base.password.view())) [[unlikely]]
         return throw_dom(vm, "SecurityError", "Failed to execute 'pushState' on 'History': A history state object with a URL of another origin cannot be created.");

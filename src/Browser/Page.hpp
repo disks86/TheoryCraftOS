@@ -311,6 +311,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
 
   dom::Document& document() { return doc_; }
   StringView address() override { return address_.view(); }
+  // What the addresses in the page are relative to: the href of its first <base> that has one, or else the page's own address (or that of the page around a srcdoc frame).
+  StringView base_address() override;
   void set_address(StringView address) { address_.assign(address); }
   // The title: what <title> says now.
   StringView page_title();
@@ -359,6 +361,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool node_bounds(dom::Node* node, NodeBox* out) override;
   int node_clips(dom::Node* node) override;
   bool elements_at_point(double x, double y, List<dom::Node*>* out) override;
+  bool text_boxes(dom::Node* text, uint32_t from, uint32_t to, List<NodeBox>* out) override;
+  bool text_at_point(double x, double y, dom::Node** text, uint32_t* at) override;
   bool fetch_classic_script(StringView address, String* text) override { return fetch_text_via_sw(address, "script", kMaxScriptBytes, text); }
   bool layout_ready() override { return pictured_; }
   bool confirm(StringView text) override { return env_.confirm(text); }
@@ -632,6 +636,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   IPageEnvironment& env_;
   bool scripts_enabled_;
   MediaEnvironment media_, rendered_media_;
+  String base_{allocator_}, outer_base_{allocator_};   // base_address(): the one of the <base> when the document was at base_version_; outer_base_: from the page around a srcdoc frame
+  uint64_t base_version_ = 0;
   String address_, log_, first_error_, title_text_, written_;
   // (Shared with the pictures of the page around this one: they find the links of a frame in it, also when the frame has gone somewhere else. `no_doc_` stands in
   // when there was no memory for it.)
@@ -687,22 +693,48 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
     NodeBox box;          // (in the window, if the element's BoxRect is)
   };
   List<paint::Affine> places_;               // from a place in a box as it was laid out to where it is drawn (the first moves nothing)
-  NodeBox bounds_of(const BoxRect& rect, const NodeBox& box) const;   // the rectangle `box`, which is in `rect`, takes up on the page as it is drawn
+  NodeBox bounds_of(uint32_t place, const NodeBox& box) const;   // the rectangle `box`, which is at `place`, takes up on the page as it is drawn
   List<InlinePiece> inline_pieces_;          // where the inline elements are on each line
-  paint::HitMap hit_map_;                    // what the last picture says is under each point (elementFromPoint)
+  // The part of a text node that is on one line. What is in it is not kept: it is worked out from the text and the style again when a script asks for a Range.
+  struct TextPiece {
+    uint32_t node = 0, offset = 0, length = 0;   // the part of the text as the layout has it: layout::collapse_text()
+    uint32_t place = 0;                          // places_
+    uint32_t next = kNoPiece;                    // the next piece of the same node (once text_first_ is made)
+    bool window : 1 = false;                     // it is fixed to the window
+    bool first_space : 1 = false;                // the text of the box starts with a space
+    bool right_to_left : 1 = false, join_before : 1 = false, join_after : 1 = false;
+    NodeBox box;
+  };
+  static constexpr uint32_t kNoPiece = 0xFFFFFFFFu;
+  struct NodeText {                              // a text node as it is laid out
+    explicit NodeText(allocators::IAllocator& allocator) : text(allocator) {}
+    Style style;
+    String text;
+  };
+  List<TextPiece> text_pieces_;
+  Dictionary<uint32_t, uint32_t> text_first_;    // text node -> its first piece (made when it is first asked for: text_indexed_)
+  bool text_indexed_ = false;
+  uint32_t first_piece(uint32_t node);
+  [[nodiscard]] bool laid_out_text(const dom::Node* text, bool first_space, ArrayView<uint32_t> places, NodeText* out);
+  static double advance_in(layout::FontMeasurer& measurer, const NodeText& text, const TextPiece& piece, uint64_t bytes);
+  paint::HitMap hit_map_;                    // what is under each point (elementFromPoint), and the document version it was made for
+  uint64_t hit_version_ = 0;
+  bool hits_ready_ = false;
   bool geometry_ready_ = false;
   font::FontSet* layout_fonts_ = nullptr;   // (set_layout_fonts)
   uint64_t geometry_version_ = 0;           // the document version geometry_ was recorded for
   uint32_t geometry_serials_ = 0;           // the nodes made before that layout: serials up to this (a newer node has no box in geometry_ yet)
-  uint64_t geometry_cost_us_ = 0;           // what the last layout for a script took, and when it ended: layouts for scripts are held to a fifth of the time
-  uint64_t geometry_done_us_ = 0;
+  uint64_t geometry_done_us_ = 0;           // when the last layout for a script ended, or was refused
   bool geometry_busy_ = false;
-  void refresh_geometry(bool force = false);
-  bool ensure_geometry();
+  void refresh_geometry(bool force = false, bool hits = false);
+  void keep_hits(const paint::DisplayList& list);
+  bool ensure_geometry(bool hits = false);   // (hits: hit_map_ too)
+  void paint_options(layout::FontMeasurer& measurer, paint::ScrollOffset window, paint::PaintOptions* out);
   bool pictured_ = false;            // there was a picture
   bool load_told_ = false;           // `load` was fired, or is about to be
   bool objects_early_ = false;       // ... and the pictures fetched, before that, because a script measured
-  uint64_t early_layout_us_ = 0;     // the time layouts took before the first picture
+  int64_t layout_credit_us_ = kMostLayoutCredit;   // the time layouts for scripts may still take (refresh_geometry)
+  static constexpr int64_t kMostLayoutCredit = 2000000;
   paint::ScrollOffset scroll_;
   int32_t extent_w_ = 0, extent_h_ = 0;   // the size of the page with all that is on it, as it was last laid out
   bool page_sticks_ = false;   // a box of the page sticks to the window: where it is depends on scroll_

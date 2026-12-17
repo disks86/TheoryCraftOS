@@ -20,11 +20,14 @@
 // (Content-Length, chunked in tiny pieces, until close), redirects, compression, limits and failures - against a scripted stack - and
 // a whole exchange over two real stacks joined by a fake wire, over IPv4 and IPv6 (AAAA preferred, with the IPv4 fallback when IPv6 is slow or
 // refused). HTTPS is exercised against real servers by tests/http_live.sh.
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <map>
 #include <stdio.h>
 #include <string>
 #include <vector>
+#include "Media/Brotli.hpp"
 #include "Media/Zlib.hpp"
 #include "Network/Http/HttpClient.hpp"
 #include "NetworkHarness.hpp"
@@ -489,7 +492,7 @@ static void test_compression() {
     gz += std::string("\0\0\0\0", 4) + std::string(reinterpret_cast<const char*>(&n), 4);
     stack.server = [&](const std::string&) { return response("200 OK", "Content-Encoding: gzip\r\n", gz); };
     CHECK(fetch(stack, http, HttpMethod::Get, "http://example.com/") && text_of(http.body()) == text && http.body_was_decoded());
-    CHECK(stack.requests.back().find("Accept-Encoding: gzip, deflate") != std::string::npos);
+    CHECK(stack.requests.back().find("Accept-Encoding: gzip, deflate, br\r\n") != std::string::npos);
     stack.piece = 50;
     stack.server = [&](const std::string&) { return response("200 OK", "Content-Encoding: deflate\r\n", text_of(zlib.view())); };
     CHECK(fetch(stack, http, HttpMethod::Get, "http://example.com/") && text_of(http.body()) == text && http.body_was_decoded());
@@ -498,6 +501,31 @@ static void test_compression() {
     stack.piece = 1 << 20;
     stack.server = [&](const std::string&) { return response("200 OK", "Content-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n", chunked(gz, 33), false); };
     CHECK(fetch(stack, http, HttpMethod::Get, "http://example.com/") && text_of(http.body()) == text);
+    // Brotli, alone and inside gzip; cut off, with something behind it, and past the limit
+    const auto file = [](const char* name) {
+      std::ifstream in(std::string("tests/data/brotli/") + name, std::ios::binary);
+      return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    const std::string br = file("text_q11.br");
+    ByteBuffer br_plain(a);
+    CHECK(media::brotli_decompress(ConstByteView(reinterpret_cast<const uint8_t*>(br.data()), br.size()), &br_plain, 1u << 20) && br_plain.size() == 23350);
+    const std::string br_text = text_of(br_plain.view());
+    stack.server = [&](const std::string&) { return response("200 OK", "Content-Encoding: br\r\n", br); };
+    CHECK(fetch(stack, http, HttpMethod::Get, "http://example.com/") && text_of(http.body()) == br_text && http.body_was_decoded());
+    ByteBuffer twice(a);
+    CHECK(media::deflate(ConstByteView(reinterpret_cast<const uint8_t*>(br.data()), br.size()), &twice, 6, a, false));
+    stack.server = [&](const std::string&) { return response("200 OK", "Content-Encoding: BR , deflate\r\n", text_of(twice.view())); };
+    CHECK(fetch(stack, http, HttpMethod::Get, "http://example.com/") && text_of(http.body()) == br_text);
+    for (const std::string& bad : {br.substr(0, br.size() - 1), br.substr(0, br.size() / 2), br + "x"}) {
+      stack.server = [&](const std::string&) { return response("200 OK", "Content-Encoding: br\r\n", bad); };
+      CHECK(!fetch(stack, http, HttpMethod::Get, "http://example.com/") && http.error() == HttpError::Protocol);
+    }
+    stack.server = [&](const std::string&) { return response("200 OK", "Content-Encoding: br, zstd\r\n", br); };   // (one that is not known: as it came)
+    CHECK(fetch(stack, http, HttpMethod::Get, "http://example.com/") && text_of(http.body()) == br && !http.body_was_decoded());
+    http.set_max_body(static_cast<uint32_t>(br_text.size() - 1));
+    stack.server = [&](const std::string&) { return response("200 OK", "Content-Encoding: br\r\n", br); };
+    CHECK(!fetch(stack, http, HttpMethod::Get, "http://example.com/") && http.error() == HttpError::Protocol);
+    http.set_max_body(16u << 20);
     // damaged data and a bomb
     std::string damaged = gz;
     damaged[20] ^= 0x5A;
@@ -509,7 +537,7 @@ static void test_compression() {
     CHECK(!fetch(stack, http, HttpMethod::Get, "http://example.com/") && http.error() == HttpError::Protocol);   // (inflates past the limit)
     http.set_max_body(1u << 20);
     // an encoding nobody here knows is left as it came
-    stack.server = [&](const std::string&) { return response("200 OK", "Content-Encoding: br\r\n", "opaque"); };
+    stack.server = [&](const std::string&) { return response("200 OK", "Content-Encoding: zstd\r\n", "opaque"); };
     CHECK(fetch(stack, http, HttpMethod::Get, "http://example.com/") && text_of(http.body()) == "opaque" && !http.body_was_decoded());
   }
   CHECK(g_live == 0);

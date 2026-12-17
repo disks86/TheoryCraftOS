@@ -229,7 +229,10 @@ void ua_defaults(const dom::Node* n, Style* s) {
   }
   if (tag_in(n, {"blockquote", "dd"})) s->margin[line_start] = Length::px(3200);   // (four columns)
   if (tag_in(n, {"b", "strong", "th"})) s->bold = true;
-  if (tag_in(n, {"code", "tt", "kbd", "samp", "listing", "xmp"})) s->code = true;
+  if (tag_in(n, {"code", "tt", "kbd", "samp", "pre", "listing", "xmp"})) {   // (whatever font the text around it has)
+    s->code = true;
+    s->font_family = TextRef();
+  }
   if (tag_in(n, {"pre", "listing", "xmp"})) {
     s->pre = true;
     if (s->white_space == 0) s->white_space = 2;

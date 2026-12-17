@@ -736,6 +736,41 @@ static void test_robustness() {
   CHECK(c.ok && c.at("a").width.raw() > 0);
 }
 
+// layout::collapse_text has to make the same text out of a text node as the layout did: ranges and carets are measured with it.
+static void test_collapsed_text() {
+  static const char* const kSpaces[] = {"normal", "nowrap", "pre", "pre-wrap", "pre-line", "break-spaces"};
+  static const char* const kCases[] = {"none", "uppercase", "lowercase", "capitalize"};
+  static const char* const kBits[] = {" ", "  ", "\n", "\t", "a", "Bc", "d\xC3\xA9", "\xE2\x80\x8B", "\xC2\xAD", "\xC2\xA0", "x-y", ".", " \n "};
+  uint32_t seed = 12345, checked = 0;
+  const auto random = [&seed](uint32_t n) { seed = seed * 1103515245 + 12345; return (seed >> 16) % n; };
+  for (int round = 0; round < 1500; ++round) {
+    const auto words = [&] {
+      std::string w;
+      for (uint32_t i = random(9); i > 0; --i) w += kBits[random(sizeof(kBits) / sizeof(kBits[0]))];
+      return w;
+    };
+    const std::string html = std::string("<!doctype html><p style='white-space:") + kSpaces[random(6)] + ";text-transform:" + kCases[random(4)] + "'>" + words() + "<b>" + words() + "</b>" + words() + "<br>" + words() + "</p>";
+    Laid p(html.c_str(), 60);
+    CHECK(p.ok);
+    for (uint64_t i = 0; i < p.tree.count(); ++i) {
+      const Box& b = p.tree.box(static_cast<BoxId>(i));
+      const dom::Node* n = b.kind == BoxKind::Text && b.node ? p.doc.by_serial(b.node) : nullptr;
+      if (!n || !n->is_text()) continue;
+      uint32_t ends[3] = {0, static_cast<uint32_t>(n->data.size() / 2), static_cast<uint32_t>(n->data.size())};
+      String text(g_alloc);
+      CHECK(layout::collapse_text(b.style, n->data.view(), b.text.size() > 0 && b.text[0] == ' ', ArrayView<uint32_t>(ends, 3), &text));
+      const bool same = text.view().equals(b.text.view());
+      CHECK(same && ends[0] == 0 && ends[1] <= ends[2] && ends[2] == text.size());
+      if (!same) {
+        printf("  %s\n  laid out [%.*s] collapsed [%.*s]\n", html.c_str(), static_cast<int>(b.text.size()), b.text.data(), static_cast<int>(text.size()), text.data());
+        return;
+      }
+      ++checked;
+    }
+  }
+  CHECK(checked > 3000);
+}
+
 int main() {
   {
   font::FontSet fonts(g_alloc);
@@ -757,6 +792,7 @@ int main() {
   test_right_to_left_blocks();
   test_arabic_joins_in_lines();
   test_random_directions();
+  test_collapsed_text();
   test_robustness();
   g_fonts = nullptr;
   }

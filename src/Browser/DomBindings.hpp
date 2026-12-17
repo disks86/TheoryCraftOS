@@ -101,6 +101,7 @@ class IDomHost {
  public:
   virtual const MediaEnvironment& media() = 0;
   virtual StringView address() = 0;                            // where the page is from (with any #hash set by script)
+  virtual StringView base_address() { return address(); }       // what its addresses are relative to: that, or what its <base href> says
   virtual void navigate(StringView address, bool replace) = 0; // location.assign / href = / replace
   // Following a link (<a>, <area>) whose target is `target` ("" for none): the window the name says shows the page.
   virtual void navigate_target(StringView address, StringView target, bool noopener) { (void)target; (void)noopener; navigate(address, false); }
@@ -137,6 +138,11 @@ class IDomHost {
   virtual bool node_boxes(dom::Node* node, List<NodeBox>* out) { (void)node; (void)out; return false; }
   // The rectangle all of them are in (CSSOM View's bounding client rect, on the page). False if it has none.
   virtual bool node_bounds(dom::Node* node, NodeBox* out) { (void)node; (void)out; return false; }
+  // Where the characters [from, to) of a text node are (bytes of its text), one rectangle for each line they are on; with from == to the place between two
+  // characters, which has no width. Empty if the text is not shown. False if memory ran out.
+  [[nodiscard]] virtual bool text_boxes(dom::Node* text, uint32_t from, uint32_t to, List<NodeBox>* out) { (void)text; (void)from; (void)to; (void)out; return false; }
+  // The place between two characters of a text node that is nearest to viewport position (x, y), in the element that is seen there. False if there is none.
+  [[nodiscard]] virtual bool text_at_point(double x, double y, dom::Node** text, uint32_t* at) { (void)x; (void)y; (void)text; (void)at; return false; }
   // Does the element's box (the last picture's) cut off what sticks out of it (overflow other than visible)? -1 if it has no box there.
   virtual int node_clips(dom::Node* node) { (void)node; return -1; }
   virtual bool layout_ready() { return false; }
@@ -148,8 +154,8 @@ class IDomHost {
   // system can use. For "" the bytes are only looked at; for a "local:" source they are not needed.
   virtual int font_source_state(StringView source) { (void)source; return 0; }
   virtual bool font_source_store(StringView source, ConstByteView bytes) { (void)source; (void)bytes; return false; }
-  // document.elementsFromPoint(): the elements under viewport position (x, y), in CSS pixels, as the last picture painted them, front to back, each once (what
-  // pointer-events: none or a clip hides is left out; the root element is last). False if the point is outside the viewport or nothing was painted yet.
+  // document.elementsFromPoint(): the elements under viewport position (x, y), in CSS pixels, as the page is now, front to back, each once (what
+  // pointer-events: none or a clip hides is left out; the root element is last). False if the point is outside the viewport.
   [[nodiscard]] virtual bool elements_at_point(double x, double y, List<dom::Node*>* out) { (void)x; (void)y; (void)out; return false; }
   virtual void alert(StringView text) = 0;
   virtual bool confirm(StringView text) = 0;

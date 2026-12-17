@@ -42,7 +42,7 @@ static std::string scan(const std::string& html) {
   std::string out;
   scan_resources(StringView(html.data(), html.size()), [&](ResourceKind kind, StringView ref) {
     if (!out.empty()) out += " ";
-    out += kind == ResourceKind::Script ? "S:" : kind == ResourceKind::Style ? "C:" : "I:";
+    out += kind == ResourceKind::Script ? "S:" : kind == ResourceKind::Style ? "C:" : kind == ResourceKind::Base ? "B:" : "I:";
     out += std::string(ref.data(), ref.size());
   });
   return out;
@@ -57,6 +57,7 @@ static void test_scan() {
   CHECK(scan("<link rel='icon' href=i.png><link rel='alternate stylesheet' href=s.css><a href=z.css>") == "C:s.css");
   CHECK(scan("<style>img{} <img src=no.png></style><textarea><img src=no2.png></textarea><img src=yes.png>") == "I:yes.png");
   CHECK(scan("<img alt='a>b' src=ok.png>") == "I:ok.png");
+  CHECK(scan("<base target=x><base href='lib/'><script src=a.js></script>") == "B:lib/ S:a.js");
   CHECK(scan("") == "");
   CHECK(scan("<") == "" && scan("<script src") == "" && scan("<img src='unterminated") == "I:unterminated");
   std::string many;

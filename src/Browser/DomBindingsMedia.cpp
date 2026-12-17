@@ -316,7 +316,7 @@ bool media_get(DomBindings::Impl& c, dom::Node* n, StringView k, Value* out) {
     if (IS("currentSrc")) {
       StringView src;
       String abs(vm.allocator());
-      if (dom::get_attribute(n, "src", &src) && resolve_reference(vm.allocator(), c.host.address(), src, &abs)) *out = str_value(vm, abs.view());
+      if (dom::get_attribute(n, "src", &src) && resolve_reference(vm.allocator(), c.host.base_address(), src, &abs)) *out = str_value(vm, abs.view());
       else *out = str_value(vm, "");
       return true;
     }

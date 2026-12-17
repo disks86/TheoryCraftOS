@@ -124,6 +124,7 @@ class Document {
   bool has_doctype = false;
   // An element got an onwheel handler, by attribute or script: scrolling with the wheel has to ask the page.
   bool has_wheel_handler = false;
+  bool has_base = false;   // a <base> element was made: addresses may have to be resolved against it
   String doctype_name, doctype_public, doctype_system;
   // What contentType says when the document is not HTML ("application/xml" ...); empty for a page of HTML.
   String content_type;

@@ -30,6 +30,12 @@ bool is_file_address(StringView address);
 // "http://" in front. False for nothing but blanks or if memory ran out.
 bool normalize_address(StringView typed, String* out);
 
+// An address without its "#part".
+inline StringView without_fragment(StringView text) {
+  const uint64_t hash = text.find('#');
+  return hash == StringView::npos ? text : text.first(hash);
+}
+
 // Where `reference` (a link in the page at `base`) leads: an absolute address as it is, otherwise relative to the page ("/x", "x", "../x", "?q",
 // "//host/x" for web pages; for files the folder the file is in). A fragment ("#part") is dropped, a reference to only a fragment gives `base`.
 // False for references the browser cannot follow (mailto:, javascript:, ...) or on memory shortage.

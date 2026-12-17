@@ -179,7 +179,7 @@ class PageView : public Control {
 
   // --- Keys for the page's forms
   // With a capture mode, keys go to the page (a control being typed in) before the view scrolls with them: kCaptureTab takes Tab only (it focuses the first
-  // control), kCaptureAll takes every key but those held with Control or Alt. A taken key is queued and the handler fired; take_key() reads the queue, and
+  // control), kCaptureAll takes every key but those held with Control or Alt (save those that edit a field, open its list or resize it). A taken key is queued and the handler fired; take_key() reads the queue, and
   // scroll_key() does what the view does with a key that the page did not want.
   // kCaptureHeard is for a page that listens for keys while nothing in it has the focus: like kCaptureAll, but Ctrl+A and Ctrl+C stay the view's.
   enum : uint8_t { kCaptureNone = 0, kCaptureTab = 1, kCaptureAll = 2, kCaptureHeard = 3 };

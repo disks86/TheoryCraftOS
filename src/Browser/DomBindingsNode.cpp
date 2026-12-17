@@ -743,7 +743,7 @@ bool node_get(Vm& vm, JsObject* o, JsString* key, Value* out) {
     return true;
   }
   if (IS("isConnected")) { *out = bool_value(dom::is_connected(n)); return true; }
-  if (IS("baseURI")) { *out = str_value(vm, c.host.address()); return true; }
+  if (IS("baseURI")) { *out = str_value(vm, n->owner == &c.doc ? c.host.base_address() : c.host.address()); return true; }
   if (container) {
     if (IS("children")) {
       JsString* key = vm.intern("__children");
@@ -1122,7 +1122,7 @@ bool node_get(Vm& vm, JsObject* o, JsString* key, Value* out) {
             const uint64_t end = hash == StringView::npos || hash < q ? written.size() : hash;
             if (hash == StringView::npos || hash > q) {
               const bool special = written.starts_with("http") || written.starts_with("ws") || written.starts_with("ftp") || written.starts_with("file") ||
-                                   (!written.contains(':') && (c.host.address().starts_with("http") || c.host.address().starts_with("ws") || c.host.address().starts_with("ftp") || c.host.address().starts_with("file")));
+                                   (!written.contains(':') && (c.host.base_address().starts_with("http") || c.host.base_address().starts_with("ws") || c.host.base_address().starts_with("ftp") || c.host.base_address().starts_with("file")));
               recoded.append(written.substr(0, q + 1));
               dom::encode_url_query(static_cast<dom::Encoding>(n->owner->character_encoding), written.substr(q + 1, end - q - 1), special, &recoded);
               recoded.append(written.substr(end));
@@ -1142,7 +1142,7 @@ bool node_get(Vm& vm, JsObject* o, JsString* key, Value* out) {
           }
           v = escaped.view();
         }
-        if (!v.empty() && resolve_reference(vm.allocator(), c.host.address(), v, &resolved)) {
+        if (!v.empty() && resolve_reference(vm.allocator(), c.host.base_address(), v, &resolved)) {
           const uint64_t hash = v.trimmed().find('#');   // (the address to fetch has no fragment; the property keeps the one that was written)
           if (hash != StringView::npos) {
             const uint64_t old = resolved.view().find('#');
@@ -1856,15 +1856,11 @@ NATIVE(el_rect) {
   return true;
 }
 
-// element.getClientRects(), as an array of {x, y, width, height} (the prelude makes a list of DOMRects of it)
-NATIVE(el_client_rects) {
-  (void)args; (void)argc;
-  List<IDomHost::NodeBox> boxes(vm.allocator());
-  dom::Node* n = node_of(self);
-  if (n) (void)impl(vm).host.node_boxes(n, &boxes);
+// Rectangles of the page as an array of {x, y, width, height} in the window.
+bool rect_list(Vm& vm, ArrayView<const IDomHost::NodeBox> boxes, Value* result) {
   JsObject* list = vm.new_array();
   *result = Value::make_object(list);
-  for (const IDomHost::NodeBox& b : boxes.view()) {
+  for (const IDomHost::NodeBox& b : boxes) {
     JsObject* r = vm.new_plain();
     vm.array_push(list, Value::make_object(r));
     vm.define_named(r, "x", num_value(b.x - impl(vm).scroll_x));
@@ -1872,6 +1868,74 @@ NATIVE(el_client_rects) {
     vm.define_named(r, "width", num_value(b.width));
     vm.define_named(r, "height", num_value(b.height));
   }
+  return true;
+}
+
+// element.getClientRects(), as an array of {x, y, width, height} (the prelude makes a list of DOMRects of it)
+NATIVE(el_client_rects) {
+  (void)args; (void)argc;
+  List<IDomHost::NodeBox> boxes(vm.allocator());
+  dom::Node* n = node_of(self);
+  if (n) (void)impl(vm).host.node_boxes(n, &boxes);
+  return rect_list(vm, boxes.view(), result);
+}
+
+// __range_rects(start, start offset, end, end offset): where what is between two places of the document is (Range.getClientRects): the elements that are in it as
+// a whole, but not those in such an element, and the pieces of all its text.
+NATIVE(range_rects) {
+  (void)self;
+  dom::Node* from = node_of(arg_at(args, argc, 0));
+  dom::Node* to = node_of(arg_at(args, argc, 2));
+  double at = 0, until = 0;
+  if (!from || !to || !vm.to_number(arg_at(args, argc, 1), &at) || !vm.to_number(arg_at(args, argc, 3), &until)) return false;
+  IDomHost& host = impl(vm).host;
+  dom::Node* top = from;
+  while (top->parent) top = top->parent;
+  const auto after = [&](dom::Node* n) {   // (what follows everything in it)
+    while (n && !n->next) n = n->parent;
+    return n ? n->next : nullptr;
+  };
+  const auto child_at = [&](dom::Node* n, double index) -> dom::Node* {
+    dom::Node* c = n->first_child;
+    for (; c && index >= 1; --index) c = c->next;
+    return c ? c : after(n);
+  };
+  const bool text_start = from->is_text(), text_end = to->is_text();
+  const dom::Node* end = text_end ? after(to) : child_at(to, until);
+  const auto whole = [&](const dom::Node* n) { return n && n->is_element() && !dom::contains(n, from) && !dom::contains(n, to); };
+  List<IDomHost::NodeBox> boxes(vm.allocator()), some(vm.allocator());
+  bool ok = true;
+  const dom::Node* outer = nullptr;   // the last element that is in it as a whole: what is in that one is not told of
+  for (dom::Node* n = text_start ? from : child_at(from, at); n && n != end && ok; n = dom::next_in_tree(n, top)) {
+    some.clear();
+    if (n->is_text()) {
+      const StringView text = n->data.view();
+      const uint64_t first = n == from ? utf16_to_byte(text, static_cast<uint64_t>(at < 0 ? 0 : at)) : 0;
+      const uint64_t last = n == to ? utf16_to_byte(text, static_cast<uint64_t>(until < 0 ? 0 : until)) : text.size();
+      if (first < last || from == to) ok = host.text_boxes(n, static_cast<uint32_t>(first), static_cast<uint32_t>(last), &some);
+    } else if (whole(n) && !(outer && dom::contains(outer, n))) {
+      outer = n;
+      (void)host.node_boxes(n, &some);
+    }
+    for (const IDomHost::NodeBox& b : some.view()) ok = boxes.push_back(b) && ok;
+  }
+  if (!ok) [[unlikely]] return vm.throw_error(ErrorKind::Error, "out of memory");
+  return rect_list(vm, boxes.view(), result);
+}
+
+// __caret_at(x, y): the text node and the place in it (UTF-16) that are nearest to a point of the window, or null
+NATIVE(caret_at) {
+  (void)self;
+  double x = 0, y = 0;
+  if (!vm.to_number(arg_at(args, argc, 0), &x) || !vm.to_number(arg_at(args, argc, 1), &y)) return false;
+  dom::Node* text = nullptr;
+  uint32_t at = 0;
+  *result = Value::make_null();
+  if (!impl(vm).host.text_at_point(x, y, &text, &at)) return true;
+  JsObject* pair = vm.new_array();
+  *result = Value::make_object(pair);
+  vm.array_push(pair, node_value(impl(vm), text));
+  vm.array_push(pair, num_value(static_cast<double>(byte_to_utf16(text->data.view(), at))));
   return true;
 }
 
@@ -2698,6 +2762,8 @@ bool install_nodes(DomBindings::Impl& c) {
   vm.define_native(ep, "insertAdjacentText", el_insert_adjacent_text, 2);
   vm.define_native(ep, "getBoundingClientRect", el_rect, 0);
   vm.define_native(ep, "getClientRects", el_client_rects, 0);
+  vm.define_native(g, "__range_rects", range_rects, 4);
+  vm.define_native(g, "__caret_at", caret_at, 2);
   vm.define_native(ep, "checkVisibility", el_true, 0);
   vm.define_native(ep, "focus", do_nothing, 0);
   vm.define_native(ep, "blur", do_nothing, 0);

@@ -35,7 +35,7 @@
 //     connection are all understood. 1xx interim answers are skipped. HEAD answers, 204 and 304 have no body.
 //   - Redirects (301, 302, 303, 307, 308) are followed, up to set_max_redirects() (default 5): a 303, and a 301 or 302 to a POST, becomes
 //     a GET; credentials in headers you added (Authorization, Cookie) are not sent to another origin; a redirect from https to http is refused.
-//   - The body is collected in memory (at most set_max_body(), default 16 MiB), after "gzip" and "deflate" encodings are undone; or, with
+//   - The body is collected in memory (at most set_max_body(), default 16 MiB), after "gzip", "deflate" and "br" encodings are undone; or, with
 //     set_body_sink(), handed to a function piece by piece as it arrives and not kept (then it is neither limited nor decoded).
 //   - start_websocket() opens a WebSocket (RFC 6455) over ws:// or wss:// (or http:// and https://): the client sends the upgrade request and checks the
 //     server's answer; the state is then Upgraded, and ws_send_text() / ws_send_binary() / ws_ping() / ws_close() and ws_receive() (see WebSocket.hpp for

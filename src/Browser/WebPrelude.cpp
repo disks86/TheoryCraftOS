@@ -2816,7 +2816,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
   Response.redirect = function (url, status) {
     status = status === undefined ? 302 : Number(status);
     if ([301, 302, 303, 307, 308].indexOf(status) < 0) throw new RangeError("Failed to execute 'redirect' on 'Response': Invalid status code");
-    var resolved = __url_resolve(String(url), location.href);
+    var resolved = __url_resolve(String(url), __base_url());
     if (resolved === null) throw typeError("execute 'redirect' on 'Response'", "Invalid URL");
     var h = new Headers(); h.set('location', resolved); h.__immutable = true;
     return newResponse('default', status, '', h, null);
@@ -2868,7 +2868,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     var url;
     if (src) url = src.url;
     else {
-      url = __url_resolve(String(input), location.href);
+      url = __url_resolve(String(input), __base_url());
       if (url === null) throw typeError("construct 'Request'", "Failed to parse URL from " + input);
       var parts = new URL(url);
       if (parts.username || parts.password) throw typeError("construct 'Request'", "Request cannot be constructed from a URL that includes credentials: " + input);
@@ -2897,7 +2897,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     if (ref === '') s.referrer = '';
     else if (ref === 'about:client') s.referrer = 'about:client';
     else {
-      var rr = __url_resolve(ref, location.href);
+      var rr = __url_resolve(ref, __base_url());
       if (rr === null) throw typeError("construct 'Request'", "Invalid referrer URL: " + ref);
       var ro = new URL(rr);
       s.referrer = ro.origin === location.origin ? rr : 'about:client';
@@ -3314,7 +3314,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     if (!validName(m)) throw new DOMException("Failed to execute 'open' on 'XMLHttpRequest': '" + m + "' is not a valid HTTP method.", 'SyntaxError');
     var upper = m.toUpperCase();
     if (upper === 'CONNECT' || upper === 'TRACE' || upper === 'TRACK') throw new DOMException("Failed to execute 'open' on 'XMLHttpRequest': '" + m + "' HTTP method is unsupported.", 'SecurityError');
-    var resolved = __url_resolve(String(url), location.href);
+    var resolved = __url_resolve(String(url), __base_url());
     if (resolved === null) throw new DOMException("Failed to execute 'open' on 'XMLHttpRequest': Invalid URL", 'SyntaxError');
     var x = this.__x;
     async = async === undefined ? true : !!async;
@@ -4089,7 +4089,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     if (!(this instanceof WebSocket)) throw typeError("construct 'WebSocket'", "Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
     if (arguments.length < 1) throw typeError("construct 'WebSocket'", "1 argument required, but only 0 present.");
     var parsed;
-    try { parsed = new URL(String(url), location.href); } catch (e) { throw new DOMException("Failed to construct 'WebSocket': The URL '" + url + "' is invalid.", 'SyntaxError'); }
+    try { parsed = new URL(String(url), __base_url()); } catch (e) { throw new DOMException("Failed to construct 'WebSocket': The URL '" + url + "' is invalid.", 'SyntaxError'); }
     var scheme = parsed.protocol;
     if (scheme === 'http:') scheme = 'ws:'; else if (scheme === 'https:') scheme = 'wss:';
     if (scheme !== 'ws:' && scheme !== 'wss:') throw new DOMException("Failed to construct 'WebSocket': The URL's scheme must be either 'ws' or 'wss'. '" + parsed.protocol.slice(0, -1) + "' is not allowed.", 'SyntaxError');
@@ -4173,7 +4173,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     if (!(this instanceof Worker)) throw typeError("construct 'Worker'", "Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
     if (arguments.length < 1) throw typeError("construct 'Worker'", "1 argument required, but only 0 present.");
     var address;
-    try { address = new URL(String(url), location.href); } catch (e) { throw new DOMException("Failed to construct 'Worker': Script at '" + url + "' cannot be accessed from origin '" + location.origin + "'.", 'SyntaxError'); }
+    try { address = new URL(String(url), __base_url()); } catch (e) { throw new DOMException("Failed to construct 'Worker': Script at '" + url + "' cannot be accessed from origin '" + location.origin + "'.", 'SyntaxError'); }
     var type = isObject(options) && options.type !== undefined ? String(options.type) : 'classic';
     if (type !== 'classic' && type !== 'module') throw typeError("construct 'Worker'", "Failed to read the 'type' property from 'WorkerOptions': The provided value '" + type + "' is not a valid enum value of type WorkerType.");
     this.onmessage = null; this.onerror = null; this.onmessageerror = null;
@@ -4861,8 +4861,35 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     t.innerHTML = html;
     return t.content;
   });
-  method(RP, 'getBoundingClientRect', function () { return { x: 0, y: 0, width: 0, height: 0, top: 0, left: 0, right: 0, bottom: 0 }; });
-  method(RP, 'getClientRects', function () { return []; });
+  var rangeRects = g.__range_rects, caretAt = g.__caret_at;
+  var rectsOf = function (r) { var id = r.__r; return rangeRects(lrGet(id, 0), lrGet(id, 1), lrGet(id, 2), lrGet(id, 3)); };
+  method(RP, 'getBoundingClientRect', function () {
+    var all = rectsOf(this), some = all.filter(function (r) { return r.width !== 0 || r.height !== 0; });
+    if (!some.length) { var one = all[0]; return one ? new g.DOMRect(one.x, one.y, 0, 0) : new g.DOMRect(); }
+    var left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+    some.forEach(function (r) { left = Math.min(left, r.x); top = Math.min(top, r.y); right = Math.max(right, r.x + r.width); bottom = Math.max(bottom, r.y + r.height); });
+    return new g.DOMRect(left, top, right - left, bottom - top);
+  });
+  method(RP, 'getClientRects', function () {
+    var out = rectsOf(this).map(function (r) { return new g.DOMRect(r.x, r.y, r.width, r.height); });
+    Object.defineProperty(out, 'item', { value: function (i) { return out[i >>> 0] || null; } });
+    return out;
+  });
+  // The place in the text under a point of the window (null over a form control, whose text is no node, and where there is no text).
+  function CaretPosition() { throw new TypeError('Illegal constructor'); }
+  hide(g, 'CaretPosition', CaretPosition);
+  attribute(CaretPosition.prototype, 'offsetNode', function () { if (!this.__range) throw new TypeError('Illegal invocation'); return this.__range.startContainer; });
+  attribute(CaretPosition.prototype, 'offset', function () { if (!this.__range) throw new TypeError('Illegal invocation'); return this.__range.startOffset; });
+  method(CaretPosition.prototype, 'getClientRect', function () { return rectsOf(this.__range).length ? this.__range.getBoundingClientRect() : null; });
+  method(DP, 'caretRangeFromPoint', function (x, y) { var at = caretAt(+x || 0, +y || 0); return at ? newRange(at[0], at[1], at[0], at[1]) : null; });
+  method(DP, 'caretPositionFromPoint', function (x, y) {
+    needArgs(arguments, 2, 'caretPositionFromPoint', 'Document');
+    var at = caretAt(+x, +y);
+    if (!at) return null;
+    var p = Object.create(CaretPosition.prototype);
+    hide(p, '__range', newRange(at[0], at[1], at[0], at[1]));
+    return p;
+  });
   method(DP, 'createRange', function () { var r = new Range(); if (this !== doc) lrSet(r.__r, this, 0, this, 0); return r; });
 
   // ------------------------------------------------------------------------------------------------------------------ Selection
@@ -8879,8 +8906,6 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     m('clear', function () { });
     m('queryCommandValue', function () { return ''; });
     m('queryCommandIndeterm', function () { return false; });
-    m('caretPositionFromPoint', function () { return null; });
-    m('caretRangeFromPoint', function () { return null; });
     m('getAnimations', function () { return []; });
     m('requestStorageAccess', function () { return Promise.resolve(); });
     m('hasStorageAccess', function () { return Promise.resolve(true); });
@@ -10535,7 +10560,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
       if (typeof o !== 'object') throw typeErr("execute '" + what + "' on 'CookieStore'", "The provided value is not of type 'CookieStoreGetOptions'.");
       if (needName && o.name === undefined && o.url === undefined) throw typeErr("execute '" + what + "' on 'CookieStore'", 'Required one of: name, url');
       if (o.url !== undefined) {
-        var resolved = __url_resolve(String(o.url), g.location.href);
+        var resolved = __url_resolve(String(o.url), __base_url());
         if (resolved === null || new URL(resolved).origin !== g.location.origin) throw typeErr("execute '" + what + "' on 'CookieStore'", "URL must match the origin of the document: " + o.url);
       }
       return o;
@@ -10996,7 +11021,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
       url = url === undefined ? '' : String(url);
       target = target === undefined || target === '' ? '_blank' : String(target);
       features = features === undefined ? '' : String(features);
-      var href = url === '' ? 'about:blank' : new URL(url, g.location.href).href;
+      var href = url === '' ? 'about:blank' : new URL(url, __base_url()).href;
       if (target === '_self' || target === '_parent' || target === '_top' || target === g.name && g.name !== '') {
         if (href !== 'about:blank') g.location.assign(href);
         return g;
@@ -11192,7 +11217,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
       if (arguments.length < 1) throw typeErr("execute 'navigate' on 'Navigation'", '1 argument required, but only 0 present.');
       options = options || {};
       var href;
-      try { href = new URL(String(url), g.location.href).href; } catch (e) { return rejected(domError("Failed to execute 'navigate' on 'Navigation': Invalid URL '" + url + "'.", 'SyntaxError')); }
+      try { href = new URL(String(url), __base_url()).href; } catch (e) { return rejected(domError("Failed to execute 'navigate' on 'Navigation': Invalid URL '" + url + "'.", 'SyntaxError')); }
       var h = options.history === undefined ? 'auto' : String(options.history);
       if (h !== 'auto' && h !== 'push' && h !== 'replace') throw typeErr("execute 'navigate' on 'Navigation'", "The provided value '" + h + "' is not a valid enum value of type NavigationHistoryBehavior.");
       var state = null;
@@ -11290,12 +11315,12 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     };
     wrapBack('back', -1); wrapBack('forward', 1); wrapBack('go', 0);
     method(LP, 'assign', function (url) {
-      var href = new URL(String(url), g.location.href).href;
+      var href = new URL(String(url), __base_url()).href;
       if (internal) return nativeAssign.call(this, href);
       navigateTo(href, 'push', null, undefined, false);
     });
     method(LP, 'replace', function (url) {
-      var href = new URL(String(url), g.location.href).href;
+      var href = new URL(String(url), __base_url()).href;
       if (internal) return nativeLocReplace.call(this, href);
       navigateTo(href, 'replace', null, undefined, false);
     });
@@ -12364,7 +12389,7 @@ const char kFinishPrelude[] = R"JSPRELUDE((function (g) {
     if (!(this instanceof EventSource)) throw new TypeError("Failed to construct 'EventSource': Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
     if (arguments.length < 1) throw new TypeError("Failed to construct 'EventSource': 1 argument required, but only 0 present.");
     var address;
-    try { address = new URL(String(url), document.baseURI || location.href); } catch (e) { throw new DOMException("Failed to construct 'EventSource': Cannot parse url '" + url + "'", 'SyntaxError'); }
+    try { address = new URL(String(url), __base_url()); } catch (e) { throw new DOMException("Failed to construct 'EventSource': Cannot parse url '" + url + "'", 'SyntaxError'); }
     EventTarget.call(this);
     var self = this, credentials = !!(init && init.withCredentials);
     var state = { readyState: CONNECTING, lastId: '', retry: 3000, timer: 0, generation: 0 };

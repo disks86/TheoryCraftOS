@@ -19,6 +19,7 @@
 #include "Network/Http/HttpClient.hpp"
 #include "Network/NetworkStackSet.hpp"
 #include "Kernel/Thread.hpp"
+#include "Media/Brotli.hpp"
 #include "Media/Zlib.hpp"
 #include "Utility/Move.hpp"
 
@@ -396,7 +397,7 @@ bool HttpClient::build_request() {
     return ok;
   }
   if (!has_extra_header("accept")) ok = ok && text("Accept: */*\r\n");
-  if (!has_extra_header("accept-encoding")) ok = ok && text(sink_ ? "Accept-Encoding: identity\r\n" : "Accept-Encoding: gzip, deflate\r\n");
+  if (!has_extra_header("accept-encoding")) ok = ok && text(sink_ ? "Accept-Encoding: identity\r\n" : "Accept-Encoding: gzip, deflate, br\r\n");
   ok = ok && text("Connection: close\r\n");
   if (with_body) {
     if (!content_type_.empty()) ok = ok && text("Content-Type: ") && view(content_type_.view()) && text("\r\n");
@@ -544,7 +545,7 @@ bool HttpClient::try_http3() {
        request.add(":path", url_.path.view());
   if (!has_extra_header("user-agent")) ok = ok && request.add("user-agent", "TheoryCraftOS");
   if (!has_extra_header("accept")) ok = ok && request.add("accept", "*/*");
-  if (!has_extra_header("accept-encoding")) ok = ok && request.add("accept-encoding", sink_ ? "identity" : "gzip, deflate");
+  if (!has_extra_header("accept-encoding")) ok = ok && request.add("accept-encoding", sink_ ? "identity" : "gzip, deflate, br");
   if (with_body) {
     String length(allocator_);
     if (!content_type_.empty()) ok = ok && request.add("content-type", content_type_.view());
@@ -1036,28 +1037,50 @@ bool HttpClient::follow_redirect() {
   return false;
 }
 
-// A gzip or deflate body becomes the plain data.
+// The codings of the body (Content-Encoding) are undone, the last one that was applied first. A body with one this client does not know stays as it came.
 bool HttpClient::decode_body() {
-  const StringView encoding = header("content-encoding");
-  if (encoding.empty() || encoding.equals_ignore_case("identity") || body_.size() == 0) return true;
-  const bool gzip = encoding.equals_ignore_case("gzip") || encoding.equals_ignore_case("x-gzip");
-  const bool deflate = encoding.equals_ignore_case("deflate");
-  if (!gzip && !deflate) return true;   // some other coding: the body is left as it came
-  ByteBuffer plain(allocator_);
-  bool ok;
-  if (gzip) {
-    ok = gunzip(body_.view(), &plain, max_body_);
-  } else {   // "deflate" is a zlib stream, though some servers send bare deflate data
-    ok = media::inflate(body_.view(), &plain, max_body_, false);
-    if (!ok) {
-      plain.clear();
-      ok = media::inflate(body_.view(), &plain, max_body_, true);
-    }
+  constexpr uint32_t kMostCodings = 4;   // (two are rare; a long list is an attack)
+  enum class Coding : uint8_t { Identity, Gzip, Deflate, Brotli };
+  Coding codings[kMostCodings];
+  uint32_t count = 0;
+  for (StringView rest = header("content-encoding"); !rest.empty();) {
+    const uint64_t comma = rest.find(',');
+    const StringView name = (comma == StringView::npos ? rest : rest.first(comma)).trimmed();
+    rest = comma == StringView::npos ? StringView() : rest.substr(comma + 1);
+    if (name.empty() || name.equals_ignore_case("identity")) continue;
+    const Coding coding = name.equals_ignore_case("gzip") || name.equals_ignore_case("x-gzip") ? Coding::Gzip
+                          : name.equals_ignore_case("deflate")                                 ? Coding::Deflate
+                          : name.equals_ignore_case("br")                                      ? Coding::Brotli
+                                                                                               : Coding::Identity;
+    if (coding == Coding::Identity) return true;
+    if (count == kMostCodings) [[unlikely]] return false;
+    codings[count++] = coding;
   }
-  if (!ok) return false;
-  body_.clear();
-  body_.append(plain.view());
-  decoded_ = true;
+  if (body_.size() == 0) return true;
+  for (; count > 0; --count) {
+    ByteBuffer plain(allocator_);
+    bool ok = false;
+    switch (codings[count - 1]) {
+      case Coding::Gzip: ok = gunzip(body_.view(), &plain, max_body_); break;
+      case Coding::Brotli: {
+        uint64_t used = 0;
+        ok = media::brotli_decompress(body_.view(), &plain, max_body_, &used) && used == body_.size();
+        break;
+      }
+      case Coding::Deflate:   // a zlib stream, though some servers send bare deflate data
+        ok = media::inflate(body_.view(), &plain, max_body_, false);
+        if (!ok) {
+          plain.clear();
+          ok = media::inflate(body_.view(), &plain, max_body_, true);
+        }
+        break;
+      case Coding::Identity: break;
+    }
+    if (!ok) return false;
+    body_.clear();
+    if (!body_.append(plain.view())) [[unlikely]] return false;
+    decoded_ = true;
+  }
   return true;
 }
 

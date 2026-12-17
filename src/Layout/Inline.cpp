@@ -68,6 +68,41 @@ LayoutUnit LayoutContext::layout_atomic(BoxId id, LayoutUnit available) {
   return b.margin.left + b.width + b.margin.right;
 }
 
+// (The same as InlineCollector::text() does, which cuts it into words as well.)
+bool collapse_text(const Style& style, StringView source, bool first_space, ArrayView<uint32_t> places, String* out) {
+  const WhiteSpace ws(style);
+  out->clear();
+  bool last_space = !first_space, word_initial = true, ok = true;
+  uint64_t place = 0;
+  for (uint64_t i = 0;; ++i) {
+    for (; place < places.size() && (places[place] <= i || i >= source.size()); ++place) places[place] = static_cast<uint32_t>(out->size());
+    if (i >= source.size()) return ok;
+    const char c = source[i];
+    if (is_space_char(c)) {
+      word_initial = true;
+      if (c == '\n' && ws.preserve_newlines) {
+        last_space = true;
+      } else if (ws.collapse_spaces || c == '\n') {
+        ok = (last_space || out->push_back(' ')) && ok;
+        last_space = true;
+      } else {
+        const uint64_t spaces = c == '\t' ? 8 - (out->size() % 8) : 1;
+        for (uint64_t k = 0; k < spaces; ++k) ok = out->push_back(' ') && ok;
+        last_space = false;
+      }
+      continue;
+    }
+    const bool place_to_break = static_cast<uint8_t>(c) == 0xE2 && source.substr(i).starts_with("\xE2\x80\x8B");
+    ok = out->push_back(transformed(c, style.transform, word_initial && !place_to_break)) && ok;
+    if (place_to_break) {
+      ok = out->append("\x80\x8B") && ok;
+      i += 2;
+    }
+    word_initial = word_initial && place_to_break;
+    last_space = false;
+  }
+}
+
 // Makes the tokens of the inline content of a block container.
 struct InlineCollector {
   LayoutContext& ctx;

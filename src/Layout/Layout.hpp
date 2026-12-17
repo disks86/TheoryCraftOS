@@ -38,4 +38,9 @@ struct LayoutOptions {
 // Lays out the whole tree. The root box is as wide as the viewport and as high as the page. False if memory ran out or no measurer was given.
 bool layout_tree(BoxTree& tree, const LayoutOptions& options);
 
+// What a text box keeps of the text `source` of its node once it is laid out (Box::text: white space collapsed, the case changed as the style says), and where
+// `places` are in it: places in `source` in bytes, in rising order, which become places in `out`. `first_space`: white space at the start left a space, because
+// nothing on the line before it ended in one. False if memory ran out.
+[[nodiscard]] bool collapse_text(const browser::Style& style, StringView source, bool first_space, ArrayView<uint32_t> places, String* out);
+
 }  // namespace layout

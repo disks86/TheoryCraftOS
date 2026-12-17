@@ -131,7 +131,7 @@ machine was busy): `dom/ranges` 22279 / 13029 (4) to 30985 / 4323 (4), `dom/trav
 - `MutationObserver-document` (records for what the parser inserts while the page is still being read) still fails; the cause has not been looked into.
 - `Range-set.html` runs and passes all its 10 920 subtests, but the harness then fails to finish with the error a document gives at its node limit
   (`Document::kMaxNodes`; a larger script heap does not help), so the file counts as unfinished.
-- `getClientRects()`/`getBoundingClientRect()` of a range are empty, the tentative `OpaqueRange`, `expand()` and composed (cross shadow tree) selection
+- The tentative `OpaqueRange`, `expand()` and composed (cross shadow tree) selection
   ranges (`getComposedRanges`) are not there, and the selection is not drawn or changed by the mouse and the keyboard outside text controls.
 ## Workers
 

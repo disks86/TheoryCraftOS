@@ -919,7 +919,7 @@ void WebBrowser::on_link(void* self, Control&) {
 // Opens what a link of the page shown leads to; a link this browser cannot follow (mail, another program's) gets a message that says so.
 void WebBrowser::follow_link(StringView link) {
   String target(allocator());
-  const bool known = browser::resolve_reference(allocator(), current_.view(), link, &target);
+  const bool known = browser::resolve_reference(allocator(), live_ ? live_->base_address() : current_.view(), link, &target);
   if (viewer() && !known) {      // (mail, another program's)
     (void)viewer_.open(viewer_.context, link);
     return;
@@ -936,7 +936,8 @@ void WebBrowser::follow_link(StringView link) {
 void WebBrowser::on_page_menu_opening(void* self, Control&) {
   auto* b = static_cast<WebBrowser*>(self);
   UiGuard lock(b);
-  const StringView base = b->page_.hovered_link_base();   // (a link in a frame leads from the address of the frame)
+  StringView base = b->page_.hovered_link_base();   // (a link in a frame leads from the address of the frame)
+  if (base.empty() && b->live_) base = b->live_->base_address();
   if (base.empty() || !browser::resolve_reference(b->allocator(), base, b->page_.hovered_link(), &b->menu_link_)) b->menu_link_.assign(b->page_.hovered_link());
   if (b->link_item_) b->link_item_->set_enabled(!b->menu_link_.empty());
   b->update_commands();

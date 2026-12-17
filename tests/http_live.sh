@@ -10,7 +10,7 @@ work=${TMPDIR:-/tmp}/tcos-http-live
 mkdir -p "$work"
 tool=$work/HttpLive
 g++ -std=c++20 -O1 -g -fsanitize=address,undefined -I src -I tests -Wall -Wextra -Wno-unused-parameter tests/HttpLive.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp \
-  src/Network/Http/*.cpp src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsKeys.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsSession.cpp src/Network/Tls/Tls13Client.cpp src/Network/Quic/*.cpp src/Network/Dns/*.cpp src/Crypto/*.cpp src/Media/Zlib.cpp -o "$tool" || exit 1
+  src/Network/Http/*.cpp src/Media/Brotli*.cpp src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsKeys.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsSession.cpp src/Network/Tls/Tls13Client.cpp src/Network/Quic/*.cpp src/Network/Dns/*.cpp src/Crypto/*.cpp src/Media/Zlib.cpp -o "$tool" || exit 1
 
 cd "$work"
 make_ca() { openssl req -x509 -newkey "${@:2}" -nodes -keyout "$1-ca.key" -out "$1-ca.pem" -days 365 -subj "/CN=Test CA $1" \

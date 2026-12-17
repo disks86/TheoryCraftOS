@@ -838,6 +838,13 @@ NATIVE(url_to_string) {
 }
 
 // __url_resolve(text, base): the address `text` leads to from `base`, or null.
+// __base_url(): what the addresses a script names are relative to
+NATIVE(base_url) {
+  (void)self, (void)args, (void)argc;
+  *result = str_value(vm, impl(vm).host.base_address());
+  return true;
+}
+
 NATIVE(url_resolve) {
   WebUrl url(vm.allocator());
   bool threw;
@@ -885,6 +892,7 @@ bool install_net(DomBindings::Impl& c) {
   vm.define_native(g, "__form_encode", net_form_encode, 1);
   vm.define_native(g, "__form_decode", net_form_decode, 1);
   vm.define_native(g, "__url_resolve", url_resolve, 2);
+  vm.define_native(g, "__base_url", base_url, 0);
   vm.define_native(g, "__run_hook", run_hook, 1);
   vm.define_native(g, "__worker_start", worker_start, 4);
   vm.define_native(g, "__worker_post", worker_post, 3);

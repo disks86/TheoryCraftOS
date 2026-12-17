@@ -48,8 +48,9 @@ file used as a picture is drawn at its natural size and then scaled; a picture t
 
 ## Measuring while the page loads
 
-A script that asks for a size or a place before the page has been read gets a layout of what is there so far. The time spent on such layouts before the
-first picture is capped at two seconds; after that the answers are those of the last one.
+A script that asks for a size or a place before the page has been read gets a layout of what is there so far. A page that changes something and measures in turn makes a layout
+each time, before and after it is drawn. There is a credit of two seconds for that, which grows again by a quarter of the time that passes
+(`Page::refresh_geometry`). Without credit the answers are those of the last layout; an element that had no box in that one is laid out all the same.
 
 ## Form controls
 
@@ -87,6 +88,19 @@ bottom; since that bar takes height from the page, it may change its mind only a
 the wheel, Left and Right move what is under the pointer or the page, and a page hears the wheel with its `deltaX`.
 
 Not there: what a right-to-left page has beyond its left edge cannot be scrolled to, since positions start at 0 there.
+
+### Ranges and points
+
+`Page::record_geometry` also keeps where each piece of a text is on its line. `Range.getClientRects()` and `caretPositionFromPoint()` measure inside of a piece when they are asked:
+`layout::collapse_text` makes the text of the box again from that of the node, and says where each character went. `elementFromPoint()` goes by a display list: that of the last
+picture, or, when the page changed since or was not drawn yet, one made for it. `caretPositionFromPoint()` is null over form controls.
+
+## Addresses
+
+`Page::base_address()` is what addresses are relative to: the page's own, or what its first `<base href>` says. Everything that resolves one goes through it (`__base_url()` in the
+built-in scripts). In a `srcdoc` frame it is that of the page around. With a `<base>` of another page, `href="#x"` is a place in that page, as the standard has it.
+
+The HTTP client undoes `gzip`, `deflate` and `br`, also several of them in a row.
 
 ## Frames
 

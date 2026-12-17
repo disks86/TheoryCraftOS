@@ -66,7 +66,10 @@ Node* Document::make(NodeType type, StringView name) {
   return n;
 }
 
-Node* Document::create_element(StringView tag) { return make(NodeType::Element, tag); }
+Node* Document::create_element(StringView tag) {
+  has_base = has_base || tag.equals("base");
+  return make(NodeType::Element, tag);
+}
 
 Node* Document::create_text(StringView data) {
   Node* n = make(NodeType::Text, "#text");

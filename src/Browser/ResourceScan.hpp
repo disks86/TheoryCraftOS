@@ -16,7 +16,8 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// A quick look through a page's HTML, before it is read properly, for the resources it will ask for: <script src>, <link rel=stylesheet href> and <img src>.
+// A quick look through a page's HTML, before it is read properly, for the resources it will ask for: <script src>, <link rel=stylesheet href> and <img src>
+// (and for <base href>, which says where they are).
 // The browser starts downloading them at once (see ResourcePrefetcher), so they arrive while the page is read and its scripts run. It only has to be right most of
 // the time: a resource that is named here and never used costs a download, one that is missed is fetched when the page asks for it.
 //
@@ -26,7 +27,7 @@
 
 namespace browser {
 
-enum class ResourceKind : uint8_t { Script, Style, Image };
+enum class ResourceKind : uint8_t { Script, Style, Image, Base };   // (Base: what the addresses after it are resolved against, not a resource)
 
 constexpr uint32_t kMaxScannedResources = 64;
 
@@ -132,6 +133,8 @@ void scan_resources(StringView html, Visit&& visit) {
         visit(ResourceKind::Style, attributes.href);
         ++found;
       }
+    } else if (name.equals_ignore_case("base")) {
+      if (!attributes.href.empty()) visit(ResourceKind::Base, attributes.href);
     } else if (name.equals_ignore_case("img")) {
       if (!attributes.src.empty()) {
         visit(ResourceKind::Image, attributes.src);

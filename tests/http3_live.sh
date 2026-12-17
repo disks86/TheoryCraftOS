@@ -10,7 +10,7 @@ work=${TMPDIR:-/tmp}/tcos-http3-live
 mkdir -p "$work"
 tool=$work/HttpLive
 g++ -std=c++20 -O1 -g -fsanitize=address,undefined -I src -I tests -Wall -Wextra -Wno-unused-parameter tests/HttpLive.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp \
-  src/Network/Http/*.cpp src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsKeys.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsSession.cpp src/Network/Tls/Tls13Client.cpp src/Network/Quic/*.cpp src/Network/Dns/*.cpp \
+  src/Network/Http/*.cpp src/Media/Brotli*.cpp src/Network/Tls/TlsSocket.cpp src/Network/Tls/TlsKeys.cpp src/Network/Tls/TlsCertificate.cpp src/Network/Tls/TlsSession.cpp src/Network/Tls/Tls13Client.cpp src/Network/Quic/*.cpp src/Network/Dns/*.cpp \
   src/Crypto/*.cpp src/Media/Zlib.cpp -o "$tool" || exit 1
 server=$PWD/tests/http3_test_server.py
 chaos=$PWD/tests/udp_chaos_proxy.py

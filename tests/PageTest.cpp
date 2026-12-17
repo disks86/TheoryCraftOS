@@ -4213,6 +4213,24 @@ static void test_date_picker() {
     Page page;
     uint64_t ops = 0;
   };
+  {   // the clock sets the time with each step; leaving it says nothing more
+    Field f(a, media, "<input id=f type=time value=10:30><input>");
+    f.key(Key::Tab), f.key(Key::F4), f.key(Key::Down), f.key(Key::Enter), f.key(Key::Tab);
+    CHECK(f.value() == "11:30" && f.log() == "i(11:30)c(11:30)");
+  }
+  {   // the same keys open and close a list
+    Field f(a, media, "<select id=f><option>one<option>two<option>three</select>");
+    f.key(Key::Tab), f.draw();
+    const uint64_t closed = f.ops;
+    for (const uint8_t alt : {uint8_t{0}, uint8_t{4}}) {
+      f.key(alt ? Key::Down : Key::F4, 1, alt), f.draw();
+      CHECK(f.ops > closed && f.value() == "one");
+      f.key(alt ? Key::Up : Key::F4, 1, alt), f.draw();
+      CHECK(f.ops == closed && f.value() == "one");
+    }
+    f.key(Key::Down);
+    CHECK(f.value() == "two");
+  }
   {   // the keys: Space opens it at today, arrows move, Enter takes the day and closes it
     Field f(a, media, "<input id=f type=date>");
     f.key(Key::Tab);
@@ -4367,7 +4385,8 @@ static void test_resize_handle() {
     CHECK(!drag("n", 95, 195, 30, 20) && style("n") == "resize:none");
     CHECK(drag("c", 105, 265, 10, 10) && style("c").find("width: 110px; height: 70px") != std::string::npos);
     CHECK(drag("t", 94, 54, 50, 20) && style("t") == "width: 150px; height: 80px;");
-    CHECK(drag("t", 144, 74, -500, -500) && style("t") == "width: 21px; height: 21px;" || style("t").find("width: ") == 0);
+    CHECK(drag("t", 144, 74, -500, -500));
+    CHECK(style("t") == "width: 21px; height: 21px;");                 // (the handle stays)
     page.click(serial_of(page, "t"), 5, 5);
     const std::string before = style("t");
     page.key(Page::FormKey::Right, 0, 5);                              // Alt+Shift+Right
@@ -7553,6 +7572,97 @@ static void test_control_looks() {
 }
 
 // Scripts that measure while the page is still being read: sizes of what is there so far, as it is styled by then.
+// Where the text of a range is: pieces of lines, kerned and transformed text, white space, elements in it; the place in the text under a point; and what is at a
+// point of a page that was not drawn yet.
+static void test_ranges_and_points() {
+  TestAllocator a;
+  {
+    MediaEnvironment media;
+    media.width = 300;
+    media.height = 400;
+    font::FontSet fonts(a);
+    fonts.add_bundled_fonts();
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, true);
+    page.set_layout_fonts(&fonts);
+    page.load("<!doctype html><style>body{margin:0;font:20px/30px sans-serif} p{margin:0} #w{width:60px} #t{position:absolute;left:100px;top:100px;transform:translate(20px,10px)} #up{text-transform:uppercase}</style>"
+              "<p id=a>  one \n  two <b id=b>three</b> four</p><p id=w>word word word</p><p id=t>moved</p><pre id=pre style='margin:0'>a\tb\nc</pre><p id=up>shout</p><p id=none style='display:none'>x</p><p dir=rtl id=r>&#1488;&#1489;&#1490;</p>"
+              "<script>const $ = id => document.getElementById(id), T = id => $(id).firstChild, R = (a, b, c, d) => { const r = document.createRange(); r.setStart(a, b); r.setEnd(c, d); return r };"
+              "const say = (...v) => console.log(v.join(' ')), near = (a, b) => Math.abs(a - b) < 0.6, box = r => [r.x, r.y, r.width, r.height].map(v => Math.round(v)).join();"
+              "const whole = document.createRange(); whole.selectNodeContents($('a')); const A = whole.getBoundingClientRect(), B = $('b').getBoundingClientRect();"
+              "say(near(B.x, R(T('a'), 0, T('a'), 13).getBoundingClientRect().right), near(R(T('b'), 0, T('b'), 5).getBoundingClientRect().width, B.width), whole.getClientRects().length, A instanceof DOMRect, near(A.x, 0));"
+              // characters: each begins where the one before ends; a place has no width
+              "const t = T('a'), x = i => R(t, i, t, i).getBoundingClientRect(); say(x(2).width, x(2).x, x(0).x, x(3).x > x(2).x, near(R(t, 2, t, 5).getBoundingClientRect().width, x(5).x), near(x(7).x, x(8).x), x(2).height > 10);"
+              // three lines; the second word of them
+              "const w = R(T('w'), 0, T('w'), 14).getClientRects(); say(w.length, w[0].y + 30 === w[1].y, w.item(2).width === w[0].width, w.item(3), R(T('w'), 5, T('w'), 9).getClientRects()[0].y === w[1].y);"
+              // an element as a whole counts as itself and its text
+              "const s = document.createRange(); s.selectNode($('b')); say(s.getClientRects().length, box(s.getBoundingClientRect()) === box($('b').getBoundingClientRect()));"
+              "say(box(R(T('t'), 0, T('t'), 5).getBoundingClientRect()).startsWith('120,11'));"
+              "const p = T('pre'), c = i => R(p, i, p, i + 1).getBoundingClientRect(); say(near(c(2).x, c(0).width * 8), near(c(1).width, c(0).width * 7), c(4).x, c(4).y > c(0).y);"
+              "say(R(T('up'), 0, T('up'), 5).getBoundingClientRect().width === $('up').getClientRects()[0].width || near(R(T('up'), 0, T('up'), 5).getBoundingClientRect().right, R(T('up'), 5, T('up'), 5).getBoundingClientRect().x));"
+              "say(R(T('none'), 0, T('none'), 1).getClientRects().length, box(R(T('none'), 0, T('none'), 1).getBoundingClientRect()), box(R(document.body, 0, document.body, 0).getBoundingClientRect()), document.createRange().getClientRects().length);"
+              "const h = T('r'), hr = i => R(h, i, h, i + 1).getBoundingClientRect(); say(near(hr(0).right, 300), near(hr(1).right, hr(0).x), hr(2).x < hr(1).x);"
+              "const loose = document.createTextNode('loose'); say(R(loose, 0, loose, 5).getClientRects().length);"
+              // the way back
+              "const at = (x, y) => { const p = document.caretPositionFromPoint(x, y); return p && (p.offsetNode.data || p.offsetNode.nodeName) + p.offset }; const m = c(4); let ok = true;"
+              "for (let i = 2; i < 12; i++) { const q = document.caretPositionFromPoint(x(i).x + 1, 15); if (i !== 7 && i !== 8 && i !== 6 && !(q.offsetNode === t && q.offset === i)) { ok = false; say(i, q.offset) } } say(ok);"
+              "const e = document.caretRangeFromPoint(299, 45); say(e.startContainer === T('w'), e.startOffset, e.collapsed, document.caretPositionFromPoint(-1, 0), document.caretPositionFromPoint(125, 125).offsetNode === T('t'), document.caretPositionFromPoint(hr(1).x + 1, hr(1).y + 5).offset);"
+              // nothing was drawn yet, and things move
+              "const el = (x, y) => document.elementFromPoint(x, y).id; say(el(5, 5), el(125, 125), el(5, 45)); $('a').style.height = '60px'; say(el(5, 45), el(5, 75)); $('t').remove(); say(el(125, 125) !== 't');"
+              // the page is scrolled, both ways, and a box in it
+              "document.body.insertAdjacentHTML('beforeend', '<div style=\"width:900px;height:900px\"></div><div id=z style=\"position:absolute;left:400px;top:500px;width:200px;height:60px;overflow:auto\"><p id=z1 style=\"height:300px\">far</p><p id=z2>off</p></div>');"
+              "scrollTo(350, 450); const f = R(T('z1'), 0, T('z1'), 3).getBoundingClientRect(); say(scrollX, scrollY, Math.round(f.x), near(f.x, $('z1').getBoundingClientRect().x), f.y >= 50 && f.y < 60, el(60, 60), document.caretPositionFromPoint(51, 60).offsetNode === T('z1'));"
+              "$('z').scrollTop = 1000; say(el(60, 90), R(T('z1'), 0, T('z1'), 3).getBoundingClientRect().y < 0);"
+              "</script>");
+    const std::string log(page.log().data(), page.log().size());
+    const std::string want = "true true 4 true true\n0 0 0 true true true true\n3 true true  true\n2 true\ntrue\ntrue true 0 true\ntrue\n0 0,0,0,0 0,0,0,0 0\ntrue true true\n0\ntrue\ntrue 4 true  true 2\na t w\na w\ntrue\n350 450 50 true true z1 true\nz2 true\n";
+    CHECK(log == want);
+    if (log != want) printf("%s\n", log.c_str());
+  }
+  CHECK(a.live == 0);
+}
+
+// <base href>: what links, pictures, scripts, forms, frames, fetch() and style sheets are relative to, while the address of the page stays what it is.
+static void test_base_href() {
+  TestAllocator a;
+  {
+    MediaEnvironment media;
+    FakeEnvironment env(a);
+    env.files["http://cdn.example/lib/s.js"] = "console.log('script', document.baseURI, location.href)";
+    env.files["http://cdn.example/lib/c.css"] = "#p{width:33px}";
+    env.files["http://cdn.example/lib/f.html"] = "<p>frame";
+    env.files["http://cdn.example/lib/d.txt"] = "data";
+    Page page(a, env, "http://example.com/dir/page.html", media, true);
+    page.load("<!doctype html><head><base target=_self><base href='http://cdn.example/lib/'><base href='http://other.example/'><link rel=stylesheet href=c.css><script src=s.js></script></head><p id=p>x</p>"
+              "<a id=l href=next.html>l</a><a id=h href='#part'>h</a><form id=f action=send><button id=b>go</button></form><form id=own><button id=b2>go</button></form><img id=i src=pic.png><iframe src=f.html></iframe>"
+              "<iframe srcdoc='<a id=x href=y>y</a><script>parent.console.log(\"doc\", x.href, document.baseURI)</script>'></iframe>"
+              "<script>console.log(l.href, i.src, f.action, new Request('q').url, getComputedStyle(p).width); history.pushState(null, '', '/else'); </script>"
+              "<script>try { history.pushState(null, '', 'there') } catch (e) { console.log(e.name) } document.querySelectorAll('base')[1].href = 'sub/'; console.log(document.baseURI, l.href); document.querySelectorAll('base').forEach(b => b.remove()); console.log(document.baseURI, l.href)</script>");
+    settle_page(page, env);
+    const std::string log(page.log().data(), page.log().size());
+    const auto has = [&](const char* text) { return log.find(text) != std::string::npos; };
+    CHECK(has("script http://cdn.example/lib/ http://example.com/dir/page.html\n"));
+    CHECK(has("http://cdn.example/lib/next.html http://cdn.example/lib/pic.png http://cdn.example/lib/send http://cdn.example/lib/q 33px\n"));
+    CHECK(has("SecurityError\n") && has("http://example.com/dir/sub/ http://example.com/dir/sub/next.html\nhttp://example.com/dir/page.html http://example.com/dir/next.html\n"));
+    if (g_failed) printf("%s\n", log.c_str());
+  }
+  {   // clicks: a link, a place (in the page the base names), forms with and without an address; without scripts too
+    for (const bool scripts : {true, false}) {
+      MediaEnvironment media;
+      FakeEnvironment env(a);
+      Page page(a, env, "http://example.com/dir/page.html", media, scripts);
+      page.load("<base href='/lib/x.html'><a id=l href=next.html>l</a><a id=h href='#part'>h</a><form action=send><button id=b>go</button></form><form><button id=b2>go</button></form>");
+      for (const char* id : {"l", "h", "b", "b2"}) page.click(serial_of(page, id), 0, 0);
+      std::string went;
+      for (const auto& n : env.navigations) went += n + " ";
+      const std::string want = "http://example.com/lib/next.html http://example.com/lib/x.html#part http://example.com/lib/send? http://example.com/dir/page.html? ";
+      CHECK(went == want);
+      if (went != want) printf("%s\n", went.c_str());
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 static void test_early_layout_with(TestAllocator& a) {
   MediaEnvironment media;
   media.width = 300;
@@ -10309,6 +10419,8 @@ int main(int argc, char** argv) {
   RUN(test_inner_scrolling);
   RUN(test_keyboard_focus);
   RUN(test_early_layout);
+  RUN(test_ranges_and_points);
+  RUN(test_base_href);
   RUN(test_control_looks);
   RUN(test_sticky_wheel_direction);
   RUN(test_fixed_boxes);

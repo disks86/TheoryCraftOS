@@ -1665,6 +1665,29 @@ static void test_page_view_layer() {
     CHECK(objects.calls[1] == 4 && objects.calls[2] == 3);
     view.set_object_painter(nullptr);
   }
+  {   // which keys a field of the page gets, and which stay commands of the window
+    namespace key = hardware::key;
+    namespace modifier = hardware::modifier;
+    PageView view(a);
+    view.set_picture(two_videos(a));
+    uint32_t told = 0;
+    view.on_key_pressed({[](void* self, Control&) { ++*static_cast<uint32_t*>(self); }, &told});
+    const auto taken = [&](uint8_t usage, uint8_t modifiers) {
+      KeyArgs args{}, got{};
+      args.usage = usage;
+      args.modifiers = modifiers;
+      const uint32_t before = told;
+      view.on_key(args);
+      return view.take_key(&got) && got.usage == usage && got.modifiers == modifiers && told == before + 1;
+    };
+    view.set_capture_keys(PageView::kCaptureAll);
+    CHECK(taken(key::kDown, 0) && taken(key::kF1 + 3, 0) && taken(key::kDown, modifier::kLeftAlt) && taken(key::kUp, modifier::kRightAlt));
+    CHECK(taken(key::kLeft, modifier::kLeftAlt | modifier::kLeftShift) && taken(key::kDown, modifier::kLeftAlt | modifier::kLeftShift) && taken(key::kA, modifier::kLeftControl));
+    CHECK(!taken(key::kLeft, modifier::kLeftAlt) && !taken(key::kRight, modifier::kLeftAlt) && !taken(key::kF1 + 3, modifier::kLeftAlt) && !taken(key::kF1 + 4, 0));
+    CHECK(!taken(key::kDown, modifier::kLeftAlt | modifier::kLeftControl) && !taken(key::kF1 + 3, modifier::kLeftControl));
+    view.set_capture_keys(PageView::kCaptureHeard);   // (no field has the focus)
+    CHECK(taken(key::kDown, 0) && !taken(key::kF1 + 3, 0) && !taken(key::kDown, modifier::kLeftAlt));
+  }
   {   // a renderer without layers: drawn straight, every frame
     Screen screen(a, 220, 160);
     Window w(a, screen.renderer, theme, {220, 160});

@@ -40,11 +40,6 @@ bool has_scheme(StringView text) {
   return false;
 }
 
-StringView without_fragment(StringView text) {
-  const uint64_t hash = text.find('#');
-  return hash == StringView::npos ? text : text.first(hash);
-}
-
 // A path with its "." and ".." parts worked out.
 bool clean_path(StringView path, String* out) {
   out->clear();

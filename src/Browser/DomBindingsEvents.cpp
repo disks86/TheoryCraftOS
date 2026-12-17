@@ -915,9 +915,14 @@ void DomBindings::activate(dom::Node* node) {
         return;
       }
       String target(vm_.allocator());
-      if (href.starts_with('#')) {
+      if (href.starts_with('#') && without_fragment(c.host.base_address()).equals(without_fragment(c.host.address()))) {
         c.host.set_hash(href);
-      } else if (resolve_reference(vm_.allocator(), c.host.address(), href, &target)) {
+      } else if (resolve_reference(vm_.allocator(), c.host.base_address(), href, &target)) {
+        if (href.starts_with('#')) {   // (with a <base> of another page this is a place in that one)
+          const uint64_t old = target.view().find('#');
+          if (old != StringView::npos) target.truncate(old);
+          target.append(href);
+        }
         c.host.navigate_target(target.view(), dom::browsing_target(n), dom::opens_without_opener(n));
       }
       return;
