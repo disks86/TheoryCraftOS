@@ -49,7 +49,9 @@ class Service {
   bool boot_disk_only() const { return boot_disk_only_; }
 
   // The network is up (DHCP may still be running): starts the thread that sends the log. The stacks must outlive stop_network().
-  [[nodiscard]] bool start_network(network::IStackProvider& stacks);
+  // Called by the main thread, whose call stack is logged whenever neither the log nor main_thread_alive() moved for kQuietUs; [image_low, image_high) is the kernel's image.
+  [[nodiscard]] bool start_network(network::IStackProvider& stacks, uint64_t image_low, uint64_t image_high);
+  void main_thread_alive() { __atomic_fetch_add(&main_rounds_, 1, __ATOMIC_RELAXED); }   // (the desktop's loop, every round)
   // Sends what is left (for two seconds at most) and closes the connection.
   void stop_network();
 
@@ -67,6 +69,7 @@ class Service {
   static void file_main(void* self);
   // One connection, from connecting to its end; *position is where the next one goes on.
   void run_connection(network::INetworkStack& stack, uint64_t* position);
+  void watch_main_thread(uint64_t now);
   bool stopping() const { return __atomic_load_n(&stop_network_, __ATOMIC_ACQUIRE); }
 
   Optional<Request> request_;
@@ -74,6 +77,11 @@ class Service {
   filesystem::IFileSystem* files_ = nullptr;
   kernel::Thread* network_thread_ = nullptr;
   kernel::Thread* file_thread_ = nullptr;
+  kernel::Thread* main_thread_ = nullptr;
+  uint64_t image_low_ = 0, image_high_ = 0;
+  uint64_t main_rounds_ = 0;       // atomic
+  uint64_t seen_rounds_ = 0, seen_log_ = 0, quiet_since_ = 0;   // (the network thread's)
+  uint32_t stack_reports_ = 0;
   bool stop_network_ = false;
   bool stop_file_ = false;
   bool end_requested_ = false;

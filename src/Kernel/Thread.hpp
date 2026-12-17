@@ -254,6 +254,18 @@ struct CoreInfo {
 };
 // Copies up to `capacity` live threads (not finished ones); returns how many were written.
 uint32_t thread_snapshot(ThreadInfo* out, uint32_t capacity);
+
+// Where a kernel thread is: for saying what a machine that went quiet is stuck in.
+struct CallStack {
+  static constexpr uint32_t kMaxCallers = 24;
+  uint64_t at = 0;                        // the instruction it is at
+  uint64_t callers[kMaxCallers] = {};     // nearest first: the return addresses into the image on its stack, so some may be leftovers of earlier calls
+  uint32_t count = 0;
+  bool on_core = false;                   // it was running (found by a timer tick), not waiting or ready
+};
+// `thread` must not end meanwhile, nor be the caller. [image_low, image_high): the kernel's image. False if it runs but no tick found it within `timeout_us`: its
+// core has interrupts masked. Also false while another caller samples. (x86-64 only, false elsewhere.)
+bool sample_call_stack(Thread* thread, uint64_t image_low, uint64_t image_high, uint64_t timeout_us, CallStack* out);
 bool core_info(uint32_t core, CoreInfo* out);
 uint32_t tick_rate();
 

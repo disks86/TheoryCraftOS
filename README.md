@@ -76,8 +76,8 @@ Host tests build with ASan and UBSan and run with `tests/run_host_tests.sh <Test
 Any ARM64 machine with UEFI firmware is the target. The first milestone is a bootable `BOOTAA64.EFI` holding the portable layers
 (console, RAM, allocator, ACPI tables, the SPCR debug UART, the firmware framebuffer). Exception vectors, the GIC (v2 and v3, from the
 ACPI MADT), the generic-timer tick and the preemptive thread scheduler run on the boot core, at EL1 or EL2 (checked in QEMU with
-`-machine virt[,virtualization=on][,gic-version=3]`). The other cores start through PSCI `CPU_ON` (SMC or HVC as the FADT says) and copy the boot core's MMU setup (checked with `-smp 4`). Floating-point state across switches, PCIe (ECAM) and
-the drivers are still to port before the rest of the OS can join this image.
+`-machine virt[,virtualization=on][,gic-version=3]`). The other cores start through PSCI `CPU_ON` (SMC or HVC as the FADT says) and copy the boot core's MMU setup (checked with `-smp 4`). With an IOMMU the PCIe bus (ECAM) is listed, and
+an SMMUv3 keeps its devices in their own memory (simulated only, never booted: [docs/Iommu.md](docs/Iommu.md)). Floating-point state across switches and the drivers are still to port before the rest of the OS can join this image.
 
 Needs `clang` (aarch64 target), `lld-link` (rustup's `rust-lld` works), mingw-w64's libstdc++ headers, `qemu-system-aarch64` and AAVMF:
 
@@ -115,8 +115,8 @@ the image is linked as a position-independent ELF with `ld.lld` and `scripts/elf
 portable layers (console, RAM, allocator, ACPI tables, the firmware framebuffer), supervisor trap handling, the SBI timer tick, the preemptive
 thread scheduler, and the other harts, which start through SBI `hart_start` (the boot hart comes from the firmware's `RISCV_EFI_BOOT_PROTOCOL`
 and the harts from the ACPI MADT RINTC entries; the timebase from the RHCT). Console output through SBI is only enabled for a kernel panic,
-because it usually reaches the same serial port as the UEFI text console. PLIC/APLIC/IMSIC interrupts, PCIe (ECAM) and the drivers are still
-to port before the rest of the OS can join this image.
+because it usually reaches the same serial port as the UEFI text console. With an IOMMU the PCIe bus (ECAM) is listed, and the RISC-V
+IOMMU keeps its devices in their own memory (simulated only, never booted: [docs/Iommu.md](docs/Iommu.md)). PLIC/APLIC/IMSIC interrupts and the drivers are still to port before the rest of the OS can join this image.
 
 Needs `clang` (riscv64 target), `ld.lld` (rustup's `gcc-ld/ld.lld` works), Python 3, mingw-w64's libstdc++ headers, `qemu-system-riscv64` and
 the edk2 `RISCV_VIRT_CODE.fd`/`RISCV_VIRT_VARS.fd`:

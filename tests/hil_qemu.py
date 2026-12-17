@@ -184,6 +184,9 @@ def case_good():
         got = log.replace("\r", "").split("\n")
         start = next((i for i, line in enumerate(sent) if line == got[0]), None)
         check("the log is the debug console's, line for line", start is not None and len(got) > 50 and sent[start:start + len(got) - 1] == got[:-1])
+        until = time.monotonic() + 20     # (the log's connection closes before the disks and the USB controllers are released)
+        while c.machine.on() and time.monotonic() < until:
+            time.sleep(0.2)
         check("the machine shut down in order when told to", "powering off" in c.machine.debugcon(1) and c.machine.starts == 1 and not c.machine.on())
         check("the boot file went without its debugging information", "without its debugging information" in text and "WARNING" not in text, text)
         check("the boot key was pressed", "F11" in c.kvm.keys, str(c.kvm.keys))

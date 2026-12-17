@@ -45,6 +45,7 @@ last picture of the screen to <build>/hil/screen.jpg. Afterwards the machine is 
 
 import argparse
 import base64
+import bisect
 import contextlib
 import fcntl
 import getpass
@@ -525,6 +526,7 @@ class LogReceiver:
         self.restarted = False                   # (a second boot: the log began again)
         self.closed = False                      # (the machine closed the connection itself, as it does when it shuts down)
         self.last_sign = self.last_growth = time.monotonic()
+        self.longest_silence = 0.0                   # (seconds between two signs of life of one connection)
 
     def poll(self):
         """Takes what has come; returns the whole lines not returned before."""
@@ -545,7 +547,9 @@ class LogReceiver:
         if self.machine:
             try:
                 while data := self.machine.recv(65536):
-                    self.last_sign = time.monotonic()
+                    now = time.monotonic()
+                    self.longest_silence = max(self.longest_silence, now - self.last_sign)
+                    self.last_sign = now
                     self.take(data)
                 self.end_connection(closed=True)
             except BlockingIOError:
@@ -735,6 +739,35 @@ def strip_debug_data(build, staged):
         say(f"{name}: {before / 1e6:.0f} MB, {os.path.getsize(path) / 1e6:.0f} MB without its debugging information")
 
 
+def name_stacks(build, lines):
+    """Where the kernel's main thread was stuck, in words: the lines "Main thread: quiet for 15 s, ... called from <addresses>" of the log with the names
+    of the functions, from the build's own boot file (the one on the test drive has no symbols)."""
+    stuck = [line for line in lines if "Main thread: " in line and re.search(r"0x[0-9a-fA-F]+", line)]
+    bases = [m.group(1) for line in lines if (m := re.search(r"TCOS_IMAGE_BASE=0x([0-9a-fA-F]+)", line))]
+    files = [os.path.join(folder, name) for folder, _, names in os.walk(os.path.join(build, "esp", "EFI", "BOOT")) for name in names if name.upper() == "BOOTX64.EFI"]
+    if not stuck or not bases or not files:
+        return []
+    try:
+        head = subprocess.run(["objdump", "-p", files[0]], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True).stdout
+        names = subprocess.run(["nm", "--defined-only", "-C", files[0]], stdin=subprocess.DEVNULL, capture_output=True, text=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError) as e:
+        return [f"(the addresses have no names: {e})"]
+    linked = re.search(r"^ImageBase\s+([0-9a-fA-F]+)", head, re.M)
+    shift = int(bases[-1], 16) - (int(linked.group(1), 16) if linked else 0)
+    table = sorted((int(p[0], 16) + shift, p[2]) for line in names.splitlines() if len(p := line.split(" ", 2)) == 3 and p[1] in "tTwW")
+    starts = [address for address, _ in table]
+    out = []
+    for line in stuck:
+        out.append(line.strip())
+        if "in the firmware" in line:
+            continue
+        for address in (int(a, 16) for a in re.findall(r"0x([0-9a-fA-F]+)", line)):
+            i = bisect.bisect_right(starts, address) - 1
+            if i >= 0 and address - starts[i] < 0x40000:
+                out.append(f"    0x{address:x}  {table[i][1][:150]} + 0x{address - starts[i]:x}")
+    return out
+
+
 def make_image(args, build, folder, request):
     if args.make:
         say("building")
@@ -895,9 +928,14 @@ def command_run(args):
         return outcome
     print(f"hil-run: log {log_path} ({len(receiver.lines)} lines)" +
           (f", screen {os.path.join(folder, 'screen.jpg')}" if os.path.exists(os.path.join(folder, "screen.jpg")) else ""))
+    if receiver.longest_silence > 5:
+        print(f"hil-run: the machine was silent for {receiver.longest_silence:.0f} s at the longest (a heartbeat comes every second)")
     for line in receiver.lines:
         if any(r.search(line) for r in picks):
             print(line)
+    if stacks := name_stacks(build, receiver.lines):
+        print("--- where the main thread was ---")
+        print("\n".join(stacks))
     if args.tail > 0 and not args.echo and receiver.lines:
         print(f"--- last {args.tail} log lines ---")
         for line in receiver.lines[-args.tail:]:

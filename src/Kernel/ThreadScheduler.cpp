@@ -876,8 +876,46 @@ void expire_sleepers(Core* c, uint64_t now) {
   }
 }
 
+#if defined(__x86_64__)
+// One request at a time (sample_call_stack): the tick that finds `thread` running fills `out`.
+struct StackSample {
+  Thread* thread = nullptr;   // atomic; the tick clears it when `out` is filled
+  uint64_t low = 0, high = 0;
+  CallStack out;
+};
+StackSample g_stack_sample;
+bool g_stack_sample_busy = false;   // atomic
+
+// Whether the code before `address` is a call, so that `address` may be a return address: call rel32, or an indirect call through a register or memory.
+bool follows_call(uint64_t address) {
+  const uint8_t* code = reinterpret_cast<const uint8_t*>(address);   // (inside the kernel's image, which is mapped; the caller checked)
+  const auto indirect = [&](int length) { return code[-length] == 0xFF && ((code[1 - length] >> 3) & 7) == 2; };
+  return code[-5] == 0xE8 || indirect(2) || indirect(3) || indirect(4) || indirect(6) || indirect(7);
+}
+
+// The kernel uses the Windows calling convention, where rbp points somewhere into a frame: there is no chain to follow, so the stack is read word by word.
+void walk_stack(const Frame* frame, uint64_t low, uint64_t high, CallStack* out) {
+  out->at = frame->rip;
+  out->count = 0;
+  constexpr uint64_t kLongestCall = 7;
+  // (A diagnostic read of a kernel thread's own stack, which is mapped: 16 KiB upwards from its stack pointer, 8-byte aligned.)
+  const uint64_t* words = reinterpret_cast<const uint64_t*>(frame->rsp & ~uint64_t{7});
+  for (uint32_t i = 0; i < 2048 && out->count < CallStack::kMaxCallers; ++i) {
+    const uint64_t word = words[i];
+    if (word - low >= kLongestCall && word - low < high - low && follows_call(word)) out->callers[out->count++] = word;
+  }
+}
+#endif
+
 Frame* on_timer(Frame* frame, void*) {
   ack_tick();
+#if defined(__x86_64__)
+  if (Thread* wanted = __atomic_load_n(&g_stack_sample.thread, __ATOMIC_ACQUIRE); wanted && wanted == this_core()->current) [[unlikely]] {
+    walk_stack(frame, g_stack_sample.low, g_stack_sample.high, &g_stack_sample.out);
+    g_stack_sample.out.on_core = true;
+    __atomic_store_n(&g_stack_sample.thread, nullptr, __ATOMIC_RELEASE);
+  }
+#endif
   __atomic_fetch_add(&this_core()->kernel_entries, 1, __ATOMIC_SEQ_CST);
 #if defined(__x86_64__)
   if ((frame->cs & 3) == 3 && g_user_tick) g_user_tick(frame);
@@ -1261,6 +1299,43 @@ bool core_info(uint32_t core, CoreInfo* out) {
   out->idle_ticks = __atomic_load_n(&c.idle_ticks, __ATOMIC_RELAXED);
   out->lock_free_ticks = __atomic_load_n(&c.lock_free_ticks, __ATOMIC_RELAXED);
   return true;
+}
+
+bool sample_call_stack(Thread* thread, uint64_t image_low, uint64_t image_high, uint64_t timeout_us, CallStack* out) {
+#if defined(__x86_64__)
+  if (!g.running || !thread || thread == current_thread() || image_low >= image_high) [[unlikely]] return false;
+  if (__atomic_exchange_n(&g_stack_sample_busy, true, __ATOMIC_ACQUIRE)) [[unlikely]] return false;   // (somebody else is at it)
+  struct Done {
+    ~Done() { __atomic_store_n(&g_stack_sample_busy, false, __ATOMIC_RELEASE); }
+  } done;
+  g_stack_sample.low = image_low;
+  g_stack_sample.high = image_high;
+  g_stack_sample.out = CallStack{};
+  __atomic_store_n(&g_stack_sample.thread, thread, __ATOMIC_RELEASE);
+  for (uint64_t waited = 0; waited < timeout_us; waited += 1000) {
+    if (!__atomic_load_n(&g_stack_sample.thread, __ATOMIC_ACQUIRE)) {
+      *out = g_stack_sample.out;
+      return true;
+    }
+    // Off its core: its registers are in `saved`, and it cannot come back on one while its thread lock is held.
+    const uint64_t flags = lock_irq(&thread->wake_lock);
+    const bool off = !__atomic_load_n(&thread->on_cpu, __ATOMIC_ACQUIRE) && thread->saved && state_of(thread) == ThreadState::Blocked;
+    if (off) walk_stack(thread->saved, image_low, image_high, out);
+    unlock_irq(&thread->wake_lock, flags);
+    if (off) {
+      out->on_core = false;
+      __atomic_store_n(&g_stack_sample.thread, nullptr, __ATOMIC_RELEASE);
+      sleep_us(20000);   // (a tick that had already seen the request is over)
+      return true;
+    }
+    sleep_us(1000);
+  }
+  __atomic_store_n(&g_stack_sample.thread, nullptr, __ATOMIC_RELEASE);
+  sleep_us(20000);
+#else
+  (void)thread, (void)image_low, (void)image_high, (void)timeout_us, (void)out;
+#endif
+  return false;
 }
 
 uint32_t thread_snapshot(ThreadInfo* out, uint32_t capacity) {

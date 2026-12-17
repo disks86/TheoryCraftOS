@@ -36,6 +36,9 @@ set(CMAKE_RANLIB llvm-ranlib)
 # not used: clang's own freestanding stdint.h and stddef.h serve the ELF target.
 set(MINGW_SYSROOT /usr/x86_64-w64-mingw32 CACHE PATH "mingw-w64 headers (for libstdc++'s freestanding headers)")
 file(GLOB MINGW_CXX_DIRS ${MINGW_SYSROOT}/include/c++/*)
+if(NOT MINGW_CXX_DIRS)  # (Debian and Ubuntu keep them with the compiler)
+  file(GLOB MINGW_CXX_DIRS /usr/lib/gcc/x86_64-w64-mingw32/*/include/c++)
+endif()
 list(GET MINGW_CXX_DIRS -1 MINGW_CXX_DIR)
 set(TCOS_LOONGARCH64_INCLUDES "SHELL:-isystem ${MINGW_CXX_DIR}" "SHELL:-isystem ${MINGW_CXX_DIR}/x86_64-w64-mingw32")
 

@@ -77,7 +77,8 @@
 #include "Hardware/Bus/SystemPciBus.hpp"
 #include "Hardware/Acpi/AcpiTables.hpp"
 #include "Hardware/Bus/Usb/UsbBus.hpp"
-#include "Hardware/Iommu/DmaRemapping.hpp"
+#include "Hardware/Bus/Pci/FirmwareDriverDetach.hpp"
+#include "Hardware/Iommu/DmaProtection.hpp"
 #include "Hardware/SecurityKey/UsbSecurityKey.hpp"
 #include "SmartCard/SmartCardService.hpp"
 #include "Hardware/Printer/SystemPrinters.hpp"
@@ -1054,23 +1055,65 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     explicit MmioRegisterMapper(hardware::MmioMapper& m) : mapper(m) {}
     bool map_registers(uint64_t physical, uint64_t length, hardware::MmioRegion* region) override { return mapper.ensure_mapped(physical, length, region); }
   } register_mapper(mmio);
-  // Before any driver gives a device an address: an IOMMU that the firmware left translating would stop it (Hardware/Iommu/DmaRemapping.hpp).
+  // Before any driver gives a device an address: the IOMMU, which lets devices reach only the memory meant for them (docs/Iommu.md). Without the option,
+  // or where it cannot be set up, it is off: one that the firmware left translating would stop every driver.
+  hardware::DmaProtection dma_protection(shared_allocator, cpu);
   if (paging_ok) {
     hardware::AcpiTables remapping_tables(st);
+    hardware::DmaProtection::Machine machine;
+    if (remapping_tables.initialize()) {
+      machine.ivrs = remapping_tables.find("IVRS");
+      machine.dmar = remapping_tables.find("DMAR");
+    }
     hardware::DmaRemappingUnit units[hardware::kMaxDmaRemappingUnits];
-    const uint32_t unit_count =
-        remapping_tables.initialize() ? hardware::find_dma_remapping_units(remapping_tables.find("IVRS"), remapping_tables.find("DMAR"), units) : 0;
+    const uint32_t unit_count = hardware::find_dma_remapping_units(machine.ivrs, machine.dmar, units);
+    bool left_on = false;
     for (uint32_t i = 0; i < unit_count; ++i) {
       hardware::MmioRegion window;
-      const char* said = "its registers cannot be reached";
-      Level level = Level::Warning;
-      if (register_mapper.map_registers(units[i].base, hardware::kDmaRemappingRegisterBytes, &window)) {
-        const hardware::DmaRemappingOutcome outcome = hardware::turn_off_dma_remapping(units[i].kind, window);
-        if (outcome != hardware::DmaRemappingOutcome::Stuck) level = Level::Info;
-        said = outcome == hardware::DmaRemappingOutcome::WasOff ? "off" : outcome == hardware::DmaRemappingOutcome::TurnedOff ? "the firmware left it on, turned off" : "cannot be turned off";
-      }
-      Entry(level, "IOMMU").text(units[i].kind == hardware::DmaRemappingUnit::Kind::AmdVi ? "AMD-Vi at " : "VT-d at ").hex(units[i].base).text(": ").text(said);
+      left_on |= register_mapper.map_registers(units[i].base, hardware::kDmaRemappingRegisterBytes, &window) && hardware::dma_remapping_on(units[i].kind, window);
     }
+    if (left_on) {   // (the firmware's drivers work through its own tables: they have to let go before those are replaced or turned off)
+      hardware::release_devices_from_firmware(st, pci);
+      Entry(Level::Info, "IOMMU").text("the firmware left it on: its drivers let go of their devices");
+    }
+#ifdef TCOS_IOMMU
+    List<uint8_t> firmware_driven(shared_allocator);
+    bool noted = true;
+    hardware::PciDeviceInfo function;
+    for (uint32_t i = 0; (!machine.ivrs.empty() || !machine.dmar.empty()) && pci.pci_device(i, &function); ++i)
+      noted &= firmware_driven.push_back(hardware::firmware_drives(st, function.address));
+    machine.mapper = &register_mapper;
+    machine.pci = &pci;
+    machine.pcie = system_pci.pcie();
+    machine.firmware_driven = firmware_driven.view();
+    constexpr uint64_t kGiB = 1ull << 30;
+    for (uint64_t at = 0; at < 4096 * kGiB; at += kGiB)
+      if (ram.overlaps_memory(at, kGiB)) machine.memory_end = at + kGiB;
+    using Result = hardware::DmaProtection::Result;
+    Result result = noted ? dma_protection.start(machine) : Result::NoMemory;
+    if (result == Result::On && !allocator.set_device_memory_observer(&dma_protection)) {   // (a driver that started before this point: a mistake in the order here)
+      dma_protection.stop();
+      result = Result::Unsupported;
+    }
+    if (result == Result::On) {
+      Entry e(Level::Ok, "IOMMU");
+      e.text(dma_protection.kind() == hardware::DmaRemappingUnit::Kind::AmdVi ? "AMD-Vi, " : "VT-d, ").dec(dma_protection.unit_count()).text(" unit(s): devices reach only their own memory");
+      if (dma_protection.units_left_on()) e.text(" (the firmware had left it on)");
+      e.text("; ").dec(dma_protection.firmware_functions()).text(" function(s) with the firmware's drivers reach all");
+    } else if (result != Result::NoUnits) {
+      Entry(Level::Warning, "IOMMU").text("off, devices reach all memory: ")
+          .text(result == Result::NoRegisters ? "its registers cannot be reached" : result == Result::Unsupported ? "its tables are of a kind this kernel does not write"
+                : result == Result::NoMemory ? "no memory for its tables" : "a unit does not answer, and may stop devices");
+    }
+#else
+    for (uint32_t i = 0; i < unit_count; ++i) {
+      hardware::MmioRegion window;
+      const bool ok = register_mapper.map_registers(units[i].base, hardware::kDmaRemappingRegisterBytes, &window) &&
+                      hardware::let_interrupt_messages_pass(units[i].kind, window) != hardware::DmaRemappingOutcome::Stuck &&
+                      hardware::turn_off_dma_remapping(units[i].kind, window) != hardware::DmaRemappingOutcome::Stuck;
+      Entry(ok ? Level::Info : Level::Warning, "IOMMU").hex(units[i].base).text(ok ? ": off (this build does not use it)" : ": cannot be turned off");
+    }
+#endif
     // A device reaches memory only through bridges that pass its requests on; a firmware switches that on only for the devices it used itself.
     hardware::PciDeviceInfo bridge;
     for (uint32_t i = 0; pci.pci_device(i, &bridge); ++i) {
@@ -1079,6 +1122,30 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       if ((command & 0x6) != 0x6) pci.write32(bridge.address, 0x04, command | 0x6);   // memory space, bus master
     }
   }
+  // What the IOMMU refused since the last look, a line each; a device that goes on and on gets its first ones only.
+  uint32_t iommu_faults = 0;
+  auto report_iommu_faults = [&] {
+    constexpr uint32_t kMostLines = 64;
+    hardware::IommuFault fault;
+    bool lost = false;
+    for (uint32_t i = 0; i < 256 && dma_protection.next_fault(&fault, &lost); ++i) {
+      if (++iommu_faults > kMostLines) continue;
+      Entry e(Level::Warning, "IOMMU");
+      if (fault.request) {
+        e.text("stopped PCI ").hex(fault.requester >> 8).text(":").hex((fault.requester >> 3) & 31).text(".").dec(fault.requester & 7);
+        e.text(fault.write ? " writing to " : " reading ").hex(fault.address).text(", reason ").dec(fault.reason);
+      } else {
+        e.text("error ").dec(fault.reason).text(" at ").hex(fault.address);
+      }
+      if (iommu_faults == kMostLines) e.text(" (no more of these are shown)");
+    }
+    if (lost && iommu_faults < kMostLines) Entry(Level::Warning, "IOMMU").text("stopped more requests than it could note");
+    static bool said_broken = false;
+    if (dma_protection.broken() && !said_broken) {
+      said_broken = true;
+      Entry(Level::Warning, "IOMMU").text("a unit stopped answering: memory that devices had is not used again");
+    }
+  };
   // Intel integrated GPUs get native mode setting through their registers; the others use the framebuffer the firmware set up.
   hardware::SystemGpu system_gpu(st, pci, shared_allocator, paging_ok ? &register_mapper : nullptr);
   hardware::IGraphicsProcessingUnit* gpu = system_gpu.gpu();
@@ -1874,7 +1941,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     if (stacks.count() > 0) {
       stacks.start_service();  // one thread keeps every stack polled
       network::set_system_network_stacks(&stacks);
-      if (!hardware_test.start_network(stacks)) Entry(Level::Warning, "Hardware test").text("the log's thread could not be started");
+      if (!hardware_test.start_network(stacks, g_image_base, g_image_base + g_image_size)) Entry(Level::Warning, "Hardware test").text("the log's thread could not be started");
       process::set_system_sockets(&sockets);  // Windows sockets (ws2_32.dll): see src/Process/Sockets.hpp
 #ifndef TCOS_SELFTESTS
       stacks.start_dhcp();     // (the network self-check does this itself)
@@ -2122,6 +2189,18 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       }, nullptr))
     Entry(Level::Warning, "Printer").text("could not start the printer service; USB printers plugged in later are not seen and jobs are not delivered");
 
+  // The devices no driver here took from the firmware: they still reach all memory.
+  if (dma_protection.on()) {
+    hardware::PciDeviceInfo function;
+    for (uint32_t i = 0; pci.pci_device(i, &function); ++i) {
+      if (function.class_code == 0x06 || (function.class_code == 0x08 && function.subclass == 0x06)) continue;   // (bridges, the IOMMU itself)
+      if (dma_protection.access(function.address) != hardware::DmaAccess::Everything) continue;
+      Entry(Level::Info, "IOMMU").text("PCI ").hex(function.address.bus).text(":").hex(function.address.device).text(".").dec(function.address.function)
+          .text(" (").hex(function.vendor_id).text(":").hex(function.device_id).text(", class ").hex(function.class_code).text(" ").hex(function.subclass)
+          .text(") reaches all memory: no driver took it over from the firmware");
+    }
+  }
+  report_iommu_faults();
   // The log is read before the desktop covers it: a clean boot pauses a moment, a boot with warnings
   // or failures waits (up to 15 s) for a key so they can be read.
   const uint32_t warnings = bootlog::warnings(), faults = bootlog::faults();
@@ -5163,12 +5242,17 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     console::set_screen_output(false);   // the desktop has the screen from here: what the kernel says goes to the debug console only (a panic takes the screen back)
     const bool threaded = desktop.start();
     if (!threaded) Entry(Level::Warning, "Desktop").text("could not start the render and handler threads; running single-threaded");
-    uint64_t clock_synced_us = hardware::uptime_us();
+    uint64_t clock_synced_us = hardware::uptime_us(), iommu_looked_us = 0;
     while (!desktop.shutdown_requested()) {
       if (hardware::uptime_us() - clock_synced_us >= 60000000ull) {   // once a minute, against drift
         sync_wall_clock(st);
         clock_synced_us = hardware::uptime_us();
       }
+      if (hardware::uptime_us() - iommu_looked_us >= 250000) {
+        iommu_looked_us = hardware::uptime_us();
+        report_iommu_faults();
+      }
+      hardware_test.main_thread_alive();
       if (hardware_test.end_requested()) desktop.request_shutdown();   // the runner of a hardware test asked, or the test ended
       if (hyperv.take_shutdown_request(&hyperv_restart)) desktop.request_shutdown();   // the Hyper-V manager asked
       if (vmware_tools.take_shutdown_request(&vmware_restart)) desktop.request_shutdown();   // so did VMware
@@ -5548,6 +5632,9 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   system_npu.stop_devices();   // (it can reach memory while its firmware runs)
   usb.shutdown();  // resets the USB controllers and returns them to the firmware
   Entry(Level::Ok, "Shutdown").text("USB and network released");
+  report_iommu_faults();
+  (void)allocator.set_device_memory_observer(nullptr);
+  dma_protection.stop();   // the firmware has the devices again
 
   allocator.deallocate(allocator.allocate(1));  // exercise the pool once
   ram.shutdown();

@@ -79,7 +79,7 @@ AmdXdnaAccelerator::Matrix* AmdXdnaAccelerator::find(MatrixId matrix) {
 bool AmdXdnaAccelerator::grow(ArrayView<uint8_t>* view, uint64_t size) {
   if (view->size() >= size) return true;
   release_view(allocator_, *view);
-  *view = allocate_view<uint8_t>(allocator_, size, 4096);
+  *view = allocate_device_view<uint8_t>(allocator_, size, 4096);
   return !view->empty();
 }
 
@@ -90,7 +90,7 @@ INeuralProcessingUnit::MatrixId AmdXdnaAccelerator::keep_matrix(ArrayView<const 
   if (!works_ || !run.valid() || a.size() / columns < rows) return 0;
   Matrix m;
   m.rows = rows, m.columns = columns;
-  m.data = allocate_view<uint8_t>(allocator_, run.a_size(), 4096);
+  m.data = allocate_device_view<uint8_t>(allocator_, run.a_size(), 4096);
   if (m.data.empty()) [[unlikely]] return 0;
   bool ok = true;
   for (uint32_t s = 0; s < run.strips; ++s)

@@ -42,7 +42,7 @@ bool Scanout::initialize() {
   const intel_gt::Ggtt ggtt(ggtt_table_, first_page_, pages_);
   if (!ggtt.valid()) return false;
 
-  uint8_t* memory = static_cast<uint8_t*>(allocator_.allocate_aligned(pages * intel_gt::kPageSize, intel_gt::kPageSize));
+  uint8_t* memory = static_cast<uint8_t*>(allocator_.allocate_device(pages * intel_gt::kPageSize, intel_gt::kPageSize));
   saved_entries_ = allocate_view<uint64_t>(allocator_, pages);
   if (!memory || saved_entries_.empty()) {
     allocator_.deallocate(memory);

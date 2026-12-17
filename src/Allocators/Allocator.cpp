@@ -33,6 +33,7 @@ constexpr uint32_t kReleasing = ~0u;                   // Span::trim_free of a s
 constexpr uint64_t kTagKind = 3;
 constexpr uint64_t kTagLarge = 1;   // (frames << 2) | 1, on the first frame of a frames allocation
 constexpr uint64_t kTagSpan = 2;    // span header address | 2, on every frame of a span
+constexpr uint64_t kTagDevice = 3;  // like kTagLarge, for memory a device may reach
 
 constexpr uint32_t kClassSize[Allocator::kClassCount] = {
     32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896,
@@ -163,6 +164,8 @@ bool Allocator::initialize() {
   frames_.reset();
   caches_ = nullptr;
   reclaiming_ = 0;
+  device_bytes_ = 0;
+  observer_ = nullptr;
   return add_region(ram_.base(), ram_.usable_bytes()) && caches_;
 }
 
@@ -176,6 +179,28 @@ bool Allocator::add_region(void* base, uint64_t bytes) {
     return low || high;
   }
   return add_area(start, bytes);
+}
+
+bool Allocator::set_device_memory_observer(IDeviceMemoryObserver* observer) {
+  if (observer && device_bytes()) [[unlikely]] return false;
+  __atomic_store_n(&observer_, observer, __ATOMIC_RELEASE);
+  return true;
+}
+
+bool Allocator::grant(uint64_t base, uint64_t frames) {
+  IDeviceMemoryObserver* observer = __atomic_load_n(&observer_, __ATOMIC_ACQUIRE);
+  if (observer && !observer->grant(base, frames * kFrame)) [[unlikely]] return false;
+  __atomic_fetch_add(&device_bytes_, frames * kFrame, __ATOMIC_RELAXED);
+  return true;
+}
+
+// Frames a device could reach until now. If the IOMMU cannot take them away from it, they stay out of use: a device writing into memory that
+// belongs to someone else is worse than the memory lost.
+void Allocator::free_device_frames(uint64_t base, uint64_t frames) {
+  IDeviceMemoryObserver* observer = __atomic_load_n(&observer_, __ATOMIC_ACQUIRE);
+  if (observer && !observer->revoke(base, frames * kFrame)) [[unlikely]] return;
+  __atomic_fetch_sub(&device_bytes_, frames * kFrame, __ATOMIC_RELAXED);
+  frames_.free(base, frames);
 }
 
 Allocator::FreeObject** Allocator::core_cell(bool dma, uint32_t cls) {
@@ -212,6 +237,10 @@ Allocator::FreeObject* Allocator::new_span(uint32_t cls, bool dma) {
   const uint32_t size = kClassSize[cls], frames = span_frames(size);
   const uint64_t base = frames_.allocate(frames, 1, dma);
   if (!base) [[unlikely]] return nullptr;
+  if (dma && !grant(base, frames)) [[unlikely]] {
+    frames_.free(base, frames);
+    return nullptr;
+  }
   Span* span = place<Span>(base + frames * kFrame - sizeof(Span));
   span->magic = kSpanMagic;
   span->base = base;
@@ -243,18 +272,22 @@ void* Allocator::allocate_small(uint32_t cls, bool dma) {
   return o;
 }
 
-void* Allocator::allocate_frames(uint64_t size, uint64_t alignment, bool dma) {
+void* Allocator::allocate_frames(uint64_t size, uint64_t alignment, bool low_only, bool device) {
   if (size > UINT64_MAX - kFrame) [[unlikely]] return nullptr;
   const uint64_t frames = (size + kFrame - 1) / kFrame;
-  const uint64_t base = frames_.allocate(frames, alignment > kFrame ? alignment / kFrame : 1, dma);
+  const uint64_t base = frames_.allocate(frames, alignment > kFrame ? alignment / kFrame : 1, low_only);
   if (!base) [[unlikely]] return nullptr;
-  __atomic_store_n(frames_.frame_tag(base), (frames << 2) | kTagLarge, __ATOMIC_RELEASE);
+  if (device && !grant(base, frames)) [[unlikely]] {
+    frames_.free(base, frames);
+    return nullptr;
+  }
+  __atomic_store_n(frames_.frame_tag(base), (frames << 2) | (device ? kTagDevice : kTagLarge), __ATOMIC_RELEASE);
   return place<void>(base);
 }
 
 void* Allocator::allocate_with_reclaim(uint64_t size, uint64_t alignment, bool dma) {
   for (int attempt = 0; attempt < 2; ++attempt) {
-    void* p = size <= kMaxSmall && alignment <= kFrame ? allocate_small(class_for(size, alignment), dma) : allocate_frames(size, alignment, dma);
+    void* p = size <= kMaxSmall && alignment <= kFrame ? allocate_small(class_for(size, alignment), dma) : allocate_frames(size, alignment, dma, dma);
     if (p) return p;
     if (attempt == 0) reclaim();   // empty spans may hold the memory this needs
   }
@@ -274,6 +307,14 @@ void* Allocator::allocate_aligned(uint64_t size, uint64_t alignment) {
 void* Allocator::allocate_dma(uint64_t size, uint64_t alignment) {
   if (size == 0 || alignment == 0 || (alignment & (alignment - 1))) return nullptr;
   return allocate_with_reclaim(size, alignment, true);
+}
+
+void* Allocator::allocate_device(uint64_t size, uint64_t alignment) {
+  if (size == 0 || alignment == 0 || (alignment & (alignment - 1))) return nullptr;
+  void* p = allocate_frames(size, alignment, false, true);
+  if (p) return p;
+  reclaim();
+  return allocate_frames(size, alignment, false, true);
 }
 
 Allocator::Span* Allocator::span_of(const void* object) const {
@@ -307,6 +348,9 @@ void Allocator::deallocate(void* ptr) {
     // Clearing the tag first makes a second free of the same pointer find nothing.
     if ((address & (kFrame - 1)) == 0 && __atomic_compare_exchange_n(tag, &t, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
       frames_.free(address, t >> 2);
+  } else if ((t & kTagKind) == kTagDevice) {
+    if ((address & (kFrame - 1)) == 0 && __atomic_compare_exchange_n(tag, &t, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+      free_device_frames(address, t >> 2);
   } else if ((t & kTagKind) == kTagSpan) {
     free_small(place<Span>(t & ~kTagKind), ptr);
   }
@@ -349,7 +393,8 @@ void Allocator::reclaim() {
         const uint32_t frames = s->frames;
         s->magic = 0;
         for (uint32_t f = 0; f < frames; ++f) __atomic_store_n(frames_.frame_tag(base + f * kFrame), uint64_t{0}, __ATOMIC_RELEASE);
-        frames_.free(base, frames);
+        if (dma) free_device_frames(base, frames);
+        else frames_.free(base, frames);
       }
     }
   }

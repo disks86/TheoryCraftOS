@@ -22,6 +22,13 @@ namespace font {
 
 namespace {
 
+// Newton's method from above: every step is smaller until it is there. (There is no math library in the kernel.)
+double square_root(double x) {
+  double at = x > 1 ? x : 1;
+  for (double next = 0.5 * (at + x / at); next < at; next = 0.5 * (at + x / at)) at = next;
+  return at;
+}
+
 constexpr uint32_t kMaxSteps = 200000;   // operators of one glyph
 constexpr uint32_t kMaxSubrDepth = 10;
 constexpr uint32_t kMaxStack = 513;      // (version 1 allows 48)
@@ -489,7 +496,7 @@ bool CffOutlines::run(ConstByteView p, Run* r, uint32_t depth) const {
               case 22: { const double v2 = pop(), v1 = pop(), s2 = pop(), s1 = pop(); push(v1 <= v2 ? s1 : s2); break; }
               case 23: push(0.5); break;   // random: a page must look the same every time
               case 24: { const double y = pop(), x = pop(); push(x * y); break; }
-              case 26: { const double x = pop(); push(x > 0 ? __builtin_sqrt(x) : 0); break; }
+              case 26: { const double x = pop(); push(x > 0 ? square_root(x) : 0); break; }
               case 27: { const double x = pop(); push(x); push(x); break; }
               case 28: { const double y = pop(), x = pop(); push(y); push(x); break; }
               case 29: {

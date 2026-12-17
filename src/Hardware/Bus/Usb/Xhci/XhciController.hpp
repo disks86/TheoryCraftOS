@@ -183,6 +183,8 @@ class XhciController final : public IXhciController, private IUsbHubHost {
   // Command ring / event ring.
   bool run_command(uint64_t parameter, uint32_t control, xhci::Trb* completion);
   bool wait_event(uint32_t type, uint64_t pointer, xhci::Trb* out, uint32_t timeout_ms);
+  bool wait_event(uint32_t type, ArrayView<const uint64_t> pointers, xhci::Trb* out, uint32_t timeout_ms);   // for any of them (0: none)
+  bool restart_endpoint(Device& d, uint32_t context_id, xhci::ProducerRing& ring);
   void ring_doorbell(uint32_t slot, uint32_t target);
 
   // Device enumeration.

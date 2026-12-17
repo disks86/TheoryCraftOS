@@ -114,8 +114,15 @@ class Machine:
             self.process.wait()
 
     def unplug(self):
-        if self.on():
+        if not self.on():
+            return
+        try:
             self.qmp({"execute": "device_del", "arguments": {"id": "usbstick"}})
+        except (OSError, ValueError):     # (a machine that is just switching itself off: QEMU no longer answers, and the drive is out of it all the same)
+            try:
+                self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                raise OSError("QEMU does not answer, but runs")
 
 
 class FakeKvm(http.server.ThreadingHTTPServer):

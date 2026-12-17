@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/Bus/Thunderbolt/ThunderboltDriver.hpp"
+#include "Hardware/Iommu/DmaOwnership.hpp"
 
 namespace hardware {
 
@@ -31,6 +32,7 @@ ThunderboltDriver::Outcome ThunderboltDriver::start(IPciBus& pci, const PciDevic
   const bool intel = device.vendor_id == 0x8086;     // (the force power and LTR registers, and the PCIe-to-CIO capability, are Intel's)
   // memory space and bus mastering; the status bits above the command register clear when written, so only the low half is kept
   const uint32_t command = pci.read32(device.address, kPciCommand) & 0xFFFF;
+  claim_device_dma(device.address);
   pci.write32(device.address, kPciCommand, command | (1u << 1) | (1u << 2));
   const uint64_t base = pci.memory_bar(device.address, 0);
   MmioRegion region;

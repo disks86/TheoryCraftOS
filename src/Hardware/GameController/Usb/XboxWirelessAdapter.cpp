@@ -119,7 +119,7 @@ const char* xbox_wireless_status_text(XboxWirelessStatus status) {
 // --- the adapter ------------------------------------------------------------------------------------------------------------------------------
 
 XboxWirelessAdapter::XboxWirelessAdapter(IUsbHostController& host, uint32_t port, allocators::IAllocator& allocator)
-    : host_(host), port_(port), generation_(host.port_generation(port)), allocator_(allocator), scratch_(allocator) {}
+    : host_(host), port_(port), generation_(host.port_generation(port)), allocator_(allocator) {}
 
 bool XboxWirelessAdapter::present() const {
   kernel::ScopedMutex lock(mutex_);
@@ -175,7 +175,7 @@ bool XboxWirelessAdapter::write_fce32(uint32_t offset, uint32_t value) {
 
 bool XboxWirelessAdapter::bulk_out(uint8_t endpoint, ConstByteView packet) {
   // The host controller wants a writable buffer: the packet is copied into the scratch buffer unless it is already there.
-  ByteView buffer = scratch_.writable_view();
+  ByteView buffer = scratch_;
   if (packet.size() > buffer.size()) [[unlikely]] return false;
   ByteView data = buffer.first(packet.size());
   if (packet.data() != data.data() && !data.copy_from(packet)) [[unlikely]] return false;
@@ -184,7 +184,7 @@ bool XboxWirelessAdapter::bulk_out(uint8_t endpoint, ConstByteView packet) {
 }
 
 bool XboxWirelessAdapter::mcu_command(uint8_t command, ConstByteView payload) {
-  const ByteView buffer = scratch_.writable_view();
+  const ByteView buffer = scratch_;
   const uint32_t n = encode_mcu_message(command, mcu_sequence_, payload, buffer);
   mcu_sequence_ = static_cast<uint8_t>(mcu_sequence_ % 15 + 1);   // 1..15 (0 is the firmware download's)
   return n && bulk_out(command_out_, ConstByteView(buffer).first(n));
@@ -199,7 +199,7 @@ bool XboxWirelessAdapter::mcu_u32_pair(uint8_t command, uint32_t first, uint32_t
 }
 
 bool XboxWirelessAdapter::send_frame(uint8_t wcid, ConstByteView frame) {
-  const ByteView buffer = scratch_.writable_view();
+  const ByteView buffer = scratch_;
   const uint32_t n = encode_wlan_packet(wcid, frame, buffer);
   return n && bulk_out(data_out_, ConstByteView(buffer).first(n));
 }
@@ -299,7 +299,7 @@ XboxWirelessStatus XboxWirelessAdapter::load_firmware(ConstByteView file) {
       const uint32_t n = static_cast<uint32_t>(left < mt::kFirmwareChunk ? left : mt::kFirmwareChunk);
       if (offset > UINT32_MAX - base) return false;
       if (!write_fce32(mt::kFceDmaAddr, base + static_cast<uint32_t>(offset)) || !write_fce32(mt::kFceDmaLen, round_up4(n) << 16)) return false;
-      const ByteView buffer = scratch_.writable_view();
+      const ByteView buffer = scratch_;
       const uint32_t length = encode_mcu_message(0, 0, part.subview(offset, n), buffer);
       if (!length || !bulk_out(command_out_, ConstByteView(buffer).first(length))) return false;
       uint32_t index = 0;
@@ -379,8 +379,9 @@ XboxWirelessStatus XboxWirelessAdapter::start_locked(IWifiFirmwareSource& source
   if (!host_.device_descriptor(port_, &device)) [[unlikely]] return XboxWirelessStatus::UsbError;
   const uint16_t vendor = device.vendor_id, product = device.product_id;   // (copies: the descriptor is packed)
   if (!is_xbox_wireless_adapter(vendor, product)) return XboxWirelessStatus::NotAdapter;
-  scratch_.clear();
-  if (!scratch_.put_zeros(kScratchBytes)) [[unlikely]] return XboxWirelessStatus::NoMemory;
+  if (scratch_.empty()) scratch_ = allocate_dma_view<uint8_t>(allocator_, kScratchBytes, 32768);   // (the host controller reads it: inside one 64 KiB window)
+  if (scratch_.empty()) [[unlikely]] return XboxWirelessStatus::NoMemory;
+  scratch_.fill(0);
   XboxWirelessStatus status = find_endpoints();
   if (status != XboxWirelessStatus::Ok) return status;
   if (!host_.set_configuration(port_, configuration_)) [[unlikely]] return XboxWirelessStatus::UsbError;

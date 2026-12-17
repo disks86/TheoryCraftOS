@@ -24,7 +24,8 @@
 namespace hardware {
 
 // The bus (DMA) address of memory from the kernel's allocator: it maps RAM 1:1, so a pointer's value is the physical address. This is the one place where the
-// NPU code turns a pointer into an address; only for memory that came from an IAllocator. (allocate_dma() memory is also below 4 GiB, for devices that need that.)
+// NPU code turns a pointer into an address; only for memory from
+// IAllocator::allocate_dma() (below 4 GiB, for devices that need that) or allocate_device(): the device reaches nothing else where there is an IOMMU.
 inline uint64_t npu_bus_address(const void* memory) { return reinterpret_cast<uint64_t>(memory); }
 
 // Writes the cache lines of `bytes` back to memory and drops them, for memory shared with a device that does not look into the CPU's caches: after the CPU

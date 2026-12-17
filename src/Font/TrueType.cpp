@@ -522,13 +522,20 @@ bool TrueTypeFont::glyph_box(uint32_t glyph, GlyphBox* out) const {
   return ok;
 }
 
+// Rounding down and up (there is no math library in the kernel; the coordinates of glyphs fit in 32 bits).
+static constexpr int32_t floor_of(double v) {
+  const int32_t whole = static_cast<int32_t>(v);
+  return whole - (static_cast<double>(whole) > v);
+}
+static constexpr int32_t ceil_of(double v) { return -floor_of(-v); }
+
 // CFF keeps no boxes: it is found by drawing the glyph.
 bool TrueTypeFont::outline_box(uint32_t glyph, GlyphBox* out) const {
   Outline outline(allocator_);
   if (!load_outline(glyph, &outline) || outline.points.count() == 0) return false;
   bool first = true;
   const auto reach = [&](double x, double y) {
-    const int32_t left = static_cast<int32_t>(__builtin_floor(x)), right = static_cast<int32_t>(__builtin_ceil(x)), bottom = static_cast<int32_t>(__builtin_floor(y)), top = static_cast<int32_t>(__builtin_ceil(y));
+    const int32_t left = floor_of(x), right = ceil_of(x), bottom = floor_of(y), top = ceil_of(y);
     out->left = first || left < out->left ? left : out->left;
     out->right = first || right > out->right ? right : out->right;
     out->bottom = first || bottom < out->bottom ? bottom : out->bottom;

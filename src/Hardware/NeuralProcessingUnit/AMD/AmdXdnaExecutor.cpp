@@ -67,7 +67,7 @@ AmdXdnaError AmdXdnaExecutor::start(ArrayView<const ConstByteView> programs) {
   if (size + kCommandBytes + kMostInstructions > kHeapSize) [[unlikely]] return AmdXdnaError::BadArgument;
   command_offset_ = size, instructions_offset_ = size + kCommandBytes;
   // The firmware maps the heap as one piece; Linux gives it one aligned to its size.
-  heap_ = allocate_view<uint8_t>(allocator_, kHeapSize, kHeapSize);
+  heap_ = allocate_device_view<uint8_t>(allocator_, kHeapSize, kHeapSize);
   if (heap_.empty()) [[unlikely]] return AmdXdnaError::NoMemory;
   failed_step_ = "create context";
   AmdXdnaContextRequest request;
