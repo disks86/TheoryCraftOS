@@ -135,6 +135,7 @@ void control_defaults(const dom::Node* n, Style* s) {
   control_text(s, disabled ? (select ? kButtonInkOff : kFieldInkOff) : kControlInk);
   const uint32_t line = disabled ? kControlLineOff : kControlLine, face = disabled ? kButtonFaceOff : kFieldFace;
   if (area) {
+    s->resize = Resize::Both;
     s->code = true;
     s->cursor = Cursor::Text;
     s->white_space = 3;
@@ -213,6 +214,8 @@ void ua_defaults(const dom::Node* n, Style* s) {
     s->display = Display::Block;
     s->margin[0] = s->margin[2] = Length::px(1600);   // (a line above and below)
   }
+  if (n->is_tag("form")) s->margin[0] = Length::px(0), s->margin[2] = Length::px(n->owner && n->owner->quirks_mode ? 1600 : 0);   // (a line below in quirks mode only)
+  if (n->is_tag("hr")) s->margin[0] = s->margin[2] = Length::px(800);
   if (tag_in(n, {"li"})) s->display = Display::ListItem;
   const StringView name = n->name.view();
   if (name.size() == 2 && name[0] == 'h' && name[1] >= '1' && name[1] <= '6') {
@@ -226,7 +229,7 @@ void ua_defaults(const dom::Node* n, Style* s) {
   }
   if (tag_in(n, {"blockquote", "dd"})) s->margin[line_start] = Length::px(3200);   // (four columns)
   if (tag_in(n, {"b", "strong", "th"})) s->bold = true;
-  if (tag_in(n, {"code", "tt", "kbd", "samp"})) s->code = true;
+  if (tag_in(n, {"code", "tt", "kbd", "samp", "listing", "xmp"})) s->code = true;
   if (tag_in(n, {"pre", "listing", "xmp"})) {
     s->pre = true;
     if (s->white_space == 0) s->white_space = 2;

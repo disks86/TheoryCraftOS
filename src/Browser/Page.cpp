@@ -136,6 +136,7 @@ Page::Page(allocators::IAllocator& allocator, IPageEnvironment& environment, Str
       scripts_(allocator), deferred_(allocator),
       sheets_(allocator),
       objects_(allocator),
+      picker_(allocator),
       frames_(allocator),
       frame_tags_(allocator),
       font_parts_(allocator),
@@ -1000,6 +1001,9 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
       paint_options.doc = &doc_;
       paint_options.focus = focus_;
       paint_options.open_select = open_select_;
+      paint_options.picker = picker_.open_for() ? &picker_ : nullptr;
+      paint_options.window_y = scroll_y_;
+      paint_options.window_height = media_.height;
       paint_options.caret_hidden = !caret_visible_;
       paint_options.scroll_areas = scroll_areas_.view();
       ok = paint::build_display_list(kept_.tree, paint_options, &out->list);
@@ -1238,6 +1242,13 @@ bool Page::pointer(const PointerInput& input) {
     pointer_frame_ = frame;
     return tell(frame, input.kind, inside);
   }
+  if (resizing_.node) {
+    if (input.kind == Kind::Move) drag_handle(input.x, input.y);
+    if (input.kind == Kind::Up || input.kind == Kind::Down || (input.kind == Kind::Move && input.buttons == 0)) resizing_.node = 0;
+    if (input.kind != Kind::Leave) return true;
+  }
+  if (in_picker(input.x, input.y) && input.kind != Kind::Leave) return true;   // (the panel is not a part of the page: scripts do not hear of it)
+  if (input.kind == Kind::Down && input.button == 0 && !modal_dialog() && press_handle(doc_.by_serial(node), input.x, input.y)) return false;   // (no text is selected, and no click follows)
   if (!bindings_) return true;
   EventInit init;
   init.client_x = input.x;
@@ -1379,7 +1390,18 @@ void Page::click(uint32_t node_serial, int32_t x, int32_t y, uint8_t object, int
     bool& prevented;
     ~PressEnds() { prevented = false; }
   } press_ends{press_prevented_};
+  if (in_picker(x, y)) return picker_did(picker_.click(allocator_, x, picker_.in_window() ? y - scroll_y_ : y));
+  click_x_ = x, click_y_ = y;
+  struct Click {
+    bool& on;
+    explicit Click(bool& flag) : on(flag) { on = true; }
+    ~Click() { on = false; }
+  } click_now{clicking_};
   if (!press_prevented_) press_focus(n);
+  if (double inside_x, inside_y; n->is_tag("input") && dom::input_type(n) == dom::InputType::Image && place_in_box(n->serial, x, y, &inside_x, &inside_y)) {   // (it sends the place)
+    const auto kept = [](double v) { return static_cast<uint16_t>(v < 0 ? 0 : v > 65534 ? 65534 : v); };
+    n->caret = kept(inside_x), n->anchor = kept(inside_y);
+  }
   if (!bindings_) {   // no scripts: a click only follows a link
     if ((object == static_cast<uint8_t>(ObjectKind::Video) || object == static_cast<uint8_t>(ObjectKind::Audio)) && objects_.object_clicked(node_serial, lx, ly, w, h)) return;
     if (activate_control(n)) return;
@@ -2487,6 +2509,7 @@ void Page::set_focus(dom::Node* control) {
   if (old) {
     old->form_state &= static_cast<uint16_t>(~(dom::kFormFocused | dom::kFormFocusRing));
     if (open_select_ == old->serial) open_select_ = 0;
+    if (picker_.open_for() == old->serial) picker_.close();
     String now(allocator_);
     dom::get_value(old, &now);
     const bool changed = !now.view().equals(focus_value_.view());
@@ -2524,6 +2547,127 @@ void Page::input_changed(dom::Node* control, bool final_change) {
 void Page::toggle_list(dom::Node* select) {
   open_select_ = open_select_ == select->serial ? 0 : select->serial;
   doc_.touch();
+}
+
+bool Page::toggle_picker(dom::Node* field) {
+  if (!field->is_tag("input") || !dom::is_date_type(dom::input_type(field)) || dom::is_disabled(field) || dom::is_read_only(field)) return false;
+  if (picker_.open_for() == field->serial) picker_.close();
+  else picker_.open(field, static_cast<int64_t>(env_.now_ms()));
+  doc_.touch();
+  return true;
+}
+
+void Page::show_picker(dom::Node* control) {
+  if (control->is_tag("select")) {
+    if (dom::select_is_list(control)) return;
+    set_focus(control);
+    if (open_select_ != control->serial) toggle_list(control);
+    return;
+  }
+  if (!control->is_tag("input")) return;
+  if (dom::input_type(control) == dom::InputType::File) return env_.pick_file(control->serial, dom::has_attribute(control, "multiple"));
+  if (!dom::is_date_type(dom::input_type(control))) return;
+  set_focus(control);
+  if (picker_.open_for() != control->serial) (void)toggle_picker(control);
+}
+
+bool Page::in_picker(int32_t x, int32_t y) const {
+  if (!picker_.open_for()) return false;
+  const paint::IRect& panel = picker_.panel();
+  if (picker_.in_window()) y -= scroll_y_;
+  return x >= panel.x && x < panel.right() && y >= panel.y && y < panel.bottom();
+}
+
+void Page::picker_did(const DatePicker::Outcome& outcome) {
+  dom::Node* field = doc_.by_serial(picker_.open_for());
+  if (outcome.close) picker_.close();
+  if (field && outcome.changed && dom::set_value(field, picker_.value(), false)) {
+    field->form_state |= dom::kFormEdited;
+    input_changed(field, true);
+  }
+  doc_.touch();
+  flush_errors();
+}
+
+bool Page::picker_key(FormKey k, char character, uint8_t modifiers) {
+  static constexpr DatePicker::Key kKeys[] = {DatePicker::Key::Character, DatePicker::Key::Enter, DatePicker::Key::Character, DatePicker::Key::Character, DatePicker::Key::Tab,
+                                              DatePicker::Key::Escape, DatePicker::Key::Left, DatePicker::Key::Right, DatePicker::Key::Up, DatePicker::Key::Down,
+                                              DatePicker::Key::Home, DatePicker::Key::End, DatePicker::Key::PageUp, DatePicker::Key::PageDown, DatePicker::Key::Escape};
+  static_assert(static_cast<int>(FormKey::F4) + 1 == sizeof(kKeys) / sizeof(kKeys[0]));
+  DatePicker::Outcome outcome;
+  const bool alt = modifiers & 4;
+  if (k == FormKey::F4 || (alt && (k == FormKey::Up || k == FormKey::Down))) outcome.close = true;   // (the keys that open it close it too, with what was chosen)
+  else if (!alt && !(modifiers & 2)) outcome = picker_.key(kKeys[static_cast<uint32_t>(k)], k == FormKey::Character ? character : '\0', modifiers & 1);
+  picker_did(outcome);
+  return true;
+}
+
+bool Page::press_handle(dom::Node* under, int32_t x, int32_t y) {
+  for (dom::Node* n = under; n; n = n->parent) {
+    const BoxRect* box = n->is_element() && geometry_ready_ ? geometry_.find(n->serial) : nullptr;
+    double inside_x, inside_y;
+    if (!box || !box->clips || !place_in_box(n->serial, x, y, &inside_x, &inside_y)) continue;
+    const double across = box->width, down = box->height, reach = paint::kResizeHandle + 1;   // (with a border of one pixel)
+    if (inside_y < down - reach || inside_y > down || (inside_x < across - reach && inside_x > reach) || inside_x < 0 || inside_x > across) continue;
+    Style style;
+    if (!computed_style(n, &style) || style.resize == Resize::None || (inside_x < reach) != (style.direction == Direction::Rtl)) continue;
+    resizing_ = {n->serial, x, y, across, down, style};
+    return true;
+  }
+  return false;
+}
+
+void Page::drag_handle(int32_t x, int32_t y) {
+  dom::Node* n = doc_.by_serial(resizing_.node);
+  if (!n || !dom::is_connected(n)) return;
+  double dx = x - resizing_.x, dy = y - resizing_.y;
+  const BoxRect* box = geometry_ready_ ? geometry_.find(n->serial) : nullptr;
+  if (paint::Affine back; box && box->place != 0 && places_[box->place].invert(&back)) {   // (the way the pointer went, as the box sees it)
+    const double across = back.x_of(dx, dy) - back.x_of(0, 0);
+    dy = back.y_of(dx, dy) - back.y_of(0, 0);
+    dx = across;
+  }
+  if (resizing_.style.direction == Direction::Rtl) dx = -dx;
+  resize_element(n, resizing_.style, resizing_.width + dx, resizing_.height + dy);
+}
+
+void Page::resize_element(dom::Node* n, const Style& style, double width, double height) {
+  const BoxRect* box = geometry_ready_ ? geometry_.find(n->serial) : nullptr;
+  if (!box) return;
+  const auto set = [&](const char* name, double size, double around) {
+    size = size < around + paint::kResizeHandle ? around + paint::kResizeHandle : size > 100000 ? 100000 : size;
+    if (style.sizing == BoxSizing::ContentBox) size -= around;
+    String text(allocator_);
+    text.append_int(static_cast<int64_t>(size + 0.5));
+    if (!text.append("px") || !write_inline_style(allocator_, n, name, text.view())) note_error("resize: out of memory");
+  };
+  const auto edges = [&](int first, int second) { return (style.border_px100[first] + style.border_px100[second] + style.padding[first].px100 + style.padding[second].px100) / 100.0; };
+  if (style.resize != Resize::Vertical) set("width", width, edges(1, 3));
+  if (style.resize != Resize::Horizontal) set("height", height, edges(0, 2));
+  doc_.touch();
+}
+
+bool Page::place_in_box(uint32_t node, double x, double y, double* inside_x, double* inside_y) const {
+  const BoxRect* box = geometry_ready_ ? geometry_.find(node) : nullptr;
+  if (!box) return false;
+  if (box->window) y -= scroll_y_;
+  if (paint::Affine back; box->place != 0 && places_[box->place].invert(&back)) {   // (in the box as it is before it is transformed)
+    const double there = back.x_of(x, y);
+    y = back.y_of(x, y);
+    x = there;
+  }
+  *inside_x = x - box->x;
+  *inside_y = y - box->y;
+  return true;
+}
+
+bool Page::on_picker_button(const dom::Node* field) {
+  double x, y;
+  const BoxRect* box = geometry_ready_ ? geometry_.find(field->serial) : nullptr;
+  if (!clicking_ || !box || !place_in_box(field->serial, click_x_, click_y_, &x, &y)) return false;
+  Style style;
+  if (computed_style(field, &style) && style.direction == Direction::Rtl) return x >= 0 && x < DatePicker::kButton;
+  return x < box->width && x >= box->width - DatePicker::kButton;
 }
 
 void Page::choose_option(dom::Node* option) {
@@ -2625,6 +2769,15 @@ bool Page::activate_control(dom::Node* node) {
   }
   if (c->is_tag("input")) {
     const dom::InputType t = dom::input_type(c);
+    if (dom::is_date_type(t)) {
+      if (on_picker_button(c)) {
+        (void)toggle_picker(c);
+      } else if (picker_.open_for() == c->serial) {   // (a click beside the panel)
+        picker_.close();
+        doc_.touch();
+      }
+      return true;
+    }
     if (t == dom::InputType::File) {
       env_.pick_file(c->serial, dom::has_attribute(c, "multiple"));
       return true;
@@ -2886,6 +3039,7 @@ bool Page::key(FormKey k, char character, uint8_t modifiers) {
       }
     }
   }
+  if (n && picker_.open_for() == n->serial) return picker_key(k, character, modifiers);
   if (bindings_ && target) {
     static const struct {
       FormKey key;
@@ -2893,7 +3047,8 @@ bool Page::key(FormKey k, char character, uint8_t modifiers) {
       double code;
     } kNames[] = {{FormKey::Enter, "Enter", 13}, {FormKey::Backspace, "Backspace", 8}, {FormKey::Delete, "Delete", 46}, {FormKey::Tab, "Tab", 9},
                   {FormKey::Escape, "Escape", 27}, {FormKey::Left, "ArrowLeft", 37}, {FormKey::Up, "ArrowUp", 38}, {FormKey::Right, "ArrowRight", 39},
-                  {FormKey::Down, "ArrowDown", 40}, {FormKey::Home, "Home", 36}, {FormKey::End, "End", 35}};
+                  {FormKey::Down, "ArrowDown", 40}, {FormKey::Home, "Home", 36}, {FormKey::End, "End", 35},
+                  {FormKey::PageUp, "PageUp", 33}, {FormKey::PageDown, "PageDown", 34}, {FormKey::F4, "F4", 115}};
     EventInit init;
     init.shift = modifiers & 1;
     init.ctrl = modifiers & 2;
@@ -2996,6 +3151,15 @@ bool Page::press_key(dom::Node* n, FormKey k, char ch, uint8_t modifiers) {
           if (!handled && editable && env_.clipboard_get(&clip)) paste_text(n, clip.view());
         }
         doc_.touch();
+        return true;
+      }
+      if (dom::is_date_type(t) && ((space && t != dom::InputType::DateTimeLocal) || k == FormKey::F4 || (alt && (k == FormKey::Down || k == FormKey::Up))) && toggle_picker(n)) return true;
+      if (textarea && alt && shift && (k == FormKey::Left || k == FormKey::Right || k == FormKey::Up || k == FormKey::Down)) {   // what the handle in the corner does
+        Style style;
+        const BoxRect* box = geometry_ready_ ? geometry_.find(n->serial) : nullptr;
+        if (!box || !computed_style(n, &style) || style.resize == Resize::None) return true;
+        constexpr double kStep = 16;
+        resize_element(n, style, box->width + (k == FormKey::Right ? kStep : k == FormKey::Left ? -kStep : 0), box->height + (k == FormKey::Down ? kStep : k == FormKey::Up ? -kStep : 0));
         return true;
       }
       if (k == FormKey::Character && !alt) {

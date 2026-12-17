@@ -91,6 +91,7 @@ enum class Cursor : uint8_t {
 };
 enum class PointerEvents : uint8_t { Auto, None };
 enum class UserSelect : uint8_t { Auto, None, Text, All, Contain };
+enum class Resize : uint8_t { None, Both, Horizontal, Vertical };   // (block and inline are vertical and horizontal)
 enum class ObjectFit : uint8_t { Fill, Contain, Cover, None, ScaleDown };
 enum class WritingMode : uint8_t { HorizontalTb, VerticalRl, VerticalLr, SidewaysRl, SidewaysLr };
 enum class Direction : uint8_t { Ltr, Rtl };
@@ -237,6 +238,7 @@ struct Style {
   Cursor cursor = Cursor::Auto;
   PointerEvents pointer_events = PointerEvents::Auto;
   UserSelect user_select = UserSelect::Auto;
+  Resize resize = Resize::None;     // a box that does not let its content show outside gets a handle in its corner
   Visibility visibility = Visibility::Visible;
   WritingMode writing_mode = WritingMode::HorizontalTb;
   Direction direction = Direction::Ltr;

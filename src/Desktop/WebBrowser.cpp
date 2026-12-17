@@ -1641,12 +1641,15 @@ void WebBrowser::on_form_key(void* self, Control&) {
       case key::kDown: k = Key::Down; break;
       case 0x4A: k = Key::Home; break;
       case 0x4D: k = Key::End; break;
+      case 0x4B: k = Key::PageUp; break;
+      case 0x4E: k = Key::PageDown; break;
+      case 0x3D: k = Key::F4; break;
       default: break;
     }
     const bool control = args.modifiers & hardware::modifier::kControl;
     char character = args.character;
     if (control && args.usage >= key::kA && args.usage < key::kA + 26) character = static_cast<char>('a' + (args.usage - key::kA));   // (Ctrl+A ... Ctrl+Z)
-    const uint8_t mods = static_cast<uint8_t>((args.modifiers & hardware::modifier::kShift ? 1 : 0) | (control ? 2 : 0));
+    const uint8_t mods = static_cast<uint8_t>((args.modifiers & hardware::modifier::kShift ? 1 : 0) | (control ? 2 : 0) | (args.modifiers & (hardware::modifier::kLeftAlt | hardware::modifier::kRightAlt) ? 4 : 0));
     bool taken;
     if (k == Key::Character && (character < 32 || character > 126)) taken = false;
     else taken = b->live_->key(k, character, mods);

@@ -4130,6 +4130,263 @@ static std::string value_of(Page& page, const char* id) {
   return std::string(v.data(), v.size());
 }
 
+// Date and time fields: their values as text, numbers and dates, what min, max and step do, and what is sent while something unfinished is typed.
+static void test_date_values() {
+  TestAllocator a;
+  const auto js = [&](const char* body, const char* script, const char* want) {
+    MediaEnvironment media;
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, true);
+    page.load(("<!doctype html><body>" + std::string(body) + "<p id=out></p><script>const $ = id => document.getElementById(id); const said = []; const say = (...v) => said.push(v.join(' '));" + script + "; $('out').textContent = said.join('|')</script>").c_str());
+    HtmlDocument doc(a);
+    page.render(&doc);
+    String text(a);
+    dom::text_content(page.document().element_by_id("out"), &text);
+    const std::string got(text.data(), text.size());
+    if (got != want) printf("got  %s\nwant %s\n", got.c_str(), want);
+    return got == want;
+  };
+  CHECK(js("<input id=d type=date value=2024-02-29><input id=m type=month value=2024-02><input id=w type=week value=2020-W53><input id=t type=time value=13:05:07.25><input id=l type=datetime-local value='2024-02-29 13:05:00'>",
+           "for (const i of ['d', 'm', 'w', 't', 'l']) say($(i).value, $(i).valueAsNumber, $(i).valueAsDate && $(i).valueAsDate.toISOString())",
+           "2024-02-29 1709164800000 2024-02-29T00:00:00.000Z|2024-02 649 2024-02-01T00:00:00.000Z|2020-W53 1609113600000 2020-12-28T00:00:00.000Z|13:05:07.25 47107250 1970-01-01T13:05:07.250Z|2024-02-29T13:05 1709211900000 "));
+  CHECK(js("<form id=f><input name=a value=1><input name=b value='x y'><input name=d type=date value=2024-02-30></form>",
+           "const d = new FormData(f); say([...d].join(';'), JSON.stringify(Object.fromEntries(d)), new URLSearchParams(d).toString(), d.keys().next().value, [...d.values()].length, d[Symbol.iterator] === d.entries)",
+           "a,1;b,x y;d, {\"a\":\"1\",\"b\":\"x y\",\"d\":\"\"} a=1&b=x+y&d= a 3 true"));
+  // what is not a date is no value: the 29th of February, a 54th week, a 53rd in a year without one, the year 0
+  CHECK(js("<input id=d type=date value=2023-02-29><input id=m type=month value=2024-13><input id=w type=week value=2021-W53><input id=t type=time value=24:00><input id=l type=datetime-local value=2024-02-29><input id=y type=date value=0000-01-01>",
+           "for (const i of ['d', 'm', 'w', 't', 'l', 'y']) say('[' + $(i).value + ']', $(i).valueAsNumber); $('d').value = '2023-02-28'; $('d').value = 'x'; say($('d').value === '')", "[] NaN|[] NaN|[] NaN|[] NaN|[] NaN|[] NaN|true"));
+  CHECK(js("<input id=d type=date><input id=m type=month><input id=w type=week><input id=t type=time><input id=l type=datetime-local><input id=x>",
+           "const at = new Date(Date.UTC(2021, 0, 3, 4, 5, 6)); for (const i of ['d', 'm', 'w', 't']) { $(i).valueAsDate = at; say($(i).value) } $('l').valueAsNumber = at.getTime(); say($('l').value); $('d').valueAsDate = null; say('[' + $('d').value + ']');"
+           "for (const i of ['l', 'x']) try { $(i).valueAsDate = at; say('no') } catch (e) { say(e.name) } try { $('x').valueAsNumber = 1 } catch (e) { say(e.name) }",
+           "2021-01-03|2021-01|2020-W53|04:05:06|2021-01-03T04:05:06|[]|InvalidStateError|InvalidStateError|InvalidStateError"));
+  // steps: over the ends of months and years, by the step, on to the first value that fits, not past min and max
+  CHECK(js("<input id=d type=date value=2024-02-28><input id=m type=month value=2024-12><input id=w type=week value=2020-W53><input id=t type=time value=23:59><input id=l type=datetime-local value=2024-12-31T23:59>",
+           "for (const i of ['d', 'm', 'w', 't', 'l']) { $(i).stepUp(); const up = $(i).value; $(i).stepDown(2); say(up, $(i).value) }",
+           "2024-02-29 2024-02-27|2025-01 2024-11|2021-W01 2020-W52|00:00 23:58|2025-01-01T00:00 2024-12-31T23:58"));
+  CHECK(js("<input id=d type=date min=2024-01-01 max=2024-01-20 step=7 value=2024-01-03><input id=t type=time step=900 value=10:00><input id=s type=time step=1 value=10:00>",
+           "$('d').stepUp(); say($('d').value); $('d').stepUp(9); say($('d').value); $('d').stepDown(9); say($('d').value); $('t').stepUp(); say($('t').value); $('s').stepUp(); say($('s').value)",
+           "2024-01-08|2024-01-15|2024-01-01|10:15|10:00:01"));
+  CHECK(js("<input id=d type=date min=2024-01-01 max=2024-01-20 step=7><input id=t type=time min=22:00 max=06:00>",
+           "const v = (i, x) => { $(i).value = x; const y = $(i).validity; say(y.valid, y.rangeUnderflow, y.rangeOverflow, y.stepMismatch) }; v('d', '2024-01-08'); v('d', '2024-01-09'); v('d', '2023-12-31'); v('d', '2024-01-22'); v('t', '23:00'); v('t', '05:00'); v('t', '12:00')",
+           "true false false false|false false false true|false true false true|false false true false|true false false false|true false false false|false true true false"));
+  CHECK(js("<input id=d type=date readonly><input id=e type=date disabled><input id=f type=date>", "for (const i of ['d', 'e', 'f']) try { $(i).showPicker(); say('opened') } catch (e) { say(e.name) }", "InvalidStateError|InvalidStateError|NotAllowedError"));
+  CHECK(a.live == 0);
+}
+
+// The calendar and clock of those fields: opened with the keys and the pointer, what keys and clicks do, what may not be chosen, and the events of the page.
+static void test_date_picker() {
+  TestAllocator a;
+  MediaEnvironment media;
+  media.width = 600;
+  media.height = 500;
+  using Key = Page::FormKey;
+  struct Field {
+    Field(TestAllocator& allocator, MediaEnvironment& media, const std::string& markup) : a(allocator), env(a), page(a, env, "http://example.com/", media, true) {
+      env.clock = 1709251200000u;   // (2024-03-01, a Friday, at 00:00)
+      page.load(("<!doctype html><style>body{margin:0}</style>" + markup + "<p id=log></p><script>for (const e of ['input', 'change']) document.addEventListener(e, x => log.textContent += e[0] + '(' + x.target.value + ')')</script>").c_str());
+      draw();
+    }
+    void draw() {
+      font::FontSet fonts(a);
+      fonts.add_bundled_fonts();
+      PagePicture picture(a);
+      CHECK(page.render_picture(&picture, fonts));
+      ops = picture.list.count();
+    }
+    void key(Key k, int times = 1, uint8_t modifiers = 0, char c = 0) {
+      for (int i = 0; i < times; ++i) page.key(k, c, modifiers);
+    }
+    std::string value() { return value_of(page, "f"); }
+    std::string log() {
+      String text(a);
+      dom::text_content(page.document().element_by_id("log"), &text);
+      return std::string(text.data(), text.size());
+    }
+    TestAllocator& a;
+    FakeEnvironment env;
+    Page page;
+    uint64_t ops = 0;
+  };
+  {   // the keys: Space opens it at today, arrows move, Enter takes the day and closes it
+    Field f(a, media, "<input id=f type=date>");
+    f.key(Key::Tab);
+    const uint64_t closed = f.ops;
+    f.key(Key::Character, 1, 0, ' ');
+    f.draw();
+    CHECK(f.ops > closed + 60);
+    f.key(Key::Right), f.key(Key::Down);
+    CHECK(f.value().empty());
+    f.key(Key::Enter);
+    f.draw();
+    CHECK(f.value() == "2024-03-09" && f.ops < closed + 20 && f.log() == "i(2024-03-09)c(2024-03-09)");
+    f.key(Key::Down, 1, 4);                          // Alt+Down; a month back, a year on, the ends of the week
+    f.key(Key::PageUp), f.key(Key::PageDown, 1, 1), f.key(Key::Home);
+    f.key(Key::Enter);
+    CHECK(f.value() == "2025-02-09");
+    f.key(Key::F4), f.key(Key::End), f.key(Key::Escape);   // (Escape leaves it as it was; the focus stays)
+    CHECK(f.value() == "2025-02-09" && f.page.has_focus());
+    f.key(Key::F4), f.key(Key::Tab, 2), f.key(Key::Enter);  // Tab: Clear, Today
+    CHECK(f.value() == "2024-03-01");
+    f.key(Key::F4), f.key(Key::Tab), f.key(Key::Enter);
+    CHECK(f.value().empty());
+  }
+  {   // the months of the year from the title; typing works as it did
+    Field f(a, media, "<input id=f type=date value=2024-03-31>");
+    f.key(Key::Tab), f.key(Key::F4);
+    f.key(Key::Tab, 2, 1), f.key(Key::Enter);        // (back to the title)
+    f.key(Key::Left), f.key(Key::Enter), f.key(Key::Enter);
+    CHECK(f.value() == "2024-02-29");
+    f.key(Key::Character, 1, 2, 'a');
+    type_text(f.page, "2023-1");
+    CHECK(f.value() == "2023-1");
+    CHECK(f.log().find("i()") != std::string::npos);   // (a script gets no value while it is not one)
+  }
+  {   // min, max and step
+    Field f(a, media, "<input id=f type=date value=2024-03-10 min=2024-03-04 max=2024-03-20 step=2>");
+    f.key(Key::Tab), f.key(Key::F4), f.key(Key::Right, 1), f.key(Key::Enter);
+    CHECK(f.value() == "2024-03-10");                // (the 11th does not fit the step)
+    f.key(Key::Right), f.key(Key::Enter);
+    CHECK(f.value() == "2024-03-12");
+    f.key(Key::F4), f.key(Key::Down, 2), f.key(Key::Enter);
+    CHECK(f.value() == "2024-03-12");                // (the 26th is past max)
+    f.key(Key::F4);
+  }
+  {   // a week, a month
+    Field f(a, media, "<input id=f type=week>");
+    f.key(Key::Tab), f.key(Key::F4), f.key(Key::Down), f.key(Key::Enter);
+    CHECK(f.value() == "2024-W10");
+    Field g(a, media, "<input id=f type=month>");
+    g.key(Key::Tab), g.key(Key::F4), g.key(Key::Down), g.key(Key::Left), g.key(Key::Enter);
+    CHECK(g.value() == "2024-05");
+  }
+  {   // a time: each change counts at once; digits; the columns; Escape takes it back
+    Field f(a, media, "<input id=f type=time value=10:30>");
+    f.key(Key::Tab), f.key(Key::F4), f.key(Key::Down);
+    CHECK(f.value() == "11:30");
+    f.key(Key::Right), f.key(Key::Character, 1, 0, '4'), f.key(Key::Character, 1, 0, '5');
+    CHECK(f.value() == "11:45");
+    f.key(Key::Escape);
+    CHECK(f.value() == "10:30" && f.log().find("c(10:30)") != std::string::npos);
+    Field g(a, media, "<input id=f type=time value=10:30 step=900 min=09:00 max=11:00>");
+    g.key(Key::Tab), g.key(Key::F4), g.key(Key::Right), g.key(Key::Down);
+    CHECK(g.value() == "10:45");
+    g.key(Key::Left), g.key(Key::Down);
+    CHECK(g.value() == "11:00");                     // (nothing later in that hour is allowed)
+    g.key(Key::Down);
+    CHECK(g.value() == "09:00");
+  }
+  {   // a day and a time
+    Field f(a, media, "<input id=f type=datetime-local value=2024-03-10T10:30>");
+    f.key(Key::Tab), f.key(Key::F4), f.key(Key::Right), f.key(Key::Enter);
+    CHECK(f.value() == "2024-03-11T10:30");
+    f.key(Key::Tab), f.key(Key::Up), f.key(Key::Enter);
+    CHECK(f.value() == "2024-03-11T09:30");
+    const uint64_t shut = (f.draw(), f.ops);
+    f.key(Key::F4), f.draw();
+    CHECK(f.ops > shut + 80);
+  }
+  {   // the pointer: the button at the end of the field, a day, beside the panel, a disabled field; scripts do not hear of clicks in the panel
+    Field f(a, media, "<input id=f type=date value=2024-03-10 style='display:block;box-sizing:border-box;width:200px;height:30px;margin:0' onclick=\"log.textContent += 'click '\"><input id=g type=date value=2024-03-10 readonly style='display:block;margin:250px 0 0;width:200px'>");
+    const uint32_t field = serial_of(f.page, "f");
+    const uint64_t closed = f.ops;
+    f.page.click(field, 20, 15), f.draw();
+    CHECK(f.ops <= closed + 30);
+    f.page.click(field, 190, 15), f.draw();
+    CHECK(f.ops > closed + 60 && f.log() == "click click ");
+    // the panel is below the field; find the 20th by trying every place (the first that closes it and changes the value)
+    f.page.click(field, 100, 36), f.draw();          // (the title: the months of the year)
+    f.page.click(field, 100, 36), f.draw();
+    bool found = false;
+    for (int32_t y = 80; y < 230 && !found; y += 10) {   // (down the column of Wednesdays)
+      if (f.ops <= closed + 30) {
+        dom::set_value(f.page.document().element_by_id("f"), "2024-03-10");
+        f.page.click(field, 190, 15), f.draw();
+      }
+      f.page.click(field, 114, y), f.draw();
+      found = f.value() == "2024-03-20";
+    }
+    CHECK(found && f.log().find("click click click click") == std::string::npos);
+    f.page.click(field, 190, 15), f.draw();
+    f.page.click(serial_of(f.page, "log"), 300, 400), f.draw();
+    CHECK(f.ops <= closed + 30);                      // (it closes when something else is clicked)
+    f.page.click(serial_of(f.page, "g"), 195, 290), f.draw();
+    CHECK(f.ops <= closed + 30);
+  }
+  {   // an unscripted page has them too
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, false);
+    page.load("<input id=f type=month value=2024-03>");
+    for (const Key k : {Key::Tab, Key::F4, Key::Right, Key::Enter}) page.key(k, 0, 0);
+    CHECK(value_of(page, "f") == "2024-04");
+  }
+  CHECK(a.live == 0);
+}
+
+// The handle in the corner of a text area, and the same for other boxes with `resize`.
+static void test_resize_handle() {
+  TestAllocator a;
+  MediaEnvironment media;
+  {
+    FakeEnvironment env(a);
+    Page page(a, env, "http://example.com/", media, true);
+    page.load("<!doctype html><style>body{margin:0}textarea,div{display:block;margin:0;box-sizing:border-box;width:100px;height:60px}div{overflow:auto;resize:vertical}</style><textarea id=t></textarea><div id=d>x</div><textarea id=n style='resize:none'></textarea>"
+              "<textarea id=c style='box-sizing:content-box;padding:4px;border:1px solid'></textarea>");
+    PaintedPage first(a, page, 120, 200);
+    bool ink = false;
+    for (int32_t k = 1; k < 14; ++k) ink = ink || (first.at(98 - k, 46 + k - 1) & 255) < 160 || (first.at(99 - k, 58) & 255) < 250;
+    CHECK(ink);
+    using Kind = Page::PointerInput::Kind;
+    const auto send = [&](Kind kind, const char* id, int32_t x, int32_t y, uint8_t buttons) {
+      Page::PointerInput p;
+      p.kind = kind;
+      p.node = serial_of(page, id);
+      p.x = x, p.y = y, p.buttons = buttons;
+      return page.pointer(p);
+    };
+    const auto style = [&](const char* id) {
+      StringView v;
+      dom::get_attribute(page.document().element_by_id(id), "style", &v);
+      return std::string(v.data(), v.size());
+    };
+    const auto drag = [&](const char* id, int32_t x, int32_t y, int32_t dx, int32_t dy) {
+      const bool took = !send(Kind::Down, id, x, y, 1);
+      send(Kind::Move, id, x + dx, y + dy, 1);
+      send(Kind::Up, id, x + dx, y + dy, 0);
+      HtmlDocument doc(a);
+      PaintedPage again(a, page, 10, 10);
+      return took;
+    };
+    CHECK(!drag("t", 50, 30, 10, 10) && style("t").empty());            // (not at the corner)
+    CHECK(drag("d", 94, 114, 30, 20) && style("d") == "height: 80px;");
+    CHECK(!drag("n", 95, 195, 30, 20) && style("n") == "resize:none");
+    CHECK(drag("c", 105, 265, 10, 10) && style("c").find("width: 110px; height: 70px") != std::string::npos);
+    CHECK(drag("t", 94, 54, 50, 20) && style("t") == "width: 150px; height: 80px;");
+    CHECK(drag("t", 144, 74, -500, -500) && style("t") == "width: 21px; height: 21px;" || style("t").find("width: ") == 0);
+    page.click(serial_of(page, "t"), 5, 5);
+    const std::string before = style("t");
+    page.key(Page::FormKey::Right, 0, 5);                              // Alt+Shift+Right
+    CHECK(style("t") != before);
+  }
+  CHECK(a.live == 0);
+}
+
+// The picture of <input type=image>, and the place of the click that it sends.
+static void test_image_button() {
+  TestAllocator a;
+  MediaEnvironment media;
+  FakeEnvironment env(a);
+  env.blobs["http://example.com/go.svg"] = "<svg xmlns='http://www.w3.org/2000/svg' width='30' height='20'><rect width='30' height='20' fill='#0000ff'/></svg>";
+  Page page(a, env, "http://example.com/", media, true);
+  page.load("<!doctype html><style>body{margin:0}input{display:block}</style><form id=f><input type=image id=i name=p src=go.svg><input type=image id=n alt=Other src=none.svg><input type=image id=w src=go.svg width=60></form><p id=out></p>"
+            "<script>f.addEventListener('submit', e => { e.preventDefault(); out.textContent = [...new FormData(f, e.submitter)].join(' ') }); out.textContent = i.width + ' '</script>");
+  { PaintedPage first(a, page, 80, 120); }
+  PaintedPage painted(a, page, 80, 120);
+  CHECK(painted.at(5, 5) == kBluePixel && painted.at(28, 18) == kBluePixel && painted.at(40, 5) == kWhitePixel);
+  CHECK(page_text(page, 60).find("Other") != std::string::npos);
+  page.click(serial_of(page, "i"), 12, 7);
+  CHECK(page_text(page, 60).find("p.x,12 p.y,7") != std::string::npos);
+}
+
 static void test_input_more() {
   TestAllocator a;
   MediaEnvironment media;
@@ -4229,7 +4486,9 @@ static void test_input_more() {
     page.key(Page::FormKey::Up, 0, 0);
     CHECK(value_of(page, "d") == "2024-03-01");
     page.key(Page::FormKey::Up, 0, 0);
-    CHECK(value_of(page, "d") == "2024-03-02");
+    CHECK(value_of(page, "d") == "2024-03-01");   // (not past max)
+    page.key(Page::FormKey::Backspace, 0, 0);
+    type_text(page, "2");
     page.click(serial_of(page, "b"), 0, 0);
     CHECK(env.navigations.empty() && page_text(page, 80).find("less than or equal to 2024-03-01") != std::string::npos);
     page.click(serial_of(page, "m"), 0, 0);
@@ -4432,7 +4691,7 @@ static void test_forms() {
               "f.num.stepUp(); r.push(f.num.value, f.num.valueAsNumber); f.num.value = 'abc'; r.push('[' + f.num.value + ']');"
               "r.push(f.rng.value);"
               "var fd = new FormData(f); r.push(fd.get('inp'), fd.has('chk'), fd.getAll('sel').join(), fd.get('missing'));"
-              "fd.append('extra', 'x'); fd.set('inp', 'again'); r.push(fd.get('inp'), fd.entries().length);"
+              "fd.append('extra', 'x'); fd.set('inp', 'again'); r.push(fd.get('inp'), [...fd.entries()].length);"
               "var seen = []; fd.forEach(function(v, k) { seen.push(k + '=' + v) }); r.push(seen.join('&'));"
               "f.reset(); r.push(i.value, f.chk.checked, f.sel.selectedIndex);"
               "i.setCustomValidity('nope'); r.push(i.validity.customError, i.validationMessage, f.checkValidity(), i.willValidate); i.setCustomValidity(''); r.push(f.checkValidity());"
@@ -9646,6 +9905,11 @@ int main(int argc, char** argv) {
           PagePicture first_pass(a);
           if (page.render_picture(&first_pass, fonts)) settle_page(page, env, 2000);
         }
+        for (const char* k = getenv("PROBE_KEYS"); k && *k; ++k) {   // keys pressed first: t Tab, o F4 (a picker), e Enter, < > ^ v the arrows, everything else itself
+          using Key = Page::FormKey;
+          const Key key = *k == 't' ? Key::Tab : *k == 'o' ? Key::F4 : *k == 'e' ? Key::Enter : *k == '<' ? Key::Left : *k == '>' ? Key::Right : *k == '^' ? Key::Up : *k == 'v' ? Key::Down : Key::Character;
+          page.key(key, *k, 0);
+        }
         PagePicture picture(a);
         const bool ok = page.render_picture(&picture, fonts);
         struct rusage ru;
@@ -9872,6 +10136,10 @@ int main(int argc, char** argv) {
   RUN(test_svg);
   RUN(test_svg_references);
   RUN(test_input_more);
+  RUN(test_date_values);
+  RUN(test_date_picker);
+  RUN(test_resize_handle);
+  RUN(test_image_button);
   RUN(test_wpt);
   if (g_failed) {
     printf("%d check(s) failed\n", g_failed);

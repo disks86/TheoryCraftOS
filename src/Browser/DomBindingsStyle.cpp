@@ -315,26 +315,35 @@ bool style_get(Vm& vm, JsObject* o, JsString* key, Value* out) {
 }
 
 // Sets (or, for "", removes) one property of a style attribute.
-bool style_write(Vm& vm, dom::Node* n, StringView css_name, StringView value, StringView priority) {
+bool style_write(Vm& vm, dom::Node* n, StringView css_name, StringView value, StringView priority) { return write_inline_style(vm.allocator(), n, css_name, value, priority); }
+
+}  // namespace
+}  // namespace bind
+
+bool write_inline_style(allocators::IAllocator& allocator, dom::Node* n, StringView css_name, StringView value, StringView priority) {
   if (!value.empty() && !css_declaration_valid(css_name, value)) return true;   // (a value the property does not take is ignored: the declaration stays as it was)
   StringView text;
   dom::get_attribute(n, "style", &text);
-  List<Pair> pairs(vm.allocator());
-  parse_declarations(vm.allocator(), text, &pairs);
+  using namespace bind;
+  List<Pair> pairs(allocator);
+  parse_declarations(allocator, text, &pairs);
   for (uint64_t i = pairs.count(); i > 0; --i)
     if (pairs[i - 1].name.view().equals(css_name)) pairs.remove_at(i - 1);
   if (!value.empty()) {
-    Pair p(vm.allocator());
+    Pair p(allocator);
     p.name.assign(css_name);
     p.value.assign(value);
     if (!priority.empty()) p.value.append(" !important");
     pairs.push_back(util::move(p));
   }
-  String out(vm.allocator());
+  String out(allocator);
   serialize_declarations(pairs, &out);
   if (out.empty() && !dom::has_attribute(n, "style")) return true;
   return dom::set_attribute(n, "style", out.view()) == dom::DomError::None;
 }
+
+namespace bind {
+namespace {
 
 HostClass::Set style_set(Vm& vm, JsObject* o, JsString* key, const Value& value) {
   dom::Node* n = style_node(o);
@@ -1287,6 +1296,7 @@ Value build_computed_snapshot(DomBindings::Impl& c, dom::Node* element, PseudoEl
   t.clear();
   fixed_px(s.outline_offset_px100, &t);
   set("outlineOffset", t.view());
+  set("resize", s.resize == Resize::Both ? "both" : s.resize == Resize::Horizontal ? "horizontal" : s.resize == Resize::Vertical ? "vertical" : "none");
   set("pointerEvents", s.pointer_events == PointerEvents::None ? "none" : "auto");
   {
     static const char* const kSelect[] = {"auto", "none", "text", "all", "contain"};

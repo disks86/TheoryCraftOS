@@ -353,7 +353,7 @@ bool form_get(DomBindings::Impl& c, dom::Node* n, StringView k, Value* out) {
   if (IS("elements") && n->is_tag("fieldset")) { *out = elements_value(c, n); return true; }
   if (IS("value") && (input || textarea || select || button || n->is_tag("output"))) {
     String v(a);
-    dom::get_value(n, &v);
+    dom::get_settled_value(n, &v);
     *out = str_value(vm, v.view());
     return true;
   }
@@ -405,13 +405,19 @@ bool form_get(DomBindings::Impl& c, dom::Node* n, StringView k, Value* out) {
       return true;
     }
     if (IS("valueAsNumber")) {
+      const dom::InputType t = dom::input_type(n);
       String v(a);
       dom::get_value(n, &v);
-      double d;
-      *out = num_value(dom::parse_number(v.view(), &d) && (dom::input_type(n) == dom::InputType::Number || dom::input_type(n) == dom::InputType::Range) ? d : nan_value());
+      double d = 0;
+      int64_t date;
+      if (dom::date_number(t, v.view(), &date)) {   // (a week is the time its Monday begins)
+        d = static_cast<double>(date) * dom::date_scale(t) - (t == dom::InputType::Week ? 3 * 86400000.0 : 0);
+        *out = num_value(d);
+        return true;
+      }
+      *out = num_value((t == dom::InputType::Number || t == dom::InputType::Range) && dom::parse_number(v.view(), &d) ? d : nan_value());
       return true;
     }
-    if (IS("valueAsDate")) { *out = Value::make_null(); return true; }
   }
   if (select) {
     if (IS("selectedIndex")) { *out = num_value(dom::selected_index(n)); return true; }
@@ -513,7 +519,7 @@ HostClass::Set form_set(DomBindings::Impl& c, dom::Node* n, StringView k, const 
   }
   if (!dom::is_listed_control(n)) return HostClass::Set::NotHandled;
   if (IS("form") || IS("willValidate") || IS("validity") || IS("validationMessage") || IS("labels") || IS("textLength") || IS("selectionDirection") || IS("files") ||
-      IS("list") || IS("length") || IS("selectedOptions") || IS("elements") || IS("valueAsDate"))
+      IS("list") || IS("length") || IS("selectedOptions") || IS("elements"))
     return HostClass::Set::Handled;
   if (IS("type")) {
     if (!text_arg()) [[unlikely]] return HostClass::Set::Threw;
@@ -551,8 +557,18 @@ HostClass::Set form_set(DomBindings::Impl& c, dom::Node* n, StringView k, const 
   if (IS("valueAsNumber")) {
     double d;
     if (!vm.to_number(value, &d)) [[unlikely]] return HostClass::Set::Threw;
+    const dom::InputType t = n->is_tag("input") ? dom::input_type(n) : dom::InputType::Text;
     String s(a);
-    dom::format_number(d, &s);
+    if (t == dom::InputType::Number || t == dom::InputType::Range) {
+      if (d == d) dom::format_number(d, &s);
+    } else if (!dom::is_date_type(t)) {
+      throw_dom(vm, "InvalidStateError", "This input element does not support Number values.");
+      return HostClass::Set::Threw;
+    } else if (d == d && d > -1e15 && d < 1e15) {
+      const double units = (d + (t == dom::InputType::Week ? 3 * 86400000.0 : 0)) / dom::date_scale(t);
+      const int64_t whole = static_cast<int64_t>(units);
+      (void)dom::date_text(t, whole - (units < static_cast<double>(whole)), &s);
+    }
     dom::set_value(n, s.view());
     return HostClass::Set::Handled;
   }
@@ -722,6 +738,14 @@ NATIVE(el_step_down) {
   return true;
 }
 
+NATIVE(el_show_picker) {
+  dom::Node* n = this_node(vm, self);
+  if (!n) return false;
+  if (dom::is_disabled(n) || dom::is_read_only(n)) [[unlikely]] return throw_dom(vm, "InvalidStateError", "Failed to execute 'showPicker': The element is disabled or read-only.");
+  impl(vm).host.show_picker(n);
+  return true;
+}
+
 NATIVE(el_dialog_show) {
   dom::Node* n = this_node(vm, self);
   if (!n) return false;
@@ -792,11 +816,6 @@ NATIVE(el_set_range_text) {
     dom::set_selection(n, a > 0 ? static_cast<uint32_t>(utf16_to_byte(current.view(), static_cast<uint64_t>(a))) : 0, b > 0 ? static_cast<uint32_t>(utf16_to_byte(current.view(), static_cast<uint64_t>(b))) : 0);
   }
   dom::replace_selection(n, text.view(), false);
-  return true;
-}
-
-NATIVE(el_nothing) {
-  (void)vm; (void)self; (void)args; (void)argc; (void)result;
   return true;
 }
 
@@ -1029,7 +1048,7 @@ bool install_forms(DomBindings::Impl& c) {
   vm.define_native(ep, "select", el_select_text, 0);
   vm.define_native(ep, "setSelectionRange", el_set_selection_range, 2);
   vm.define_native(ep, "setRangeText", el_set_range_text, 1);
-  vm.define_native(ep, "showPicker", el_nothing, 0);
+  vm.define_native(ep, "showPicker", el_show_picker, 0);
   vm.define_native(ep, "show", el_dialog_show, 0);
   vm.define_native(ep, "showModal", el_dialog_show_modal, 0);
   vm.define_native(ep, "close", el_dialog_close, 0);

@@ -132,9 +132,18 @@ bool encode_multipart(const List<Entry>& entries, StringView boundary, String* o
 bool encode_plain(const List<Entry>& entries, String* out);
 // The colors a color input steps through, and the one after (before) `current`.
 void next_color(StringView current, int direction, String* out);
-// Date and time fields: the value `steps` steps (days, months, weeks, minutes) away; false if the field is not one of those or the value is not valid.
+// Date and time fields. The value as a number: days since 1970-01-01 (date), months since January 1970 (month), weeks since the one 1970-01-01 is in (week),
+// milliseconds since midnight (time) or since 1970-01-01 (datetime-local). False if the text is not a valid value of the type, or the number out of the years 1 to 9999.
+bool is_date_type(InputType type);
+bool date_number(InputType type, StringView text, int64_t* out);
+bool date_text(InputType type, int64_t number, String* out);
+int64_t date_step(const Node* input);   // the step attribute in the same unit (0: any)
+double date_scale(InputType type);      // what that number is multiplied with for valueAsNumber
+// The value `steps` steps away, within min and max; false if the field is not one of those or the value is not valid.
 bool step_date(Node* input, int32_t steps);
-bool valid_date_text(InputType type, StringView text);                                   // text/plain
+bool valid_date_text(InputType type, StringView text);
+// The value scripts and forms get: while what is typed in a number, date or time field is not (yet) one, that is empty.
+void get_settled_value(const Node* control, String* out);
 bool url_encode(StringView text, String* out);                                                // one component (space is "+")
 
 // --- Validity

@@ -1478,7 +1478,7 @@ enum Prop : uint16_t {
   pBorderTopLeftRadius, pBorderTopRightRadius, pBorderBottomRightRadius, pBorderBottomLeftRadius, pBoxShadow, pTextShadow,
   pBackgroundImage, pBackgroundSize, pBackgroundPosition, pBackgroundRepeat, pBackgroundClip, pBackgroundOrigin, pBackgroundAttachment,
   pTransform, pTranslate, pRotate, pScale, pTransformOrigin, pOutlineWidth, pOutlineStyle, pOutlineColor, pOutlineOffset,
-  pCursor, pPointerEvents, pUserSelect, pAspectRatio, pObjectFit, pObjectPosition, pListStyleImage, pColumnRuleWidth, pColumnRuleStyle, pColumnRuleColor,
+  pCursor, pPointerEvents, pUserSelect, pResize, pAspectRatio, pObjectFit, pObjectPosition, pListStyleImage, pColumnRuleWidth, pColumnRuleStyle, pColumnRuleColor,
   pTransitionProperty, pTransitionDuration, pTransitionTimingFunction, pTransitionDelay, pTransitionBehavior,
   pAnimationName, pAnimationDuration, pAnimationTimingFunction, pAnimationDelay, pAnimationIterationCount, pAnimationDirection, pAnimationFillMode, pAnimationPlayState,
   pFilter, pBackdropFilter, pClipPath, pWritingMode, pDirection, pUnicodeBidi, pColorScheme, pScrollSnapType, pScrollSnapAlign, pScrollSnapStop, pOverscrollBehaviorX, pOverscrollBehaviorY,
@@ -1618,7 +1618,7 @@ const PropertyName kProperties[] = {
     {"background-clip", pBackgroundClip}, {"-webkit-background-clip", pBackgroundClip}, {"background-origin", pBackgroundOrigin}, {"background-attachment", pBackgroundAttachment},
     {"transform", pTransform}, {"-webkit-transform", pTransform}, {"translate", pTranslate}, {"rotate", pRotate}, {"scale", pScale}, {"transform-origin", pTransformOrigin},
     {"-webkit-transform-origin", pTransformOrigin}, {"outline", pOutline}, {"outline-width", pOutlineWidth}, {"outline-style", pOutlineStyle}, {"outline-color", pOutlineColor},
-    {"outline-offset", pOutlineOffset}, {"cursor", pCursor}, {"pointer-events", pPointerEvents}, {"user-select", pUserSelect}, {"-webkit-user-select", pUserSelect},
+    {"outline-offset", pOutlineOffset}, {"cursor", pCursor}, {"pointer-events", pPointerEvents}, {"user-select", pUserSelect}, {"resize", pResize}, {"-webkit-user-select", pUserSelect},
     {"-moz-user-select", pUserSelect}, {"aspect-ratio", pAspectRatio}, {"object-fit", pObjectFit}, {"object-position", pObjectPosition}, {"list-style-image", pListStyleImage},
     {"column-rule", pColumnRule}, {"column-rule-width", pColumnRuleWidth}, {"column-rule-style", pColumnRuleStyle}, {"column-rule-color", pColumnRuleColor},
     {"transition", pTransition}, {"-webkit-transition", pTransition}, {"transition-property", pTransitionProperty}, {"transition-duration", pTransitionDuration},
@@ -1819,6 +1819,7 @@ void copy_property(Prop p, const Style& from, Style* to) {
     case pCursor: to->cursor = from.cursor; break;
     case pPointerEvents: to->pointer_events = from.pointer_events; break;
     case pUserSelect: to->user_select = from.user_select; break;
+    case pResize: to->resize = from.resize; break;
     case pAspectRatio: to->aspect_ratio_x1000 = from.aspect_ratio_x1000; to->aspect_auto = from.aspect_auto; to->aspect_w_x1000 = from.aspect_w_x1000; to->aspect_h_x1000 = from.aspect_h_x1000; break;
     case pQuotes: to->quotes = from.quotes; break;
     case pTabSize: to->tab_size = from.tab_size; break;
@@ -4322,6 +4323,12 @@ void CssApply::apply_value(Prop p, StringView value) {
       static const KeywordValue kSelect[] = {{"auto", 0}, {"none", 1}, {"text", 2}, {"all", 3}, {"contain", 4}, {"-moz-none", 1}};
       int k;
       if (KEYWORD(value, kSelect, &k)) style->user_select = static_cast<UserSelect>(k);
+      break;
+    }
+    case pResize: {
+      static const KeywordValue kResize[] = {{"none", 0}, {"both", 1}, {"horizontal", 2}, {"vertical", 3}, {"block", 3}, {"inline", 2}};
+      int k;
+      if (KEYWORD(value, kResize, &k)) style->resize = static_cast<Resize>(k);
       break;
     }
     case pAspectRatio: set_aspect_ratio(value); break;

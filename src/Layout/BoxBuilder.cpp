@@ -415,6 +415,7 @@ class Builder final : public browser::IContainerSizes {
     const dom::InputType type = area ? dom::InputType::Text : dom::input_type(n);
     String value(allocator());
     if (dom::is_button(n)) {
+      if (browser::ObjectInfo info; type == dom::InputType::Image && options_.objects && dom::has_attribute(n, "src") && options_.objects->object_info(n, &info) && info.ready) return false;   // (its picture)
       StringView label = dom::has_attribute(n, "value") ? attribute(n, "value") : type == dom::InputType::Submit ? StringView("Submit") : type == dom::InputType::Reset ? StringView("Reset") : StringView();
       if (type == dom::InputType::Image) label = dom::has_attribute(n, "alt") ? attribute(n, "alt") : StringView("Submit");
       const BoxId id = control_box(n, s, parent, type == dom::InputType::Image ? ControlLook::None : ControlLook::Button);
@@ -627,7 +628,7 @@ class Builder final : public browser::IContainerSizes {
     ObjectKind kind = ObjectKind::None;
     int64_t natural_w = 0, natural_h = 0;
     bool has_w = false, has_h = false, shape_only = false;
-    if (tag_in(n, {"img", "video", "audio", "canvas", "svg"}) && options_.objects) {
+    if ((tag_in(n, {"img", "video", "audio", "canvas", "svg"}) || n->is_tag("input")) && options_.objects) {
       browser::ObjectInfo info;
       if (options_.objects->object_info(n, &info) && info.kind != ObjectKind::None && (info.ready || info.kind != ObjectKind::Image)) {
         kind = info.kind;
