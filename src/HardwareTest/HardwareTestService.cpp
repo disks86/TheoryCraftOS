@@ -34,6 +34,8 @@ using bootlog::Level;
 
 constexpr uint32_t kChunkBytes = 1400;
 constexpr uint64_t kConnectUs = 5000000, kRetryUs = 500000, kHeartbeatUs = 1000000, kDrainUs = 2000000, kPollUs = 20000;
+constexpr uint64_t kQuietUs = 15000000;        // a main thread with nothing to show for that long is looked at ...
+constexpr uint32_t kMaxStackReports = 5;       // ... so many times at most
 
 Service* g_service = nullptr;
 uint32_t g_panic_restart_seconds = 0;   // (a copy a panic can read whatever state the rest is in)
@@ -104,8 +106,39 @@ void Service::read_request(efi::SystemTable* st, efi::Handle boot_volume) {
       .text(":").dec(request_->port).text(request_->boot_disk_only ? ", other disks left alone" : ", all disks mounted");
 }
 
-bool Service::start_network(network::IStackProvider& stacks) {
+// A machine that hangs on somebody's desk has no debugger: it says itself where its main thread is (scripts/hil-run.py names the addresses).
+void Service::watch_main_thread(uint64_t now) {
+  const uint64_t log_end = g_log.end();
+  const uint64_t rounds = __atomic_load_n(&main_rounds_, __ATOMIC_RELAXED);
+  if (log_end != seen_log_ || rounds != seen_rounds_ || quiet_since_ == 0) {
+    seen_log_ = log_end;
+    seen_rounds_ = rounds;
+    quiet_since_ = now;
+    return;
+  }
+  if (now - quiet_since_ < kQuietUs || stack_reports_ >= kMaxStackReports) return;
+  quiet_since_ = now;
+  ++stack_reports_;
+  kernel::CallStack stack;
+  if (!kernel::sample_call_stack(main_thread_, image_low_, image_high_, 1000000, &stack)) {
+    Entry(Level::Info, "Main thread").text("quiet for 15 s, with interrupts masked on its core");
+    return;
+  }
+  const bool in_firmware = stack.at - image_low_ >= image_high_ - image_low_;
+  Entry(Level::Info, "Main thread").text("quiet for 15 s, ").text(stack.on_core ? "running" : "waiting").text(in_firmware ? " in the firmware at " : " at ").hex(stack.at);
+  constexpr uint32_t kPerLine = 6;
+  for (uint32_t i = 0; i < stack.count; i += kPerLine) {
+    Entry line(Level::Info, "Main thread");
+    line.text("called from");
+    for (uint32_t k = i; k < stack.count && k < i + kPerLine; ++k) line.text(" ").hex(stack.callers[k]);
+  }
+}
+
+bool Service::start_network(network::IStackProvider& stacks, uint64_t image_low, uint64_t image_high) {
   if (!active() || network_thread_) return true;
+  main_thread_ = kernel::current_thread();
+  image_low_ = image_low;
+  image_high_ = image_high;
   stacks_ = &stacks;
   stop_network_ = false;
   network_thread_ = kernel::spawn(network_main, this, "hardware-test");
@@ -180,6 +213,7 @@ void Service::run_connection(network::INetworkStack& stack, uint64_t* position) 
     if (next != sent) break;                       // (the ring went round: a new connection says from where it goes on)
     const uint64_t now = hardware::uptime_us();
     if (more == 0) {
+      if (!stopping()) watch_main_thread(now);
       if (drain_until && (socket->unsent_or_unacknowledged() == 0 || now > drain_until)) {
         *position = sent;
         socket->close();

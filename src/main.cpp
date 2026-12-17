@@ -1874,7 +1874,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     if (stacks.count() > 0) {
       stacks.start_service();  // one thread keeps every stack polled
       network::set_system_network_stacks(&stacks);
-      if (!hardware_test.start_network(stacks)) Entry(Level::Warning, "Hardware test").text("the log's thread could not be started");
+      if (!hardware_test.start_network(stacks, g_image_base, g_image_base + g_image_size)) Entry(Level::Warning, "Hardware test").text("the log's thread could not be started");
       process::set_system_sockets(&sockets);  // Windows sockets (ws2_32.dll): see src/Process/Sockets.hpp
 #ifndef TCOS_SELFTESTS
       stacks.start_dhcp();     // (the network self-check does this itself)
@@ -5169,6 +5169,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         sync_wall_clock(st);
         clock_synced_us = hardware::uptime_us();
       }
+      hardware_test.main_thread_alive();
       if (hardware_test.end_requested()) desktop.request_shutdown();   // the runner of a hardware test asked, or the test ended
       if (hyperv.take_shutdown_request(&hyperv_restart)) desktop.request_shutdown();   // the Hyper-V manager asked
       if (vmware_tools.take_shutdown_request(&vmware_restart)) desktop.request_shutdown();   // so did VMware

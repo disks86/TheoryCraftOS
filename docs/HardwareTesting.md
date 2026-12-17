@@ -137,3 +137,6 @@ hardware's start uses `--until 'Boot: (hardware ready|[0-9]+ failures)'`.
   kernel turns it off (`src/Hardware/Iommu/DmaRemapping.hpp`) and says so in a line "IOMMU".
 - USB devices need 100 ms and more to show up again after the controller was reset (`UsbBus::take_up_devices`).
 - A USB controller that does not start has a line "USB: controller at PCI ..." with the reason, and its devices stay with the firmware.
+- The kernel may stop where QEMU never does. When neither the log nor the desktop's loop moves for 15 seconds, the log gets the main thread's
+  call stack ("Main thread: quiet for 15 s, ...", five times at most), and the runner prints it with the names of the functions. Return
+  addresses are picked off the stack, so a name may be a leftover of an earlier call.
