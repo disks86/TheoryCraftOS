@@ -2656,7 +2656,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
   function multipart(formData) {
     var boundary = '----TheoryCraftFormBoundary' + Math.floor(Math.random() * 1e9);
     var body = '';
-    var entries = formData.entries();
+    var entries = Array.from(formData.entries());
     for (var i = 0; i < entries.length; i++) {
       var name = String(entries[i][0]).split('\r\n').join('%0D%0A').split('"').join('%22'), value = entries[i][1];
       body += '--' + boundary + '\r\n';
