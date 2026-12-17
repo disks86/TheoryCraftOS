@@ -103,6 +103,7 @@ void extent(const BoxTree& tree, const browser::StyleSheet* sheet, BoxId id, Lay
     if (!held.holds(c)) continue;
     const LayoutUnit cx = x + c.x, cy = y + c.y;
     const bool flow = !c.out_of_flow;
+    const LayoutUnit before = flow ? layout::max(c.margin.left, LayoutUnit()) : LayoutUnit();
     const LayoutUnit right = cx + c.width + (flow ? layout::max(c.margin.right, LayoutUnit()) : LayoutUnit());   // (below 0: a box that is too wide)
     const LayoutUnit bottom = cy + c.height + (flow && depth == 0 ? c.margin.bottom : LayoutUnit());
     if (Affine moved; sheet && box_transform(c, cx, cy, *sheet, &moved)) {
@@ -112,18 +113,22 @@ void extent(const BoxTree& tree, const browser::StyleSheet* sheet, BoxId id, Lay
       out->add(inside.left, inside.top, inside.right, inside.bottom);
       continue;
     }
-    out->add(cx, cy, right, bottom);
+    out->add(cx - before, cy, right, bottom);
     if (!clips(c)) extent(tree, sheet, cid, cx, cy, held.with(c), depth + 1, out);
   }
 }
 
 // How far the content of a box that clips goes beyond it. (The padding after the content scrolls with it.)
-void reach_of(const BoxTree& tree, const browser::StyleSheet* sheet, BoxId id, const IRect& view, int32_t* max_x, int32_t* max_y) {
+void reach_of(const BoxTree& tree, const browser::StyleSheet* sheet, BoxId id, const IRect& view, int32_t* min_x, int32_t* max_x, int32_t* max_y) {
   const Box& b = tree.box(id);
+  const bool rtl = b.style.direction == browser::Direction::Rtl;
   Extent e;
+  e.left = b.width;
   extent(tree, sheet, id, LayoutUnit(), LayoutUnit(), Held().with(b), 0, &e);
   const int32_t width = (e.right + b.padding.right - b.border.left).round(), height = (e.bottom + b.padding.bottom - b.border.top).round();
-  *max_x = width > view.width && view.width > 0 ? width - view.width : 0;
+  const int32_t before = (b.border.left + b.padding.left - e.left).round();
+  *max_x = !rtl && width > view.width && view.width > 0 ? width - view.width : 0;
+  *min_x = rtl && before > 0 && view.width > 0 ? -before : 0;   // (what is past the end it starts from cannot be reached)
   *max_y = height > view.height && view.height > 0 ? height - view.height : 0;
 }
 
@@ -143,7 +148,9 @@ class Scroller {
     extent(tree_, sheet_, root, LayoutUnit(), LayoutUnit(), {true, false}, 0, &all);   // (what is fixed to the window makes no page longer)
     Box& r = tree_.box(root);
     r.height = layout::max(r.height, all.bottom);   // (a page is as long as what is on it: <html> and <body> can be lower than their content)
-    r.width = layout::max(r.width, LayoutUnit::from_px(all.right.round()));   // (... and as wide. Part of a pixel is nothing to scroll to)
+    const bool rtl = runs_left(root, html, body);
+    tree_.set_reach_left(rtl && all.left.round() < 0 ? all.left.round() : 0);
+    if (!rtl) r.width = layout::max(r.width, LayoutUnit::from_px(all.right.round()));   // (... and as wide. Part of a pixel is nothing to scroll to)
     if (!window.empty()) {
       still_ = window_of(0, 0, window.width, window.height);
       stick(root, window_of(window.x, window.y, window.right(), window.bottom()), LayoutUnit(), LayoutUnit(), Content::Page, 0);
@@ -176,6 +183,17 @@ class Scroller {
     }
   }
 
+  // Does the page run from right to left? The direction of <body> says so, or that of <html>.
+  bool runs_left(BoxId root, uint32_t html, uint32_t body) const {
+    for (const BoxId h : tree_.box(root).children.view()) {
+      if (html == 0 || tree_.box(h).node != html) continue;
+      for (const BoxId b : tree_.box(h).children.view())
+        if (body != 0 && tree_.box(b).node == body) return tree_.box(b).style.direction == browser::Direction::Rtl;
+      return tree_.box(h).style.direction == browser::Direction::Rtl;
+    }
+    return false;
+  }
+
   // `fixed`: the box is in one that is fixed to the window.
   void walk(BoxId id, LayoutUnit ax, LayoutUnit ay, const IRect& visible, bool fixed, uint32_t depth) {
     if (depth > kMaxDepth) [[unlikely]] return;
@@ -202,14 +220,14 @@ class Scroller {
     area.box = id;
     area.view = view;
     area.visible = visible;
-    reach_of(tree_, sheet_, id, view, &area.max_x, &area.max_y);
+    reach_of(tree_, sheet_, id, view, &area.min_x, &area.max_x, &area.max_y);
     area.user_x = user_scrolls(b.style.overflow_x);
     area.user_y = user_scrolls(b.style.overflow_y);
     if (ScrollOffset* offset = offsets_.find(b.node)) {
-      offset->x = area.x = held(offset->x, 0, area.max_x);
+      offset->x = area.x = held(offset->x, area.min_x, area.max_x);
       offset->y = area.y = held(offset->y, 0, area.max_y);
     }
-    if (area.max_x == 0 && area.max_y == 0) return;
+    if (area.max_x == area.min_x && area.max_y == 0) return;
     if (!areas_.push_back(area)) [[unlikely]] failed_ = true;
     const LayoutUnit dx = LayoutUnit::from_px(area.x), dy = LayoutUnit::from_px(area.y);
     if (area.x != 0 || area.y != 0) {
@@ -312,7 +330,8 @@ ScrollArea frame_scroll_area(uint32_t iframe, const IRect& view, const FramePict
   a.view = a.visible = view;
   a.max_x = page.list->width() > view.width ? page.list->width() - view.width : 0;
   a.max_y = page.list->height() > view.height ? page.list->height() - view.height : 0;
-  a.x = held(page.scroll.x, 0, a.max_x);
+  a.min_x = page.list->left();
+  a.x = held(page.scroll.x, a.min_x, a.max_x);
   a.y = held(page.scroll.y, 0, a.max_y);
   a.user_x = page.user_x;
   a.user_y = page.user_y;
@@ -337,7 +356,7 @@ IRect ScrollArea::track(bool vertical, int32_t thickness) const {
 
 IRect ScrollArea::thumb(bool vertical, int32_t thickness) const {
   IRect r = track(vertical, thickness);
-  const int32_t length = vertical ? r.height : r.width, shown = vertical ? view.height : view.width, max = vertical ? max_y : max_x, at = vertical ? y : x;
+  const int32_t length = vertical ? r.height : r.width, shown = vertical ? view.height : view.width, max = vertical ? max_y : max_x - min_x, at = vertical ? y : x - min_x;
   if (length <= 0 || max <= 0) return IRect();
   const int32_t size = held(int64_t{length} * shown / (int64_t{shown} + max), kShortestThumb < length ? kShortestThumb : length, length);
   const int32_t start = static_cast<int32_t>(int64_t{length - size} * at / max);
@@ -348,8 +367,8 @@ IRect ScrollArea::thumb(bool vertical, int32_t thickness) const {
 
 int32_t ScrollArea::offset_for_thumb(bool vertical, int32_t thickness, int32_t at) const {
   const IRect strip = track(vertical, thickness), part = thumb(vertical, thickness);
-  const int32_t start = vertical ? strip.y : strip.x, room = vertical ? strip.height - part.height : strip.width - part.width, max = vertical ? max_y : max_x;
-  return room <= 0 ? 0 : held((int64_t{at} - start) * max / room, 0, max);
+  const int32_t start = vertical ? strip.y : strip.x, room = vertical ? strip.height - part.height : strip.width - part.width, max = vertical ? max_y : max_x - min_x, least = vertical ? 0 : min_x;
+  return room <= 0 ? 0 : least + held((int64_t{at} - start) * max / room, 0, max);
 }
 
 void ScrollArea::zoom(uint32_t percent) {
@@ -366,6 +385,7 @@ void ScrollArea::zoom(uint32_t percent) {
   x = z(x);
   y = z(y);
   max_x = z(max_x);
+  min_x = z(min_x);
   max_y = z(max_y);
 }
 
@@ -407,9 +427,9 @@ bool scroll_into_view(const BoxTree& tree, uint32_t node, bool to_start, ScrollO
       const ScrollOffset* known = offsets->find(b.node);
       ScrollOffset now = known ? *known : ScrollOffset();
       const auto nearest = [](int32_t offset, int32_t from, int32_t size, int32_t shown) { return from < offset || size > shown ? from : from + size > offset + shown ? from + size - shown : offset; };
-      int32_t max_x, max_y;
-      reach_of(tree, sheet, at, view, &max_x, &max_y);
-      now.x = held(nearest(now.x, left, width.round(), view.width), 0, max_x);
+      int32_t min_x, max_x, max_y;
+      reach_of(tree, sheet, at, view, &min_x, &max_x, &max_y);
+      now.x = held(nearest(now.x, left, width.round(), view.width), min_x, max_x);
       now.y = held(to_start ? top : nearest(now.y, top, height.round(), view.height), 0, max_y);
       ok = offsets->put(b.node, now) && ok;
       x = x - LayoutUnit::from_px(now.x);

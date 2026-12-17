@@ -43,8 +43,42 @@ object. It works on the pixels of the box up to 512 pixels outside of what shows
 
 `kernelUnitLength` is followed, as the specification has it; Chrome leaves it out.
 
-Not there: the CSS properties `transform` and `mask-image` with gradients on elements of a drawing (the attributes work), animations (SMIL), and `<foreignObject>`. A `.svg`
-file used as a picture is drawn at its natural size and then scaled; a picture that moves shows its first frame in an `<image>`.
+The CSS properties `transform`, `translate`, `rotate` and `scale` move elements of a drawing as the attribute does; `transform-origin` and `transform-box` say by which box. What an
+animation puts on an element (`dom::Node::animated`) counts in drawings too.
+
+`mask-image` takes gradients and pictures, in drawings and on boxes of the page, with the rest of the properties of CSS masks (`mask-size`, `-position`, `-repeat`, `-origin`, `-clip`,
+`-mode`, `-composite`). One picture in the border box is drawn by the painter; everything else becomes pixels when the display list is built (`SvgDrawer::mask_layers`).
+`Paint/Gradients` places a gradient in a box and says its colour at a place, for masks and for the painter.
+
+**Animations** (`<animate>`, `<set>`, `<animateTransform>`, `<animateMotion>`). `SvgMotion` reads them, keeps the clock of a drawing and works out the values; `SvgMoment` puts
+those into the document while the drawing is drawn and takes them out again, without the document counting as changed. `Page::step_objects` draws a drawing again when one of its
+animations is due (`PageObjects::animate`, `motion_wait`), with scripts or without. Begin and end times can be offsets, events (`click`, `id.end` ...) and `beginElement()`; the events
+`beginEvent`, `endEvent` and `repeatEvent` are sent, and `animVal` is live. A `.svg` file in an `<img>` moves too.
+
+**What is under the pointer** is the shape, not the `<svg>`: `svg_elements_at` goes through the drawing as if it drew the one pixel, by the rules of `pointer-events`. Events,
+`elementFromPoint` and `:hover` go by it.
+
+**Where things are.** `svg_place` goes through the drawing the same way to find one element: its box and its matrices. `getBBox()`, `getCTM()`, `getScreenCTM()` and
+`getBoundingClientRect()` of shapes come from it, so they know `viewBox`, CSS transforms, animations, and the place and size of the drawing on the page. For an element that is not
+drawn (`display: none`, in `<defs>`) they go by its attributes only.
+
+**`<foreignObject>`** is a piece of the page in a drawing. `svg_parts` finds where in the drawing it is; the box builder makes a box for it, a child of the one of the `<svg>`
+(`Box::drawn`), with its content in it like any other; layout gives it the size the drawing says and the matrix to its place, and `paint::box_transform` hands that to the painter, to
+hit testing and to scripts. So forms, links and selections work in it. Its limits: it is painted over all shapes of its drawing, also those after it; a clip path, mask or filter of the
+groups around it does not reach it; and it is not drawn inside a `<use>` or in a `.svg` file used as a picture.
+
+A `.svg` file used as a picture is drawn at its natural size and then scaled; a picture that moves shows its first frame in an `<image>`.
+
+## The memory of a script engine
+
+Each window with scripts - the page and every frame - has an engine of its own, which runs the host's scripts (`WebPrelude.cpp` ...) when it starts. That takes about 11 MB. More than
+half of what those scripts allocate is garbage when they are done, so `Vm::settle()` then collects it and gives back the memory kept for new cells and for more properties. Compiled
+code has its lists cut to size (`FunctionCode::shrink_to_fit`) and one entry in its line table for each change of line.
+
+## A picture outlives its page
+
+`PagePicture` is what the view shows and what hit testing looks into. While another page is loading the old picture is still on show, though its `Page` may be gone. So a picture shares
+the document (`SharedPointer`), and reaches the page itself only through a `ShapeLink`, which the page empties when it is destroyed.
 
 ## Measuring while the page loads
 
@@ -100,7 +134,9 @@ box as wide as what is on the page, with transformed boxes where they are drawn.
 bottom; since that bar takes height from the page, it may change its mind only a few times per size of the view. The wheel pushed sideways (`MouseArgs::wheel_x`), Shift with
 the wheel, Left and Right move what is under the pointer or the page, and a page hears the wheel with its `deltaX`.
 
-Not there: what a right-to-left page has beyond its left edge cannot be scrolled to, since positions start at 0 there.
+A page whose `<body>` runs from right to left starts at its right end and grows to the left: scroll positions are 0 and below there, as the standard has it. So does a box with
+`direction: rtl` (`ScrollArea::min_x`). The display list says how far it goes (`DisplayList::left`), and what is past the end such a page starts from cannot be scrolled to, as on
+other pages what is left of their left edge cannot.
 
 ### Ranges and points
 

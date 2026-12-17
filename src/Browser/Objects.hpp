@@ -38,6 +38,7 @@
 #include "Browser/Canvas.hpp"
 #include "Browser/CanvasText.hpp"
 #include "Browser/Svg.hpp"
+#include "Browser/SvgMotion.hpp"
 #include "Browser/ObjectTypes.hpp"
 #include "Browser/Media.hpp"
 #include "Dom/Dom.hpp"
@@ -197,13 +198,16 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
 
   // --- IObjectSource, IObjectPainter
   bool object_info(const dom::Node* element, ObjectInfo* out) override;
+  // Whose styles the drawings have.
+  void set_styles(ISvgStyles* styles) { styles_ = styles; }
+  [[nodiscard]] bool drawing_parts(const dom::Node* svg, List<DrawingPart>* out) override;
   void paint_object(graphics::IRenderer2D& r, uint32_t node, ObjectKind kind, int32_t x, int32_t y, uint32_t w, uint32_t h, const Rect2D& clip) override;
   bool background_image_size(uint32_t node, StringView url, int32_t* width, int32_t* height) override;
   void paint_background_image(graphics::IRenderer2D& r, uint32_t node, StringView url, int32_t x, int32_t y, uint32_t w, uint32_t h, const Rect2D& clip) override;
   // --- CSS pictures (the url() layers of background-image and mask-image): the page names those its display list uses (the address as the style wrote it),
   // then has the ones not tried yet fetched (relative to `base`) before the list is painted. One that cannot be had is not drawn (a mask of it hides its box).
   // The effects of the elements in the page's drawings on a box of the page (make_group_effect).
-  SharedPointer<const paint::IGroupEffect> group_effect(const dom::Node* element, const Style& style, const StyleSheet& sheet, const paint::IRect& box, const paint::IRect& content, ISvgStyles* styles,
+  SharedPointer<const paint::IGroupEffect> group_effect(const dom::Node* element, const Style& style, const StyleSheet& sheet, const paint::EffectBoxes& boxes, const paint::IRect& drawn, ISvgStyles* styles,
                                                         IObjectEnvironment& env, StringView base);
   void want_css_image(StringView url);
   void fetch_css_images(IObjectEnvironment& env, StringView base);
@@ -212,6 +216,24 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   void set_accelerated(bool accelerated) { accelerated_ = accelerated; }
   bool accelerated() const { return accelerated_; }
   void set_now(uint64_t now_ms) { now_ms_ = now_ms; }
+
+  // --- Drawings (<svg>): what moves in them, and where their shapes are
+  // Draws those again whose animations have gone on; after update().
+  void animate(dom::Document& doc, ISvgStyles* styles, IObjectEnvironment& env, StringView base);
+  // How long until animate() has something to do, in ms; below 0: nothing moves by itself.
+  double motion_wait();
+  // An event happened at an element: animations may wait for it.
+  void heard(dom::Document& doc, const dom::Node* target, StringView type, bool bubbles, uint64_t now_ms);
+  // The elements at a place of a drawing (svg_elements_at).
+  [[nodiscard]] bool elements_in_svg(dom::Document& doc, uint32_t serial, double fx, double fy, ISvgStyles* styles, List<uint32_t>* out);
+  // What scripts ask of the animations. Of an <svg>: its time, setting it, pausing. Of an animation element: beginning and ending it, its times.
+  enum class MotionCall : uint8_t { Time, SetTime, Pause, Resume, Paused, Begin, End, StartTime, Duration, Target };
+  // False if there is no answer (no such animation, or no time).
+  bool motion_call(dom::Document& doc, const dom::Node* element, MotionCall what, double argument, double* answer);
+  // What the animations make of an attribute at this time (animVal). False if they leave it alone.
+  // Where an element of a drawing on the page is in it, as the animations have it now. False if it is in none, or not shown there.
+  [[nodiscard]] bool place_in_svg(dom::Document& doc, const dom::Node* element, ISvgStyles* styles, SvgPlace* out);
+  bool motion_value(dom::Document& doc, const dom::Node* element, StringView attribute, ISvgStyles* styles, String* out);
 
   // --- Pictures (script side)
   struct ImageState {
@@ -303,6 +325,8 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
     explicit CachedImage(allocators::IAllocator& a) : url(a), image(a) {}
     String url;
     media::Image image;
+    UniquePointer<SvgFile> moving;   // (a drawing with animations: it is drawn again as they go on)
+    uint32_t drawings = 0;           // how often that was
     bool ok = false;
     uint64_t started_ms = 0;
   };
@@ -357,12 +381,16 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
     int64_t position_us = 0;
   };
   struct SvgSlot {
-    SvgSlot() = default;
+    explicit SvgSlot(allocators::IAllocator& a) : motion(a) {}
     uint32_t serial = 0, width = 0, height = 0;
     uint64_t version = 0;       // the version of the document it was drawn for
     uint64_t fonts = 0;         // (and ICanvasFonts::fonts_version())
     bool seen = false;
     UniquePointer<CanvasBitmap> bitmap;
+    SvgMotion motion;
+    uint64_t motion_version = 0;   // the version of the document the animations were read from
+    uint64_t clock_ms = 0;         // until when they have been moved along
+    double due = SvgMotion::kNever;   // when it looks different next, in the time of the drawing
   };
   struct CssImage {
     explicit CssImage(allocators::IAllocator& a) : url(a) {}
@@ -383,6 +411,10 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   VideoSlot* ensure_video(uint32_t serial);   // (a script can set the volume or the rate of an element before the page has been drawn: the slot is made then)
   CanvasSlot* find_canvas(uint32_t serial);
   SvgSlot* find_svg(uint32_t serial);
+  void paint_svg(SvgSlot& slot, dom::Node* n, ISvgStyles* styles, IObjectEnvironment& env, StringView base);
+  // The slot of the drawing an element is in, its animations read from the document as it is now and moved along to now. Null if it has none.
+  SvgSlot* drawing_of(dom::Document& doc, const dom::Node* n);
+  void move_svg(SvgSlot& slot);
   void sync_svg(dom::Document& doc, dom::Node* n, ISvgStyles* styles, IObjectEnvironment& env, StringView base);
   // The picture of an <image> or <feImage> in a drawing. (A class of its own hands them out, with what is needed to load them.)
   class SvgPictures;
@@ -414,6 +446,7 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   void draw_cues(graphics::IRenderer2D& r, VideoSlot& v, int32_t x, int32_t y, uint32_t w, uint32_t h);
   void draw_video(graphics::IRenderer2D& r, VideoSlot& v, int32_t x, int32_t y, uint32_t w, uint32_t h, const Rect2D& clip, bool pip_view = false);
   uint32_t image_frame(const CachedImage& c) const;
+  uint32_t image_key(const CachedImage& c) const;
   void release_scaled(Scaled* s);
 
   allocators::IAllocator& allocator_;
@@ -451,6 +484,7 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   MediaEnvironment media_;     // of the last sync()
   uint64_t image_pixels_ = 0;   // the decoded pixels of the pictures kept (frames counted): a page of many photos stays under kMaxTotalImagePixels
   ICanvasFonts* fonts_ = nullptr;
+  ISvgStyles* styles_ = nullptr;
   bool dirty_ = false, accelerated_ = false;   // (dirty_: everything is to be drawn again)
   // The elements whose picture alone changed since take_changes() (a video frame): only where they are is drawn again. A full list is everything.
   static constexpr uint32_t kMaxChanged = 16;

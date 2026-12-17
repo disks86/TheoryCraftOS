@@ -1483,7 +1483,7 @@ enum Prop : uint16_t {
   pAnimationName, pAnimationDuration, pAnimationTimingFunction, pAnimationDelay, pAnimationIterationCount, pAnimationDirection, pAnimationFillMode, pAnimationPlayState,
   pFilter, pBackdropFilter, pClipPath, pWritingMode, pDirection, pUnicodeBidi, pColorScheme, pScrollSnapType, pScrollSnapAlign, pScrollSnapStop, pOverscrollBehaviorX, pOverscrollBehaviorY,
   pScrollBehavior, pContainerType, pContainerName, pQuotes, pTabSize, pMixBlendMode, pContain, pAccentColor, pAppearance, pWillChange,
-  pMaskImage, pMaskSize, pMaskPosition, pMaskRepeat,
+  pMaskImage, pMaskSize, pMaskPosition, pMaskRepeat, pMaskClip, pMaskOrigin, pMaskComposite, pMaskMode,
   // logical longhands: they mean a physical side given the direction and the writing mode (see physical_of)
   pMarginBlockStart, pMarginBlockEnd, pMarginInlineStart, pMarginInlineEnd, pPaddingBlockStart, pPaddingBlockEnd, pPaddingInlineStart, pPaddingInlineEnd,
   pInsetBlockStart, pInsetBlockEnd, pInsetInlineStart, pInsetInlineEnd, pInlineSize, pBlockSize, pMinInlineSize, pMinBlockSize, pMaxInlineSize, pMaxBlockSize,
@@ -1637,6 +1637,8 @@ const PropertyName kProperties[] = {
     {"contain", pContain}, {"accent-color", pAccentColor}, {"appearance", pAppearance}, {"-webkit-appearance", pAppearance}, {"will-change", pWillChange},
     {"mask", pMask}, {"-webkit-mask", pMask}, {"mask-image", pMaskImage}, {"-webkit-mask-image", pMaskImage}, {"mask-size", pMaskSize}, {"-webkit-mask-size", pMaskSize},
     {"mask-position", pMaskPosition}, {"-webkit-mask-position", pMaskPosition}, {"mask-repeat", pMaskRepeat}, {"-webkit-mask-repeat", pMaskRepeat},
+    {"mask-clip", pMaskClip}, {"-webkit-mask-clip", pMaskClip}, {"mask-origin", pMaskOrigin}, {"-webkit-mask-origin", pMaskOrigin}, {"mask-composite", pMaskComposite},
+    {"-webkit-mask-composite", pMaskComposite}, {"mask-mode", pMaskMode}, {"transform-box", pSvg},
 };
 
 Prop property_from_name(StringView name) {
@@ -1656,7 +1658,7 @@ uint32_t longhands_of(Prop p, Prop* out) {
       add(pBackgroundColor); add(pBackgroundImage); add(pBackgroundPosition); add(pBackgroundSize); add(pBackgroundRepeat); add(pBackgroundOrigin); add(pBackgroundClip);
       add(pBackgroundAttachment);
       break;
-    case pMask: add(pMaskImage); add(pMaskPosition); add(pMaskSize); add(pMaskRepeat); break;
+    case pMask: add(pMaskImage); add(pMaskPosition); add(pMaskSize); add(pMaskRepeat); add(pMaskClip); add(pMaskOrigin); add(pMaskComposite); add(pMaskMode); break;
     case pFont:
       add(pFontStyle); add(pFontWeight); add(pFontSize); add(pLineHeight); add(pFontFamily); add(pFontStretch);
       for (int i = pFontVariantCaps; i <= pFontOpticalSizing; ++i) add(static_cast<Prop>(i));
@@ -1807,6 +1809,10 @@ void copy_property(Prop p, const Style& from, Style* to) {
     case pMaskSize: to->mask_size = from.mask_size; break;
     case pMaskPosition: to->mask_position = from.mask_position; break;
     case pMaskRepeat: to->mask_repeat = from.mask_repeat; break;
+    case pMaskClip: to->mask_clip = from.mask_clip; break;
+    case pMaskOrigin: to->mask_origin = from.mask_origin; break;
+    case pMaskComposite: to->mask_composite = from.mask_composite; break;
+    case pMaskMode: to->mask_mode = from.mask_mode; break;
     case pTransform: to->transform_value = from.transform_value; break;
     case pTranslate: to->translate = from.translate; break;
     case pRotate: to->rotate = from.rotate; break;
@@ -2916,6 +2922,33 @@ bool parse_bg_box(StringView t, bool allow_text, BackgroundBox* out) {
   if (t.equals_ignore_case("content-box")) { *out = BackgroundBox::ContentBox; return true; }
   if (allow_text && t.equals_ignore_case("text")) { *out = BackgroundBox::Text; return true; }
   return false;
+}
+
+// The boxes of a mask: those of a background, and the ones drawings have (for a box of a page they are the content box and the border box).
+bool parse_mask_box(StringView t, BackgroundBox* out, BackgroundLayer::DrawingBox* drawing = nullptr, bool clip = false) {
+  t = t.trimmed();
+  const bool stroke = t.equals_ignore_case("stroke-box"), view = t.equals_ignore_case("view-box"), fill = t.equals_ignore_case("fill-box");
+  if (stroke || view || fill) *out = fill ? BackgroundBox::ContentBox : BackgroundBox::BorderBox;
+  else if (!parse_bg_box(t, false, out)) return false;
+  if (drawing) *drawing = view ? BackgroundLayer::View : stroke || (clip && *out == BackgroundBox::BorderBox) ? BackgroundLayer::Stroke : BackgroundLayer::Fill;
+  return true;
+}
+
+bool parse_mask_composite(StringView t, BackgroundLayer::Composite* out) {
+  static const struct { const char* name; BackgroundLayer::Composite value; } kNames[] = {
+      {"add", BackgroundLayer::Add}, {"subtract", BackgroundLayer::Subtract}, {"intersect", BackgroundLayer::Intersect}, {"exclude", BackgroundLayer::Exclude},
+      // (as -webkit-mask-composite has them)
+      {"source-over", BackgroundLayer::Add}, {"source-out", BackgroundLayer::Subtract}, {"source-in", BackgroundLayer::Intersect}, {"xor", BackgroundLayer::Exclude}};
+  t = t.trimmed();
+  for (const auto& n : kNames)
+    if (t.equals_ignore_case(n.name)) { *out = n.value; return true; }
+  return false;
+}
+
+bool parse_mask_mode(StringView t, bool* luminance) {
+  t = t.trimmed();
+  *luminance = t.equals_ignore_case("luminance");
+  return *luminance || t.equals_ignore_case("alpha") || t.equals_ignore_case("match-source");
 }
 
 bool parse_bg_attachment(StringView t, BackgroundAttachment* out) {
@@ -4248,6 +4281,24 @@ void CssApply::apply_value(Prop p, StringView value) {
         return parse_bg_repeat_item(item, &layer);
       });
       break;
+    case pMaskClip: case pMaskOrigin:
+      keep_list(value, p == pMaskClip ? &style->mask_clip : &style->mask_origin, [&](StringView item) {
+        BackgroundBox box;
+        return parse_mask_box(item, &box) || (p == pMaskClip && eq(item, "no-clip"));
+      });
+      break;
+    case pMaskComposite:
+      keep_list(value, &style->mask_composite, [](StringView item) {
+        BackgroundLayer::Composite how;
+        return parse_mask_composite(item, &how);
+      });
+      break;
+    case pMaskMode:
+      keep_list(value, &style->mask_mode, [](StringView item) {
+        bool luminance;
+        return parse_mask_mode(item, &luminance);
+      });
+      break;
     case pBackgroundClip: case pBackgroundOrigin:
       keep_list(value, p == pBackgroundClip ? &style->background_clip : &style->background_origin, [&](StringView item) {
         BackgroundBox box;
@@ -4658,17 +4709,17 @@ void CssApply::set_overscroll(StringView value, bool x, bool y) {
 }
 
 // background: the layers into the longhand lists (the colour is read separately).
-// background, and mask / -webkit-mask (the same layers; a mask's mode and compositing keywords are not kept, and its boxes are always the border box).
+// background, and mask / -webkit-mask (the same layers, with a mode and a way to be put together; their boxes are the border box unless it says so).
 void CssApply::set_background_shorthand(StringView value, bool mask) {
   String images(sheet.allocator_), positions(sheet.allocator_), sizes(sheet.allocator_), repeats(sheet.allocator_), attachments(sheet.allocator_), origins(sheet.allocator_),
-      clips(sheet.allocator_);
+      clips(sheet.allocator_), composites(sheet.allocator_), modes(sheet.allocator_);
   uint64_t at = 0;
   StringView layer;
   uint32_t layers = 0;
   while (next_comma_part(value, &at, &layer)) {
     if (layers++ >= 16) break;
     String image(sheet.allocator_), position(sheet.allocator_), size(sheet.allocator_), repeat(sheet.allocator_), attachment(sheet.allocator_), origin(sheet.allocator_),
-        clip(sheet.allocator_);
+        clip(sheet.allocator_), composite(sheet.allocator_), mode(sheet.allocator_);
     bool after_slash = false;
     uint64_t k = 0;
     StringView part;
@@ -4699,16 +4750,20 @@ void CssApply::set_background_shorthand(StringView value, bool mask) {
         uint32_t color;
         if (t.equals("/")) { after_slash = true; continue; }
         if (looks_like_image(t)) { image.assign(t); continue; }
-        if (mask && (eq(t, "alpha") || eq(t, "luminance") || eq(t, "match-source") || eq(t, "add") || eq(t, "subtract") || eq(t, "intersect") || eq(t, "exclude") ||
-                     eq(t, "no-clip")))
-          continue;
+        if (mask) {
+          BackgroundLayer::Composite how;
+          bool luminance;
+          if (parse_mask_composite(t, &how)) { composite.assign(t); continue; }
+          if (parse_mask_mode(t, &luminance)) { mode.assign(t); continue; }
+          if (eq(t, "no-clip")) { clip.assign(t); continue; }
+        }
         if (eq(t, "repeat-x") || eq(t, "repeat-y") || repeat_keyword(t, &rm)) {
           if (!repeat.empty()) repeat.push_back(' ');
           repeat.append(t);
         } else if (parse_bg_attachment(t, &att)) {
           attachment.assign(t);
-        } else if (parse_bg_box(t, true, &box)) {
-          if (origin.empty()) { origin.assign(t); if (box != BackgroundBox::Text) clip.assign(t); }
+        } else if (mask ? parse_mask_box(t, &box) : parse_bg_box(t, true, &box)) {
+          if (origin.empty()) { origin.assign(t); if (box != BackgroundBox::Text && !eq(clip.view(), "no-clip")) clip.assign(t); }
           else clip.assign(t);
         } else if (parse_color(t, &color) || eq(t, "currentcolor")) {
           continue;
@@ -4728,7 +4783,9 @@ void CssApply::set_background_shorthand(StringView value, bool mask) {
     if (size.empty() || !parse_bg_size_item(size.view(), eval, &probe)) size.assign("auto");
     if (repeat.empty() || !parse_bg_repeat_item(repeat.view(), &probe)) repeat.assign("repeat");
     if (attachment.empty()) attachment.assign("scroll");
-    if (origin.empty()) origin.assign("padding-box");
+    if (origin.empty()) origin.assign(mask ? "border-box" : "padding-box");
+    if (composite.empty()) composite.assign("add");
+    if (mode.empty()) mode.assign("match-source");
     if (clip.empty()) clip.assign("border-box");
     auto add = [](String* list, const String& item) {
       if (!list->empty()) list->append(", ");
@@ -4741,6 +4798,8 @@ void CssApply::set_background_shorthand(StringView value, bool mask) {
     add(&attachments, attachment);
     add(&origins, origin);
     add(&clips, clip);
+    add(&composites, composite);
+    add(&modes, mode);
   }
   if (layers == 0) return;
   if (mask) {
@@ -4749,6 +4808,10 @@ void CssApply::set_background_shorthand(StringView value, bool mask) {
     keep_text(positions.view(), &style->mask_position);
     keep_text(sizes.view(), &style->mask_size);
     keep_text(repeats.view(), &style->mask_repeat);
+    keep_text(clips.view(), &style->mask_clip);
+    keep_text(origins.view(), &style->mask_origin);
+    keep_text(composites.view(), &style->mask_composite);
+    keep_text(modes.view(), &style->mask_mode);
     return;
   }
   if (eq(images.view(), "none")) style->background_image = TextRef();
@@ -5560,9 +5623,20 @@ bool StyleSheet::mask_layers(const Style& style, List<BackgroundLayer>* out) con
   as_background.background_position = style.mask_position;
   as_background.background_repeat = style.mask_repeat;
   if (!background_layers(as_background, out)) return false;
-  for (BackgroundLayer& layer : *out) layer.origin = layer.clip = BackgroundBox::BorderBox;
+  uint64_t i = 0;
+  for (BackgroundLayer& layer : *out) {
+    layer.origin = layer.clip = BackgroundBox::BorderBox;
+    StringView item;
+    if (list_item(text(style.mask_clip), i, &item)) layer.unclipped = !parse_mask_box(item, &layer.clip, &layer.drawing_clip, true);
+    if (list_item(text(style.mask_origin), i, &item)) parse_mask_box(item, &layer.origin, &layer.drawing_origin);
+    if (list_item(text(style.mask_composite), i, &item)) parse_mask_composite(item, &layer.composite);
+    if (list_item(text(style.mask_mode), i, &item)) parse_mask_mode(item, &layer.luminance);
+    ++i;
+  }
   return true;
 }
+
+bool StyleSheet::parse_transform_origin(StringView value, AxisPos* x, AxisPos* y) { return parse_position(value.trimmed(), EvalContext(), x, y); }
 
 bool StyleSheet::background_layers(const Style& style, List<BackgroundLayer>* out) const {
   const EvalContext ctx = eval_for(style, viewport_w_, viewport_h_);
@@ -7024,6 +7098,9 @@ void StyleSheet::each_svg_declaration(const dom::Node* element, StringView inlin
       case pClipPath: name = "clip-path"; break;
       case pMask: name = "mask"; break;
       case pMaskImage: name = "mask"; break;
+      case pTransform: name = "transform"; break;
+      case pTransformOrigin: name = "transform-origin"; break;
+      case pPointerEvents: name = "pointer-events"; break;
       case pOverflow: name = "overflow"; break;
       case pOverflowX: name = "overflow"; break;
       case pLetterSpacing: name = "letter-spacing"; break;
@@ -7041,6 +7118,8 @@ void StyleSheet::each_svg_declaration(const dom::Node* element, StringView inlin
   };
   for (int pass = 0; pass < 2; ++pass) {
     const bool important = pass == 1;
+    if (important)   // (what animations say comes after everything that is not important)
+      for_each_declaration(element->animated.view(), [&](StringView name, StringView value, bool) { tell(property_from_name(name), name, value); });
     for (uint32_t m = 0; m < matches.count; ++m) {
       const Rule& rule = rules_[selectors_.tag(matches.ordered[pass][m])];
       for (uint32_t d = 0; d < rule.declaration_count; ++d) {

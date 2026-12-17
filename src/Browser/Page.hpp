@@ -167,7 +167,7 @@ class IPageEnvironment : public IObjectEnvironment {
   ~IPageEnvironment() = default;
 };
 
-class Page final : public script::IHost, public IDomHost, public dom::IScriptRunner, public IStyleSource, public IFrameSource, public IContainerSizes, private ISvgStyles, private ICanvasFonts, private paint::IFramePictures, private paint::IGroupEffects {
+class Page final : public script::IHost, public IDomHost, public dom::IScriptRunner, public IStyleSource, public IFrameSource, public IContainerSizes, private ISvgStyles, private ICanvasFonts, private paint::IFramePictures, private paint::IGroupEffects, private IShapeFinder {
  public:
   static constexpr uint32_t kMaxExternalScripts = 96, kMaxStyleSheets = 32;
   static constexpr uint64_t kMaxScriptBytes = 16u << 20, kMaxStyleSheetBytes = 8u << 20;   // (a big site's script bundle is 10 MB, its style sheet 4: what a fetch may return is capped at 16 MiB by the loader)
@@ -373,7 +373,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool layout_ready() override { return pictured_; }
   bool confirm(StringView text) override { return env_.confirm(text); }
   void scroll_to(int32_t x, int32_t y) override;
-  bool page_extent(int32_t* width, int32_t* height) override;
+  bool page_extent(int32_t* width, int32_t* height, int32_t* left) override;
   bool pip_supported() override { return env_.pip_supported(); }
   dom::Node* pip_element() override;
   int pip_request(dom::Node* video, uint32_t* width, uint32_t* height) override;
@@ -493,7 +493,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
 
   bool start_engine();
   // (paint::IGroupEffects)
-  SharedPointer<const paint::IGroupEffect> group_effect(uint32_t node, const Style& style, const paint::IRect& box, const paint::IRect& content) override;
+  SharedPointer<const paint::IGroupEffect> group_effect(uint32_t node, const Style& style, const paint::EffectBoxes& boxes, const paint::IRect& drawn) override;
   // (ISvgStyles)
   const StyleSheet& svg_sheet() override { return style_sheet(); }
   bool font_face_set(uint32_t index, StringView family, StringView descriptors, StringView sources) override;
@@ -507,6 +507,10 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   void want_glyphs(font::FontHandle font, StringView text) override;
   uint64_t fonts_version() override { return web_fonts_.version(); }
   bool svg_style(const dom::Node* element, Style* out) override { return computed_style(element, out); }
+  uint32_t element_in_svg(uint32_t serial, double fx, double fy) override;
+  void event_passes(const dom::Node* target, StringView type, bool bubbles) override;
+  bool svg_place(dom::Node* element, SvgPlace* out, double* screen) override;
+  bool motion_value(const dom::Node* element, StringView attribute, String* out) override { return objects_.motion_value(doc_, element, attribute, this, out); }
   void find_scroll_target();
   void resolve_scroll_target();
   // Moves what is inside the boxes of `tree` (just laid out) that are scrolled (and scrolls the ones a target is in to it). Keeps where they are. False if memory
@@ -690,6 +694,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   String address_, log_, first_error_, title_text_, written_;
   // (Shared with the pictures of the page around this one: they find the links of a frame in it, also when the frame has gone somewhere else. `no_doc_` stands in
   // when there was no memory for it.)
+  SharedPointer<ShapeLink> shape_link_;   // to this page, for the pictures of it
   SharedPointer<dom::Document> own_doc_;
   dom::Document no_doc_;
   dom::Document& doc_;
@@ -717,7 +722,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool fragment_pending_ = false;
   bool hidden_ = false;   // see set_visible()
   struct BoxRect {
-    double x = 0, y = 0, width = 0, height = 0, content_width = 0, content_height = 0, padding_left = 0, padding_top = 0;
+    double x = 0, y = 0, width = 0, height = 0, content_width = 0, content_height = 0, padding_left = 0, padding_top = 0, content_left = 0, content_top = 0;
     bool clips = false;   // overflow other than visible
     bool pieces = false;  // an inline box: what its pieces on the lines cover together
     bool window = false;  // it is fixed to the window: (x, y) is a place in the window, not on the page
@@ -743,6 +748,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   };
   List<paint::Affine> places_;               // from a place in a box as it was laid out to where it is drawn (the first moves nothing)
   NodeBox bounds_of(uint32_t place, const NodeBox& box) const;   // the rectangle `box`, which is at `place`, takes up on the page as it is drawn
+  static NodeBox bounds_under(const paint::Affine& m, const NodeBox& box);   // ... once `m` moved it
   List<InlinePiece> inline_pieces_;          // where the inline elements are on each line
   // The part of a text node that is on one line. What is in it is not kept: it is worked out from the text and the style again when a script asks for a Range.
   struct TextPiece {
@@ -785,13 +791,14 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   int64_t layout_credit_us_ = kMostLayoutCredit;   // the time layouts for scripts may still take (refresh_geometry)
   static constexpr int64_t kMostLayoutCredit = 2000000;
   paint::ScrollOffset scroll_;
-  int32_t extent_w_ = 0, extent_h_ = 0;   // the size of the page with all that is on it, as it was last laid out
+  int32_t extent_left_ = 0, extent_w_ = 0, extent_h_ = 0;   // the size of the page with all that is on it, as it was last laid out
   bool page_sticks_ = false;   // a box of the page sticks to the window: where it is depends on scroll_
   void record_geometry(const layout::BoxTree& tree);
   void record_inline_boxes(const layout::BoxTree& tree, const layout::Box& container, int64_t x100, int64_t y100, bool window, uint32_t place);
   // How far the page is scrolled as its scripts see it (window.scrollTo() holds for them at once, before the window has followed).
   paint::ScrollOffset window_scroll() const { return bindings_ ? paint::ScrollOffset{bindings_->scroll_x(), bindings_->scroll_y()} : scroll_; }
   void mark_target(dom::Node* target);
+  uint32_t quiet_node_ = 0;    // the element the pointer is over, where no script hears of it
   uint32_t target_node_ = 0;   // the element the fragment of the address names (:target)
   // The boxes on the page that scroll: where each was scrolled to, what the last layout made of them, and the elements that are to hear of it (`scroll`).
   paint::ScrollOffsets scroll_offsets_;

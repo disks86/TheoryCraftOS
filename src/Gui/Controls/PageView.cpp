@@ -151,7 +151,8 @@ paint::ScrollOffset PageView::furthest() const {
 void PageView::scroll_to_pixel(paint::ScrollOffset to) {
   UiGuard lock(this);
   const paint::ScrollOffset before = scroll_, most = furthest();
-  scroll_ = {to.x < 0 ? 0 : to.x > most.x ? most.x : to.x, to.y < 0 ? 0 : to.y > most.y ? most.y : to.y};
+  const int32_t least = leftmost();
+  scroll_ = {to.x < least ? least : to.x > most.x ? most.x : to.x, to.y < 0 ? 0 : to.y > most.y ? most.y : to.y};
   sync_scroll_bar();
   invalidate();
   if (scroll_ != before) fire(scroll_handler_);
@@ -161,7 +162,7 @@ void PageView::settle_bars() {
   constexpr uint8_t kMostFlips = 4;
   // (wider than what it was laid out for: after the view got another size the page that fits it is on its way)
   const int64_t fits = !picture_ ? 0 : picture_->viewport_width > 0 ? int64_t{picture_->viewport_width} * picture_->zoom / 100 + 1 : int64_t{bounds_.width} - ScrollBar::kThickness;
-  const bool wide = picture_mode_ && picture_ && picture_->width() > fits && static_cast<int32_t>(bounds_.height) > 3 * ScrollBar::kThickness;
+  const bool wide = picture_mode_ && picture_ && picture_->width() - picture_->left() > fits && static_cast<int32_t>(bounds_.height) > 3 * ScrollBar::kThickness;
   if (wide == wide_ || (!wide && picture_mode_ && wide_flips_ >= kMostFlips)) return;
   wide_ = wide;
   wide_flips_ += wide_flips_ < kMostFlips;
@@ -212,7 +213,8 @@ void PageView::measure() {
   }
   if (picture_mode_) {
     const paint::ScrollOffset most = furthest();
-    scroll_ = {scroll_.x > most.x ? most.x : scroll_.x, scroll_.y > most.y ? most.y : scroll_.y};
+    const int32_t least = leftmost();
+    scroll_ = {scroll_.x > most.x ? most.x : scroll_.x < least ? least : scroll_.x, scroll_.y > most.y ? most.y : scroll_.y};
     return;
   }
   const int32_t w = static_cast<int32_t>(bounds_.width) - ScrollBar::kThickness - 2 * kMargin, h = static_cast<int32_t>(bounds_.height);
@@ -233,8 +235,8 @@ void PageView::sync_scroll_bar() {
     scroll_bar_.set_step(40);
     scroll_bar_.set_metrics(picture_ ? picture_->height() : 0, viewport_h_);
     scroll_bar_.set_value(scroll_.y);
-    across_bar_.set_metrics(picture_ ? picture_->width() : 0, viewport_w_);
-    across_bar_.set_value(scroll_.x);
+    across_bar_.set_metrics(picture_ ? furthest().x - leftmost() + viewport_w_ : 0, viewport_w_);
+    across_bar_.set_value(scroll_.x - leftmost());
     syncing_ = false;
     return;
   }
@@ -274,7 +276,7 @@ void PageView::scroll_changed(void* self, Control&) {
   if (v->syncing_) return;
   if (v->picture_mode_) {
     const paint::ScrollOffset before = v->scroll_;
-    v->scroll_ = {v->across_bar_.value(), v->scroll_bar_.value()};
+    v->scroll_ = {v->across_bar_.value() + v->leftmost(), v->scroll_bar_.value()};
     v->invalidate();
     if (v->scroll_ != before) v->fire(v->scroll_handler_);
     return;
@@ -459,7 +461,7 @@ paint::ScrollArea* PageView::area_at(int32_t x, int32_t y, bool bar, bool* verti
 }
 
 bool PageView::move_area(paint::ScrollArea* area, int32_t x, int32_t y) {
-  x = x < 0 ? 0 : x > area->max_x ? area->max_x : x;
+  x = x < area->min_x ? area->min_x : x > area->max_x ? area->max_x : x;
   y = y < 0 ? 0 : y > area->max_y ? area->max_y : y;
   if (x == area->x && y == area->y) return false;
   area->x = x;
@@ -481,7 +483,7 @@ bool PageView::take_area_scroll(uint32_t* node, int32_t* x, int32_t* y) {
   const uint32_t zoom = picture_zoom();
   // (the end of the box stays its end, whatever the rounding)
   const paint::ScrollArea* a = area_of(r.node);
-  *x = to_css(r.x, zoom) + (a && r.x == a->max_x && zoom != 100);
+  *x = to_css(r.x, zoom) + (zoom == 100 || !a || r.x == 0 ? 0 : r.x == a->max_x ? 1 : r.x == a->min_x ? -1 : 0);
   *y = to_css(r.y, zoom) + (a && r.y == a->max_y && zoom != 100);
   return true;
 }
@@ -494,7 +496,7 @@ bool PageView::scroll_area_by(int32_t x, int32_t y, int32_t across, int32_t down
   for (uint64_t i = areas_.count(); i > 0; --i) {
     paint::ScrollArea& a = areas_[i - 1];
     if (a.node != from && !is_in_area(from, a.node)) continue;
-    const bool moves_x = a.has_bar_x() && (across < 0 ? a.x > 0 : across > 0 && a.x < a.max_x), moves_y = a.has_bar_y() && (down < 0 ? a.y > 0 : down > 0 && a.y < a.max_y);
+    const bool moves_x = a.has_bar_x() && (across < 0 ? a.x > a.min_x : across > 0 && a.x < a.max_x), moves_y = a.has_bar_y() && (down < 0 ? a.y > 0 : down > 0 && a.y < a.max_y);
     if (moves_x || moves_y) return move_area(&a, a.x + (moves_x ? across : 0), a.y + (moves_y ? down : 0));
   }
   return false;

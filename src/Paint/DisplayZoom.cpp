@@ -112,6 +112,7 @@ void DisplayList::zoom(uint32_t percent) {
   }
   width_ = z(width_);
   height_ = z(height_);
+  left_ = z(left_);
 }
 
 }  // namespace paint

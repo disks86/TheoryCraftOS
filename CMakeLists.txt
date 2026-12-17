@@ -625,6 +625,7 @@ add_executable(BOOTX64
   src/Browser/Objects.cpp
   src/Browser/MseClip.cpp
   src/Browser/Svg.cpp
+  src/Browser/SvgMotion.cpp
   src/Browser/SvgFilter.cpp
   src/Dom/Dom.cpp
   src/Dom/LiveRanges.cpp
@@ -735,6 +736,7 @@ add_executable(BOOTX64
   src/Paint/HitTest.cpp
   src/Paint/DisplayZoom.cpp
   src/Paint/Raster.cpp
+  src/Paint/Gradients.cpp
   src/Paint/PainterEffects.cpp
   src/Browser/Url.cpp
   src/Browser/HttpPageLoader.cpp

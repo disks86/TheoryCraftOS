@@ -1265,16 +1265,16 @@ NATIVE(fs_element) {
 
 }  // namespace
 
-// Scrolls the page. NaN and the infinities count as 0. It goes no further to the right than there is something; how far down it goes is for the window to say.
+// Scrolls the page. NaN and the infinities count as 0. It goes no further to the side than there is something; how far down it goes is for the window to say.
 void scroll_window(DomBindings::Impl& c, double x, double y) {
-  const auto whole = [](double v) { return !(v > 0) || v - v != 0 ? 0 : v > 100000000 ? 100000000 : static_cast<int32_t>(v + 0.5); };
-  int32_t to_x = whole(x), width = 0, height = 0;
-  if (to_x > 0) {
-    const int32_t most = c.host.page_extent(&width, &height) && width > c.host.media().width ? width - c.host.media().width : 0;
-    to_x = to_x > most ? most : to_x;
+  const auto whole = [](double v) { return v - v != 0 ? 0 : v > 100000000 ? 100000000 : v < -100000000 ? -100000000 : static_cast<int32_t>(v < 0 ? v - 0.5 : v + 0.5); };
+  int32_t to_x = whole(x), width = 0, height = 0, left = 0;
+  if (to_x != 0) {
+    const int32_t most = c.host.page_extent(&width, &height, &left) && width > c.host.media().width ? width - c.host.media().width : 0;
+    to_x = to_x > most ? most : to_x < left ? left : to_x;
   }
   c.scroll_x = to_x;
-  c.scroll_y = whole(y);
+  c.scroll_y = y > 0 ? whole(y) : 0;
   c.host.scroll_to(c.scroll_x, c.scroll_y);
   update_metrics(c);
 }
@@ -1576,7 +1576,7 @@ void DomBindings::clear_pointer_capture() { impl_->pointer_capture = 0; }
 void DomBindings::set_pointer_buttons(int buttons) { impl_->pointer_buttons = buttons; }
 
 void DomBindings::set_scroll(int32_t x, int32_t y) {
-  impl_->scroll_x = x < 0 ? 0 : x;
+  impl_->scroll_x = x;
   impl_->scroll_y = y < 0 ? 0 : y;
   bind::update_metrics(*impl_);
 }

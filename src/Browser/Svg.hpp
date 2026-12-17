@@ -23,16 +23,17 @@
 //   text        tspan with its own style; x, y, dx, dy and rotate (lists of them too), text-anchor, dominant-baseline, alignment-baseline, baseline-shift, letter-spacing,
 //               word-spacing, textLength and lengthAdjust of the whole text, white space collapsed or kept (xml:space, white-space); textPath with startOffset and side
 //   filters     the filter property: url(#id) of a <filter> with all its primitives, and the functions (SvgFilter.hpp)
-//   references  clip-path (url() and the basic shapes), mask (luminance and alpha), pattern, marker
+//   references  clip-path (url() and the basic shapes), mask (luminance and alpha; the layers of CSS masks: gradients and pictures), pattern, marker
 //   painting    fill, stroke, paint-order, stroke-width, -linecap, -linejoin, -miterlimit, -dasharray, -dashoffset, fill-rule, opacity, fill-opacity, stroke-opacity, color and
 //               currentColor, opacity of groups as a whole, linearGradient and radialGradient (with their transform and spread, and what href has), display none, visibility hidden
-//   geometry    transform (matrix, translate, scale, rotate, skewX, skewY), viewBox with preserveAspectRatio (meet, slice, none)
+//   geometry    transform (matrix, translate, scale, rotate, skewX, skewY; the CSS properties too, with transform-origin and transform-box), viewBox with preserveAspectRatio (meet, slice, none)
 //   styling     presentation attributes, then style sheets (the page's, or those in the file) and the style attribute
 // (The HTML reader lowercases the names of tags and attributes, so lineargradient, viewbox ... are what it finds.)
 #pragma once
 #include "Browser/Canvas.hpp"
 #include "Browser/CanvasText.hpp"
 #include "Browser/Css.hpp"
+#include "Browser/ObjectTypes.hpp"
 #include "Dom/Dom.hpp"
 #include "Font/FontSet.hpp"
 #include "Media/Image.hpp"
@@ -66,14 +67,46 @@ class ISvgPictures {
 // Draws the content of the <svg> onto `bitmap` (blank, any size): the viewBox is fitted into the bitmap. False if memory ran out.
 // `fonts`: for its text (null: the screen font); it hears which glyphs are drawn. `pictures`: null if it shows only those in data: addresses, as a drawing in a file does.
 bool draw_svg(const dom::Node* svg, CanvasBitmap* bitmap, ISvgStyles* styles = nullptr, ICanvasFonts* fonts = nullptr, ISvgPictures* pictures = nullptr);
-// The effects of the <filter> (with the functions around its url()), <clipPath> and <mask> that the style of an HTML element names; `sheet` has the style.
-// The user space is that of the page with its origin at the corner of `box`, the border box; the element draws in `content`. Null if there are none, or the
+// The effects of the <filter> (with the functions around its url()), <clipPath> and <mask> that the style of an HTML element names, and of the layers of its
+// mask-image; `sheet` has the style. The user space is that of the page with its origin at the corner of the border box; the element draws in `drawn`. Null if there are none, or the
 // property is to be left alone (an address that leads nowhere).
-SharedPointer<const paint::IGroupEffect> make_group_effect(allocators::IAllocator& allocator, const dom::Node* element, const Style& style, const StyleSheet& sheet, const paint::IRect& box,
-                                                           const paint::IRect& content, ISvgStyles* styles, ICanvasFonts* fonts, ISvgPictures* pictures);
+SharedPointer<const paint::IGroupEffect> make_group_effect(allocators::IAllocator& allocator, const dom::Node* element, const Style& style, const StyleSheet& sheet, const paint::EffectBoxes& boxes,
+                                                           const paint::IRect& drawn, ISvgStyles* styles, ICanvasFonts* fonts, ISvgPictures* pictures);
+// The outline of a shape (or the path data `d`, when there is any) as a line through points; `corners` are those where a part of the path ends. False if memory ran out.
+[[nodiscard]] bool svg_outline(allocators::IAllocator& allocator, const dom::Node* shape, StringView d, List<CanvasPoint>* points, List<uint32_t>* corners);
+// The elements of a drawing that are at a place of it, the one in front first: shapes where they are painted (pointer-events says otherwise), text in its cells,
+// pictures. (fx, fy): how far across and down the drawing, from 0 to 1. An element that a <use> shows counts as that <use>. False if memory ran out.
+[[nodiscard]] bool svg_elements_at(allocators::IAllocator& allocator, const dom::Node* svg, double fx, double fy, List<uint32_t>* serials, ISvgStyles* styles = nullptr,
+                                   ICanvasFonts* fonts = nullptr, ISvgPictures* pictures = nullptr);
+// Where an element of a drawing is. False if it is not shown in it (display: none, in <defs>), or if memory ran out.
+[[nodiscard]] bool svg_place(allocators::IAllocator& allocator, const dom::Node* svg, const dom::Node* element, SvgPlace* out, ISvgStyles* styles = nullptr, ICanvasFonts* fonts = nullptr);
+// The pieces of the page in a drawing (<foreignObject>). False if memory ran out.
+[[nodiscard]] bool svg_parts(allocators::IAllocator& allocator, const dom::Node* svg, List<DrawingPart>* out, ISvgStyles* styles = nullptr, ICanvasFonts* fonts = nullptr);
 // Does this file look like an SVG (an <svg> element within its first bytes)?
 bool looks_like_svg(StringView text);
 // Reads an SVG file and draws it as a picture of its natural size (at most 2048 x 2048). False if it is not one.
 bool rasterize_svg(allocators::IAllocator& allocator, StringView text, media::Image* out, font::FontSet* fonts = nullptr);
+
+// The drawing of a .svg file that is used as a picture, for as long as its animations run.
+class SvgFile {
+ public:
+  explicit SvgFile(allocators::IAllocator& allocator);
+  ~SvgFile();
+  SvgFile(const SvgFile&) = delete;
+  SvgFile& operator=(const SvgFile&) = delete;
+
+  // Reads the file. False if it holds no drawing.
+  [[nodiscard]] bool open(StringView text, font::FontSet* fonts);
+  bool moves() const;
+  // Puts what it looks like so many seconds after its start into `out`, which is made as large as the drawing if it is not.
+  [[nodiscard]] bool draw(double seconds, media::Image* out);
+  // When it looks different from what was drawn last (now or before: all the time; 1e300: never).
+  double due() const;
+
+ private:
+  struct Parts;
+  allocators::IAllocator& allocator_;
+  UniquePointer<Parts> parts_;
+};
 
 }  // namespace browser

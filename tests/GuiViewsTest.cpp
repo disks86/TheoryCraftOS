@@ -10044,6 +10044,7 @@ static void test_web_browser() {
     std::string many = "<title>Long</title>";
     for (int i = 0; i < 100; ++i) many += "<p>paragraph " + std::to_string(i) + "</p>";
     make_file(fs, "/long.html", many.c_str());
+    make_file(fs, "/rtl.html", "<title>From the right</title><body dir=rtl style='margin:0'><div style='width:3000px;height:20px'>wide</div><div style='height:3000px'></div></body>");
     make_file(fs, "/wide.html", "<title>Wide</title><body style='margin:0'><div style='width:3000px;height:20px'>wide</div><div style='height:3000px'></div></body>");
     Screen screen(a, 800, 600);
     Theme theme;
@@ -10195,6 +10196,14 @@ static void test_web_browser() {
     b.page().scroll_to(500, 200);
     CHECK(b.navigate("/long.html") && b.page().scroll_x() == 0 && b.page().viewport_height() == tall);
     CHECK(b.go_back() && b.page().scroll_x() == 500 && b.page().scroll_y() == 200);
+    // One from right to left starts at its right end and goes to the left.
+    CHECK(b.navigate("/rtl.html") && b.page().scroll_x() == 0 && b.page().picture()->left() < -1000);
+    w.mouse_wheel_x(origin.x + 100, origin.y + 100, 1);
+    CHECK(b.page().scroll_x() == 0);
+    w.mouse_wheel_x(origin.x + 100, origin.y + 100, -1);
+    CHECK(b.page().scroll_x() == -48);
+    b.page().scroll_to(-500, 200);
+    CHECK(b.navigate("/long.html") && b.page().scroll_x() == 0 && b.go_back() && b.page().scroll_x() == -500 && b.page().scroll_y() == 200);
     CHECK(b.navigate("/long.html"));
     w.set_focus(&b.page());
 

@@ -28,6 +28,7 @@
 #include "Browser/Css.hpp"
 #include "Browser/Fetcher.hpp"
 #include "Browser/Media.hpp"
+#include "Browser/ObjectTypes.hpp"
 #include "Dom/Dom.hpp"
 #include "Kernel/Sync.hpp"
 #include "Script/Vm.hpp"
@@ -123,6 +124,7 @@ class IDomHost {
   // An element whose box scrolls what is in it: where it is, and how far it goes (pixels); the size of what it shows. False if it is no such box.
   struct ScrollBox {
     int32_t x = 0, y = 0, max_x = 0, max_y = 0, width = 0, height = 0;
+    int32_t min_x = 0;   // (below 0 where the content runs from right to left)
   };
   virtual bool scroll_box(dom::Node* node, ScrollBox* out) { (void)node; (void)out; return false; }
   virtual void scroll_box_to(dom::Node* node, int32_t x, int32_t y) { (void)node; (void)x; (void)y; }
@@ -169,7 +171,7 @@ class IDomHost {
   virtual bool confirm(StringView text) = 0;
   virtual void scroll_to(int32_t x, int32_t y) = 0;   // scrollTo(): the position in CSS pixels
   // How large the page is with all that is on it. False while there is nothing to lay it out with.
-  virtual bool page_extent(int32_t* width, int32_t* height) { (void)width; (void)height; return false; }
+  virtual bool page_extent(int32_t* width, int32_t* height, int32_t* left) { (void)width; (void)height; (void)left; return false; }   // (left: 0, or less for a page that goes on to the left)
   // Fullscreen API: can the window do it; the element shown fullscreen (nullptr: none); make an element fullscreen (false if the window would not); leave it.
   // Picture-in-Picture: can the browser do it; the video shown in the window (nullptr: none); put a video in it (0 done, 1 not supported, 2 invalid state: the video has
   // nothing to show yet or is not a video, 3 not allowed: disablePictureInPicture; `width` and `height` get the window's size); take it out.
@@ -227,6 +229,11 @@ class IDomHost {
   virtual bool compile_handler(StringView code, script::Value* function) = 0;
   // The pictures, videos and canvases of the page.
   virtual PageObjects& objects() = 0;
+  // An event is on its way to an element (animations in drawings may wait for it), and what those make of an attribute (PageObjects::motion_value).
+  virtual void event_passes(const dom::Node* target, StringView type, bool bubbles) { (void)target; (void)type; (void)bubbles; }
+  // Where an element of a drawing is in it, and (`screen`, unless it is null: a b c d e f) what takes its user space to the page as it is drawn. False if it is not shown.
+  virtual bool svg_place(dom::Node* element, SvgPlace* out, double* screen) { (void)element; (void)out; (void)screen; return false; }
+  virtual bool motion_value(const dom::Node* element, StringView attribute, String* out) { (void)element; (void)attribute; (void)out; return false; }
   // --- Forms (what is not in the tree: the focus, the open list, the submission)
   virtual dom::Node* focused() = 0;
   // The <iframe> whose page the user is in, or nullptr.

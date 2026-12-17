@@ -166,7 +166,7 @@ class Builder final : public browser::IContainerSizes {
       const bool filtered = b.node == html && (!b.style.filter.empty() || !b.style.backdrop_filter.empty());
       Style plain;   // (a filter on the root element is one on the canvas)
       if (filtered) plain = b.style, plain.filter = plain.backdrop_filter = browser::TextRef();
-      b.holds_fixed = sheet_.holds_fixed(filtered ? plain : b.style);
+      b.holds_fixed = b.drawn || sheet_.holds_fixed(filtered ? plain : b.style);
       b.holds_absolutes = b.holds_fixed || b.style.position != Position::Static;
     }
     tree_.box(root).holds_absolutes = tree_.box(root).holds_fixed = true;
@@ -294,7 +294,11 @@ class Builder final : public browser::IContainerSizes {
       return;
     }
     if (n->is_tag("input") && dom::input_type(n) == dom::InputType::Hidden) return;
-    if (build_control(n, s, parent) || build_replaced(n, s, parent)) return;
+    const uint64_t boxes = tree_.count();
+    if (build_control(n, s, parent) || build_replaced(n, s, parent)) {
+      if (n->is_tag("svg") && options_.objects && !failed_ && tree_.count() > boxes && tree_.box(static_cast<BoxId>(boxes)).kind == BoxKind::Replaced) build_drawing_parts(n, s, static_cast<BoxId>(boxes), depth);
+      return;
+    }
 
     const bool out_of_flow = s.position == Position::Absolute || s.position == Position::Fixed;
     const bool floated = s.float_side != Float::None && !out_of_flow;   // (a positioned box is not floated)
@@ -337,6 +341,65 @@ class Builder final : public browser::IContainerSizes {
     if (n->is_tag("fieldset")) place_legend(id);
     finalize(id);
     failed_ |= !finish_table(tree_, id);
+  }
+
+  // The pieces of the page in a drawing (<foreignObject>): boxes in the one of the svg, moved to where the drawing has them.
+  void build_drawing_parts(const dom::Node* svg, const Style& svg_style, BoxId drawing, uint32_t depth) {
+    List<browser::DrawingPart> parts(allocator());
+    if (!options_.objects->drawing_parts(svg, &parts)) [[unlikely]] {
+      failed_ = true;
+      return;
+    }
+    for (const browser::DrawingPart& part : parts) {
+      const dom::Node* n = doc_.by_serial(part.element);
+      constexpr uint32_t kDeepest = 64;
+      const dom::Node* chain[kDeepest];
+      uint32_t count = 0;
+      for (const dom::Node* p = n; p && p != svg && count < kDeepest; p = p->parent) chain[count++] = p;
+      if (count == 0 || chain[count - 1]->parent != svg || depth + 1 >= options_.max_depth || tree_.count() >= options_.max_boxes) continue;
+      Style s = svg_style;
+      while (count > 0) s = derive(s, chain[--count]);
+      if (s.display == Display::None) continue;
+      OpenScope open(*this, n, &s);
+      // (its place and size are the drawing's affair)
+      const Length none = Length::px(0);
+      s.display = Display::Block;
+      s.inline_box = s.contents = false;
+      if (s.layout != Layout::Flex && s.layout != Layout::Grid) s.layout = Layout::Flow;
+      s.position = Position::Static;
+      s.float_side = Float::None;
+      for (int side = 0; side < 4; ++side) s.margin[side] = none, s.padding[side] = none, s.border_style[side] = browser::BorderStyle::None, s.border_px100[side] = 0;
+      s.min_width = s.min_height = none;
+      s.max_width = s.max_height = Length();
+      s.transform_value = s.translate = s.rotate = s.scale = s.clip_path = s.mask_image = s.filter = browser::TextRef();
+      s.opacity_x1000 = static_cast<uint16_t>((part.opacity < 0 ? 0 : part.opacity > 1 ? 1 : part.opacity) * 1000 + 0.5);
+      s.overflow_x = s.overflow_y = part.clips ? Overflow::Hidden : Overflow::Visible;
+      const auto unit = [](double v) { return static_cast<int32_t>((v < 0 ? 0 : v > 100000 ? 100000 : v) * 100 + 0.5); };
+      s.width = Length::px(unit(part.width));
+      s.height = Length::px(unit(part.height));
+      s.sizing = browser::BoxSizing::ContentBox;
+      const BoxId id = tree_.create(BoxKind::Block, n->serial, s);
+      if (id == kNoBox || !tree_.append(drawing, id)) [[unlikely]] {
+        failed_ = true;
+        return;
+      }
+      Box& b = tree_.box(id);
+      b.drawn = UniquePointer<Box::Drawn>::make(allocator());
+      if (!b.drawn) [[unlikely]] {
+        failed_ = true;
+        return;
+      }
+      b.drawn->width = LayoutUnit::from_px100(s.width.px100);
+      b.drawn->height = LayoutUnit::from_px100(s.height.px100);
+      for (int i = 0; i < 6; ++i) b.drawn->natural[i] = part.matrix[i];
+      b.establishes_bfc = b.holds_absolutes = b.holds_fixed = true;
+      if (part.drawing_clips) tree_.box(drawing).style.overflow_x = tree_.box(drawing).style.overflow_y = Overflow::Hidden;
+      add_pseudo(n, s, id, PseudoElement::Before);
+      build_children(n, s, id, depth + 1);
+      add_pseudo(n, s, id, PseudoElement::After);
+      finalize(id);
+      failed_ |= !finish_table(tree_, id);
+    }
   }
 
   // --- form controls

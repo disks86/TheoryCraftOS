@@ -31,6 +31,21 @@
 
 namespace browser {
 
+// Knows which shape of a drawing (<svg>) is at a place of it.
+class IShapeFinder {
+ public:
+  // (fx, fy): how far across and down the drawing, from 0 to 1. 0: none is there. `serial` may be of an element in a frame; so is the answer then.
+  virtual uint32_t element_in_svg(uint32_t serial, double fx, double fy) = 0;
+
+ protected:
+  ~IShapeFinder() = default;
+};
+
+// What a page and the pictures of it share: the page takes itself out when it goes, so a picture that is still on show then asks nobody.
+struct ShapeLink {
+  IShapeFinder* page = nullptr;
+};
+
 class PagePicture {
  public:
   explicit PagePicture(allocators::IAllocator& allocator) : list(allocator), scroll_areas(allocator), frames(allocator) {}
@@ -40,7 +55,8 @@ class PagePicture {
   paint::DisplayList list;
   SharedPointer<const font::WebFontList> fonts;   // the fonts the page brings: who measures or paints the list has its font set use them (FontSet::use_web_fonts)
   List<paint::ScrollArea> scroll_areas;      // the boxes on the page that scroll by themselves, one inside another after it
-  const dom::Document* document = nullptr;   // the page's tree (finds the element a text belongs to, and links); valid while the page is
+  SharedPointer<const ShapeLink> shapes;
+  SharedPointer<const dom::Document> document;   // the page's tree (finds the element a text belongs to, and links): it stays for as long as the picture does
   // The pages shown in its <iframe>s, and in theirs. The serials of their elements in `list` and `scroll_areas` have the number of the page above their own (Dom/FrameSerial.hpp).
   struct Frame {
     explicit Frame(allocators::IAllocator& allocator) : address(allocator) {}
@@ -67,7 +83,7 @@ class PagePicture {
   }
   // The tree an element is in, the element, and whether it is inside of another one (or that one itself), also through the frames around it.
   const dom::Document* document_of(uint32_t serial) const {
-    if (dom::frame_tag_of(serial) == 0) return document;
+    if (dom::frame_tag_of(serial) == 0) return document.get();
     const Frame* f = frame_of(serial);
     return f ? f->document.get() : nullptr;
   }
@@ -89,11 +105,17 @@ class PagePicture {
   // What is at a place of the list while the page is scrolled to `window`: an element of the page or of one in a frame.
   bool hit(int32_t x, int32_t y, paint::ScrollOffset window, paint::HitResult* out) const {
     if (!paint::hit_test(list, nullptr, x, y, out, window)) return false;
+    if (shapes && shapes->page && out->object && out->rect.width > 0 && out->rect.height > 0) {
+      const dom::Node* n = node(out->node);
+      if (n && n->is_tag("svg"))
+        if (const uint32_t shape = shapes->page->element_in_svg(out->node, (out->local_x + 0.5) / out->rect.width, (out->local_y + 0.5) / out->rect.height)) out->node = shape;
+    }
     paint::find_element(document_of(out->node), out);
     return true;
   }
 
   int32_t width() const { return list.width(); }
+  int32_t left() const { return list.left(); }   // where it starts: 0, or less for a page from right to left with something past its left edge
   int32_t height() const { return list.height(); }
 };
 

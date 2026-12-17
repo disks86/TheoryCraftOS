@@ -369,7 +369,9 @@ bool inline_handler(DomBindings::Impl& c, dom::Node* node, JsObject* wrapper, St
   Vm& vm = c.vm;
   String name(vm.allocator());
   name.append("on");
-  name.append(type);
+  // (those of animations are written without the second half: onbegin for beginEvent)
+  const bool motion = type == StringView("beginEvent") || type == StringView("endEvent") || type == StringView("repeatEvent");
+  name.append(motion ? type.first(type.size() - 5) : type);
   Value v;
   if (vm.get_plain(wrapper, vm.intern(name.view()), &v) && Vm::is_callable(v)) {
     *out = v;
@@ -643,6 +645,7 @@ bool dispatch_event(DomBindings::Impl& c, dom::Node* target, bool target_is_wind
   Value bubbles_value;
   vm.get_named(event, "bubbles", &bubbles_value);
   const bool bubbles = Vm::to_boolean(bubbles_value);
+  if (target && !target_is_window) c.host.event_passes(target, type.view(), bubbles);
   auto node_at = [&](uint32_t i) -> dom::Node* { return i < nodes.count() ? nodes[i] : nullptr; };
   // window.event is the event being handled (unless the page has a variable `event` of its own)
   JsObject* global = vm.global();

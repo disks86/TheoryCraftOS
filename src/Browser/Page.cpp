@@ -120,7 +120,8 @@ struct Page::Frame {
   // As far as the page in it goes, at most.
   paint::ScrollOffset reach(paint::ScrollOffset to) const {
     const int32_t most_x = picture && picture->width() > width ? picture->width() - width : 0, most_y = picture && picture->height() > height ? picture->height() - height : 0;
-    return {to.x > most_x ? most_x : to.x, to.y > most_y ? most_y : to.y};
+    const int32_t least = picture ? picture->left() : 0;
+    return {to.x > most_x ? most_x : to.x < least ? least : to.x, to.y > most_y ? most_y : to.y};
   }
   List<uint16_t> tags;               // for the tag of a serial in it: what that is in the page around it (0: it was never given one)
 };
@@ -136,6 +137,7 @@ Page::Page(allocators::IAllocator& allocator, IPageEnvironment& environment, Str
       first_error_(allocator),
       title_text_(allocator),
       written_(allocator),
+      shape_link_(SharedPointer<ShapeLink>::make(allocator, ShapeLink{this})),
       own_doc_(SharedPointer<dom::Document>::make(allocator, allocator)),
       no_doc_(allocator),
       doc_(own_doc_ ? *own_doc_ : no_doc_),
@@ -170,6 +172,7 @@ Page::Page(allocators::IAllocator& allocator, IPageEnvironment& environment, Str
       scroll_offsets_(allocator),
       scroll_areas_(allocator), kept_(allocator),
       scrolled_(allocator) {
+  objects_.set_styles(this);
   address_.assign(address);
   objects_.set_canvas_fonts(this);
   style_cache_media_ = media;
@@ -182,6 +185,7 @@ Page::Page(allocators::IAllocator& allocator, IPageEnvironment& environment, Str
 }
 
 Page::~Page() {
+  if (shape_link_) shape_link_->page = nullptr;
   if (rtc_ids_.count() > 0 || rtc_sources_.count() > 0)   // (the environment is asked only if this page used it: it may have lost its network by now)
     if (IRtcService* rtc = env_.rtc_service()) {
       String ignored(allocator_);
@@ -277,6 +281,7 @@ bool Page::start_engine() {
       }
       bindings_->set_ready_state(loading_ ? "loading" : "complete");
       bindings_->set_hidden(hidden_);
+      engine_->vm().settle();   // (more than half of what the preludes allocate is garbage by now)
       return true;
     }
   }
@@ -955,6 +960,7 @@ class Page::MeasuredObjects final : public IObjectSource {
     failed_ = !list_.push_back({element->serial, known, *out}) || failed_;
     return known;
   }
+  [[nodiscard]] bool drawing_parts(const dom::Node* svg, List<DrawingPart>* out) override { return objects_.drawing_parts(svg, out); }
   bool failed() const { return failed_; }
 
  private:
@@ -1094,7 +1100,8 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
   if (ok) resolve_scroll_target();
   if (ok) keep_hits(out->list);
   lap(&phase_.paint);
-  out->document = &doc_;
+  out->document = own_doc_;
+  out->shapes = shape_link_;
   out->viewport_width = media_.width;
   rendered_version_ = doc_.version();
   caret_dirty_ = false;
@@ -1166,6 +1173,7 @@ bool Page::step_objects(double now_ms) {
     if (frames_[i]->page) moved |= frames_[i]->page->step_objects(now_ms);
   (void)moved;
   objects_.update(static_cast<uint64_t>(now_ms));
+  objects_.animate(doc_, this, object_environment(), base_address());
   deliver_object_events();
   bool changes = objects_.has_changes();   // (not taken: the host takes them, to know where to draw again)
   for (const UniquePointer<Frame>& f : frames_) changes = changes || (f->page && f->shown && f->page->objects_.has_changes());
@@ -1327,6 +1335,16 @@ bool Page::pointer(const PointerInput& input) {
   if (in_picker(input.x, input.y) && input.kind != Kind::Leave) return true;   // (the panel is not a part of the page: scripts do not hear of it)
   if (input.kind == Kind::Down && input.button == 0 && !modal_dialog() && press_handle(doc_.by_serial(node), input.x, input.y)) return false;   // (no text is selected, and no click follows)
   if (!bindings_) {
+    // (no script hears of it, but an animation in a drawing may wait for it)
+    const uint32_t before = quiet_node_;
+    quiet_node_ = input.kind == Kind::Leave ? 0 : node;
+    const uint64_t now = static_cast<uint64_t>(env_.now_ms());
+    if (before != quiet_node_) {
+      if (const dom::Node* n = doc_.by_serial(before)) objects_.heard(doc_, n, "mouseout", true, now);
+      if (const dom::Node* n = doc_.by_serial(quiet_node_)) objects_.heard(doc_, n, "mouseover", true, now);
+    }
+    const char* const type = input.kind == Kind::Down ? "mousedown" : input.kind == Kind::Up ? "mouseup" : input.kind == Kind::Move ? "mousemove" : nullptr;
+    if (const dom::Node* n = doc_.by_serial(quiet_node_); n && type) objects_.heard(doc_, n, type, true, now);
     if (input.kind == Kind::Down && input.button == 0) press_text(doc_.by_serial(node), input);
     return true;
   }
@@ -1495,7 +1513,8 @@ void Page::click(uint32_t node_serial, int32_t x, int32_t y, uint8_t object, int
     const auto kept = [](double v) { return static_cast<uint16_t>(v < 0 ? 0 : v > 65534 ? 65534 : v); };
     n->caret = kept(inside_x), n->anchor = kept(inside_y);
   }
-  if (!bindings_) {   // no scripts: a click only follows a link
+  if (!bindings_) {   // no scripts: a click only follows a link, or starts an animation
+    objects_.heard(doc_, n, "click", true, static_cast<uint64_t>(env_.now_ms()));
     if ((object == static_cast<uint8_t>(ObjectKind::Video) || object == static_cast<uint8_t>(ObjectKind::Audio)) && objects_.object_clicked(node_serial, lx, ly, w, h)) return;
     if (activate_control(n)) return;
     for (dom::Node* a = n; a && a->is_element(); a = a->parent) {
@@ -1606,6 +1625,11 @@ bool Page::next_timer(double* due_ms) {
   if (objects_.animating()) {   // (a playing video, an animated picture: the next frame)
     const double frame = static_cast<double>(env_.now_ms()) + 33;
     if (!any || frame < *due_ms) *due_ms = frame;
+    any = true;
+  }
+  if (const double wait = objects_.motion_wait(); wait >= 0) {   // (an animation in a drawing)
+    const double next = static_cast<double>(env_.now_ms()) + (wait > 33 ? wait : 33);
+    if (!any || next < *due_ms) *due_ms = next;
     any = true;
   }
   return any;
@@ -1779,6 +1803,8 @@ void Page::record_geometry(const layout::BoxTree& tree) {
       r.place = place;
       r.padding_left = static_cast<double>(b.padding.left.to_px100()) / 100.0;
       r.padding_top = static_cast<double>(b.padding.top.to_px100()) / 100.0;
+      r.content_left = r.padding_left + static_cast<double>(b.border.left.to_px100()) / 100.0;
+      r.content_top = r.padding_top + static_cast<double>(b.border.top.to_px100()) / 100.0;
       r.clips = b.style.overflow_x != Overflow::Visible || b.style.overflow_y != Overflow::Visible;
       geometry_.put(b.node, r);
     }
@@ -1916,7 +1942,7 @@ bool Page::settle_scrolling(layout::BoxTree& tree, layout::FontMeasurer& measure
   caret_shown_at_ = caret;
   ok = ok && paint::apply_scrolling(tree, html ? html->serial : 0, body ? body->serial : 0, &scroll_offsets_, &scroll_areas_, {window.x, window.y, media_.width, media_.height}, &page_sticks_,
                                     &style_cache_);
-  if (ok && tree.root() != layout::kNoBox) extent_w_ = tree.box(tree.root()).width.round(), extent_h_ = tree.box(tree.root()).height.round();
+  if (ok && tree.root() != layout::kNoBox) extent_w_ = tree.box(tree.root()).width.round(), extent_h_ = tree.box(tree.root()).height.round(), extent_left_ = tree.reach_left();
   return ok;
 }
 
@@ -1924,7 +1950,7 @@ bool Page::scroll_box(dom::Node* node, ScrollBox* out) {
   if (!node || !ensure_geometry()) return false;
   for (const paint::ScrollArea& a : scroll_areas_) {
     if (a.node != node->serial) continue;
-    *out = {a.x, a.y, a.max_x, a.max_y, a.view.width, a.view.height};
+    *out = {a.x, a.y, a.max_x, a.max_y, a.view.width, a.view.height, a.min_x};
     return true;
   }
   return false;
@@ -1937,7 +1963,7 @@ void Page::scroll_box_to(dom::Node* node, int32_t x, int32_t y) {
   // (a box that does not scroll, and does not need to as far as is known, stays; one that was not laid out yet goes there when it is)
   const bool laid_out = geometry_ready_ && geometry_.contains(node->serial);
   if (!known && laid_out) return;
-  x = x < 0 ? 0 : known && x > box.max_x ? box.max_x : x;
+  x = known && x < box.min_x ? box.min_x : known && x > box.max_x ? box.max_x : x;
   y = y < 0 ? 0 : known && y > box.max_y ? box.max_y : y;
   if (known && x == box.x && y == box.y) return;
   if (!scroll_offsets_.put(node->serial, {x, y})) [[unlikely]] return;
@@ -2005,7 +2031,14 @@ bool Page::node_rect(dom::Node* node, double* rect8) {
 bool Page::node_boxes(dom::Node* node, List<NodeBox>* out) {
   double r[8];
   out->clear();
-  if (!node_rect(node, r)) return false;
+  if (!node_rect(node, r)) {   // (a shape in a drawing has no box in the layout: it is as large as its geometry, without the stroke)
+    SvgPlace shape;
+    double m[6];
+    if (!node || !svg_place(node, &shape, m) || !shape.has_box) return false;
+    paint::Affine to;
+    to.a = m[0], to.b = m[1], to.c = m[2], to.d = m[3], to.e = m[4], to.f = m[5];
+    return out->push_back(bounds_under(to, {shape.x, shape.y, shape.box_width, shape.box_height}));
+  }
   const BoxRect* box = geometry_.find(node->serial);
   if (!box) [[unlikely]] return false;
   const paint::ScrollOffset window = box->window ? window_scroll() : paint::ScrollOffset();
@@ -2021,9 +2054,29 @@ bool Page::node_boxes(dom::Node* node, List<NodeBox>* out) {
   return true;
 }
 
-IDomHost::NodeBox Page::bounds_of(uint32_t place, const NodeBox& box) const {
-  if (place == 0) return box;
-  const paint::Affine& m = places_[place];
+bool Page::svg_place(dom::Node* element, SvgPlace* out, double* screen) {
+  if (!element || !element->is_element() || !dom::is_connected(element) || !objects_.place_in_svg(doc_, element, this, out)) return false;
+  if (!screen) return true;
+  double r[8];
+  dom::Node* const svg = doc_.by_serial(out->drawing);
+  if (!svg || !node_rect(svg, r)) return false;
+  const BoxRect* box = geometry_.find(out->drawing);
+  if (!box || out->width == 0 || out->height == 0) return false;
+  const double* const in = out->matrix;
+  paint::Affine m;
+  m.a = in[0], m.b = in[1], m.c = in[2], m.d = in[3], m.e = in[4], m.f = in[5];
+  paint::Affine fit = paint::Affine::translation(box->x + box->content_left, box->y + box->content_top);   // (the drawing is stretched over the content box)
+  fit.a = box->content_width / out->width;
+  fit.d = box->content_height / out->height;
+  const paint::ScrollOffset window = box->window ? window_scroll() : paint::ScrollOffset();
+  m = paint::Affine::translation(window.x, window.y) * places_[box->place] * fit * m;
+  screen[0] = m.a, screen[1] = m.b, screen[2] = m.c, screen[3] = m.d, screen[4] = m.e, screen[5] = m.f;
+  return true;
+}
+
+IDomHost::NodeBox Page::bounds_of(uint32_t place, const NodeBox& box) const { return place == 0 ? box : bounds_under(places_[place], box); }
+
+IDomHost::NodeBox Page::bounds_under(const paint::Affine& m, const NodeBox& box) {
   const double right = box.x + box.width, bottom = box.y + box.height;
   const double xs[4] = {m.x_of(box.x, box.y), m.x_of(right, box.y), m.x_of(box.x, bottom), m.x_of(right, bottom)};
   const double ys[4] = {m.y_of(box.x, box.y), m.y_of(right, box.y), m.y_of(box.x, bottom), m.y_of(right, bottom)};
@@ -2238,6 +2291,15 @@ bool Page::elements_at_point(double x, double y, List<dom::Node*>* out) {
     dom::Node* n = doc_.by_serial(serial);
     if (n && n->type == dom::NodeType::Text) n = n->parent;   // (a text answers for the element it is in)
     if (!n || !n->is_element() || !dom::is_connected(n)) continue;   // (removed since the picture was painted)
+    if (n->is_tag("svg")) {   // (its shapes are in front of it)
+      const BoxRect* box = geometry_.find(n->serial);
+      double inside_x, inside_y;
+      List<uint32_t> shapes(allocator_);
+      if (box && box->content_width > 0 && box->content_height > 0 && place_in_box(n->serial, x + window.x, y + window.y, &inside_x, &inside_y) &&
+          !objects_.elements_in_svg(doc_, n->serial, (inside_x - box->content_left) / box->content_width, (inside_y - box->content_top) / box->content_height, this, &shapes)) [[unlikely]] return false;
+      for (const uint32_t shape : shapes)
+        if (dom::Node* e = doc_.by_serial(shape); e && !add(e)) [[unlikely]] return false;
+    }
     if (!add(n)) return false;
   }
   if (dom::Node* root = doc_.document_element())   // (the root's box is the canvas: it has no op of its own, but is under every point of the viewport)
@@ -2246,7 +2308,7 @@ bool Page::elements_at_point(double x, double y, List<dom::Node*>* out) {
 }
 
 void Page::set_scroll(paint::ScrollOffset to) {
-  to.x = to.x < 0 ? 0 : to.x;
+  to.x = to.x < 0 && to.x < extent_left_ ? extent_left_ : to.x;
   to.y = to.y < 0 ? 0 : to.y;
   if (to == scroll_) {
     if (bindings_ && window_scroll() != to) bindings_->set_scroll(to.x, to.y);   // (a script wanted to go further than the page does)
@@ -2345,10 +2407,10 @@ bool Page::font_source_store(StringView source, ConstByteView bytes) {
   return usable;
 }
 
-SharedPointer<const paint::IGroupEffect> Page::group_effect(uint32_t node, const Style& style, const paint::IRect& box, const paint::IRect& content) {
+SharedPointer<const paint::IGroupEffect> Page::group_effect(uint32_t node, const Style& style, const paint::EffectBoxes& boxes, const paint::IRect& drawn) {
   const dom::Node* element = doc_.by_serial(node);
   if (!element) return {};
-  return objects_.group_effect(element, style, style_cache_, box, content, this, object_environment(), base_address());
+  return objects_.group_effect(element, style, style_cache_, boxes, drawn, this, object_environment(), base_address());
 }
 
 // Of a page nobody looks at, a worker's: no picture is made that would load the fonts its canvases drew text with.
@@ -2439,18 +2501,29 @@ void Page::resolve_scroll_target() {
     if (start < *at || size > shown) *at = whole(start);
     else if (start + size > static_cast<double>(*at) + shown) *at = whole(start + size - shown + 0.999);
   };
+  const auto sideways = [&](const NodeBox& box) {
+    if (extent_left_ < 0) {   // (from right to left: the same from where the page starts)
+      double x = box.x - extent_left_;
+      to.x -= extent_left_;
+      nearest(x, box.width, media_.width, &to.x);
+      to.x += extent_left_;
+      to.x = to.x > 0 ? 0 : to.x;
+    } else if (extent_w_ > media_.width) {
+      nearest(box.x, box.width, media_.width, &to.x);
+    }
+  };
   if (scroll_target_top_) to = paint::ScrollOffset(), scroll_asked_ = true;
   else if (r && !r->window) {
     const NodeBox box = shown_at(*r);
     to.y = whole(box.y + 0.5);
-    if (extent_w_ > media_.width) nearest(box.x, box.width, media_.width, &to.x);
+    sideways(box);
     scroll_asked_ = true;
   }
   if (const BoxRect* shown = reveal_node_ ? geometry_.find(reveal_node_) : nullptr; shown && !shown->window) {
     const NodeBox box = shown_at(*shown);
     const paint::ScrollOffset before = to;
     nearest(box.y, box.height, media_.height, &to.y);
-    if (extent_w_ > media_.width) nearest(box.x, box.width, media_.width, &to.x);
+    sideways(box);
     scroll_asked_ = scroll_asked_ || to != before;
   }
   scroll_request_ = to;
@@ -2618,10 +2691,11 @@ void Page::scroll_to(int32_t x, int32_t y) {
   env_.scroll_to(x, y);
 }
 
-bool Page::page_extent(int32_t* width, int32_t* height) {
+bool Page::page_extent(int32_t* width, int32_t* height, int32_t* left) {
   if (!ensure_geometry()) return false;
   if (geometry_version_ != doc_.version()) refresh_geometry(true);   // (what was just added may be what the script scrolls to)
   *width = extent_w_;
+  *left = extent_left_;
   *height = extent_h_;
   return true;
 }
@@ -3265,6 +3339,19 @@ void Page::resize_element(dom::Node* n, const Style& style, double width, double
   if (style.resize != Resize::Vertical) set("width", width, edges(1, 3));
   if (style.resize != Resize::Horizontal) set("height", height, edges(0, 2));
   doc_.touch();
+}
+
+void Page::event_passes(const dom::Node* target, StringView type, bool bubbles) { objects_.heard(doc_, target, type, bubbles, static_cast<uint64_t>(env_.now_ms())); }
+
+uint32_t Page::element_in_svg(uint32_t serial, double fx, double fy) {
+  if (dom::frame_tag_of(serial)) {
+    uint32_t inside = 0;
+    const Frame* f = frame_of(serial, &inside);
+    const uint32_t found = f && f->page ? f->page->element_in_svg(inside, fx, fy) : 0;
+    return found == 0 ? 0 : dom::framed_serial(dom::frame_tag_of(serial), found);
+  }
+  List<uint32_t> found(allocator_);
+  return objects_.elements_in_svg(doc_, serial, fx, fy, this, &found) && !found.empty() ? found[0] : 0;
 }
 
 bool Page::place_in_box(uint32_t node, double x, double y, double* inside_x, double* inside_y) const {
@@ -4356,7 +4443,7 @@ bool Page::describe_frames(PagePicture* out) {
     own.view = paint::transformed_bounds(f->place, own.view);
     own.visible = own.view.intersection(next.clip);
     own.fixed = next.fixed;
-    if ((own.max_x > 0 || own.max_y > 0) && !out->scroll_areas.push_back(own)) [[unlikely]] return false;
+    if ((own.max_x > own.min_x || own.max_y > 0) && !out->scroll_areas.push_back(own)) [[unlikely]] return false;
     for (paint::ScrollArea a : f->picture->scroll_areas) {
       const paint::Affine to_page = a.fixed ? f->place : next.matrix;
       a.node = frame_node(f->serial, a.node);
@@ -4601,7 +4688,7 @@ bool Page::near_window(uint32_t serial) {
       absolute = position == Position::Absolute;
       if (!around->clips) continue;
       bool scrolls = false;
-      for (const paint::ScrollArea& s : page->scroll_areas_) scrolls = scrolls || (s.node == a->serial && (s.max_x > 0 || s.max_y > 0));
+      for (const paint::ScrollArea& s : page->scroll_areas_) scrolls = scrolls || (s.node == a->serial && (s.max_x > s.min_x || s.max_y > 0));
       if (!area.cut(area_of(*around), scrolls ? kLazyDistance : 0)) return false;
     }
     const double x = in_window ? 0 : page->scroll_.x, y = in_window ? 0 : page->scroll_.y;

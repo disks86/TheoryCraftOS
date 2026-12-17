@@ -22,6 +22,7 @@
 #include "Browser/ColorPanel.hpp"
 #include "Browser/DatePicker.hpp"
 #include "Paint/ControlText.hpp"
+#include "Paint/Gradients.hpp"
 #include "Paint/Raster.hpp"
 #include "Paint/Tiling.hpp"
 
@@ -93,7 +94,7 @@ class Builder {
       popup_bottom_ = 0;   // (the page cannot be scrolled to it)
     }
     const Box& r = tree_.box(root);
-    out_.set_extent(r.width.ceil(), r.height.ceil() > popup_bottom_ ? r.height.ceil() : popup_bottom_);
+    out_.set_extent(r.width.ceil(), r.height.ceil() > popup_bottom_ ? r.height.ceil() : popup_bottom_, tree_.reach_left());
     return !failed_;
   }
 
@@ -136,7 +137,7 @@ class Builder {
   static bool makes_context(const Box& b) {
     const Style& s = b.style;
     return (s.position != browser::Position::Static && !s.z_index_auto) || s.position == browser::Position::Fixed || s.position == browser::Position::Sticky || b.holds_fixed || s.opacity_x1000 < 1000 || !s.transform_value.empty() || !s.translate.empty() || !s.rotate.empty() ||
-           !s.scale.empty() || !s.filter.empty() || !s.clip_path.empty() || !s.mask_image.empty();
+           !s.scale.empty() || !s.filter.empty() || !s.clip_path.empty() || !s.mask_image.empty() || b.drawn;
   }
   // Is it painted in the positioned layer of its stacking context (as a unit)? Every positioned box is, and so is every context.
   static bool is_context(const Box& b) { return makes_context(b) || b.style.position != browser::Position::Static; }
@@ -316,7 +317,7 @@ class Builder {
   struct Effects {
     uint64_t transform_op = kNoOp, filter_op = kNoOp, effect_op = kNoOp;
     const Box* box = nullptr;        // (of the effect)
-    IRect border;
+    EffectBoxes boxes;
     bool own_filter = false;         // the whole filter property is the effect's
     bool clip_path = false, mask = false;
     int32_t filter_grow = 0;
@@ -395,17 +396,19 @@ class Builder {
         e.clip_path = true;
       }
     }
-    if (!s.mask_image.empty()) e.mask = open_mask(b, ax, ay);
+    bool pixel_mask = false;
+    if (!s.mask_image.empty()) e.mask = open_mask(b, ax, ay, &pixel_mask);
     const auto names = [&](const browser::TextRef& value, StringView what) { return !value.empty() && options_.sheet->text(value).find(what) != StringView::npos; };
     e.own_filter = names(s.filter, "url(");
-    if (options_.effects && b.node && (e.own_filter || names(s.clip_path, "url(") || names(s.clip_path, "path(") || names(s.mask_image, "#"))) {
+    if (options_.effects && b.node && (e.own_filter || names(s.clip_path, "url(") || names(s.clip_path, "path(") || pixel_mask)) {
       // (what it is is made when what is in the box is known: close_effects)
       Op op;
       op.kind = OpKind::PushFilter;
       failed_ |= !out_.add_filter(FilterData(), &op.data);
       e.effect_op = out_.count();
       e.box = &b;
-      e.border = snap(ax, ay, b.width, b.height);
+      e.boxes = {snap(ax, ay, b.width, b.height), snap(ax + b.border.left, ay + b.border.top, b.width - b.border.horizontal(), b.height - b.border.vertical()),
+                 snap(ax + b.content_left(), ay + b.content_top(), b.content_width(), b.content_height()), radii_of(b)};
       add(op);
     }
     if (!s.filter.empty() && !(e.own_filter && options_.effects)) {
@@ -443,14 +446,19 @@ class Builder {
     return e;
   }
 
-  // mask-image: the first url() layer (positioned in and clipped to the border box) masks the box and what is in it. Other kinds of mask layer (gradients)
-  // and the layers below the first are not drawn: the box is shown unmasked then.
-  bool open_mask(const Box& b, LayoutUnit ax, LayoutUnit ay) {
+  // mask-image: a picture alone in the border box is drawn by the painter. All else (`*pixels`: a <mask>, gradients, several layers) is for open_effects(); where
+  // there is nobody to make it, the first picture masks the box, and without one it is shown unmasked.
+  bool open_mask(const Box& b, LayoutUnit ax, LayoutUnit ay, bool* pixels) {
     List<browser::BackgroundLayer> layers(allocator());
-    if (!options_.sheet->mask_layers(b.style, &layers)) return false;
+    if (!options_.sheet->mask_layers(b.style, &layers) || layers.empty()) return false;
+    using browser::BackgroundLayer;
+    const BackgroundLayer& only = layers[0];
+    *pixels = layers.count() != 1 || only.image != BackgroundLayer::Url || only.url.starts_with('#') || only.luminance || only.unclipped || only.clip != browser::BackgroundBox::BorderBox ||
+              only.origin != browser::BackgroundBox::BorderBox;
+    if (*pixels && options_.effects && b.node) return false;
     for (const browser::BackgroundLayer& layer : layers) {
       if (layer.image != browser::BackgroundLayer::Url || layer.url.empty()) continue;
-      if (layer.url.starts_with('#')) return false;   // (a <mask>: open_effects)
+      if (layer.url.starts_with('#')) return false;
       const IRect border_rect = snap(ax, ay, b.width, b.height);
       ImageLayerData d;
       d.origin = d.clip = border_rect;
@@ -486,7 +494,7 @@ class Builder {
     }
     if (e.effect_op != kNoOp) {
       const IRect content = content_bounds(e.effect_op + 1);
-      SharedPointer<const IGroupEffect> effect = options_.effects->group_effect(e.box->node, e.box->style, e.border, content);
+      SharedPointer<const IGroupEffect> effect = options_.effects->group_effect(e.box->node, e.box->style, e.boxes, content);
       out_.mutable_op(e.effect_op).rect = effect ? effect->bounds(content) : content;
       out_.mutable_filter(out_.op(e.effect_op).data).effect = effect;
       Op op;
@@ -871,123 +879,9 @@ class Builder {
   }
 
   // --- gradients
-  static float dim_px(const browser::Dimension& d, float base) {
-    if (d.kind == browser::Dimension::Px) return static_cast<float>(d.x100) / 100.0f;
-    if (d.kind == browser::Dimension::Percent) return base * static_cast<float>(d.x100) / 10000.0f;
-    return 0.0f;
-  }
-
+  static float dim_px(const browser::Dimension& d, float base) { return dimension_px(d, base); }
   bool build_gradient(const browser::Gradient& g, const Style& style, const IRect& area, GradientData* out) {
-    const float w = static_cast<float>(area.width), h = static_cast<float>(area.height);
-    out->stop_count = 0;
-    out->repeating = g.repeating;
-    // the positions of the stops along the line, in pixels once the line is known: work out `length` first
-    float length = 1.0f;
-    if (g.kind == browser::Gradient::Linear) {
-      float dx, dy;
-      if (g.to_sides) {
-        const bool top = g.to_sides & 1, right = g.to_sides & 2, bottom = g.to_sides & 4, left = g.to_sides & 8;
-        if ((top || bottom) && (left || right)) {   // a corner: the 50% line passes through the other two corners
-          const float norm = fmath::sqrt(static_cast<double>(w * w + h * h));
-          const float n = norm > 0 ? norm : 1.0f;
-          dx = (right ? h : -h) / n;
-          dy = (bottom ? w : -w) / n;
-        } else {
-          dx = right ? 1.0f : left ? -1.0f : 0.0f;
-          dy = bottom ? 1.0f : top ? -1.0f : 0.0f;
-        }
-      } else {
-        const double a = static_cast<double>(g.angle_x100) / 100.0 * 3.14159265358979323846 / 180.0;
-        dx = static_cast<float>(fmath::sin(a));
-        dy = static_cast<float>(-fmath::cos(a));
-      }
-      length = (dx < 0 ? -dx : dx) * w + (dy < 0 ? -dy : dy) * h;
-      if (length < 1.0f) length = 1.0f;
-      const float cx = static_cast<float>(area.x) + w / 2, cy = static_cast<float>(area.y) + h / 2;
-      out->kind = GradientData::Linear;
-      out->from = {cx - dx * length / 2, cy - dy * length / 2};
-      out->to = {cx + dx * length / 2, cy + dy * length / 2};
-    } else if (g.kind == browser::Gradient::Radial) {
-      const float cx = static_cast<float>(area.x) + static_cast<float>(g.center_x.resolve(static_cast<int32_t>(w * 100))) / 100.0f;
-      const float cy = static_cast<float>(area.y) + static_cast<float>(g.center_y.resolve(static_cast<int32_t>(h * 100))) / 100.0f;
-      const float rel_x = cx - static_cast<float>(area.x), rel_y = cy - static_cast<float>(area.y);
-      const float near_x = rel_x < w - rel_x ? rel_x : w - rel_x, near_y = rel_y < h - rel_y ? rel_y : h - rel_y;
-      const float far_x = rel_x > w - rel_x ? rel_x : w - rel_x, far_y = rel_y > h - rel_y ? rel_y : h - rel_y;
-      float rx, ry;
-      const float k = 1.41421356f;
-      switch (g.extent) {
-        case browser::Gradient::ClosestSide: rx = near_x; ry = near_y; break;
-        case browser::Gradient::FarthestSide: rx = far_x; ry = far_y; break;
-        case browser::Gradient::ClosestCorner: rx = near_x * k; ry = near_y * k; break;
-        case browser::Gradient::Explicit: rx = dim_px(g.radius_x, w); ry = g.circle ? rx : dim_px(g.radius_y, h); break;
-        default: rx = far_x * k; ry = far_y * k; break;   // farthest-corner
-      }
-      if (g.circle && g.extent != browser::Gradient::Explicit) {
-        const float r = g.extent == browser::Gradient::ClosestSide ? (near_x < near_y ? near_x : near_y)
-                        : g.extent == browser::Gradient::FarthestSide ? (far_x > far_y ? far_x : far_y)
-                        : g.extent == browser::Gradient::ClosestCorner ? fmath::sqrt(static_cast<double>(near_x * near_x + near_y * near_y))
-                                                                       : fmath::sqrt(static_cast<double>(far_x * far_x + far_y * far_y));
-        rx = ry = static_cast<float>(r);
-      }
-      if (rx < 0.5f) rx = 0.5f;
-      if (ry < 0.5f) ry = 0.5f;
-      out->kind = GradientData::Radial;
-      out->center = {cx, cy};
-      out->radii = {rx, ry};
-      length = rx;   // (stop positions in pixels are along the horizontal radius)
-    } else {
-      // conic: the stops are in turns, the sweep starts at the angle (clockwise from the top) around the centre
-      out->kind = GradientData::Conic;
-      out->center = {static_cast<float>(area.x) + static_cast<float>(g.center_x.resolve(static_cast<int32_t>(w * 100))) / 100.0f,
-                     static_cast<float>(area.y) + static_cast<float>(g.center_y.resolve(static_cast<int32_t>(h * 100))) / 100.0f};
-      // (the style's default angle is 180 for every gradient kind: a conic gradient without `from` starts at the top)
-      const int32_t angle_x100 = g.angle_x100 == 18000 ? 0 : g.angle_x100;
-      out->start_angle = static_cast<float>(static_cast<double>(angle_x100) / 100.0 * 3.14159265358979323846 / 180.0);
-      length = 1.0f;
-    }
-    // the stops: positions in pixels (or percent of the length), the missing ones spread evenly, never going back
-    float pos[browser::kMaxGradientStops];
-    float hint_pos[browser::kMaxGradientStops];   // the colour hint after a stop, in the same unit as pos (NaN-free: has_hint says whether)
-    bool given[browser::kMaxGradientStops], has_hint[browser::kMaxGradientStops];
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < g.stop_count && n < browser::kMaxGradientStops && n < graphics::kMaxGradientStops; ++i) {
-      if (g.stops[i].hint) {
-        if (n > 0 && !g.stops[i].position.is_auto()) {
-          has_hint[n - 1] = true;
-          hint_pos[n - 1] = dim_px(g.stops[i].position, length);
-        }
-        continue;
-      }
-      has_hint[n] = false;
-      hint_pos[n] = 0.0f;
-      given[n] = !g.stops[i].position.is_auto();
-      pos[n] = given[n] ? dim_px(g.stops[i].position, length) : 0.0f;
-      out->stops[n].color = g.stops[i].current_color ? ink_of(style) : g.stops[i].color;
-      ++n;
-    }
-    if (n == 0) return false;
-    if (!given[0]) { pos[0] = 0.0f; given[0] = true; }
-    if (!given[n - 1]) { pos[n - 1] = length; given[n - 1] = true; }
-    for (uint32_t i = 1; i < n; ++i) {
-      if (given[i] && pos[i] < pos[i - 1]) pos[i] = pos[i - 1];
-    }
-    for (uint32_t i = 1; i + 1 < n; ++i) {
-      if (given[i]) continue;
-      uint32_t j = i;
-      while (j < n && !given[j]) ++j;
-      const float a = pos[i - 1], c = pos[j];
-      for (uint32_t k = i; k < j; ++k) pos[k] = a + (c - a) * static_cast<float>(k - i + 1) / static_cast<float>(j - i + 1);
-      i = j - 1;
-    }
-    for (uint32_t i = 0; i < n; ++i) out->stops[i].offset = length > 0 ? pos[i] / length : 0.0f;
-    for (uint32_t i = 0; i < graphics::kMaxGradientStops; ++i) out->hints[i] = -1.0f;
-    for (uint32_t i = 0; i + 1 < n; ++i) {
-      if (!has_hint[i] || pos[i + 1] <= pos[i]) continue;
-      float u = (hint_pos[i] - pos[i]) / (pos[i + 1] - pos[i]);
-      out->hints[i] = u < 0.0f ? 0.0f : u > 1.0f ? 1.0f : u;   // (0 and 1 are a hard transition: the painter treats them as none)
-    }
-    out->stop_count = n;
-    return true;
+    return place_gradient(g, ink_of(style), static_cast<float>(area.x), static_cast<float>(area.y), static_cast<float>(area.width), static_cast<float>(area.height), 1, out);
   }
 
   void paint_background_layers(const Box& b, LayoutUnit ax, LayoutUnit ay, const IRect& border_rect, const graphics::CornerRadii& radii) {
@@ -1796,6 +1690,14 @@ class Builder {
 
 bool box_transform(const layout::Box& box, layout::LayoutUnit x, layout::LayoutUnit y, const browser::StyleSheet& sheet, Affine* out) {
   const browser::Style& s = box.style;
+  if (box.drawn) {   // (a <foreignObject>: the drawing says where it is)
+    const double* const at = box.drawn->matrix;
+    const double left = static_cast<double>(x.to_px100()) / 100.0, top = static_cast<double>(y.to_px100()) / 100.0;
+    Affine placed;
+    placed.a = at[0], placed.b = at[1], placed.c = at[2], placed.d = at[3], placed.e = at[4], placed.f = at[5];
+    *out = Affine::translation(left, top) * placed * Affine::translation(-left, -top);
+    return true;
+  }
   if (s.transform_value.empty() && s.translate.empty() && s.rotate.empty() && s.scale.empty()) return false;
   using layout::BoxKind;
   if (box.kind == BoxKind::Root || box.kind == BoxKind::Inline || box.kind == BoxKind::Text || box.kind == BoxKind::LineBreak || box.kind == BoxKind::Marker) return false;

@@ -2886,6 +2886,11 @@ Node* parse_fragment(Document& doc, StringView html, StringView context_tag) {
   return parse_in_context(doc, html, context);
 }
 
+Node* parse_fragment(Document& doc, StringView html, Node* parent) {
+  if (parent->type != NodeType::Element || parent->is_tag("html")) return parse_fragment(doc, html, "body");
+  return parse_in_context(doc, html, parent);
+}
+
 DomError set_inner_html(Node* element, StringView html, bool allow_shadow_roots) {
   if (element->type != NodeType::Element && element->type != NodeType::Fragment) return DomError::HierarchyRequest;
   Node* context = element;

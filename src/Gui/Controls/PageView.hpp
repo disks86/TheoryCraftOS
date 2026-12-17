@@ -231,7 +231,8 @@ class PageView : public Control {
   uint32_t picture_zoom() const { return picture_ ? picture_->zoom : zoom_; }
   int32_t from_css(int32_t y) const {      // (rounded up, so that scroll_x() and scroll_y() give the same again)
     const uint32_t zoom = picture_zoom();
-    return zoom == 100 || y <= 0 ? y : y >= INT32_MAX / 4 ? INT32_MAX / 4 : static_cast<int32_t>((int64_t{y} * zoom + 99) / 100);
+    if (zoom != 100 && y < 0) return y <= -(INT32_MAX / 4) ? -(INT32_MAX / 4) : -static_cast<int32_t>((int64_t{-y} * zoom + 99) / 100);
+    return zoom == 100 || y == 0 ? y : y >= INT32_MAX / 4 ? INT32_MAX / 4 : static_cast<int32_t>((int64_t{y} * zoom + 99) / 100);
   }
   // The same in pixels of the screen.
   void scroll_to_pixel(paint::ScrollOffset to);
@@ -239,6 +240,7 @@ class PageView : public Control {
   void scroll_by_y(int32_t dy) { scroll_to_row(scroll_.y + dy); }
   void scroll_by_x(int32_t dx) { scroll_to_pixel({scroll_.x + dx, scroll_.y}); }
   paint::ScrollOffset furthest() const;   // how far the picture goes
+  int32_t leftmost() const { return wide_ && picture_ ? picture_->left() : 0; }   // ... to the left: 0 or less
   void settle_bars();   // does the page need a scroll bar along the bottom? Tells the page its size when that changed.
   // The text of the picture on show (made when it is first wanted); nullptr: there is none.
   PageText* page_text();

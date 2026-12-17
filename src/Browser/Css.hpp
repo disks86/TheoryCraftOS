@@ -267,6 +267,7 @@ struct Style {
   TextRef box_shadow;                          // the list as written (StyleSheet::shadows())
   TextRef background_image, background_size, background_position, background_repeat, background_clip, background_origin, background_attachment;   // lists as written
   TextRef mask_image, mask_size, mask_position, mask_repeat;   // mask (and -webkit-mask) layers as written: the same grammar as the background's (StyleSheet::mask_layers())
+  TextRef mask_clip, mask_origin, mask_composite, mask_mode;
   uint16_t opacity_x1000 = 1000;               // opacity 0..1 (opaque_zero is set when it is 0)
   TextRef transform_value, translate, rotate, scale;   // the transform property (`transform` is text-transform), translate, rotate and scale as written (StyleSheet::transform_ops())
   AxisPos transform_origin_x = {5000, 0}, transform_origin_y = {5000, 0};
@@ -418,7 +419,7 @@ struct Style {
     for (CornerRadius& r : s.radius) r = CornerRadius();
     s.box_shadow = TextRef();
     s.background_image = s.background_size = s.background_position = s.background_repeat = s.background_clip = s.background_origin = s.background_attachment = TextRef();
-    s.mask_image = s.mask_size = s.mask_position = s.mask_repeat = TextRef();
+    s.mask_image = s.mask_size = s.mask_position = s.mask_repeat = s.mask_clip = s.mask_origin = s.mask_composite = s.mask_mode = TextRef();
     s.opacity_x1000 = 1000;
     s.transform_value = s.translate = s.rotate = s.scale = TextRef();
     s.transform_origin_x = s.transform_origin_y = AxisPos{5000, 0};
@@ -515,6 +516,13 @@ struct BackgroundLayer {
   RepeatMode repeat_x = RepeatMode::Repeat, repeat_y = RepeatMode::Repeat;
   BackgroundBox clip = BackgroundBox::BorderBox, origin = BackgroundBox::PaddingBox;
   BackgroundAttachment attachment = BackgroundAttachment::Scroll;
+  // Of a mask.
+  enum Composite : uint8_t { Add, Subtract, Intersect, Exclude };
+  Composite composite = Add;       // with the layers after it
+  bool luminance = false;          // mask-mode: the brightness counts, not only the alpha
+  bool unclipped = false;          // mask-clip: no-clip
+  enum DrawingBox : uint8_t { Fill, Stroke, View };
+  DrawingBox drawing_origin = Fill, drawing_clip = Stroke;   // the same boxes for an element of a drawing, which has others
 };
 
 // One function of transform (or the whole of translate / rotate / scale).
@@ -725,7 +733,9 @@ class StyleSheet {
   bool font_families(const Style& style, List<FontFamily>* out) const;
   bool shadows(TextRef list, const Style& style, List<Shadow>* out) const;                  // style.box_shadow or style.text_shadow
   bool background_layers(const Style& style, List<BackgroundLayer>* out) const;
-  bool mask_layers(const Style& style, List<BackgroundLayer>* out) const;                   // the mask's layers (positioned and clipped by the border box)
+  bool mask_layers(const Style& style, List<BackgroundLayer>* out) const;                   // the mask's layers (one of mask-image: none has Image::None, and lets nothing through)
+  // Reads a transform-origin outside of a style sheet (the attribute of a drawing), with lengths that mean nothing but pixels and percentages.
+  static bool parse_transform_origin(StringView value, AxisPos* x, AxisPos* y);
   bool transform_ops(const Style& style, List<TransformOp>* out) const;                     // the translate, rotate, scale and transform properties in the order they apply
   // The matrix of the transform of a box of that size (column major like matrix3d()); with `around_origin` the transform-origin is taken into account (else it is the
   // matrix getComputedStyle() shows). False: no transform (the identity).

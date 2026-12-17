@@ -46,7 +46,7 @@ enum class BoxKind : uint8_t {
   InlineBlock,   // an atomic inline-level box (inline-block, inline-flex, inline-grid, inline-table): laid out like a block, placed like a word
   Text,          // a run of text (the text of a DOM text node)
   LineBreak,     // <br>
-  Replaced,      // a picture, video, canvas, svg, iframe or form control: it has a natural size and no children
+  Replaced,      // a picture, video, canvas, svg, iframe or form control: it has a natural size and no children (but for an svg with a <foreignObject>: Box::drawn)
   Anonymous,     // a block made to hold inline content that sits beside block-level siblings
   Marker,        // the bullet or number of a list item
 };
@@ -112,6 +112,14 @@ struct Box {
   bool has_natural_width = false, has_natural_height = false;
   bool fill_width = false;           // Replaced: with no width of its own (an svg that only has a shape) it is as wide as its containing block
   uint8_t object_kind = 0;           // Replaced: a browser::ObjectKind (0: not a picture, video or canvas: an iframe or a form control)
+  // A <foreignObject>, the child of the box of its <svg>: how large it is, and where its place in the drawing is. Layout puts it at the corner of the content of the
+  // svg; `matrix` (a b c d e f), from layout on, is what takes it from there to where it is seen (paint::box_transform).
+  struct Drawn {
+    LayoutUnit width, height;
+    double natural[6] = {1, 0, 0, 1, 0, 0};   // on the drawing at its natural size
+    double matrix[6] = {1, 0, 0, 1, 0, 0};
+  };
+  UniquePointer<Drawn> drawn;
   ControlLook look = ControlLook::None;
   bool native = false;               // ... and the page did not give it a background or border of its own: it has the usual ones (Builder::paint_control_frame)
   // Field, Menu, File: has_natural_width says that natural_width is the width of the content, whatever is in it. Menu: `text` has the options, one on each line:
@@ -191,11 +199,18 @@ class BoxTree {
     box(child).parent = parent;
     return true;
   }
-  void clear() { boxes_.clear(); }
+  void clear() {
+    boxes_.clear();
+    reach_left_ = 0;
+  }
+  // How far the page goes past its left edge (0 or less): one that runs from right to left grows that way. (paint::apply_scrolling finds it.)
+  int32_t reach_left() const { return reach_left_; }
+  void set_reach_left(int32_t x) { reach_left_ = x; }
 
  private:
   allocators::IAllocator& allocator_;
   List<UniquePointer<Box>> boxes_;
+  int32_t reach_left_ = 0;
 };
 
 }  // namespace layout

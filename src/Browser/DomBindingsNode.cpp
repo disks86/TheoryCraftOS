@@ -19,6 +19,7 @@
 // Nodes, elements and documents for scripts: the properties (through the host class of the wrappers) and the methods (on the prototypes).
 #include <initializer_list>
 #include "Browser/DomBindingsInternal.hpp"
+#include "Browser/Objects.hpp"
 #include "Browser/Renderer.hpp"
 #include "Browser/Url.hpp"
 #include "Dom/Entities.hpp"
@@ -676,7 +677,7 @@ Value attributes_value(DomBindings::Impl& c, dom::Node* n) {
 
 // Scrolls an element (the root one: the page) to `x` and `y`; a null one stays. NaN and the infinities count as 0.
 void scroll_element(DomBindings::Impl& c, dom::Node* n, const double* x, const double* y) {
-  const auto whole = [](double v) { return !(v > 0) || v - v != 0 ? 0 : v > 100000000 ? 100000000 : static_cast<int32_t>(v + 0.5); };
+  const auto whole = [](double v) { return v - v != 0 ? 0 : v > 100000000 ? 100000000 : v < -100000000 ? -100000000 : static_cast<int32_t>(v < 0 ? v - 0.5 : v + 0.5); };
   if (n == (c.doc.quirks_mode ? c.doc.body() : c.doc.document_element())) {
     if ((!x || whole(*x) == c.scroll_x) && (!y || whole(*y) == c.scroll_y)) return;
     return scroll_window(c, x ? *x : c.scroll_x, y ? *y : c.scroll_y);
@@ -906,14 +907,14 @@ bool node_get(Vm& vm, JsObject* o, JsString* key, Value* out) {
       const MediaEnvironment& view = c.host.media();
       const bool width = IS("clientWidth") || IS("scrollWidth");
       double size = width ? view.width : view.height;
-      int32_t across = 0, down = 0;
-      if ((IS("scrollWidth") || IS("scrollHeight")) && c.host.page_extent(&across, &down) && (width ? across : down) > size) size = width ? across : down;
+      int32_t across = 0, down = 0, before = 0;
+      if ((IS("scrollWidth") || IS("scrollHeight")) && c.host.page_extent(&across, &down, &before) && (width ? across - before : down) > size) size = width ? across - before : down;
       *out = num_value(static_cast<double>(static_cast<int64_t>(size + 0.5)));
       return true;
     }
     IDomHost::ScrollBox scrolls;
     if (element && (IS("scrollWidth") || IS("scrollHeight")) && c.host.scroll_box(n, &scrolls)) {
-      *out = num_value(IS("scrollWidth") ? scrolls.width + scrolls.max_x : scrolls.height + scrolls.max_y);
+      *out = num_value(IS("scrollWidth") ? scrolls.width + scrolls.max_x - scrolls.min_x : scrolls.height + scrolls.max_y);
       return true;
     }
     if (element && (IS("scrollTop") || IS("scrollLeft"))) {
@@ -1266,7 +1267,7 @@ HostClass::Set node_set(Vm& vm, JsObject* o, JsString* key, const Value& value) 
       throw_dom(vm, "NoModificationAllowedError", "Failed to set the 'outerHTML' property on 'Element': This element's parent is of type '#document', which is not an element node.");
       return HostClass::Set::Threw;
     }
-    dom::Node* fragment = dom::parse_fragment(*n->owner, text.view(), parent->name.view());
+    dom::Node* fragment = dom::parse_fragment(*n->owner, text.view(), parent);
     if (!fragment) return done(dom::DomError::OutOfMemory);
     return done(dom::replace_child(parent, fragment, n));
   }
@@ -1799,7 +1800,7 @@ NATIVE(el_insert_adjacent_html) {
   const StringView w = where.view();
   dom::Node* parent = w.equals_ignore_case("beforebegin") || w.equals_ignore_case("afterend") ? n->parent : n;
   if (!parent) [[unlikely]] return throw_dom(vm, "NoModificationAllowedError", "The element has no parent.");
-  dom::Node* f = dom::parse_fragment(*n->owner, html.view(), parent->name.view());
+  dom::Node* f = dom::parse_fragment(*n->owner, html.view(), parent);
   if (!f) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
   dom::DomError e;
   if (w.equals_ignore_case("beforebegin")) e = dom::insert_before(parent, f, n);
@@ -2533,6 +2534,58 @@ NATIVE(register_svg_tag) {
   return true;
 }
 
+// __svg_motion(element, what, number): the animations of a drawing (PageObjects::motion_call). A number, the target element, or undefined where there is no answer.
+NATIVE(svg_motion) {
+  (void)self;
+  dom::Node* n = node_of(arg_at(args, argc, 0));
+  double what = 0, number = 0, answer = 0;
+  if (!n || !n->is_element() || !vm.to_number(arg_at(args, argc, 1), &what) || !(what >= 0 && what <= 9)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "__svg_motion: not an element");
+  if (argc > 2 && !vm.to_number(args[2], &number)) return false;
+  DomBindings::Impl& c = impl(vm);
+  const auto call = static_cast<PageObjects::MotionCall>(static_cast<uint8_t>(what));
+  if (!c.host.objects().motion_call(*n->owner, n, call, number, &answer)) *result = Value();
+  else *result = call == PageObjects::MotionCall::Target ? node_value(c, n->owner->by_serial(static_cast<uint32_t>(answer))) : num_value(answer);
+  return true;
+}
+// __svg_place(element, what): where an element of a drawing is: 0 its box [x, y, width, height], 1 the matrix [a, b, c, d, e, f] to its nearest viewport, 2 the one to
+// the window. Undefined if it is not shown.
+NATIVE(svg_place) {
+  (void)self;
+  dom::Node* n = node_of(arg_at(args, argc, 0));
+  double what = 0;
+  if (!n || !n->is_element() || !vm.to_number(arg_at(args, argc, 1), &what) || !(what >= 0 && what <= 2)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "__svg_place: not an element");
+  SvgPlace place;
+  double screen[6];
+  *result = Value();
+  if (!impl(vm).host.svg_place(n, &place, what == 2 ? screen : nullptr)) return true;
+  double values[6] = {place.x, place.y, place.box_width, place.box_height, 0, 0};
+  if (what == 2) {
+    screen[4] -= impl(vm).scroll_x, screen[5] -= impl(vm).scroll_y;
+    for (int i = 0; i < 6; ++i) values[i] = screen[i];
+  } else if (what == 1) {
+    paint::Affine own, around, back;
+    const double *m = place.matrix, *v = place.viewport;
+    own.a = m[0], own.b = m[1], own.c = m[2], own.d = m[3], own.e = m[4], own.f = m[5];
+    around.a = v[0], around.b = v[1], around.c = v[2], around.d = v[3], around.e = v[4], around.f = v[5];
+    if (!around.invert(&back)) return true;
+    const paint::Affine to = back * own;
+    values[0] = to.a, values[1] = to.b, values[2] = to.c, values[3] = to.d, values[4] = to.e, values[5] = to.f;
+  }
+  JsObject* list = vm.new_array(6);
+  *result = Value::make_object(list);
+  for (int i = 0; i < (what == 0 ? 4 : 6); ++i) vm.array_push(list, num_value(values[i]));
+  return true;
+}
+// __svg_animated(element, attribute): what animations make of it now, or undefined
+NATIVE(svg_animated) {
+  (void)self;
+  dom::Node* n = node_of(arg_at(args, argc, 0));
+  String name(vm.allocator()), value(vm.allocator());
+  if (!n || !n->is_element() || !arg_text(vm, arg_at(args, argc, 1), &name)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "__svg_animated: not an element");
+  *result = impl(vm).host.motion_value(n, name.view(), &value) ? str_value(vm, value.view()) : Value();
+  return true;
+}
+
 // __set_animated_style(element, declarations): what running animations put on an element ("" removes it); the page is styled again
 NATIVE(set_animated_style) {
   (void)self;
@@ -2701,6 +2754,9 @@ bool install_nodes(DomBindings::Impl& c) {
   vm.define_native(g, "__register_tag", register_tag, 2);
   vm.define_native(g, "__register_svg_tag", register_svg_tag, 2);
   vm.define_native(g, "__set_animated_style", set_animated_style, 2);
+  vm.define_native(g, "__svg_motion", svg_motion, 3);
+  vm.define_native(g, "__svg_place", svg_place, 2);
+  vm.define_native(g, "__svg_animated", svg_animated, 2);
   vm.define_native(g, "__style_version", style_version, 0);
   vm.define_native(g, "__motion_in_use", motion_in_use, 0);
   vm.define_native(g, "__motion_changed", motion_changed, 3);

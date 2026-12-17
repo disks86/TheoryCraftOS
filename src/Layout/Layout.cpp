@@ -48,6 +48,7 @@ bool LayoutContext::run() {
   Box& r = tree_.box(root);
   r.x = LayoutUnit();
   r.y = LayoutUnit();
+  place_drawn();
   return !failed_;
 }
 
@@ -268,6 +269,7 @@ BlockOutcome LayoutContext::layout_block(BoxId id, LayoutUnit cb_width, const Wi
   b.has_baseline = false;
   if (replaced) {
     content_height = replaced_height;
+    for (uint64_t i = 0; i < tree_.box(id).children.count(); ++i) layout_drawn(tree_.box(id).children[i]);
   } else if (b.inline_content) {
     content_height = layout_inline_content(id, content_width);
     children.empty = b.lines.count() == 0;
@@ -335,6 +337,31 @@ BlockOutcome LayoutContext::layout_block(BoxId id, LayoutUnit cb_width, const Wi
   // the boxes positioned against this one can be placed now that its size is known
   if (b.holds_absolutes) layout_absolutes(id);
   return outcome;
+}
+
+// A <foreignObject>: as large as the drawing says, whatever the size of the svg.
+void LayoutContext::layout_drawn(BoxId id) {
+  const Box& b = tree_.box(id);
+  if (!b.drawn) return;
+  WidthRequest request;
+  request.forced = true;
+  request.content_width = b.drawn->width;
+  request.has_forced_height = request.cb_height_known = true;
+  request.forced_height = request.cb_height = b.drawn->height;
+  layout_block(id, b.drawn->width, request);
+}
+
+// The size of an svg is certain when all is laid out: that is when the pieces of the page in it find their places.
+void LayoutContext::place_drawn() {
+  for (uint64_t i = 0; i < tree_.count(); ++i) {
+    Box& b = tree_.box(static_cast<BoxId>(i));
+    if (!b.drawn || b.parent == kNoBox) continue;
+    const Box& svg = tree_.box(b.parent);
+    b.x = svg.content_left(), b.y = svg.content_top();
+    const auto stretch = [](LayoutUnit size, LayoutUnit natural) { return natural > LayoutUnit() ? static_cast<double>(size.to_px100()) / static_cast<double>(natural.to_px100()) : 1.0; };
+    const double across = stretch(svg.content_width(), svg.natural_width), down = stretch(svg.content_height(), svg.natural_height);
+    for (int part = 0; part < 6; ++part) b.drawn->matrix[part] = b.drawn->natural[part] * (part % 2 == 0 ? across : down);
+  }
 }
 
 // Moves the laid-out content of a box down by `shift`: its lines and their fragments, and its in-flow children (atomic inlines sit where

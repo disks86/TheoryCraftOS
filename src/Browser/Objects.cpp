@@ -315,6 +315,21 @@ PageObjects::SvgSlot* PageObjects::find_svg(uint32_t serial) {
   return nullptr;
 }
 
+// The drawing an element is in, as a whole. One in a piece of the page in a drawing is a drawing of its own again.
+static const dom::Node* outermost_svg(const dom::Node* n) {
+  const dom::Node* outer = nullptr;
+  for (const dom::Node* p = n; p; p = p->parent) {
+    if (p->is_tag("foreignobject") && p != n) break;
+    if (p->is_tag("svg")) outer = p;
+  }
+  return outer;
+}
+
+bool PageObjects::drawing_parts(const dom::Node* svg, List<DrawingPart>* out) {   // (asked when boxes are made, also before the drawing was shown once)
+  Lock lock(*this);
+  return svg_parts(allocator_, svg, out, styles_, fonts_);
+}
+
 class PageObjects::SvgPictures final : public ISvgPictures {
  public:
   SvgPictures(PageObjects& objects, IObjectEnvironment& env, StringView base) : objects_(objects), env_(env), base_(base) {}
@@ -350,24 +365,24 @@ bool PageObjects::svg_picture(const dom::Node* element, StringView address, IObj
   return out->valid();
 }
 
-SharedPointer<const paint::IGroupEffect> PageObjects::group_effect(const dom::Node* element, const Style& style, const StyleSheet& sheet, const paint::IRect& box, const paint::IRect& content,
+SharedPointer<const paint::IGroupEffect> PageObjects::group_effect(const dom::Node* element, const Style& style, const StyleSheet& sheet, const paint::EffectBoxes& boxes, const paint::IRect& drawn,
                                                                     ISvgStyles* styles, IObjectEnvironment& env, StringView base) {
   Lock lock(*this);
   SvgPictures pictures(*this, env, base);
-  return make_group_effect(allocator_, element, style, sheet, box, content, styles, fonts_, &pictures);
+  return make_group_effect(allocator_, element, style, sheet, boxes, drawn, styles, fonts_, &pictures);
 }
 
 // An <svg> of the page: drawn again whenever the document has changed.
 void PageObjects::sync_svg(dom::Document& doc, dom::Node* n, ISvgStyles* styles, IObjectEnvironment& env, StringView base) {
-  for (const dom::Node* p = n->parent; p; p = p->parent)
-    if (p->is_tag("svg")) return;   // (inside another svg: that one draws it)
+  if (outermost_svg(n) != n) return;   // (inside another svg: that one draws it)
   if (!dom::is_connected(n)) return;
   SvgSlot* slot = find_svg(n->serial);
   if (!slot) {
-    auto fresh = UniquePointer<SvgSlot>::make(allocator_);
+    auto fresh = UniquePointer<SvgSlot>::make(allocator_, allocator_);
     if (!fresh || !svgs_.push_back(util::move(fresh))) return;
     slot = svgs_[svgs_.count() - 1].get();
     slot->serial = n->serial;
+    slot->clock_ms = now_ms_;
   }
   slot->seen = true;
   const uint64_t fonts = fonts_ ? fonts_->fonts_version() : 0;
@@ -375,16 +390,155 @@ void PageObjects::sync_svg(dom::Document& doc, dom::Node* n, ISvgStyles* styles,
   uint32_t w, h;
   svg_natural_size(n, &w, &h);
   if (uint64_t{w} * h > 4u << 20) return;
-  auto bitmap = UniquePointer<CanvasBitmap>::make(allocator_, allocator_, w, h);
-  if (!bitmap || !bitmap->valid()) return;
-  SvgPictures pictures(*this, env, base);
-  draw_svg(n, bitmap.get(), styles, fonts_, &pictures);
+  if (slot->motion_version != doc.version()) {
+    if (!slot->motion.read(n)) [[unlikely]] return;
+    slot->motion_version = doc.version();
+  }
+  move_svg(*slot);
   slot->fonts = fonts;
-  slot->bitmap = util::move(bitmap);
   slot->width = w;
   slot->height = h;
   slot->version = doc.version();
+  paint_svg(*slot, n, styles, env, base);
   dirty_ = true;
+}
+
+// Moves the animations of a drawing along to now, and has the page hear of what happened.
+void PageObjects::move_svg(SvgSlot& slot) {
+  const uint64_t gone = slot.clock_ms && now_ms_ > slot.clock_ms ? now_ms_ - slot.clock_ms : 0;
+  slot.clock_ms = now_ms_;
+  if (slot.motion.empty() && gone == 0) return;
+  slot.motion.advance(slot.motion.time() + static_cast<double>(gone) / 1000);
+  SvgMotion::News news;
+  while (slot.motion.take_news(&news)) queue(news.serial, news.type);
+}
+
+void PageObjects::paint_svg(SvgSlot& slot, dom::Node* n, ISvgStyles* styles, IObjectEnvironment& env, StringView base) {
+  auto bitmap = UniquePointer<CanvasBitmap>::make(allocator_, allocator_, slot.width, slot.height);
+  if (!bitmap || !bitmap->valid()) return;
+  SvgPictures pictures(*this, env, base);
+  const SvgMoment moment(allocator_, &slot.motion, styles);
+  draw_svg(n, bitmap.get(), styles, fonts_, &pictures);
+  slot.bitmap = util::move(bitmap);
+  slot.due = slot.motion.next_change();
+}
+
+void PageObjects::animate(dom::Document& doc, ISvgStyles* styles, IObjectEnvironment& env, StringView base) {
+  Lock lock(*this);
+  for (const auto& slot : svgs_) {
+    if (slot->motion.empty() || slot->version != doc.version()) continue;   // (a document that has changed is gone through as a whole: sync)
+    dom::Node* n = doc.by_serial(slot->serial);
+    if (!n || !n->is_tag("svg") || !dom::is_connected(n)) continue;
+    move_svg(*slot);
+    if (slot->motion.time() < slot->due) continue;
+    paint_svg(*slot, n, styles, env, base);
+    mark_changed(slot->serial);
+  }
+}
+
+double PageObjects::motion_wait() {
+  Lock lock(*this);
+  double wait = -1;
+  const auto next = [&](double seconds) {
+    if (seconds >= SvgMotion::kNever / 2) return;
+    const double ms = seconds > 0 ? seconds * 1000 : 0;
+    wait = wait < 0 || ms < wait ? ms : wait;
+  };
+  for (const auto& slot : svgs_)
+    if (!slot->motion.empty() && !slot->motion.paused()) next(slot->due >= SvgMotion::kNever ? slot->due : slot->due - slot->motion.time());
+  for (const auto& s : images_) {
+    if (s->state != 1 || s->cache < 0) continue;
+    const CachedImage& c = *cache_[static_cast<uint64_t>(s->cache)];
+    if (c.moving && c.moving->due() < SvgMotion::kNever) next(c.moving->due() - static_cast<double>(now_ms_ > c.started_ms ? now_ms_ - c.started_ms : 0) / 1000);
+  }
+  return wait;
+}
+
+PageObjects::SvgSlot* PageObjects::drawing_of(dom::Document& doc, const dom::Node* n) {
+  const dom::Node* outer = nullptr;
+  outer = outermost_svg(n);
+  if (!outer || !dom::is_connected(outer)) return nullptr;
+  SvgSlot* slot = find_svg(outer->serial);
+  if (!slot) {   // (a script asks before the drawing was shown)
+    auto fresh = UniquePointer<SvgSlot>::make(allocator_, allocator_);
+    if (!fresh || !svgs_.push_back(util::move(fresh))) [[unlikely]] return nullptr;
+    slot = svgs_[svgs_.count() - 1].get();
+    slot->serial = outer->serial;
+    slot->clock_ms = now_ms_;
+  }
+  if (slot->motion_version != doc.version()) {
+    if (!slot->motion.read(doc.by_serial(outer->serial))) [[unlikely]] return nullptr;
+    slot->motion_version = doc.version();
+  }
+  move_svg(*slot);
+  return slot;
+}
+
+void PageObjects::heard(dom::Document& doc, const dom::Node* target, StringView type, bool bubbles, uint64_t now_ms) {
+  Lock lock(*this);
+  bool any = false;
+  for (const auto& slot : svgs_) any = any || slot->motion.hears();
+  if (!any) return;
+  now_ms_ = now_ms > now_ms_ ? now_ms : now_ms_;
+  for (const auto& slot : svgs_) {
+    const dom::Node* n = doc.by_serial(slot->serial);
+    if (!n || !n->is_tag("svg") || !slot->motion.hears() || !drawing_of(doc, n)) continue;
+    slot->motion.heard(target, type, bubbles);
+    slot->due = slot->motion.time();
+  }
+}
+
+bool PageObjects::elements_in_svg(dom::Document& doc, uint32_t serial, double fx, double fy, ISvgStyles* styles, List<uint32_t>* out) {
+  Lock lock(*this);
+  dom::Node* n = doc.by_serial(serial);
+  out->clear();
+  if (!n || !n->is_tag("svg")) return true;
+  SvgSlot* slot = drawing_of(doc, n);
+  const SvgMoment moment(allocator_, slot ? &slot->motion : nullptr, styles);
+  return svg_elements_at(allocator_, n, fx, fy, out, styles, fonts_);
+}
+
+bool PageObjects::place_in_svg(dom::Document& doc, const dom::Node* element, ISvgStyles* styles, SvgPlace* out) {
+  Lock lock(*this);
+  const dom::Node* outer = outermost_svg(element);
+  if (!outer) return false;
+  SvgSlot* slot = drawing_of(doc, element);
+  const SvgMoment moment(allocator_, slot ? &slot->motion : nullptr, styles);
+  out->drawing = outer->serial;
+  return svg_place(allocator_, outer, element, out, styles, fonts_);
+}
+
+bool PageObjects::motion_call(dom::Document& doc, const dom::Node* element, MotionCall what, double argument, double* answer) {
+  Lock lock(*this);
+  SvgSlot* slot = drawing_of(doc, element);
+  *answer = 0;
+  if (!slot) return false;
+  SvgMotion& motion = slot->motion;
+  const SvgMotion::State state = what >= MotionCall::Begin ? motion.state_of(element->serial) : SvgMotion::State();
+  if (what >= MotionCall::Begin && !state.known) return false;
+  slot->due = what == MotionCall::SetTime || what == MotionCall::Resume || what == MotionCall::Begin || what == MotionCall::End ? 0 : slot->due;
+  switch (what) {
+    case MotionCall::Time: *answer = motion.time(); return true;
+    case MotionCall::SetTime: motion.seek(argument); return true;
+    case MotionCall::Pause: motion.pause(true); return true;
+    case MotionCall::Resume: motion.pause(false); return true;
+    case MotionCall::Paused: *answer = motion.paused(); return true;
+    case MotionCall::Begin: return motion.begin_at(element->serial, motion.time() + argument);
+    case MotionCall::End: return motion.end_at(element->serial, motion.time() + argument);
+    case MotionCall::StartTime: *answer = state.begin; return state.begin < SvgMotion::kNever;
+    case MotionCall::Duration: *answer = state.simple_duration; return state.simple_duration < SvgMotion::kNever;
+    case MotionCall::Target: *answer = state.target ? state.target->serial : 0; return state.target != nullptr;
+  }
+  return false;
+}
+
+bool PageObjects::motion_value(dom::Document& doc, const dom::Node* element, StringView attribute, ISvgStyles* styles, String* out) {
+  Lock lock(*this);
+  SvgSlot* slot = drawing_of(doc, element);
+  if (!slot || slot->motion.empty()) return false;
+  for (const SvgMotion::Result& r : slot->motion.sample(styles))
+    if (r.node == element && r.place != SvgMotion::Place::Motion && r.name.view().equals_ignore_case(attribute)) return out->assign(r.value.view());
+  return false;
 }
 
 PageObjects::VideoSlot* PageObjects::find_video(uint32_t serial) {
@@ -535,7 +689,11 @@ int32_t PageObjects::load_image_url(IObjectEnvironment& env, StringView url, boo
     got = env.fetch_bytes(url, kMaxImageBytes, &bytes);
   }
   bool decoded = got && media::decode_image(bytes.view(), &entry->image);
-  if (!decoded && got) decoded = rasterize_svg(allocator_, StringView(bytes.view()), &entry->image, fonts_ ? fonts_->canvas_fonts() : nullptr);   // (an SVG file is drawn once, at its own size)
+  if (!decoded && got && looks_like_svg(StringView(bytes.view()))) {   // (an SVG file is drawn at its own size: once, or as its animations go on)
+    auto file = UniquePointer<SvgFile>::make(allocator_, allocator_);
+    decoded = file && file->open(StringView(bytes.view()), fonts_ ? fonts_->canvas_fonts() : nullptr) && file->draw(0, &entry->image);
+    if (decoded && file->moves()) entry->moving = util::move(file);
+  }
   if (decoded) {
     const uint64_t pixels = uint64_t{entry->image.width()} * entry->image.height();
     if (pixels > kMaxImagePixels) {
@@ -1191,8 +1349,11 @@ void PageObjects::paint_background_image(graphics::IRenderer2D& r, uint32_t, Str
   const CachedImage& cached = *cache_[static_cast<uint64_t>(c->cache)];
   const uint32_t frame = image_frame(cached);
   const ImageSource src = {cached.image.frame(frame), cached.image.width(), cached.image.height(), cached.image.width()};
-  draw_scaled(r, c->scaled, src, frame, x, y, w, h, clip, false);
+  draw_scaled(r, c->scaled, src, image_key(cached), x, y, w, h, clip, false);
 }
+
+// (what is kept in another size is of this frame, or of this drawing of a file that moves)
+uint32_t PageObjects::image_key(const CachedImage& c) const { return c.moving ? c.drawings & 0x7FFFFFFFu : image_frame(c); }
 
 uint32_t PageObjects::image_frame(const CachedImage& c) const {
   if (c.image.frame_count() <= 1) return 0;
@@ -1216,8 +1377,12 @@ void PageObjects::update(uint64_t now_ms) {
   for (uint64_t i = 0; i < images_.count(); ++i) {
     ImageSlot& s = *images_[i];
     if (s.state != 1 || s.cache < 0) continue;
-    const CachedImage& c = *cache_[static_cast<uint64_t>(s.cache)];
-    if (c.image.frame_count() > 1 && image_frame(c) != s.scaled.frame) mark_changed(s.serial);
+    CachedImage& c = *cache_[static_cast<uint64_t>(s.cache)];
+    if (c.moving && now_ms >= c.started_ms) {
+      const double at = static_cast<double>(now_ms - c.started_ms) / 1000;
+      if (at >= c.moving->due() && c.moving->draw(at, &c.image)) ++c.drawings;
+    }
+    if ((c.image.frame_count() > 1 || c.moving) && image_key(c) != s.scaled.frame) mark_changed(s.serial);
   }
   for (uint64_t i = 0; i < videos_.count(); ++i) {
     VideoSlot& v = *videos_[i];
@@ -1570,7 +1735,7 @@ void PageObjects::paint_object(graphics::IRenderer2D& r, uint32_t node, ObjectKi
       const uint32_t frame = image_frame(c);
       const ArrayView<uint32_t> px = c.image.frame(frame);
       const ImageSource src = {px, c.image.width(), c.image.height(), c.image.width()};
-      draw_scaled(r, s->scaled, src, frame, x, y, w, h, clip, false);
+      draw_scaled(r, s->scaled, src, image_key(c), x, y, w, h, clip, false);
       break;
     }
     case ObjectKind::Video:

@@ -1787,6 +1787,23 @@ static void test_page_view_wheel() {
     CHECK(view.scroll_x() == 100 && view.take_mouse(&m) && m.wheel_x == 1 && m.wheel == 0 && m.waits && m.x == 150);
     view.wheel_scroll(m.view_x, m.view_y, m.wheel, m.wheel_x);
     CHECK(view.scroll_x() == 148);
+    // a page from right to left that goes on to the left: positions are below 0, and the bar starts at its right end
+    view.set_wheel_interest(0);
+    picture = two_videos(a);
+    picture->list.set_extent(200, 4000, -800);
+    view.set_picture(util::move(picture));
+    view.scroll_to(0, 0);
+    w.render();
+    const int32_t whole = 1000 - view.viewport_width();   // (200 is less than the view is wide)
+    CHECK(across->visible() && view.scroll_x() == 0 && across->value() == 800 && across->value() <= whole + 800);
+    w.mouse_wheel_x(50, 60, -1);
+    CHECK(view.scroll_x() == -48 && across->value() == 752);
+    view.scroll_to(-100000, 0);
+    CHECK(view.scroll_x() == -800 && across->value() == 0);
+    across->set_value(300);
+    CHECK(view.scroll_x() == -500);
+    view.scroll_to(50, 0);
+    CHECK(view.scroll_x() == 0);
     // a page that fits again: the bar goes
     view.set_picture(two_videos(a));
     CHECK(!across->visible() && view.scroll_x() == 0 && view.viewport_height() == tall && resized == 2);

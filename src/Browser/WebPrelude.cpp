@@ -13700,25 +13700,25 @@ const char kSvgPrelude[] = R"JSPRELUDE((function (g) {
     if (st[key]) return st[key];
     var a = Object.create(SVGAnimatedLength.prototype), b = Object.create(SVGLength.prototype), v = Object.create(SVGLength.prototype);
     hide(b, '__l', { v: fallback || 0, d: fallback || 0, u: 1, el: el, name: name });
-    hide(v, '__l', { v: fallback || 0, d: fallback || 0, u: 1, el: el, name: name });
+    hide(v, '__l', { v: fallback || 0, d: fallback || 0, u: 1, el: moving(el), name: name });
     hide(a, '__b', b); hide(a, '__a', v);
     return (st[key] = a);
   }
   function animatedNumber(el, name, fallback) {
     var st = store(el), key = 'N:' + name;
     if (st[key]) return st[key];
-    var a = Object.create(SVGAnimatedNumber.prototype), read = function () { var t = el.getAttribute(name); return t === null ? (fallback || 0) : num(t); };
-    accessor(a, 'baseVal', read, function (v) { el.setAttribute(name, String(Number(v))); });
-    accessor(a, 'animVal', read);
+    var a = Object.create(SVGAnimatedNumber.prototype), now = moving(el), read = function (e) { var t = e.getAttribute(name); return t === null ? (fallback || 0) : num(t); };
+    accessor(a, 'baseVal', function () { return read(el); }, function (v) { el.setAttribute(name, String(Number(v))); });
+    accessor(a, 'animVal', function () { return read(now); });
     return (st[key] = a);
   }
   function animatedString(el, name, attrNames) {
     var st = store(el), key = 'S:' + name;
     if (st[key]) return st[key];
     var a = Object.create(SVGAnimatedString.prototype), names = attrNames || [name];
-    var read = function () { for (var i = 0; i < names.length; i++) { var t = el.getAttribute(names[i]); if (t !== null) return t; } return ''; };
+    var now = moving(el), text = function (e) { for (var i = 0; i < names.length; i++) { var t = e.getAttribute(names[i]); if (t !== null) return t; } return ''; }, read = function () { return text(el); };
     hide(a, '__b', undefined); hide(a, '__a', undefined);
-    Object.defineProperty(a, '__b', { get: read }); Object.defineProperty(a, '__a', { get: read });
+    Object.defineProperty(a, '__b', { get: read }); Object.defineProperty(a, '__a', { get: function () { return text(now); } });
     hide(a, '__set', function (v) { el.setAttribute(names[0], String(v)); });
     // baseVal is a string: reading it gives the text, setting it (through the animated object) writes the attribute
     accessor(a, 'baseVal', read, function (v) { el.setAttribute(names[0], String(v)); });
@@ -13727,8 +13727,8 @@ const char kSvgPrelude[] = R"JSPRELUDE((function (g) {
   function animatedEnum(el, name, table, fallback) {
     var st = store(el), key = 'E:' + name;
     if (st[key]) return st[key];
-    var a = Object.create(SVGAnimatedEnumeration.prototype), read = function () { var t = el.getAttribute(name); var i = table.indexOf(t); return i < 0 ? fallback : i + 1; };
-    Object.defineProperty(a, '__b', { get: read }); Object.defineProperty(a, '__a', { get: read });
+    var a = Object.create(SVGAnimatedEnumeration.prototype), now = moving(el), read = function (e) { var i = table.indexOf(e.getAttribute(name)); return i < 0 ? fallback : i + 1; };
+    Object.defineProperty(a, '__b', { get: function () { return read(el); } }); Object.defineProperty(a, '__a', { get: function () { return read(now); } });
     hide(a, '__set', function (v) { v = Number(v); if (v >= 1 && v <= table.length) el.setAttribute(name, table[v - 1]); else throw new TypeError("Failed to set the value: The enumeration value provided (" + v + ") is not valid."); });
     return (st[key] = a);
   }
@@ -13776,6 +13776,12 @@ const char kSvgPrelude[] = R"JSPRELUDE((function (g) {
     hide(animated, '__b', list); hide(animated, '__a', list);
     accessor(SVGAnimatedNumberList.prototype, 'baseVal', function () { return this.__b; }); accessor(SVGAnimatedNumberList.prototype, 'animVal', function () { return this.__a; });
     return (st[key] = animated);
+  }
+  // An element as the animations in its drawing have it now: what animVal reads. It cannot be written to.
+  function moving(el) {
+    return { __svg: {}, localName: el.localName, namespaceURI: el.namespaceURI, get parentNode() { return el.parentNode; },
+      getAttribute: function (n) { var v = g.__svg_animated ? g.__svg_animated(el, n) : undefined; return v === undefined ? el.getAttribute(n) : v; },
+      setAttribute: function () { throw new DOMException('The object is read-only.', 'NoModificationAllowedError'); } };
   }
   function emptyStringList() { var l = Object.create(SVGStringList.prototype); hide(l, '__items', function () { return []; }); hide(l, '__write', function () { }); return l; }
 
@@ -13847,7 +13853,7 @@ const char kSvgPrelude[] = R"JSPRELUDE((function (g) {
     });
     var write = function (items) { var text = items.map(function (t) { return transformText(t.__t); }).join(' '); cached = text; cache = items; el.setAttribute('transform', text); items.forEach(function (t) { hide(t, '__owner', function () { write(cache); }); }); };
     hide(list, '__write', write);
-    hide(animated, '__b', list); hide(animated, '__a', list);
+    hide(animated, '__b', list); hide(animated, '__a', el.ownerDocument ? transformList(moving(el)).__b : list);
     return (st.T = animated);
   }
   function transformOf(el) {
@@ -13862,12 +13868,13 @@ const char kSvgPrelude[] = R"JSPRELUDE((function (g) {
   function viewBox(el) {
     var st = store(el);
     if (st.VB) return st.VB;
+    var now = el.ownerDocument ? viewBox(moving(el)).__b : null;
     var a = Object.create(SVGAnimatedRect.prototype), rect = Object.create(g.DOMRect.prototype);
     var read = function () { var t = el.getAttribute('viewBox'); if (!t) return [0, 0, 0, 0]; var v = t.trim().split(/[\s,]+/).map(Number); return v.length === 4 && v.every(function (n) { return n === n; }) ? v : [0, 0, 0, 0]; };
     var write = function (i, v) { var r = read(); r[i] = Number(v); el.setAttribute('viewBox', r.join(' ')); };
     hide(rect, '__r', [0, 0, 0, 0]);
     [['x', 0], ['y', 1], ['width', 2], ['height', 3]].forEach(function (f) { accessor(rect, f[0], function () { return read()[f[1]]; }, function (v) { write(f[1], v); }); });
-    hide(a, '__b', rect); hide(a, '__a', rect);
+    hide(a, '__b', rect); hide(a, '__a', now || rect);
     return (st.VB = a);
   }
   var SVGPreserveAspectRatio = iface('SVGPreserveAspectRatio'), SVGAnimatedPreserveAspectRatio = iface('SVGAnimatedPreserveAspectRatio');
@@ -14010,7 +14017,7 @@ const char kSvgPrelude[] = R"JSPRELUDE((function (g) {
   var SVGElement = g.SVGElement;
   var SVGGraphicsElement = iface('SVGGraphicsElement', SVGElement), SVGGeometryElement = iface('SVGGeometryElement', SVGGraphicsElement), SVGSVGElement = iface('SVGSVGElement', SVGGraphicsElement);
   var SVGTextContentElement = iface('SVGTextContentElement', SVGGraphicsElement), SVGTextPositioningElement = iface('SVGTextPositioningElement', SVGTextContentElement);
-  var SVGGradientElement = iface('SVGGradientElement', SVGElement);
+  var SVGGradientElement = iface('SVGGradientElement', SVGElement), SVGAnimationElement = iface('SVGAnimationElement', SVGElement);
   var table = [
     ['SVGGElement', 'g', SVGGraphicsElement], ['SVGDefsElement', 'defs', SVGGraphicsElement], ['SVGSwitchElement', 'switch', SVGGraphicsElement], ['SVGUseElement', 'use', SVGGraphicsElement],
     ['SVGImageElement', 'image', SVGGraphicsElement], ['SVGForeignObjectElement', 'foreignObject', SVGGraphicsElement], ['SVGAElement', 'a', SVGGraphicsElement],
@@ -14020,7 +14027,9 @@ const char kSvgPrelude[] = R"JSPRELUDE((function (g) {
     ['SVGLinearGradientElement', 'linearGradient', SVGGradientElement], ['SVGRadialGradientElement', 'radialGradient', SVGGradientElement], ['SVGStopElement', 'stop', SVGElement],
     ['SVGClipPathElement', 'clipPath', SVGElement], ['SVGMaskElement', 'mask', SVGElement], ['SVGPatternElement', 'pattern', SVGElement], ['SVGMarkerElement', 'marker', SVGElement],
     ['SVGSymbolElement', 'symbol', SVGElement], ['SVGFilterElement', 'filter', SVGElement], ['SVGTitleElement', 'title', SVGElement], ['SVGDescElement', 'desc', SVGElement],
-    ['SVGMetadataElement', 'metadata', SVGElement], ['SVGStyleElement', 'style', SVGElement], ['SVGScriptElement', 'script', SVGElement], ['SVGViewElement', 'view', SVGElement]
+    ['SVGMetadataElement', 'metadata', SVGElement], ['SVGStyleElement', 'style', SVGElement], ['SVGScriptElement', 'script', SVGElement], ['SVGViewElement', 'view', SVGElement],
+    ['SVGAnimateElement', 'animate', SVGAnimationElement], ['SVGSetElement', 'set', SVGAnimationElement], ['SVGAnimateTransformElement', 'animateTransform', SVGAnimationElement],
+    ['SVGAnimateMotionElement', 'animateMotion', SVGAnimationElement], ['SVGMPathElement', 'mpath', SVGElement]
   ];
   var protos = { svg: SVGSVGElement.prototype, g: null };
   table.forEach(function (row) { var C = iface(row[0], row[2]); protos[row[1]] = C.prototype; });
@@ -14078,8 +14087,27 @@ const char kSvgPrelude[] = R"JSPRELUDE((function (g) {
   accessor(SVGGraphicsElement.prototype, 'transform', function () { return transformList(this); });
   accessor(SVGGraphicsElement.prototype, 'nearestViewportElement', function () { return this.ownerSVGElement; });
   accessor(SVGGraphicsElement.prototype, 'farthestViewportElement', function () { var r = null; for (var p = this.parentNode; p; p = p.parentNode) if (p.localName === 'svg' && p.namespaceURI === SVGNS) r = p; return r; });
-  ['requiredExtensions', 'systemLanguage'].forEach(function (n) { accessor(SVGGraphicsElement.prototype, n, function () { return emptyStringList(); }); });
-  ['use', 'image', 'a', 'pattern', 'linearGradient', 'radialGradient', 'textPath', 'script', 'view'].forEach(function (n) { if (protos[n]) accessor(protos[n], 'href', function () { return animatedString(this, 'href', ['href', 'xlink:href']); }); });
+  ['requiredExtensions', 'systemLanguage'].forEach(function (n) { [SVGGraphicsElement, SVGAnimationElement].forEach(function (C) { accessor(C.prototype, n, function () { return emptyStringList(); }); }); });
+  // the animations of a drawing: what they do is worked out natively (SvgMotion)
+  var motion = function (el, what, number) { return g.__svg_motion ? g.__svg_motion(el, what, number || 0) : undefined; };
+  var seconds = function (v, name, where) { v = Number(v); if (v !== v || v === Infinity || v === -Infinity) throw new TypeError("Failed to execute '" + name + "' on '" + where + "': The provided float value is non-finite."); return v; };
+  accessor(SVGAnimationElement.prototype, 'targetElement', function () { return motion(this, 9) || null; });
+  ['onbegin', 'onend', 'onrepeat'].forEach(function (n) {
+    accessor(SVGAnimationElement.prototype, n, function () { return store(this)[n] || null; }, function (f) {
+      var st = store(this), type = n.substr(2) + 'Event';
+      if (st[n]) this.removeEventListener(type, st[n]);
+      st[n] = typeof f === 'function' ? f : null;
+      if (st[n]) this.addEventListener(type, st[n]);
+    });
+  });
+  def(SVGAnimationElement.prototype, 'beginElement', function () { motion(this, 5); });
+  def(SVGAnimationElement.prototype, 'beginElementAt', function (offset) { motion(this, 5, seconds(offset, 'beginElementAt', 'SVGAnimationElement')); });
+  def(SVGAnimationElement.prototype, 'endElement', function () { motion(this, 6); });
+  def(SVGAnimationElement.prototype, 'endElementAt', function (offset) { motion(this, 6, seconds(offset, 'endElementAt', 'SVGAnimationElement')); });
+  def(SVGAnimationElement.prototype, 'getCurrentTime', function () { return motion(this, 0) || 0; });
+  def(SVGAnimationElement.prototype, 'getStartTime', function () { var t = motion(this, 7); if (t === undefined) throw new DOMException("Failed to execute 'getStartTime' on 'SVGAnimationElement': No current interval.", 'InvalidStateError'); return t; });
+  def(SVGAnimationElement.prototype, 'getSimpleDuration', function () { var t = motion(this, 8); if (t === undefined) throw new DOMException("Failed to execute 'getSimpleDuration' on 'SVGAnimationElement': No simple duration defined.", 'NotSupportedError'); return t; });
+  ['use', 'image', 'a', 'pattern', 'linearGradient', 'radialGradient', 'textPath', 'script', 'view', 'mpath'].forEach(function (n) { if (protos[n]) accessor(protos[n], 'href', function () { return animatedString(this, 'href', ['href', 'xlink:href']); }); });
   accessor(protos.a, 'target', function () { return animatedString(this, 'target'); });
   accessor(protos.a, 'download', function () { return this.getAttribute('download') || ''; }, function (v) { this.setAttribute('download', v); });
   accessor(protos.a, 'rel', function () { return this.getAttribute('rel') || ''; }, function (v) { this.setAttribute('rel', v); });
@@ -14104,9 +14132,15 @@ const char kSvgPrelude[] = R"JSPRELUDE((function (g) {
   constants(g.SVGMarkerElement, { SVG_MARKERUNITS_UNKNOWN: 0, SVG_MARKERUNITS_USERSPACEONUSE: 1, SVG_MARKERUNITS_STROKEWIDTH: 2, SVG_MARKER_ORIENT_UNKNOWN: 0, SVG_MARKER_ORIENT_AUTO: 1, SVG_MARKER_ORIENT_ANGLE: 2 });
 
   // methods
-  def(SVGGraphicsElement.prototype, 'getBBox', function () { return bboxOf(this); });
+  var placeOf = function (el, what) { return g.__svg_place ? g.__svg_place(el, what) : undefined; };
+  def(SVGGraphicsElement.prototype, 'getBBox', function () {
+    var b = placeOf(this, 0);
+    return b ? new g.DOMRect(b[0], b[1], b[2], b[3]) : bboxOf(this);
+  });
   def(SVGGraphicsElement.prototype, 'getCTM', function () {
-    var chain = [];
+    var shown = placeOf(this, 1);
+    if (shown) return new g.DOMMatrix(shown);
+    var chain = [];   // (not drawn: what its attributes say)
     for (var e = this; e && e.namespaceURI === SVGNS; e = e.parentNode) { if (e.localName === 'svg' && !(e.parentNode && e.parentNode.namespaceURI === SVGNS)) { chain.push(e); break; } chain.push(e); }
     var m = new g.DOMMatrix();
     for (var i = chain.length - 1; i >= 0; i--) {
@@ -14116,7 +14150,7 @@ const char kSvgPrelude[] = R"JSPRELUDE((function (g) {
     }
     return m;
   });
-  def(SVGGraphicsElement.prototype, 'getScreenCTM', function () { return this.getCTM(); });
+  def(SVGGraphicsElement.prototype, 'getScreenCTM', function () { var m = placeOf(this, 2); return m ? new g.DOMMatrix(m) : this.getCTM(); });
   def(SVGGeometryElement.prototype, 'getTotalLength', function () { return totalLength(this); });
   def(SVGGeometryElement.prototype, 'getPointAtLength', function (distance) {
     var n = this.localName, total = totalLength(this);
@@ -14163,15 +14197,15 @@ const char kSvgPrelude[] = R"JSPRELUDE((function (g) {
   def(SVGSVGElement.prototype, 'createSVGTransform', function () { return new SVGTransform(); });
   def(SVGSVGElement.prototype, 'createSVGTransformFromMatrix', function (m) { var t = new SVGTransform(); t.setMatrix(m); return t; });
   def(SVGSVGElement.prototype, 'getElementById', function (id) { id = String(id); var all = this.querySelectorAll('*'); for (var i = 0; i < all.length; i++) if (all[i].getAttribute('id') === id) return all[i]; return null; });
-  def(SVGSVGElement.prototype, 'getCurrentTime', function () { return 0; });
-  def(SVGSVGElement.prototype, 'setCurrentTime', function () { });
+  def(SVGSVGElement.prototype, 'getCurrentTime', function () { return motion(this, 0) || 0; });
+  def(SVGSVGElement.prototype, 'setCurrentTime', function (t) { motion(this, 1, seconds(t, 'setCurrentTime', 'SVGSVGElement')); });
   def(SVGSVGElement.prototype, 'suspendRedraw', function () { return 1; });
   def(SVGSVGElement.prototype, 'unsuspendRedraw', function () { });
   def(SVGSVGElement.prototype, 'unsuspendRedrawAll', function () { });
   def(SVGSVGElement.prototype, 'forceRedraw', function () { });
-  def(SVGSVGElement.prototype, 'pauseAnimations', function () { });
-  def(SVGSVGElement.prototype, 'unpauseAnimations', function () { });
-  def(SVGSVGElement.prototype, 'animationsPaused', function () { return false; });
+  def(SVGSVGElement.prototype, 'pauseAnimations', function () { motion(this, 2); });
+  def(SVGSVGElement.prototype, 'unpauseAnimations', function () { motion(this, 3); });
+  def(SVGSVGElement.prototype, 'animationsPaused', function () { return motion(this, 4) === 1; });
   def(SVGSVGElement.prototype, 'deselectAll', function () { });
   accessor(SVGSVGElement.prototype, 'currentScale', function () { var s = store(this); return s.scale === undefined ? 1 : s.scale; }, function (v) { store(this).scale = Number(v); });
   accessor(SVGSVGElement.prototype, 'currentTranslate', function () { var s = store(this); return s.translate || (s.translate = new g.DOMPoint()); });

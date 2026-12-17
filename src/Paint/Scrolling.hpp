@@ -45,8 +45,9 @@ struct ScrollArea {
   IRect visible;                       // the part of it that the boxes around it let show
   int32_t x = 0, y = 0;                // where it is
   int32_t max_x = 0, max_y = 0;        // how far it goes (0: no further than the start)
+  int32_t min_x = 0;                   // ... and to the left (0 or less): a box whose content runs from right to left starts at its right end
   bool user_x = false, user_y = false; // the wheel, the keys and a scroll bar move it there (overflow: hidden only moves for scripts)
-  bool has_bar_x() const { return user_x && max_x > 0; }
+  bool has_bar_x() const { return user_x && max_x > min_x; }
   bool has_bar_y() const { return user_y && max_y > 0; }
   bool fixed = false;                  // it is in a box that is fixed to the window: `view` and `visible` are places in the window, not on the page
   // The scroll bars lie over the end of the box, `thickness` wide: the strip, and the part of it that shows where the box is.

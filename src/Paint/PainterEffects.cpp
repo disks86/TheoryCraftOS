@@ -21,6 +21,7 @@
 // (pixel by pixel), borders with their line styles and mitred joins, text decorations and url() pictures.
 #include "Graphics/Graphics2D/Software/SoftwareRenderer2D.hpp"
 #include "Paint/DisplayPainter.hpp"
+#include "Paint/Gradients.hpp"
 #include "Paint/Raster.hpp"
 #include "Paint/Tiling.hpp"
 
@@ -79,43 +80,7 @@ uint32_t with_alpha_scaled(uint32_t color, float k) {
 
 // ---- gradients, pixel by pixel ------------------------------------------------------------------------------------
 
-float fast_atan2(float y, float x) {   // radians, about 1e-4 accurate
-  const float ax = x < 0 ? -x : x, ay = y < 0 ? -y : y;
-  const float mx = ax > ay ? ax : ay, mn = ax > ay ? ay : ax;
-  if (mx == 0.0f) return 0.0f;
-  const float a = mn / mx, s = a * a;
-  float r = ((-0.0464964749f * s + 0.15931422f) * s - 0.327622764f) * s * a + a;
-  if (ay > ax) r = 1.57079637f - r;
-  if (x < 0) r = 3.14159274f - r;
-  return y < 0 ? -r : r;
-}
-
 float fract(float v) { return v - static_cast<float>(ifloor(v)); }
-
-uint32_t gradient_color(const GradientData& g, float t) {
-  const uint32_t n = g.stop_count;
-  if (n == 0) return 0;
-  if (t <= g.stops[0].offset || n == 1) return g.stops[0].color;
-  if (t >= g.stops[n - 1].offset) return g.stops[n - 1].color;
-  uint32_t i = 0;
-  while (i + 2 < n && t >= g.stops[i + 1].offset) ++i;
-  const float o0 = g.stops[i].offset, o1 = g.stops[i + 1].offset;
-  if (o1 <= o0) return g.stops[i + 1].color;
-  float u = (t - o0) / (o1 - o0);
-  const float h = g.hints[i];
-  if (h > 0.0f && h < 1.0f && (h < 0.4999f || h > 0.5001f)) u = static_cast<float>(fmath::pow(static_cast<double>(u), fmath::ln(0.5) / fmath::ln(static_cast<double>(h))));
-  const uint32_t c0 = g.stops[i].color, c1 = g.stops[i + 1].color;
-  const float a0 = static_cast<float>(c0 >> 24), a1 = static_cast<float>(c1 >> 24);
-  const float a = a0 + (a1 - a0) * u;
-  if (a <= 0.0f) return 0;
-  float rgb[3];
-  for (int k = 0; k < 3; ++k) {   // premultiplied interpolation
-    const int shift = 16 - 8 * k;
-    const float p0 = static_cast<float>((c0 >> shift) & 0xFF) * a0, p1 = static_cast<float>((c1 >> shift) & 0xFF) * a1;
-    rgb[k] = (p0 + (p1 - p0) * u) / a;
-  }
-  return (static_cast<uint32_t>(to_byte(a)) << 24) | (static_cast<uint32_t>(to_byte(rgb[0])) << 16) | (static_cast<uint32_t>(to_byte(rgb[1])) << 8) | to_byte(rgb[2]);
-}
 
 // The hints of a gradient written out as stops: a few between the two stops of a segment that has one, with the colors the hinted curve gives there (the
 // renderer then needs only plain stops). False if they do not fit.
@@ -761,27 +726,10 @@ void DisplayPainter::draw_gradient(graphics::IRenderer2D& r, const DisplayList& 
     const IRect area = rect.intersection(visible);
     Pixmap pixels(allocator_);
     if (!area.empty() && pixels.create(area.width, area.height)) {
-      const float first = g.stops[0].offset, last = g.stops[g.stop_count - 1].offset;
-      const float period = last - first;
-      const float vx = to.x - from.x, vy = to.y - from.y;
-      const float len2 = vx * vx + vy * vy > 1e-6f ? vx * vx + vy * vy : 1.0f;
-      const float rx = g.radii.x > 0.01f ? g.radii.x : 0.01f, ry = g.radii.y > 0.01f ? g.radii.y : 0.01f;
       for (int32_t j = 0; j < area.height; ++j) {
-        const float py = static_cast<float>(area.y + j) + 0.5f;
-        for (int32_t i = 0; i < area.width; ++i) {
-          const float px = static_cast<float>(area.x + i) + 0.5f;
-          float t;
-          if (g.kind == GradientData::Linear) {
-            t = ((px - from.x) * vx + (py - from.y) * vy) / len2;
-          } else if (g.kind == GradientData::Radial) {
-            const float u = (px - center.x) / rx, v = (py - center.y) / ry;
-            t = fsqrt(u * u + v * v);
-          } else {
-            t = fract((fast_atan2(px - center.x, -(py - center.y)) - g.start_angle) / 6.2831853f);
-          }
-          if (g.repeating) t = period > 1e-6f ? first + period * fract((t - first) / period) : last;
-          pixels.pixels()[static_cast<uint64_t>(j) * static_cast<uint32_t>(area.width) + static_cast<uint32_t>(i)] = gradient_color(original, t);
-        }
+        const float py = static_cast<float>(area.y + j) + 0.5f - shift.y;
+        const ArrayView<uint32_t> row = pixels.pixels().subview(static_cast<uint64_t>(j) * static_cast<uint32_t>(area.width), static_cast<uint32_t>(area.width));
+        for (int32_t i = 0; i < area.width; ++i) row[static_cast<uint32_t>(i)] = gradient_color(original, gradient_at(original, static_cast<float>(area.x + i) + 0.5f - shift.x, py));
       }
       r.draw_image(pixels.surface(), graphics::Rect2D{0, 0, static_cast<uint32_t>(area.width), static_cast<uint32_t>(area.height)}, area.x, area.y);
     }

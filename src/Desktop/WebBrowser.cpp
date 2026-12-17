@@ -1466,7 +1466,7 @@ void WebBrowser::present(UniquePointer<browser::PagePicture> picture, bool keep_
       script_errors_ = errors = live_->errors();
       first_error.assign(live_->first_error());
     }
-    address_.set_text(current_.view());
+    if (!keep_scroll) address_.set_text(current_.view());   // (not when the page is only drawn again, as for each blink of its caret: an address may be being typed)
     update_buttons();
     update_title(page_title.view());
   }

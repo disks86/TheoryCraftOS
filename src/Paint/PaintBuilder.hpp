@@ -59,11 +59,11 @@ class IFramePictures {
   ~IFramePictures() = default;
 };
 
-// Makes the effects of the <filter>, <clipPath> and <mask> elements that the style of an element names. The box is its border box; it draws in `content` (both
-// in page coordinates). Null: they change nothing, or are not there.
+// Makes the effects of the <filter>, <clipPath> and <mask> elements that the style of an element names, and of a mask of gradients. It draws in `drawn` (in page
+// coordinates). Null: they change nothing, or are not there.
 class IGroupEffects {
  public:
-  virtual SharedPointer<const IGroupEffect> group_effect(uint32_t node, const browser::Style& style, const IRect& box, const IRect& content) = 0;
+  virtual SharedPointer<const IGroupEffect> group_effect(uint32_t node, const browser::Style& style, const EffectBoxes& boxes, const IRect& drawn) = 0;
 
  protected:
   IGroupEffects() = default;

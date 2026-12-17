@@ -144,6 +144,12 @@ struct FilterStep {
 };
 constexpr uint32_t kMaxFilterSteps = 8;
 
+// The boxes of an element, in page coordinates.
+struct EffectBoxes {
+  IRect border, padding, content;
+  graphics::CornerRadii radii;   // of the border box
+};
+
 // What the <filter>, <clipPath> and <mask> elements that the style of a box names do to the box. It has all it needs in itself: a list is painted while the page goes on.
 class IGroupEffect {
  public:
@@ -336,7 +342,7 @@ class DisplayList {
     shadows_.clear();
     shapes_.clear();
     images_.clear();
-    width_ = height_ = 0;
+    width_ = height_ = left_ = 0;
     background_ = 0;
   }
 
@@ -374,9 +380,12 @@ class DisplayList {
   int32_t width() const { return width_; }
   int32_t height() const { return height_; }
   uint32_t background() const { return background_; }
-  void set_extent(int32_t width, int32_t height) {
+  // Where the content starts: 0, or less for a page from right to left with something past its left edge. The width counts from 0.
+  int32_t left() const { return left_; }
+  void set_extent(int32_t width, int32_t height, int32_t left = 0) {
     width_ = width;
     height_ = height;
+    left_ = left < 0 ? left : 0;
   }
   void set_background(uint32_t color) { background_ = color; }
 
@@ -494,7 +503,7 @@ class DisplayList {
   List<ShadowData> shadows_;
   List<ClipShape> shapes_;
   List<ImageLayerData> images_;
-  int32_t width_ = 0, height_ = 0;
+  int32_t width_ = 0, height_ = 0, left_ = 0;
   uint32_t background_ = 0;
 };
 

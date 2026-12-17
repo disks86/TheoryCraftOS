@@ -21,6 +21,7 @@
 #pragma once
 #include "Dom/Dom.hpp"
 #include "Graphics/Graphics2D/IRenderer2D.hpp"
+#include "ObjectContainer/List.hpp"
 
 namespace browser {
 
@@ -36,10 +37,33 @@ struct ObjectInfo {
   bool shape_only = false;          // the size above is a guess that keeps the shape: the object is as wide as its container when the page gives no width (an svg with only a viewBox)
 };
 
+// A <foreignObject> in a drawing: a piece of the page inside of it. It is laid out in a box of its own (width by height, in the units of the drawing there), and
+// `matrix` (a b c d e f) takes the places in that box to those on the drawing at its natural size.
+struct DrawingPart {
+  uint32_t element = 0;             // its serial
+  double matrix[6] = {1, 0, 0, 1, 0, 0};
+  double width = 0, height = 0;
+  double opacity = 1;               // of the groups around it in the drawing
+  bool clips = true;                // what goes past its edges is cut off ...
+  bool drawing_clips = true;        // ... and what goes past those of the drawing
+};
+
+// Where an element of a drawing is (SvgDrawer::locate). The matrices (a b c d e f) are to the drawing at its natural size.
+struct SvgPlace {
+  uint32_t drawing = 0;             // the <svg> on the page it is in (PageObjects::place_in_svg)
+  uint32_t width = 0, height = 0;   // ... and its natural size
+  double matrix[6] = {1, 0, 0, 1, 0, 0};     // from the user space of the element
+  double viewport[6] = {1, 0, 0, 1, 0, 0};   // from the outside of the nearest viewport around it
+  bool has_box = false;             // its shapes take up (x, y, box_width, box_height) in its user space, strokes and markers not counted
+  double x = 0, y = 0, box_width = 0, box_height = 0;
+};
+
 // What the renderer asks about an element that may be an object.
 class IObjectSource {
  public:
   virtual bool object_info(const dom::Node* element, ObjectInfo* out) = 0;
+  // The pieces of the page in a drawing (<svg>), in their order. False if memory ran out.
+  [[nodiscard]] virtual bool drawing_parts(const dom::Node* svg, List<DrawingPart>* out) { (void)svg; (void)out; return true; }
 
  protected:
   IObjectSource() = default;

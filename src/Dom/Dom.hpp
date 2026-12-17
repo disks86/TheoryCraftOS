@@ -348,5 +348,7 @@ Node* template_content(Node* tmpl);
 void adopt_template_contents(Document& doc);
 // Makes the nodes `html` describes as the children of a new fragment (scripts in it are not run). nullptr if memory ran out.
 Node* parse_fragment(Document& doc, StringView html, StringView context_tag);
+// ... as it is read inside of `parent` (in a drawing the elements are of SVG); a parent that is no element, or the <html>, counts as a <body>.
+Node* parse_fragment(Document& doc, StringView html, Node* parent);
 
 }  // namespace dom

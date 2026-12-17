@@ -673,7 +673,7 @@ LayoutUnit LayoutContext::layout_inline_content(BoxId id, LayoutUnit content_wid
       if (p.kind == 3) continue;
       Box& pb = tree_.box(p.box);
       if (p.kind == 2) {
-        const LayoutUnit baseline = pb.has_baseline ? pb.baseline : pb.height;
+        const LayoutUnit baseline = pb.has_baseline ? pb.baseline : pb.height + pb.margin.bottom;   // (without one of its own its margin stands on the line's)
         p.above = pb.margin.top + baseline;
         p.below = (pb.height - baseline) + pb.margin.bottom;
       } else {

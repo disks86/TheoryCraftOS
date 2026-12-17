@@ -6842,7 +6842,7 @@ static void test_frame_pictures_with(TestAllocator& a) {
         if (n->is_element() && dom::get_attribute(n, "id", &v) && v.equals(id)) return dom::framed_serial(tag, serial);
       return 0;
     };
-    uint32_t found = in(picture.document, 0);
+    uint32_t found = in(picture.document.get(), 0);
     for (const PagePicture::Frame& f : picture.frames)
       if (!found) found = in(f.document.get(), f.tag);
     return found;
@@ -7446,6 +7446,287 @@ struct TypingPage {
 };
 }  // namespace
 
+// The animation elements of drawings (SMIL), and which of their shapes the pointer is on.
+static void test_svg_motion() {
+  TestAllocator a;
+  {   // what the values come to, on the class itself
+    dom::Document doc(a);
+    const char* text = "<svg><rect id=r x=5 width=10 fill='red'><animate id=x attributeName=x from=0 to=100 dur=2s begin=1s fill=freeze />"
+                       "<animate id=w attributeName=width values='0;10;40' keyTimes='0;0.75;1' dur=4s repeatCount=2 accumulate=sum />"
+                       "<animate attributeName=fill from=red to='#00f' dur=2s begin=x.end />"
+                       "<set attributeName=opacity to=0.25 begin='x.begin+0.5s' dur=1s />"
+                       "<animateTransform attributeName=transform type=rotate from='0 5 5' to='90 5 5' dur=1s repeatCount=indefinite />"
+                       "<animate attributeName=y values='0;10' calcMode=discrete dur=2s /><animate attributeName=rx by=4 from=2 dur=2s />"
+                       "<animate attributeName=ry values='0;10;100' calcMode=paced dur=10s /></rect>"
+                       "<circle id=c><animateMotion path='M0,0 L30,0 L30,10' dur=4s rotate=auto /><animate attributeName=r values='0;10' dur=1s calcMode=spline keySplines='0.5 0 0.5 1' keyTimes='0;1'/></circle></svg>";
+    CHECK(dom::build_document(doc, text, nullptr));
+    dom::Node* svg = nullptr;
+    for (dom::Node* n = doc.root(); n && !svg; n = dom::next_in_tree(n, doc.root())) svg = n->is_tag("svg") ? n : nullptr;
+    SvgMotion m(a);
+    CHECK(svg && m.read(svg) && !m.empty());
+    const auto value = [&](const char* id, const char* name) {
+      for (const SvgMotion::Result& r : m.sample(nullptr))
+        if (r.node == doc.element_by_id(id) && r.name.view().equals(name)) return std::string(r.value.data(), r.value.size());
+      return std::string("-");
+    };
+    m.advance(0);
+    CHECK(value("r", "x") == "-" && value("r", "width") == "0" && value("r", "transform") == "rotate(0 5 5)" && value("r", "opacity") == "-");
+    m.advance(0.5);
+    CHECK(value("r", "transform") == "rotate(45 5 5)" && value("c", "r") == "5" && value("r", "rx") == "3" && value("r", "y") == "0");
+    m.advance(1.5);
+    CHECK(value("r", "x") == "25" && value("r", "width") == "5" && value("r", "opacity") == "0.25" && value("r", "y") == "10" && value("r", "transform") == "rotate(45 5 5)");
+    CHECK(value("r", "ry") == "15" && value("c", "-motion") == "translate(15 0)");
+    m.advance(4);
+    CHECK(value("r", "x") == "100" && value("r", "fill") == "#800080ff" && value("r", "width") == "40" && value("r", "opacity") == "-" && value("c", "-motion") == "-");
+    m.advance(7);
+    CHECK(value("r", "width") == "50" && value("r", "fill") == "-");
+    m.seek(3.5);
+    CHECK(m.time() == 3.5 && value("r", "fill") == "#bf0040ff" && value("c", "-motion") == "translate(30 5)rotate(90)");
+    SvgMotion::News news;
+    int begun = 0, ended = 0, repeated = 0;
+    while (m.take_news(&news)) begun += StringView(news.type).equals("beginEvent"), ended += StringView(news.type).equals("endEvent"), repeated += StringView(news.type).equals("repeatEvent");
+    CHECK(begun == 10 && ended >= 7 && repeated >= 2);
+    // the document is as before while nothing is drawn
+    {
+      const SvgMoment moment(a, &m, nullptr);
+      StringView v;
+      CHECK(dom::get_attribute(doc.element_by_id("r"), "x", &v) && v.equals("100") && dom::get_attribute(doc.element_by_id("r"), "-transform", &v) && doc.element_by_id("r")->animated.size() > 0);
+    }
+    StringView v;
+    CHECK(dom::get_attribute(doc.element_by_id("r"), "x", &v) && v.equals("5") && !dom::get_attribute(doc.element_by_id("r"), "-transform", &v) && doc.element_by_id("r")->animated.empty());
+    // broken and cut off values do no harm
+    std::string all = text;
+    for (size_t cut = 0; cut < all.size(); cut += 3) {
+      for (const std::string& broken : {all.substr(0, cut), [&] { std::string s = all; s[cut] = static_cast<char>(s[cut] ^ (1 << (cut % 7))); return s; }()}) {
+        dom::Document other(a);
+        if (!dom::build_document(other, StringView(broken.data(), broken.size()), nullptr)) continue;
+        dom::Node* drawing = nullptr;
+        for (dom::Node* n = other.root(); n && !drawing; n = dom::next_in_tree(n, other.root())) drawing = n->is_tag("svg") ? n : nullptr;
+        if (!drawing) continue;
+        SvgMotion motion(a);
+        if (!motion.read(drawing)) continue;
+        for (const double t : {0.0, 0.7, 2.0, 9.0}) {
+          motion.advance(t);
+          const SvgMoment moment(a, &motion, nullptr);
+        }
+      }
+    }
+  }
+  const auto pixel = [](TypingPage& t, const char* id, int x, int y) {
+    Surface32 target(t.a, 100, 100);
+    graphics::SoftwareRenderer2D renderer(target.surface);
+    renderer.fill_rect({0, 0, 100, 100}, 0xFFFFFFFFu);
+    t.page.objects().paint_object(renderer, t.page.document().element_by_id(id)->serial, ObjectKind::Svg, 0, 0, 100, 100, Rect2D{0, 0, 100, 100});
+    return target.at(x, y) & 0xFFFFFFu;
+  };
+  const auto go = [](TypingPage& t, uint64_t ms) {
+    t.env.clock += ms;
+    (void)t.page.step_objects(static_cast<double>(t.env.now_ms()));
+  };
+  for (const bool scripts : {true, false}) {   // in a page, with scripts and without
+    TypingPage t(a, "<svg id=s width=100 height=100 style='display:block'><style>.a{fill:green}</style><rect id=r class=a width=20 height=100><animate attributeName=x values='0;80' dur=1s fill=freeze calcMode=discrete />"
+                    "<set attributeName=fill to=blue begin=click /></rect></svg>", 400, scripts);
+    CHECK(pixel(t, "s", 10, 50) == 0x008000 && pixel(t, "s", 90, 50) != 0x008000);
+    double due = 0;
+    CHECK(t.page.next_timer(&due) && due <= static_cast<double>(t.env.now_ms()) + 40);
+    go(t, 600);
+    CHECK(t.page.objects().take_dirty());
+    CHECK(pixel(t, "s", 90, 50) == 0x008000 && pixel(t, "s", 10, 50) != 0x008000);
+    go(t, 600);
+    CHECK(pixel(t, "s", 90, 50) == 0x008000);
+    paint::HitResult hit;
+    t.draw();
+    CHECK(t.picture.hit(90, 50, {}, &hit) && hit.node == serial_of(t.page, "r"));   // (where it is now)
+    CHECK(t.picture.hit(10, 50, {}, &hit) && hit.node == serial_of(t.page, "s"));
+    t.page.click(serial_of(t.page, "r"), 90, 50);
+    go(t, 10);
+    CHECK(pixel(t, "s", 90, 50) == 0x0000FF);
+    (void)t.page.next_timer(&due);
+    go(t, 10000);
+    (void)t.page.objects().take_dirty();
+    go(t, 100);
+    CHECK(!t.page.objects().take_dirty());   // (nothing moves any more: nothing is drawn)
+  }
+  {   // the script side
+    TypingPage t(a, "<svg id=s width=100 height=100 style='display:block'><circle id=c cx=10 cy=50 r=10 onclick=\"log += 'click '\"><animate id=m attributeName=cx to=90 dur=2s begin=indefinite fill=freeze onbegin=\"log += 'on '\" />"
+                    "<animateTransform id=tr attributeName=transform type=translate from=0 to='0 20' dur=4s /></circle></svg>");
+    CHECK(t.run("const m = document.getElementById('m'), c = document.getElementById('c'); m.addEventListener('beginEvent', e => log += 'begin '); m.onend = e => log += 'end ';"
+                "log = ''; m.beginElement(); return [m.constructor.name, m instanceof SVGAnimationElement, m.targetElement === c, m.getSimpleDuration(), m.getStartTime()].join()") == "SVGAnimateElement,true,true,2,0");
+    go(t, 1000);
+    CHECK(t.run("const c = document.getElementById('c'); return [c.cx.baseVal.value, c.cx.animVal.value, c.getAttribute('cx'), c.transform.baseVal.numberOfItems, c.transform.animVal.getItem(0).matrix.f, document.getElementById('s').getCurrentTime()].join()") ==
+          "10,50,10,0,5,1");
+    CHECK(t.run("return [document.elementFromPoint(50, 55).id, document.elementFromPoint(10, 55).id, document.elementsFromPoint(50, 55).map(e => e.id || e.localName).join(' ')].join()") == "c,s,c s body html");
+    CHECK(t.run("try { document.getElementById('c').cx.animVal.value = 4; return 'no' } catch (e) { return e.name }") == "NoModificationAllowedError");
+    CHECK(t.run("const s = document.getElementById('s'); s.pauseAnimations(); return s.animationsPaused()") == "true");
+    go(t, 500);
+    CHECK(t.run("const s = document.getElementById('s'); const was = s.getCurrentTime(); s.unpauseAnimations(); s.setCurrentTime(1.5); return was + ' ' + document.getElementById('c').cx.animVal.value") == "1 70");
+    go(t, 1000);
+    CHECK(t.run("return log + document.getElementById('c').cx.animVal.value") == "on begin end 90");
+    CHECK(t.run("log = ''; document.getElementById('c').dispatchEvent(new MouseEvent('click', {bubbles: true})); return log") == "click ");
+    CHECK(t.run("const s = document.getElementById('s'), n = document.createElementNS('http://www.w3.org/2000/svg', 'set'); n.setAttribute('attributeName', 'r'); n.setAttribute('to', '3'); document.getElementById('c').appendChild(n);"
+                "return document.getElementById('c').r.animVal.value + ' ' + (n instanceof SVGSetElement)") == "3 true");
+  }
+  {   // a file used as a picture moves too
+    TypingPage t(a, "<img id=i width=20 height=10 style='display:block' src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='10'%3E%3Crect width='10' height='10' fill='blue'%3E%3Canimate attributeName='x' "
+                    "values='0;10' calcMode='discrete' dur='2s' repeatCount='indefinite'/%3E%3C/rect%3E%3C/svg%3E\">");
+    const auto left = [&] {
+      Surface32 target(a, 20, 10);
+      graphics::SoftwareRenderer2D renderer(target.surface);
+      renderer.fill_rect({0, 0, 20, 10}, 0xFFFFFFFFu);
+      t.page.objects().paint_object(renderer, serial_of(t.page, "i"), ObjectKind::Image, 0, 0, 20, 10, Rect2D{0, 0, 20, 10});
+      return (target.at(5, 5) & 0xFFFFFFu) == 0x0000FF && (target.at(15, 5) & 0xFFFFFFu) != 0x0000FF;
+    };
+    double due = 0;
+    CHECK(left() && t.page.next_timer(&due) && due < static_cast<double>(t.env.now_ms()) + 40);
+    go(t, 1200);
+    CHECK(!left());
+    go(t, 1000);
+    CHECK(left());
+  }
+  {   // which shapes are met
+    TypingPage t(a, "<svg id=s width=200 height=100 viewBox='0 0 100 50' style='display:block;border:5px solid;padding:5px'><rect id=back width=100 height=50 fill=none />"
+                    "<circle id=ring cx=15 cy=15 r=10 fill=none stroke=red stroke-width=4 /><g id=g transform='translate(50 0)'><path id=p d='M0 0H20V20H0zM5 5H15V15H5z' fill-rule=evenodd /></g>"
+                    "<rect id=off x=80 width=20 height=20 pointer-events=none /><rect id=hid x=80 y=30 width=20 height=20 visibility=hidden style='pointer-events:all' />"
+                    "<defs><rect id=in width=10 height=10 /><clipPath id=half><rect width=5 height=50 /></clipPath></defs><use id=u href='#in' x=0 y=40 /><rect id=cut x=0 y=28 width=10 height=10 clip-path='url(#half)' />"
+                    "<a id=link href='/there'><text id=t x=30 y=40 font-size=10>Word</text></a></svg>");
+    const auto at_point = [&](double x, double y) { char code[128]; std::snprintf(code, sizeof code, "return document.elementFromPoint(%g, %g).id", 10 + x * 2, 10 + y * 2); return t.run(code); };
+    CHECK(at_point(15, 15) == "s" && at_point(15, 5) == "ring" && at_point(52, 2) == "p" && at_point(60, 10) == "s" && at_point(90, 10) == "s" && at_point(90, 40) == "hid");
+    CHECK(at_point(5, 45) == "u" && at_point(2, 32) == "cut" && at_point(8, 32) == "s" && at_point(40, 37) == "t");
+    paint::HitResult hit;
+    CHECK(t.picture.hit(10 + 80, 10 + 74, {}, &hit) && hit.node == serial_of(t.page, "t") && hit.link == serial_of(t.page, "link"));
+  }
+}
+
+// <foreignObject>: pieces of the page in a drawing.
+static void test_foreign_object() {
+  TestAllocator a;
+  TypingPage t(a, "<div style='height:50px'></div><svg id=s width=200 height=200 viewBox='0 0 100 100' style='display:block;color:green'><rect id=back width=100 height=100 fill='#eee'/>"
+                  "<g transform='translate(10 20)' opacity=0.5><foreignObject id=f x=5 y=0 width=40 height=30><div xmlns='http://www.w3.org/1999/xhtml' id=d style='width:50%;height:10px;background:red'></div>"
+                  "<input id=i style='width:30px;height:12px'><p id=abs style='position:absolute;margin:0;right:0;bottom:0;width:8px;height:4px'></p><svg id=in width=10 height=5 style='display:block'><rect id=ir width=10 height=5 /></svg></foreignObject></g>"
+                  "<foreignObject id=none width=0 height=10><b id=nb>x</b></foreignObject><defs><foreignObject width=9 height=9><b id=nd>x</b></foreignObject></defs></svg>");
+  const auto box = [&](const char* id) { return t.run(("const r = document.getElementById('" + std::string(id) + "').getBoundingClientRect(); return [r.x, r.y, r.width, r.height].join()").c_str()); };
+  CHECK(box("f") == "30,90,80,60" && box("d") == "30,90,40,20" && box("abs") == "94,142,16,8" && box("in") == "30,134,20,10");
+  CHECK(box("nb") == "0,0,0,0" && box("nd") == "0,0,0,0");
+  CHECK(t.run("return getComputedStyle(document.getElementById('i').parentNode).color") == "rgb(0, 128, 0)");
+  const auto at = [&](int x, int y) { char code[96]; std::snprintf(code, sizeof code, "return document.elementFromPoint(%d, %d).id", x, y); return t.run(code); };
+  CHECK(at(40, 100) == "d" && at(100, 100) == "f" && at(40, 120) == "i" && at(5, 240) == "back" && at(40, 140) == "ir");
+  paint::HitResult hit;
+  CHECK(t.picture.hit(40, 100, {}, &hit) && hit.node == serial_of(t.page, "d"));
+  // typing in it
+  t.press("i", 40, 120);
+  t.page.key(Page::FormKey::Character, 'a', 0);
+  CHECK(t.run("return document.activeElement.id") == "i");
+  {   // a script that measures it before the drawing was shown once
+    TypingPage early(a, "<svg width=100 height=100><foreignObject x=10 y=20 width=50 height=40><p id=p style='margin:0;height:9px'></p></foreignObject></svg><script>var first = (r => [r.x, r.y, r.width, r.height].join())(document.getElementById('p').getBoundingClientRect())</script>");
+    CHECK(early.run("return first") == "10,20,50,9");
+  }
+  {   // a picture that is still on show when its page is gone: what is under the pointer is the drawing then, and links are still links
+    PagePicture left(a);
+    font::FontSet fonts(a);
+    fonts.add_bundled_fonts();
+    {
+      FakeEnvironment env(a);
+      Page gone(a, env, "http://example.com/", TypingPage::make(400), true);
+      gone.set_layout_fonts(&fonts);
+      gone.load("<!doctype html><body style='margin:0'><svg width=100 height=100 style='display:block'><rect width=50 height=50 /></svg><a href='/there'>text to point at</a>");
+      CHECK(gone.render_picture(&left, fonts) && left.hit(10, 10, {}, &hit) && left.node(hit.node)->is_tag("rect"));
+    }
+    CHECK(left.hit(10, 10, {}, &hit) && left.node(hit.node)->is_tag("svg") && left.hit(10, 108, {}, &hit) && hit.link != 0 && left.node(hit.link)->is_tag("a"));
+  }
+  // it follows the drawing
+  (void)t.run("document.getElementById('s').style.width = '100px'; document.getElementById('s').style.height = '100px'; document.getElementById('f').setAttribute('x', 10)");
+  t.draw();
+  CHECK(box("f") == "20,70,40,30");
+  (void)t.run("document.getElementById('f').parentNode.remove()");
+  t.draw();
+  CHECK(at(20, 60) == "back");
+}
+
+static void test_svg_geometry() {
+  TestAllocator a;
+  TypingPage t(a, R"HTML(<!doctype html><style>body{margin:0}#m{transform:rotate(30deg);transform-box:fill-box;transform-origin:center}</style><div style="height:40px"></div>
+<svg id=s width=300 height=200 viewBox="0 0 100 100" style="display:block;border:3px solid;padding:2px;margin-left:10px"><g id=g transform="translate(10 20) scale(2)"><rect id=r x=1 y=2 width=10 height=5 stroke=red stroke-width=2 /><circle id=c cx=20 cy=10 r=4 visibility=hidden /></g>
+<rect id=m x=50 y=50 width=20 height=10 /><svg id=n x=60 y=10 width=30 height=20 viewBox="0 0 10 10"><rect id=q x=1 y=1 width=4 height=4 /></svg><foreignObject id=f x=5 y=70 width=20 height=10></foreignObject><defs><rect id=d x=3 width=4 height=5 /></defs><path id=p d="M10 90 C 10 60 40 60 40 90" fill=none stroke=black /><g id=e></g><image id=i x=80 y=80 width=10 height=10 /></svg><pre id=o></pre>
+<script>const R=v=>Math.round(v*100)/100,o=[];for(const id of 'sgrcmnqfdpei'){const e=document.getElementById(id),b=e.getBBox(),c=e.getCTM(),t=e.getScreenCTM(),q=e.getBoundingClientRect(),M=m=>m?[m.a,m.b,m.c,m.d,m.e,m.f].map(R).join():'null';o.push(id+' '+[b.x,b.y,b.width,b.height].map(R)+' | '+M(c)+' | '+M(t)+' | '+[q.x,q.y,q.width,q.height].map(R))}document.getElementById('o').textContent=o.join('\n')</script>
+)HTML");
+  const std::string got = t.run("return document.getElementById('o').textContent");
+  if (getenv("SHOW_GEOMETRY")) printf("%s\n", got.c_str());
+  // (what Chrome says; ours differs by a hundredth where a curve is made of lines, and for an element that is not drawn)
+  const char* lines[] = {"s 5,12,85,78 | 2,0,0,2,50,0 | 2,0,0,2,65,45 | 10,40,310,210\n", "g 1,2,23,12 | 4,0,0,4,70,40 | 4,0,0,4,85,85 | 89,93,92,48\n", "r 1,2,10,5 | 4,0,0,4,70,40 | 4,0,0,4,85,85 | 89,93,40,20\n",
+                         "c 16,6,8,8 | 4,0,0,4,70,40 | 4,0,0,4,85,85 | 149,109,32,32\n", "m 50,50,20,10 | 1.73,1,-1,1.73,121.08,-45.26 | 1.73,1,-1,1.73,136.08,-0.26 | 162.68,136.34,44.64,37.32\n",
+                         "n 1,1,4,4 | 4,0,0,4,180,20 | 4,0,0,4,195,65 | 199,69,16,16\n", "q 1,1,4,4 | 2,0,0,2,65,10 | 4,0,0,4,195,65 | 199,69,16,16\n", "f 5,70,20,10 | 2,0,0,2,50,0 | 2,0,0,2,65,45 | 75,185,40,20\n",
+                         "e 0,0,0,0 | 2,0,0,2,50,0 | 2,0,0,2,65,45 | ", "i 80,80,10,10 | 2,0,0,2,50,0 | 2,0,0,2,65,45 | 225,205,20,20"};
+  for (const char* line : lines)
+    CHECK(got.find(line) != std::string::npos);
+  // a drawing that is shown at another size than its own, scrolled away, and the parts of a text
+  (void)t.run("const s = document.getElementById('s'); s.style.width = '150px'; s.style.height = '100px'; document.body.style.height = '5000px'; s.insertAdjacentHTML('beforeend', '<text id=t x=10 y=20 font-size=10>ab<tspan id=u>cdef</tspan></text><rect id=w width=10 height=10><animate attributeName=x from=20 to=20 dur=9s /></rect>')");
+  t.draw();
+  CHECK(t.run("const m = document.getElementById('f').getScreenCTM(); return [m.a, m.d, m.e, m.f].join()") == "1,1,40,45");
+  CHECK(t.run("const p = new DOMPoint(80, 55).matrixTransform(document.getElementById('f').getScreenCTM().inverse()); return p.x + ',' + p.y") == "40,10");
+  CHECK(t.run("const t = document.getElementById('t').getBBox(), u = document.getElementById('u').getBBox(); return t.x === 10 && u.x > 15 && u.width > 10 && Math.abs(u.x + u.width - t.x - t.width) < 0.01 && t.y < 13 && t.y + t.height > 20") == "true");
+  CHECK(t.run("return document.getElementById('w').getBBox().x") == "20");
+}
+
+// What runs from right to left starts at its right end and goes on to the left: scroll positions below 0.
+static void test_right_to_left_overflow() {
+  TestAllocator a;
+  using Kind = Page::PointerInput::Kind;
+  {   // the page
+    TypingPage t(a, "<script>document.documentElement.dir = 'rtl'</script><div id=w style='width:1000px;height:2000px'><p id=far style='margin:0 950px 0 0;width:50px;height:20px'>far</p></div>");
+    CHECK(t.picture.left() == -600 && t.picture.width() == 400);
+    CHECK(t.run("const d = document.documentElement; return [d.scrollWidth, d.clientWidth, scrollX, document.getElementById('w').getBoundingClientRect().x].join()") == "1000,400,0,-600");
+    CHECK(t.run("scrollTo(-300, 5); return scrollX + ' ' + scrollY") == "-300 5");
+    CHECK(t.run("scrollTo(100, 0); return scrollX") == "0");
+    CHECK(t.run("scrollTo(-9999, 0); return scrollX") == "-600");
+    CHECK(t.run("document.documentElement.scrollLeft = -20; return document.documentElement.scrollLeft") == "-20");
+    CHECK(t.run("scrollBy({left: -30}); return scrollX") == "-50");
+    paint::ScrollOffset to;
+    CHECK(t.page.take_scroll_request(&to) && to.x == -50);
+    t.page.set_scroll({-600, 0});
+    t.draw();
+    CHECK(t.run("return document.elementFromPoint(10, 5).id + ' ' + document.getElementById('far').getBoundingClientRect().x") == "far 0");
+    t.page.set_scroll({-700, 0});
+    CHECK(t.run("return scrollX") == "-600");
+    t.page.set_scroll({0, 0});
+    (void)t.run("document.getElementById('far').scrollIntoView()");
+    t.draw();
+    CHECK(t.page.take_scroll_request(&to) && to.x == -600);
+    // the pointer over there
+    (void)t.run("onmousemove = e => document.title = e.clientX + ' ' + e.pageX");
+    t.page.set_scroll({-600, 0});
+    t.mouse(Kind::Move, "far", -590, 5);
+    CHECK(t.run("return document.title") == "10 -590");
+  }
+  {   // a page from left to right does not go there
+    TypingPage t(a, "<div style='margin-left:-500px;width:1500px;height:20px'></div>");
+    CHECK(t.picture.left() == 0 && t.picture.width() == 1000 && t.run("scrollTo(-5, 0); return scrollX") == "0");
+  }
+  {   // a box
+    TypingPage t(a, "<div id=b dir=rtl style='width:100px;height:50px;padding:0 10px;overflow:auto'><div id=c style='width:300px;height:10px'></div></div>"
+                    "<div id=l style='width:100px;height:50px;overflow:auto'><div style='margin-left:-50px;width:400px;height:10px'></div></div>"
+                    "<div id=s dir=rtl style='width:100px;height:50px;overflow:auto;white-space:nowrap'>\xD7\x90\xD7\x91\xD7\x92 \xD7\x90\xD7\x91\xD7\x92 \xD7\x90\xD7\x91\xD7\x92 \xD7\x90\xD7\x91\xD7\x92 \xD7\x90\xD7\x91\xD7\x92 \xD7\x90\xD7\x91\xD7\x92 \xD7\x90\xD7\x91\xD7\x92</div>");
+    CHECK(t.run("return b.scrollLeft + ' ' + b.scrollWidth + ' ' + (c.getBoundingClientRect().right - b.getBoundingClientRect().right)") == "0 320 -10");
+    CHECK(t.run("b.scrollLeft = -50; return b.scrollLeft + ' ' + (c.getBoundingClientRect().right - b.getBoundingClientRect().right)") == "-50 40");
+    CHECK(t.run("b.scrollLeft = -999; return b.scrollLeft + ' ' + c.getBoundingClientRect().left") == "-200 10");
+    CHECK(t.run("b.scrollLeft = 7; return b.scrollLeft") == "0");
+    CHECK(t.run("l.scrollLeft = -7; return l.scrollLeft + ' ' + l.scrollWidth") == "0 350");
+    CHECK(t.run("s.scrollLeft = -9999; return s.scrollLeft < -10 && s.scrollWidth === 100 - s.scrollLeft") == "true");
+    t.draw();
+    const paint::ScrollArea* area = nullptr;
+    for (const paint::ScrollArea& s : t.picture.scroll_areas)
+      if (s.node == serial_of(t.page, "b")) area = &s;
+    CHECK(area && area->min_x == -200 && area->max_x == 0 && area->has_bar_x());
+    if (area) {
+      paint::ScrollArea at = *area;
+      at.x = 0;
+      CHECK(at.thumb(false, 12).right() == at.track(false, 12).right());   // (its start is at the right)
+      at.x = -200;
+      CHECK(at.thumb(false, 12).x == at.track(false, 12).x && at.offset_for_thumb(false, 12, at.track(false, 12).x) == -200 && at.offset_for_thumb(false, 12, 9999) == 0);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 // The pointer in text fields: the caret where it is pressed, selecting by moving on, words, lines, Shift.
 static void test_caret_by_pointer() {
   TestAllocator a;
@@ -7577,7 +7858,7 @@ static void test_caret_by_pointer() {
     t.press("f", 2, 8);
     paint::HitResult under;
     const int top = std::stoi(t.run("return document.getElementById('i').offsetTop"));
-    CHECK(paint::hit_test(t.picture.list, t.picture.document, 21, top + 8, &under));
+    CHECK(paint::hit_test(t.picture.list, t.picture.document.get(), 21, top + 8, &under));
     Page::PointerInput in;
     in.kind = Kind::Down;
     in.node = under.node;
@@ -8558,6 +8839,91 @@ static void test_svg_filters_and_text() {
         Drawn d(a);
         draw(std::string("<filter id='f' filterUnits='userSpaceOnUse' ") + name + "='" + value + "'><feGaussianBlur stdDeviation='2'/></filter><rect x='20' y='20' width='10' height='10' filter='url(#f)'/><text " + (name[0] == 'w' ? "dx" : name[0] == 'h' ? "rotate" : name) + "='" + value + "'>ab</text>", &d);
       }
+  }
+  CHECK(a.live == 0);
+}
+
+// Drawings: the CSS properties that move an element (with the box they go by), and masks of gradients and pictures.
+static void test_svg_transforms_and_masks() {
+  TestAllocator a;
+  {
+    font::FontSet fonts(a);
+    auto draw = [&](const std::string& content, media::Image* out, const char* attributes = "width='100' height='100'") {
+      const std::string svg = std::string("<svg xmlns='http://www.w3.org/2000/svg' ") + attributes + ">" + content + "</svg>";
+      CHECK(rasterize_svg(a, StringView(svg.data(), svg.size()), out, &fonts));
+    };
+    auto alpha = [](media::Image& i, uint32_t x, uint32_t y) { return i.frame(0)[uint64_t{y} * i.width() + x] >> 24; };
+    // the box around what is inked
+    auto inked = [&](const std::string& content, const char* attributes = "width='100' height='100'") {
+      media::Image i(a);
+      draw(content, &i, attributes);
+      uint32_t l = 999, t = 999, r = 0, b = 0;
+      for (uint32_t y = 0; y < i.height(); ++y)
+        for (uint32_t x = 0; x < i.width(); ++x)
+          if (alpha(i, x, y) > 100) l = std::min(l, x), t = std::min(t, y), r = std::max(r, x + 1), b = std::max(b, y + 1);
+      return std::to_string(l) + " " + std::to_string(t) + " " + std::to_string(r) + " " + std::to_string(b);
+    };
+#define INKED(content, wanted) do { const std::string got = inked(content); if (got != wanted) { printf("FAILED at %d: %s, not %s\n", __LINE__, got.c_str(), wanted); ++g_failed; } } while (0)
+    INKED("<style>rect{transform:translate(20px,10px)}</style><rect x='10' y='10' width='20' height='20'/>", "30 20 50 40");
+    INKED("<rect x='10' y='10' width='20' height='20' style='transform:translate(50%,10%)'/>", "60 20 80 40");            // (of the view)
+    INKED("<rect x='10' y='10' width='20' height='20' transform='scale(3)' style='transform:none'/>", "10 10 30 30");        // (takes the place of the attribute)
+    INKED("<rect x='10' y='10' width='20' height='20' transform='scale(2)' style='translate:5px 5px'/>", "25 25 65 65");     // (beside the attribute)
+    INKED("<rect x='10' y='10' width='20' height='10' style='rotate:90deg;transform-origin:20px 15px'/>", "15 5 25 25");
+    INKED("<rect x='10' y='10' width='20' height='10' style='transform:rotate(90deg);transform-box:fill-box;transform-origin:center'/>", "15 5 25 25");
+    INKED("<rect x='10' y='10' width='20' height='10' style='transform:translateX(100%);transform-box:fill-box'/>", "30 10 50 20");
+    INKED("<rect x='20' y='20' width='20' height='20' stroke='red' stroke-width='10' style='transform:translateX(100%);transform-box:stroke-box'/>", "45 15 75 45");
+    INKED("<rect x='10' y='10' width='20' height='10' transform='rotate(90)' transform-origin='20 15'/>", "15 5 25 25");       // (the attributes)
+    INKED("<rect x='10' y='10' width='20' height='10' transform='rotate(90)' transform-box='fill-box' transform-origin='50% 50%'/>", "15 5 25 25");
+    INKED("<g style='transform:translate(10px)'><g style='transform:scale(2);transform-box:fill-box;transform-origin:0 0'><rect x='10' y='10' width='10' height='10'/></g></g>", "20 10 40 30");
+    INKED("<clipPath id='c'><rect width='10' height='10' style='transform:translate(20px,20px)'/></clipPath><rect width='100' height='100' clip-path='url(#c)'/>", "20 20 30 30");
+    INKED("<clipPath id='c' style='transform:translate(20px,20px)'><rect width='10' height='10'/></clipPath><rect width='100' height='100' clip-path='url(#c)'/>", "20 20 30 30");
+    CHECK(inked("<rect x='1' y='1' width='2' height='2' style='translate:1px'/>", "width='100' height='100' viewBox='0 0 10 10'") == "20 10 40 30");
+#undef INKED
+    // masks
+    media::Image i(a);
+    draw("<rect x='10' y='10' width='80' height='80' style='mask-image:linear-gradient(to right,black,transparent)'/>", &i);
+    CHECK(alpha(i, 10, 50) > 250 && std::abs(static_cast<int>(alpha(i, 50, 50)) - 126) <= 2 && alpha(i, 89, 50) < 5 && alpha(i, 5, 50) == 0);
+    media::Image scaled(a);   // (the same in other units)
+    draw("<rect x='.1' y='.1' width='.8' height='.8' style='mask-image:linear-gradient(to right,black,transparent)'/>", &scaled, "width='100' height='100' viewBox='0 0 1 1'");
+    CHECK(alpha(scaled, 11, 50) > 245 && std::abs(static_cast<int>(alpha(scaled, 50, 50)) - 126) <= 2 && alpha(scaled, 88, 50) < 8);
+    draw("<g style='mask:linear-gradient(#000 0 0) 0 0/50% 100% no-repeat'><rect width='40' height='40'/><rect x='60' width='40' height='40'/></g>", &i);   // (one mask for the whole group)
+    CHECK(alpha(i, 20, 20) == 255 && alpha(i, 80, 20) == 0);
+    draw("<circle cx='50' cy='50' r='40' stroke='red' stroke-width='10' style='mask:linear-gradient(90deg,#000 50%,#0000 0)'/>", &i);   // (the stroke is in the box)
+    CHECK(alpha(i, 48, 50) == 255 && alpha(i, 52, 50) == 0 && alpha(i, 12, 50) == 255 && alpha(i, 93, 50) == 255);
+    draw("<rect width='100' height='100' style='mask:none'/>", &i);
+    CHECK(alpha(i, 50, 50) == 255);
+    draw("<rect width='100' height='100' style='mask:linear-gradient(90deg,#000 50%,#0000 0) intersect,linear-gradient(#000 50%,#0000 0)'/>", &i);
+    CHECK(alpha(i, 20, 20) == 255 && alpha(i, 80, 20) == 0 && alpha(i, 20, 80) == 0 && alpha(i, 80, 80) == 0);
+    draw("<mask id='m'><rect width='100' height='50' fill='white'/></mask><rect width='100' height='100' style='mask:linear-gradient(90deg,#000 50%,#0000 0) exclude,url(#m)'/>", &i);
+    CHECK(alpha(i, 20, 20) == 0 && alpha(i, 80, 20) == 255 && alpha(i, 20, 80) == 255 && alpha(i, 80, 80) == 0);
+  }
+  {   // boxes of a page
+    auto render = [&](const std::string& style) {
+      TypingPage t(a, ("<div id=d style='position:absolute;left:0;top:0;width:100px;height:100px;background:#000;" + style + "'></div>").c_str());
+      std::string out;
+      Surface32 target(a, 120, 120);
+      graphics::SoftwareRenderer2D renderer(target.surface);
+      renderer.fill_rect({0, 0, 120, 120}, 0xFFFFFFFFu);
+      paint::DisplayPainter painter(a, t.fonts, &t.page.objects());
+      painter.paint(renderer, t.picture.list, 0, 0, {0, 0, 120, 120});
+      for (const int at : {10, 50, 90})
+        for (const int x : {10, 50, 90}) out += std::to_string(255 - (target.at(x, at) & 255)) + " ";
+      return out;
+    };
+#define RENDERED(style, wanted) do { const std::string got = render(style); if (got != wanted) { printf("FAILED at %d: %s, not %s\n", __LINE__, got.c_str(), wanted); ++g_failed; } } while (0)
+    RENDERED("", "255 255 255 255 255 255 255 255 255 ");
+    RENDERED("mask:linear-gradient(90deg,#000 40%,#0000 0)", "255 0 0 255 0 0 255 0 0 ");
+    RENDERED("mask-image:linear-gradient(90deg,#000 40%,#0000 0);mask-size:50px 50px", "255 255 0 255 255 0 255 255 0 ");
+    RENDERED("mask-image:linear-gradient(#000 0 0);mask-size:20px 20px;mask-repeat:no-repeat;mask-position:100% 50%", "0 0 0 0 0 255 0 0 0 ");
+    RENDERED("box-sizing:border-box;padding:20px;mask:linear-gradient(#000 0 0) content-box exclude,linear-gradient(#000 0 0)", "255 255 255 255 0 255 255 255 255 ");
+    RENDERED("box-sizing:border-box;padding:20px;-webkit-mask:linear-gradient(#000 0 0) content-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor", "255 255 255 255 0 255 255 255 255 ");
+    RENDERED("mask:linear-gradient(90deg,#000 40%,#0000 0) subtract,linear-gradient(#000 60%,#0000 0)", "0 0 0 0 0 0 255 0 0 ");
+    RENDERED("mask:linear-gradient(90deg,#fff 40%,#000 0) luminance", "255 0 0 255 0 0 255 0 0 ");
+    RENDERED("mask:radial-gradient(circle 20px,#000 98%,#0000)", "0 0 0 0 255 0 0 0 0 ");
+    RENDERED("mask:conic-gradient(#000 25%,#0000 0)", "0 255 255 0 0 0 0 0 0 ");
+    RENDERED("mask:repeating-linear-gradient(90deg,#000 0 20px,#0000 0 40px)", "255 255 255 255 255 255 255 255 255 ");
+    RENDERED("mask:none,linear-gradient(90deg,#000 40%,#0000 0)", "255 0 0 255 0 0 255 0 0 ");
+#undef RENDERED
   }
   CHECK(a.live == 0);
 }
@@ -10942,11 +11308,16 @@ int main(int argc, char** argv) {
   RUN(test_kept_layout);
   RUN(test_sideways_and_lazy);
   RUN(test_inline_handlers);
+  RUN(test_right_to_left_overflow);
+  RUN(test_svg_motion);
+  RUN(test_foreign_object);
+  RUN(test_svg_geometry);
   RUN(test_caret_by_pointer);
   RUN(test_date_parts);
   RUN(test_color_panel);
   RUN(test_many_frames);
   RUN(test_styled_svg);
+  RUN(test_svg_transforms_and_masks);
   RUN(test_svg_filters_and_text);
   RUN(test_svg_web_font);
   RUN(test_canvas_fonts);
