@@ -48,6 +48,8 @@ const char* AmdGfx11Device::step_name(Step step) {
     case Step::Bootload: return "graphics boot";
     case Step::GraphicsHub: return "graphics hub";
     case Step::ClearState: return "clear state";
+    case Step::KiqRing: return "KIQ";
+    case Step::KiqTest: return "KIQ ring test";
     case Step::GfxRing: return "gfx ring";
     case Step::GfxTest: return "gfx ring test";
     case Step::SdmaRing: return "SDMA ring";
@@ -215,16 +217,25 @@ AmdGfx11Device::Report AmdGfx11Device::start(const AmdGfx11Files& files, ConstBy
   }
   AmdGfx11Rings::Error re = rings_.init_clear_state();
   if (re != AmdGfx11Rings::Error::None) [[unlikely]] return ring_step(Step::ClearState, re);
-  re = rings_.start_gfx();
-  if (re != AmdGfx11Rings::Error::None) [[unlikely]] return ring_step(Step::GfxRing, re);
-  // SDMA is tried even when the gfx ring failed: the two engines are independent, and both results say more than one.
-  const AmdGfx11Rings::Error gfx_error = rings_.test_gfx(&r.gfx);
+  // The KIQ, then the gfx queues it maps; the first failure among them is reported, after SDMA has been tried anyway: the engines are
+  // independent, and both results say more than one.
+  Step cp_step = Step::None;
+  AmdGfx11Rings::Error cp_error = rings_.start_kiq();
+  if (cp_error != AmdGfx11Rings::Error::None) [[unlikely]] {
+    cp_step = Step::KiqRing;
+  } else if ((cp_error = rings_.test_kiq(&r.kiq)) != AmdGfx11Rings::Error::None) [[unlikely]] {
+    cp_step = Step::KiqTest;
+  } else if ((cp_error = rings_.start_gfx()) != AmdGfx11Rings::Error::None) [[unlikely]] {
+    cp_step = Step::GfxRing;
+  } else if ((cp_error = rings_.test_gfx(&r.gfx)) != AmdGfx11Rings::Error::None) [[unlikely]] {
+    cp_step = Step::GfxTest;
+  }
   re = rings_.start_sdma();
   if (re == AmdGfx11Rings::Error::None) {
     r.sdma_tested = true;
     re = rings_.test_sdma(&r.sdma);
   }
-  if (gfx_error != AmdGfx11Rings::Error::None) [[unlikely]] return ring_step(Step::GfxTest, gfx_error);
+  if (cp_step != Step::None) [[unlikely]] return ring_step(cp_step, cp_error);
   if (re != AmdGfx11Rings::Error::None) [[unlikely]] return ring_step(r.sdma_tested ? Step::SdmaTest : Step::SdmaRing, re);
   return finish(Step::Done, AmdPspError::None);
 }

@@ -148,14 +148,21 @@ struct FakeGpu final : IVcnRegisters {
   uint32_t refuse_type = 0;        // LOAD_IP_FW of this type answers status 7
   bool silent = false;             // no fence is ever written
   bool never_boots = false;        // the RLC never says "boot complete"
-  bool cp_dead = false, sdma_dead = false;   // the engine never fetches
+  bool cp_dead = false, sdma_dead = false, mec_dead = false;   // the engine never fetches (cp: the gfx queues; mec: the KIQ)
   bool doorbell_only = false;      // the engines ignore their write-pointer registers and move only on a doorbell
   std::vector<uint8_t>* doorbell_page = nullptr;
-  uint64_t gfx_doorbell_seen = 0, sdma_doorbell_seen = 0;
+  uint64_t gfx_doorbell_seen = 0, gfx1_doorbell_seen = 0, sdma_doorbell_seen = 0, kiq_doorbell_seen = 0, kiq_polled = 0;
   // The command processor and SDMA as the model saw them.
   uint32_t gfx_flushes = 0, gfx_packets = 0, clear_states = 0, context_registers = 0, sdma_writes = 0;
-  uint64_t cp0_rptr = 0, cp1_rptr = 0, sdma_rptr = 0;    // dwords consumed
-  uint32_t clear_states1 = 0;
+  uint64_t cp0_rptr = 0, cp1_rptr = 0, sdma_rptr = 0, kiq_rptr = 0;    // dwords consumed
+  uint32_t clear_states1 = 0, set_resources = 0, maps = 0, unmaps = 0, kiq_writes = 0;
+  // The gfx queues the KIQ mapped, from their MQDs.
+  struct GfxQueue {
+    bool mapped = false;
+    uint64_t base = 0, rptr_addr = 0, wptr_addr = 0, mqd = 0;
+    uint32_t cntl = 0, doorbell = 0;
+  };
+  GfxQueue queues[2];
   std::vector<uint32_t> context = std::vector<uint32_t>(0x400, 0);   // SET_CONTEXT_REG's registers, from 0xa000
   int errors = 0;
 
@@ -176,13 +183,12 @@ struct FakeGpu final : IVcnRegisters {
   }
   // The gfx ring: CP_RB0 programmed, the ME and PFP running, the graphics hub on. Every packet from the last read pointer to the write pointer is
   // parsed: what the driver sends is NOP, the clear-state sequence and SET_UCONFIG_REG; anything else is an error.
-  void run_cp(uint64_t wptr, uint32_t pipe = 0) {
-    const Rings::Reg cntl_reg = pipe ? Rings::kCpRb1Cntl : Rings::kCpRb0Cntl, active = pipe ? Rings::kCpRb1Active : Rings::kCpRbActive;
-    const uint32_t cntl = regs[gc(cntl_reg)];
-    if (cp_dead || (regs[gc(Rings::kCpMeCntl)] & (1u << 26 | 1u << 28)) || !regs[gc(active)]) return;
-    if (!gfxhub_ready() || (pipe == 0 && !(cntl & (1u << 29)))) { ++errors; return; }
-    const uint64_t base = pipe ? (uint64_t{regs[gc(Rings::kCpRb1BaseHi)]} << 32 | regs[gc(Rings::kCpRb1Base)]) << 8
-                               : (uint64_t{regs[gc(Rings::kCpRb0BaseHi)]} << 32 | regs[gc(Rings::kCpRb0Base)]) << 8;
+  void run_cp(uint64_t wptr, uint32_t pipe) {
+    const GfxQueue& q = queues[pipe];
+    const uint32_t cntl = q.cntl;
+    if (cp_dead || (regs[gc(Rings::kCpMeCntl)] & (1u << 26 | 1u << 28)) || !q.mapped) return;
+    if (!gfxhub_ready() || !(cntl & (1u << 29))) { ++errors; return; }
+    const uint64_t base = q.base;
     const uint32_t dwords = 2u << (cntl & 0x3F), mask = dwords - 1;
     if (((cntl >> 8) & 0x3F) != (cntl & 0x3F) - 2) ++errors;
     uint64_t& cp_rptr = pipe ? cp1_rptr : cp0_rptr;
@@ -219,9 +225,73 @@ struct FakeGpu final : IVcnRegisters {
         default: ++errors; printf("  unexpected PM4 op %x\n", op);
       }
     }
-    const uint64_t rptr_addr = pipe ? uint64_t{regs[gc(Rings::kCpRb1RptrAddrHi)]} << 32 | regs[gc(Rings::kCpRb1RptrAddr)]
-                                    : uint64_t{regs[gc(Rings::kCpRb0RptrAddrHi)]} << 32 | regs[gc(Rings::kCpRb0RptrAddr)];
-    set_mem32(rptr_addr, static_cast<uint32_t>(cp_rptr));
+    if (mem32(q.wptr_addr) != static_cast<uint32_t>(wptr)) ++errors;   // the memory copy agrees with what was handed over
+    set_mem32(q.rptr_addr, static_cast<uint32_t>(cp_rptr));
+  }
+  // GRBM_GFX_CNTL's selection.
+  uint32_t selected() const { return regs[gc(Rings::kGrbmGfxCntl)]; }
+  static constexpr uint32_t kKiqSelection = Rings::kKiqPipe | Rings::kKiqMe << 2 | Rings::kKiqQueue << 8;
+  bool kiq_ready() const {
+    return !mec_dead && !(regs[gc(Rings::kCpMecCntl)] & (1u << 30)) && (regs[gc(Rings::kCpHqdActive)] & 1) && (regs[gc(Rings::kRlcCpSchedulers)] & 0xFF) == 0xB8;
+  }
+  uint64_t reg64(Rings::Reg lo, Rings::Reg hi) const { return uint64_t{regs[gc(hi)]} << 32 | regs[gc(lo)]; }
+  // The KIQ: its HQD registers as gfx_v11_0_kiq_init_register left them (only the KIQ's selection may write them), and the MQD they came from.
+  // It takes SET_RESOURCES, WRITE_DATA to a register, MAP_QUEUES for gfx queues (read from their MQDs) and UNMAP_QUEUES.
+  void run_kiq(uint64_t wptr) {
+    if (!kiq_ready()) return;
+    const uint32_t control = regs[gc(Rings::kCpHqdPqControl)];
+    if (!gfxhub_ready() || !(control & (1u << 31)) || !(control & (1u << 30))) { ++errors; return; }
+    const uint64_t mqd = reg64(Rings::kCpMqdBaseAddr, Rings::kCpMqdBaseAddrHi);
+    if (mem32(mqd) != 0xC0310800u || mem32(mqd + Rings::ComputeMqd::kActive * 4) != 1 || mem32(mqd + Rings::ComputeMqd::kPqControl * 4) != control) ++errors;
+    const uint64_t base = reg64(Rings::kCpHqdPqBase, Rings::kCpHqdPqBaseHi) << 8;
+    const uint32_t mask = (2u << (control & 0x3F)) - 1;
+    auto next = [&]() { return mem32(base + (kiq_rptr++ & mask) * 4); };
+    while (kiq_rptr < wptr) {
+      const uint32_t header = next();
+      if ((header >> 30) != 3) { ++errors; return; }
+      const uint32_t op = (header >> 8) & 0xFF, count = (header >> 16) & 0x3FFF;
+      if (op == 0x10 && count == 0x3FFF) continue;
+      std::vector<uint32_t> body(count + 1);
+      for (uint32_t& d : body) d = next();
+      if (op == Rings::kOpSetResources && count == 6 && (body[0] >> 29) == 0) {
+        ++set_resources;
+      } else if (op == Rings::kOpWriteData && count == 3 && body[0] == 1u << 16 && body[1] < regs.size()) {
+        regs[body[1]] = body[3];
+        ++kiq_writes;
+      } else if (op == Rings::kOpMapQueues && count == 5) {
+        map_queue(body);
+      } else if (op == Rings::kOpUnmapQueues && count == 4 && (body[0] & 3) == 0 && ((body[0] >> 26) & 7) == 4) {
+        bool found = false;
+        for (GfxQueue& q : queues) {
+          if (q.mapped && q.doorbell == ((body[1] >> 2) & 0x3FFFFFF)) {
+            q.mapped = false;
+            found = true;
+          }
+        }
+        if (!found) ++errors;
+        ++unmaps;
+      } else {
+        ++errors;
+        printf("  unexpected KIQ op %x (%u dwords)\n", op, count);
+      }
+    }
+    set_mem32(reg64(Rings::kCpHqdPqRptrReportAddr, Rings::kCpHqdPqRptrReportAddrHi), static_cast<uint32_t>(kiq_rptr));
+  }
+  void map_queue(const std::vector<uint32_t>& body) {
+    const uint32_t queue = (body[0] >> 13) & 7, pipe = (body[0] >> 16) & 3, me = (body[0] >> 18) & 3, engine = (body[0] >> 26) & 7, n = body[0] >> 29;
+    const uint32_t doorbell = (body[1] >> 2) & 0x3FFFFFF;
+    const uint64_t mqd = body[2] | uint64_t{body[3]} << 32, wptr = body[4] | uint64_t{body[5]} << 32;
+    if (queue != 0 || pipe > 1 || me != 0 || engine != 4 || n != 1 || ((body[0] >> 4) & 3) != 0) { ++errors; return; }
+    auto m = [&](uint32_t field) { return mem32(mqd + field * 4); };
+    using G = Rings::GfxMqd;
+    if ((m(G::kMqdBase) | uint64_t{m(G::kMqdBaseHi)} << 32) != mqd || m(G::kActive) != 1 || m(G::kDoorbellControl) != (doorbell << 2 | 1u << 30) ||
+        (m(G::kWptrPollLo) | uint64_t{m(G::kWptrPollHi)} << 32) != wptr || !(m(G::kQuantum) & 1) || m(G::kMqdControl) != 0x100) {
+      ++errors;
+      return;
+    }
+    GfxQueue& q = queues[pipe];
+    q = GfxQueue{true, (m(G::kBase) | uint64_t{m(G::kBaseHi)} << 32) << 8, m(G::kRptrAddr) | uint64_t{m(G::kRptrAddrHi)} << 32, wptr, mqd, m(G::kCntl), doorbell};
+    ++maps;
   }
   // SDMA 0, queue 0: enabled, unhalted, reading through the graphics hub; the write pointer and the write-back are in bytes.
   void run_sdma(uint64_t wptr_bytes) {
@@ -268,17 +338,41 @@ struct FakeGpu final : IVcnRegisters {
       return got ? 1 : 0;
     }
     check_doorbells();
+    const uint32_t pipe = selected() & 1;
+    if (dword == gc(Rings::kCpGfxHqdActive)) return queues[pipe].mapped ? 1 : 0;
+    if (dword == gc(Rings::kCpGfxHqdRptr)) return static_cast<uint32_t>(pipe ? cp1_rptr : cp0_rptr);
     return dword < regs.size() ? regs[dword] : 0xFFFFFFFFu;
   }
   // A doorbell is a write to the page; the model notices it on its next register access.
+  // With write-pointer polling on, the MEC reads the KIQ's write pointer from its poll address.
   void check_doorbells() {
+    if ((regs[gc(Rings::kCpPqWptrPollCntl)] & 0x80000000u) && !doorbell_only && kiq_ready()) {
+      const uint64_t at = reg64(Rings::kCpHqdPqWptrPollAddr, Rings::kCpHqdPqWptrPollAddrHi);
+      const uint64_t w = mem32(at) | uint64_t{mem32(at + 4)} << 32;
+      if (w != kiq_polled) {
+        kiq_polled = w;
+        run_kiq(w);
+      }
+    }
     if (!doorbell_page) return;
     uint64_t v;
-    memcpy(&v, doorbell_page->data() + Rings::kGfxDoorbellIndex * 4, 8);
-    const uint32_t control = regs[gc(Rings::kCpRbDoorbellControl)];
-    if (v != gfx_doorbell_seen && (control & (1u << 30)) && ((control >> 2) & 0x3FFFFFF) == Rings::kGfxDoorbellIndex) {
-      gfx_doorbell_seen = v;
-      run_cp(v, 0);
+    auto in = [&](Rings::Reg lower, Rings::Reg upper, uint32_t index) { return index * 4 >= regs[gc(lower)] && index * 4 <= regs[gc(upper)]; };
+    const uint32_t kiq_control = regs[gc(Rings::kCpHqdPqDoorbellControl)], kiq_index = (kiq_control >> 2) & 0x3FFFFFF;
+    memcpy(&v, doorbell_page->data() + kiq_index * 4, 8);
+    if (v != kiq_doorbell_seen && (kiq_control & (1u << 30)) && (regs[gc(Rings::kCpPqStatus)] & 2) &&
+        in(Rings::kCpMecDoorbellRangeLower, Rings::kCpMecDoorbellRangeUpper, kiq_index)) {
+      kiq_doorbell_seen = v;
+      run_kiq(v);
+    }
+    for (uint32_t pipe = 0; pipe < 2; ++pipe) {
+      const GfxQueue& q = queues[pipe];
+      if (!q.mapped || !in(Rings::kCpRbDoorbellRangeLower, Rings::kCpRbDoorbellRangeUpper, q.doorbell)) continue;
+      memcpy(&v, doorbell_page->data() + q.doorbell * 4, 8);
+      uint64_t& seen = pipe ? gfx1_doorbell_seen : gfx_doorbell_seen;
+      if (v != seen) {
+        seen = v;
+        run_cp(v, pipe);
+      }
     }
     memcpy(&v, doorbell_page->data() + Rings::kSdmaDoorbellIndex * 4, 8);
     if (v != sdma_doorbell_seen && (regs[gc(Rings::kSdmaDoorbell)] & (1u << 28)) && ((regs[gc(Rings::kSdmaDoorbellOffset)] >> 2) & 0x3FFFFFF) == Rings::kSdmaDoorbellIndex) {
@@ -309,8 +403,13 @@ struct FakeGpu final : IVcnRegisters {
       ++gfx_flushes;
       if ((value & 0xFFFF) != 1 || !gfxhub_ready()) ++errors;
     }
-    if (dword == gc(Rings::kCpRb1Wptr) && !doorbell_only) run_cp(uint64_t{regs[gc(Rings::kCpRb1WptrHi)]} << 32 | regs[gc(Rings::kCpRb1Wptr)], 1);
-    if (dword == gc(Rings::kCpRb0Wptr) && !doorbell_only) run_cp(uint64_t{regs[gc(Rings::kCpRb0WptrHi)]} << 32 | regs[gc(Rings::kCpRb0Wptr)]);
+    // The MEC's HQD registers are the selected queue's: only the KIQ's selection may touch them here.
+    if (dword >= gc(Rings::kCpMqdBaseAddr) && dword <= gc(Rings::kCpHqdPqWptrHi) && selected() != kKiqSelection) ++errors;
+    if (dword == gc(Rings::kCpHqdPqWptrLo) && !doorbell_only) run_kiq(value);
+    if (dword == gc(Rings::kCpGfxHqdWptr) && !doorbell_only) {
+      if ((selected() & ~1u) != 0) ++errors;   // (ME 0, queue 0)
+      run_cp(value, selected() & 1);
+    }
     if (dword == gc(Rings::kSdmaRbWptr) && !doorbell_only) run_sdma(uint64_t{regs[gc(Rings::kSdmaRbWptrHi)]} << 32 | regs[gc(Rings::kSdmaRbWptr)]);
     if (dword == kMm1 + kReq17) {   // a TLB flush: acknowledged for the VMIDs asked
       regs[kMm1 + kAck17] = value & 0xFFFF;
@@ -440,10 +539,21 @@ static void test_bring_up(const Files& f) {
   CHECK(r.gfx.written_back == rig.gpu.cp0_rptr && r.gfx.written_back % 256 == 0 && r.gfx.written_back == 1280);
   CHECK(r.sdma.value == Rings::kTestValue && rig.gpu.sdma_writes == 1 && r.sdma.written_back == 16);
   // Ring 1 on pipe 1: CLEAR_STATE alone, as amdgpu sends it; the constants of gfx_v11_0_constants_init.
-  CHECK(rig.gpu.clear_states1 == 1 && rig.gpu.cp1_rptr == 256 && rig.gpu.regs[gc(Rings::kCpRb1Active)] == 1 && !(rig.gpu.regs[gc(Rings::kCpRb1Cntl)] & (1u << 29)));
+  CHECK(rig.gpu.clear_states1 == 1 && rig.gpu.cp1_rptr == 256 && r.gfx.hqd_active == 3);
+  // The KIQ: MEC 1 pipe 3 queue 0, known to the RLC, its HQD from its MQD; SET_RESOURCES, then its ring test, then both gfx queues mapped from their
+  // MQDs (doorbells 0x8B * 2 and 0x8C * 2) and a second ring test. Without a doorbell page the MEC polls the KIQ's write pointer, and the gfx
+  // queues take theirs through their HQD registers.
+  CHECK(r.kiq.value == Rings::kTestValue && r.kiq.kick == Rings::Status::Kick::Poll && r.kiq.hqd_active == 1 && r.gfx.kick == Rings::Status::Kick::Register);
+  CHECK(rig.gpu.set_resources == 1 && rig.gpu.maps == 2 && rig.gpu.kiq_writes == 2 && rig.gpu.queues[0].doorbell == Rings::kGfxDoorbellIndex);
+  CHECK(rig.gpu.queues[1].doorbell == Rings::kGfx1DoorbellIndex && rig.gpu.queues[0].cntl == (0x00A00000u | 13 | 11 << 8 | 1u << 29));
+  CHECK((rig.gpu.regs[gc(Rings::kRlcCpSchedulers)] & 0xFF) == 0xB8 && rig.gpu.regs[gc(Rings::kCpHqdPqControl)] == (0x00308909u | 1u << 28 | 1u << 30 | 1u << 31));
+  CHECK(rig.gpu.regs[gc(Rings::kCpHqdPqDoorbellControl)] == 1u << 30 && rig.gpu.regs[gc(Rings::kCpHqdEopControl)] == 8 && (rig.gpu.regs[gc(Rings::kCpPqStatus)] & 2));
+  CHECK(rig.gpu.regs[gc(Rings::kCpMecDoorbellRangeUpper)] == 0x450 && rig.gpu.regs[gc(Rings::kCpRbDoorbellRangeLower)] == 0x458 && rig.gpu.regs[gc(Rings::kCpRbDoorbellRangeUpper)] == 0x7F8);
+  // SET_RESOURCES, the test, then the two MAP_QUEUES with the second test: each round padded to 256 dwords.
+  CHECK(rig.gpu.kiq_rptr == 768 && r.kiq.written_back == 512);
   CHECK((rig.gpu.regs[gc(Rings::kGrbmCntl)] & 0xFF) == 0xFF && (rig.gpu.regs[gc(Rings::kDbRingControl)] & 3) == 0 && (rig.gpu.regs[gc(Rings::kTcpCntl)] & 0x20000000u));
   CHECK(rig.gpu.regs[gc(Rings::kShMemConfigReg)] == 0xC00C && (rig.gpu.regs[gc(Rings::kGrbmGfxCntl)] & 0xFF) == 0);
-  CHECK(rig.gpu.regs[gc(Rings::kCpMaxContext)] == 7 && rig.gpu.regs[gc(Rings::kCpDeviceId)] == 1 && rig.gpu.regs[gc(Rings::kCpRbVmid)] == 0);
+  CHECK(rig.gpu.regs[gc(Rings::kCpMaxContext)] == 7 && rig.gpu.regs[gc(Rings::kCpDeviceId)] == 1);
   CHECK((rig.gpu.regs[gc(Rings::kSdmaRbCntl)] >> 1 & 0x1F) == 12 && (rig.gpu.regs[gc(Rings::kSdmaRbCntl)] & (1u << 11)) && !(rig.gpu.regs[gc(Rings::kSdmaRbCntl)] & (1u << 8)));
   CHECK((rig.gpu.regs[gc(Rings::kSdmaUtcl1Page)] & 0x0100F000u) == (0x01000000u | 2u << 12 | 3u << 14) && (rig.gpu.regs[gc(Rings::kSdmaIbCntl)] & 1));
   // The bytes the PSP read are the images', whole.
@@ -455,8 +565,9 @@ static void test_bring_up(const Files& f) {
   CHECK(device.start(f.views(), view(f.toc), kVram).step == AmdGfx11Device::Step::Blocks);   // (already running)
   device.stop();
   CHECK(rig.gpu.ring_mc == 0 && !device.running());
-  // Stopped: SDMA's queue off and the engine halted, the ME and PFP halted.
+  // Stopped: SDMA's queue off and the engine halted, the gfx queues unmapped through the KIQ, the ME, PFP and MEC halted.
   CHECK(!(rig.gpu.regs[gc(Rings::kSdmaRbCntl)] & 1) && (rig.gpu.regs[gc(Rings::kSdmaF32Cntl)] & 1) && (rig.gpu.regs[gc(Rings::kCpMeCntl)] & (1u << 26 | 1u << 28)) == (1u << 26 | 1u << 28));
+  CHECK(rig.gpu.unmaps == 2 && !rig.gpu.queues[0].mapped && !rig.gpu.queues[1].mapped && (rig.gpu.regs[gc(Rings::kCpMecCntl)] & 0x50000000u) == 0x50000000u);
   CHECK(rig.gpu.errors == 0);
 }
 
@@ -490,7 +601,17 @@ static void test_failures(const Files& f) {
     const AmdGfx11Device::Report r = device.start(f.views(), view(f.toc), kVram);
     CHECK(r.step == AmdGfx11Device::Step::GfxTest && r.error == AmdPspError::Timeout && r.ring_error == Rings::Error::Timeout);
     CHECK(r.gfx.value == Rings::kTestSeed && r.gfx.written_back == 0 && r.gfx.kick == Rings::Status::Kick::None);
-    CHECK(r.sdma_tested && r.sdma.value == Rings::kTestValue && r.sdma.kick == Rings::Status::Kick::Register);
+    CHECK(r.sdma_tested && r.sdma.value == Rings::kTestValue && r.sdma.kick == Rings::Status::Kick::Register && r.kiq.kick == Rings::Status::Kick::Poll);
+  }
+  {  // The MEC never fetches: the KIQ's test fails, no gfx queue is mapped, and SDMA is still tried.
+    Rig rig;
+    rig.gpu.mec_dead = true;
+    AmdGfx11Device device(rig.gpu, 0x20000, rig.table, rig.carve, &rig.clock);
+    const AmdGfx11Device::Report r = device.start(f.views(), view(f.toc), kVram);
+    CHECK(r.step == AmdGfx11Device::Step::KiqTest && r.error == AmdPspError::Timeout && r.kiq.kick == Rings::Status::Kick::None);
+    CHECK(r.kiq.value == Rings::kTestSeed && rig.gpu.maps == 0 && r.sdma_tested && r.sdma.value == Rings::kTestValue);
+    device.stop();
+    CHECK(rig.gpu.unmaps == 0 && (rig.gpu.regs[gc(Rings::kCpMecCntl)] & 0x50000000u) == 0x50000000u && rig.gpu.errors == 0);
   }
   {  // Engines that move only on a doorbell: both tests pass through it, and amdgpu's doorbell layout is used.
     Rig rig;
@@ -502,14 +623,17 @@ static void test_failures(const Files& f) {
     const AmdGfx11Device::Report r = device.start(f.views(), view(f.toc), kVram);
     CHECK(r.step == AmdGfx11Device::Step::Done && r.doorbells && rig.gpu.errors == 0);
     CHECK(r.gfx.kick == Rings::Status::Kick::Doorbell && r.sdma.kick == Rings::Status::Kick::Doorbell && r.sdma.value == Rings::kTestValue);
-    CHECK(rig.gpu.gfx_doorbell_seen == 1280 && rig.gpu.sdma_doorbell_seen == 64);
+    CHECK(r.kiq.kick == Rings::Status::Kick::Doorbell && rig.gpu.kiq_doorbell_seen == 768 && rig.gpu.maps == 2);
+    CHECK(rig.gpu.gfx_doorbell_seen == 1280 && rig.gpu.gfx1_doorbell_seen == 256 && rig.gpu.sdma_doorbell_seen == 64 && rig.gpu.clear_states1 == 1);
+    device.stop();
+    CHECK(rig.gpu.unmaps == 2 && rig.gpu.errors == 0);
   }
-  {  // Without a doorbell page the register is all there is: a doorbell-only engine fails both tests, and SDMA is still tried after gfx fails.
+  {  // Without a doorbell page, polling and the registers are all there is: a doorbell-only engine fails the KIQ's test and SDMA's.
     Rig rig;
     rig.gpu.doorbell_only = true;
     AmdGfx11Device device(rig.gpu, 0x20000, rig.table, rig.carve, &rig.clock);
     const AmdGfx11Device::Report r = device.start(f.views(), view(f.toc), kVram);
-    CHECK(r.step == AmdGfx11Device::Step::GfxTest && r.sdma_tested && r.sdma.kick == Rings::Status::Kick::None && !r.doorbells);
+    CHECK(r.step == AmdGfx11Device::Step::KiqTest && r.sdma_tested && r.sdma.kick == Rings::Status::Kick::None && !r.doorbells && rig.gpu.maps == 0);
   }
   {  // SDMA never fetches.
     Rig rig;

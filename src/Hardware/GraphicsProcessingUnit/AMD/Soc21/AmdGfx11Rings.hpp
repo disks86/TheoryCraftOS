@@ -25,15 +25,21 @@
 
 namespace hardware {
 
-// The kernel's own rings on a booted graphics 11 engine (F32 command processor, SDMA 6), set up the way amdgpu does with the module option
-// async_gfx_ring=0: the read pointers come back by write-back to memory, and completion is polled (there is no interrupt handler yet). A new
-// write pointer is handed over through the engine's register; if the engine does not move, and the doorbell page is mapped, through its doorbell
-// as amdgpu does (gfx ring 0 at doorbell 0x8B * 2, SDMA 0 at 0x100 * 2). Each test reports which way worked.
+// The kernel's own rings on a booted graphics 11 engine (F32 command processor, SDMA 6), set up the way amdgpu does by default
+// (async_gfx_ring=1), with the KIQ on the compute micro-engine (MEC) as amdgpu runs it when the MES does not own the KIQ: the read pointers come
+// back by write-back to memory, and completion is polled (there is no interrupt handler yet). A new write pointer is handed over through the
+// queue's doorbell as amdgpu does (KIQ at doorbell 0, gfx rings at 0x8B * 2 and 0x8C * 2, SDMA 0 at 0x100 * 2) when the doorbell page is mapped;
+// if the engine does not move, through the MEC's write-pointer polling (the KIQ) or the queue's register. Each test reports which way worked, and
+// later submissions on that ring use it.
 //
 //  - init_clear_state: gfx_v11_0_rlc_resume with PSP loading: the clear-state buffer (gfx11_cs_data, PA_SC_TILE_STEERING_OVERRIDE) given to the
 //    RLC through RLC_CSIB, and its save/restore machine on.
-//  - start_gfx: gfx_v11_0_cp_gfx_resume for pipe 0 and gfx_v11_0_cp_gfx_start: CP_RB0 programmed, the ME and PFP unhalted, and the clear state
-//    loaded through the ring (PREAMBLE, CONTEXT_CONTROL, SET_CONTEXT_REG runs, CLEAR_STATE).
+//  - start_kiq: gfx_v11_0_cp_resume up to the KIQ: the doorbell ranges, the MEC and the ME and PFP unhalted, the KIQ (MEC 1, pipe 3, queue 0,
+//    the queue amdgpu_gfx_kiq_acquire picks when no compute ring holds it) made known to the RLC and loaded from its MQD into the HQD registers
+//    (gfx_v11_0_kiq_init_register), then SET_RESOURCES through it (amdgpu_gfx_enable_kcq, with no compute queues).
+//  - test_kiq: the KIQ's ring test: WRITE_DATA writes 0xDEADBEEF to SCRATCH_REG0.
+//  - start_gfx: gfx_v11_0_cp_async_gfx_ring_resume: an MQD for each gfx pipe (gfx_v11_0_gfx_mqd_init), MAP_QUEUES for both through the KIQ and
+//    its ring test (amdgpu_gfx_enable_kgq), then gfx_v11_0_cp_gfx_start: the clear state through ring 0, CLEAR_STATE through ring 1.
 //  - test_gfx: gfx_v11_0_ring_test_ring: SET_UCONFIG_REG writes 0xDEADBEEF to SCRATCH_REG0.
 //  - start_sdma: sdma_v6_0_start and sdma_v6_0_gfx_resume_instance for SDMA 0, queue 0.
 //  - test_sdma: sdma_v6_0_ring_test_ring: a WRITE_LINEAR packet stores 0xDEADBEEF in memory.
@@ -52,12 +58,15 @@ class AmdGfx11Rings {
     uint32_t sdma_status = 0;    // SDMA0_STATUS_REG
     uint32_t value = 0;          // what the test's target held when it ended
     uint64_t microseconds = 0;   // how long the test took
-    enum class Kick : uint8_t { None, Register, Doorbell } kick = Kick::None;   // what made the engine move
+    enum class Kick : uint8_t { None, Register, Doorbell, Poll } kick = Kick::None;   // what made the engine move
     // The command processor when the test ended (the registers amdgpu's gfx_v11_0 hang dump reads); CP_STAT once the ME and PFP were unhalted.
     uint32_t cp_stat_started = 0, pfp_ip = 0, pfp_ip_later = 0, me_ip = 0, stalled1 = 0, stalled2 = 0, stalled3 = 0, busy = 0, cpf_status = 0,
              cpf_busy = 0, gfx_error = 0, cpf_utcl1 = 0, poll_cntl = 0, pfp_header = 0, me_header = 0, doorbell_control = 0;
     uint32_t cp_stat_before = 0, me_cntl_before = 0;   // as the RLC's autoload left them, before the rings were set up
     uint32_t ring1_rptr = 0;                           // ring 1's written-back read pointer (its CLEAR_STATE)
+    // The MEC (the KIQ's test): its instruction pointer and last packet header, CP_CPC_STATUS, _BUSY_STAT and _STALLED_STAT1, CP_MEC_CNTL.
+    uint32_t mec_ip = 0, mec_header = 0, cpc_status = 0, cpc_busy = 0, cpc_stalled1 = 0, mec_cntl = 0;
+    uint32_t hqd_active = 0;   // the queue's HQD active bit (KIQ: CP_HQD_ACTIVE; gfx: CP_GFX_HQD_ACTIVE, bit 0 for pipe 0 and bit 1 for pipe 1)
   };
 
   AmdGfx11Rings(IVcnRegisters& registers, uint64_t bar_dwords, Bases bases, AmdCarveOut& memory, const IClock* clock)
@@ -74,13 +83,18 @@ class AmdGfx11Rings {
   bool bases_valid() const;
 
   [[nodiscard]] Error init_clear_state();
+  [[nodiscard]] Error start_kiq();
+  [[nodiscard]] Error test_kiq(Status* status);
+  // Needs a KIQ that passed its test.
   [[nodiscard]] Error start_gfx();
   [[nodiscard]] Error test_gfx(Status* status);
   [[nodiscard]] Error start_sdma();
   [[nodiscard]] Error test_sdma(Status* status);
-  // gfx_v11_0_hw_fini and sdma_v6_0_hw_fini for these rings: SDMA's queue and IBs off and the engine halted, then the ME and PFP halted.
+  // gfx_v11_0_hw_fini and sdma_v6_0_hw_fini for these rings: SDMA's queue and IBs off and the engine halted, the gfx queues unmapped through
+  // the KIQ (amdgpu_gfx_disable_kgq: UNMAP_QUEUES, PREEMPT_QUEUES), then the ME, PFP and MEC halted (gfx_v11_0_cp_enable).
   void stop();
 
+  bool kiq_running() const { return kiq_on_; }
   bool gfx_running() const { return gfx_on_; }
   bool sdma_running() const { return sdma_on_; }
   // The clear-state buffer's length in dwords (gfx_v11_0_get_csb_size).
@@ -106,13 +120,45 @@ class AmdGfx11Rings {
       kCpRb1WptrHi{0, 0x1df7}, kCpRb1RptrAddr{0, 0x1e02}, kCpRb1RptrAddrHi{0, 0x1e03}, kCpRb1Base{0, 0x1e00}, kCpRb1BaseHi{0, 0x1e52},
       kCpRb1Active{0, 0x1f41}, kGrbmCntl{0, 0x0da0}, kDbRingControl{0, 0x13bb}, kTcpCntl{1, 0x19a2}, kShMemConfigReg{1, 0x09e4}, kShMemBases{1, 0x09e3},
       kGdsVmid0Base{0, 0x20a0}, kGdsVmid0Size{0, 0x20a1}, kGdsGwsVmid0{0, 0x20c0}, kGdsOaVmid0{0, 0x20d0},
-      kSdmaWatchdogCntl{0, 0x002e}, kSdmaUtcl1Cntl{0, 0x003c}, kSdmaUtcl1Page{0, 0x003f}, kSdmaF32Cntl{1, 0x589a};
+      kSdmaWatchdogCntl{0, 0x002e}, kSdmaUtcl1Cntl{0, 0x003c}, kSdmaUtcl1Page{0, 0x003f}, kSdmaF32Cntl{1, 0x589a},
+      // The MEC and its HQD registers (banked by GRBM_GFX_CNTL's ME, pipe and queue), and the gfx HQD registers (banked by pipe).
+      kCpMecCntl{1, 0x0802}, kRlcCpSchedulers{1, 0x098a}, kCpMecDoorbellRangeLower{0, 0x1dfc}, kCpMecDoorbellRangeUpper{0, 0x1dfd},
+      kCpPqStatus{0, 0x1e58}, kCpPqWptrPollCntl{0, 0x1e23}, kCpMqdBaseAddr{0, 0x1fa9}, kCpMqdBaseAddrHi{0, 0x1faa}, kCpHqdActive{0, 0x1fab},
+      kCpHqdVmid{0, 0x1fac}, kCpHqdPersistentState{0, 0x1fad}, kCpHqdPqBase{0, 0x1fb1}, kCpHqdPqBaseHi{0, 0x1fb2}, kCpHqdPqRptr{0, 0x1fb3},
+      kCpHqdPqRptrReportAddr{0, 0x1fb4}, kCpHqdPqRptrReportAddrHi{0, 0x1fb5}, kCpHqdPqWptrPollAddr{0, 0x1fb6}, kCpHqdPqWptrPollAddrHi{0, 0x1fb7},
+      kCpHqdPqDoorbellControl{0, 0x1fb8}, kCpHqdPqControl{0, 0x1fba}, kCpHqdDequeueRequest{0, 0x1fc1}, kCpMqdControl{0, 0x1fcb},
+      kCpHqdEopBaseAddr{0, 0x1fce}, kCpHqdEopBaseAddrHi{0, 0x1fcf}, kCpHqdEopControl{0, 0x1fd0}, kCpHqdPqWptrLo{0, 0x1fdf}, kCpHqdPqWptrHi{0, 0x1fe0},
+      kCpGfxHqdActive{0, 0x1e80}, kCpGfxHqdRptr{0, 0x1e88}, kCpGfxHqdWptr{0, 0x1e91}, kCpGfxHqdWptrHi{0, 0x1e92}, kCpMec1InstrPntr{0, 0x0f48},
+      kCpMecMe1HeaderDump{0, 0x0e2e}, kCpCpcStatus{0, 0x0e24}, kCpCpcBusyStat{0, 0x0e25}, kCpCpcStalledStat1{0, 0x0e26};
 
-  static constexpr uint32_t kGfxRingBytes = 64 * 1024, kSdmaRingBytes = 16 * 1024;
+  static constexpr uint32_t kGfxRingBytes = 64 * 1024, kSdmaRingBytes = 16 * 1024, kKiqRingBytes = 4 * 1024;
   static constexpr uint32_t kGfxPipes = 2;
+  static constexpr uint32_t kKiqMe = 1, kKiqPipe = 3, kKiqQueue = 0;
+  // The MQDs (v11_structs.h: 512 dwords each) and the KIQ's end-of-pipe buffer (GFX11_MEC_HPD_SIZE).
+  static constexpr uint32_t kMqdBytes = 2048, kEopBytes = 2048;
   static constexpr uint32_t kTestValue = 0xDEADBEEFu, kTestSeed = 0xCAFEDEADu;
   // Doorbell indexes in dwords (soc21_init_doorbell_index: AMDGPU_NAVI10_DOORBELL_GFX_RING0 and _sDMA_ENGINE0, doubled for 64-bit doorbells).
-  static constexpr uint32_t kGfxDoorbellIndex = 0x8B << 1, kSdmaDoorbellIndex = 0x100 << 1;
+  static constexpr uint32_t kGfxDoorbellIndex = 0x8B << 1, kGfx1DoorbellIndex = 0x8C << 1, kSdmaDoorbellIndex = 0x100 << 1, kKiqDoorbellIndex = 0;
+  // The doorbell ranges amdgpu gives the CP (gfx_v11_0_cp_set_doorbell_range): gfx from ring 0 to GFX_USERQUEUE_END (0xFF), the MEC from the KIQ
+  // to USERQUEUE_END (0x8A); in bytes.
+  static constexpr uint32_t kGfxDoorbellRangeLower = kGfxDoorbellIndex << 2, kGfxDoorbellRangeUpper = (0xFF << 1) << 2;
+  static constexpr uint32_t kMecDoorbellRangeLower = kKiqDoorbellIndex << 2, kMecDoorbellRangeUpper = (0x8A << 1) << 2;
+  // PM4 opcodes the KIQ takes (nvd.h).
+  static constexpr uint32_t kOpWriteData = 0x37, kOpSetResources = 0xA0, kOpMapQueues = 0xA2, kOpUnmapQueues = 0xA3;
+  // Field offsets (dwords) in v11_compute_mqd and v11_gfx_mqd that amdgpu fills.
+  struct ComputeMqd {
+    static constexpr uint32_t kHeader = 0, kPipelinestatEnable = 11, kStaticThreadMgmtSe0 = 23, kStaticThreadMgmtSe1 = 24, kStaticThreadMgmtSe2 = 26,
+                              kStaticThreadMgmtSe3 = 27, kMiscReserved = 32, kMqdBaseLo = 128, kMqdBaseHi = 129, kActive = 130, kVmid = 131,
+                              kPersistentState = 132, kPipePriority = 133, kQueuePriority = 134, kQuantum = 135, kPqBaseLo = 136, kPqBaseHi = 137,
+                              kPqRptr = 138, kRptrReportLo = 139, kRptrReportHi = 140, kWptrPollLo = 141, kWptrPollHi = 142, kDoorbellControl = 143,
+                              kPqControl = 145, kIbControl = 149, kDequeueRequest = 152, kMqdControl = 162, kEopBaseLo = 165, kEopBaseHi = 166,
+                              kEopControl = 167, kPqWptrLo = 182, kPqWptrHi = 183;
+  };
+  struct GfxMqd {
+    static constexpr uint32_t kMqdBase = 128, kMqdBaseHi = 129, kActive = 130, kVmid = 131, kQueuePriority = 134, kQuantum = 135, kBase = 136,
+                              kBaseHi = 137, kRptr = 138, kRptrAddr = 139, kRptrAddrHi = 140, kWptrPollLo = 141, kWptrPollHi = 142,
+                              kDoorbellControl = 143, kCntl = 145, kWptr = 149, kWptrHi = 150, kMqdControl = 162;
+  };
 
  private:
   uint32_t address(Reg r) const { return static_cast<uint32_t>((r.segment ? b_.gc1 : b_.gc0) + r.offset); }
@@ -123,23 +169,39 @@ class AmdGfx11Rings {
   template <typename F>
   bool poll(uint64_t us, F done);
 
-  // A ring in the carve-out: its write pointer in dwords, with the write-back slots for the read pointer and the polled write pointer.
+  // A ring in the carve-out: its write pointer in dwords, with the write-back slots for the read pointer and the polled write pointer, and the
+  // queue it is (ME, pipe, doorbell) with the way its write pointer is handed over once one has worked.
   struct Ring {
-    AmdCarveOut::Block buffer;
+    AmdCarveOut::Block buffer, mqd;
     uint64_t wptr = 0;          // dwords written since the start
     uint32_t mask = 0;          // dwords - 1
     uint64_t rptr_slot = 0, wptr_slot = 0;   // offsets in the write-back block
+    uint32_t me = 0, pipe = 0, doorbell = 0;
+    Status::Kick way = Status::Kick::None;
   };
   void emit(Ring& ring, uint32_t dword);
-  // Pads to the engine's fetch size (amdgpu_ring_pad_to_align) and hands the new write pointer over (memory shadow, then the register).
-  void commit_gfx(Ring& ring, Reg wptr_lo, Reg wptr_hi);
-  void select(uint32_t pipe, uint32_t vmid);
+  // Pads to the CP's fetch size with its NOP (amdgpu_ring_pad_to_align), updates the memory copy of the write pointer, and hands it over the
+  // way that worked before, or the first way there is (gfx_v11_0_ring_set_wptr_gfx and _compute: the doorbell).
+  void commit(Ring& ring);
+  void kick(Ring& ring, Status::Kick how);
+  // Waits for done(); while no way has worked yet on this ring, tries the others in turn. Returns the way that worked, or None.
+  template <typename F>
+  Status::Kick settle(Ring& ring, F done);
+  void select(uint32_t me, uint32_t pipe, uint32_t queue, uint32_t vmid);
   void init_constants();
   bool allocate_ring(Ring& ring, uint32_t bytes, uint64_t rptr_slot, uint64_t wptr_slot);
+  bool allocate_page(AmdCarveOut::Block& block, uint32_t bytes);
+  void init_kiq_mqd();
+  void init_kiq_registers();
+  void init_gfx_mqd(Ring& ring);
+  void map_queue(const Ring& ring);
+  void unmap_queue(const Ring& ring);
+  // A KIQ ring test (WRITE_DATA to SCRATCH_REG0) after whatever was emitted: amdgpu_ring_test_helper on the KIQ.
+  Error kiq_round(Status* status);
   void commit_sdma();
-  void ring_gfx_doorbell();
   void ring_sdma_doorbell();
   void dump_cp(Status* status);
+  void dump_mec(Status* status);
   bool allocate_writeback();
 
   IVcnRegisters& regs_;
@@ -147,12 +209,12 @@ class AmdGfx11Rings {
   Bases b_;
   AmdCarveOut& memory_;
   const IClock* clock_;
-  AmdCarveOut::Block writeback_, clear_state_;
-  Ring gfx_, gfx1_, sdma_;
+  AmdCarveOut::Block writeback_, clear_state_, kiq_eop_;
+  Ring gfx_, gfx1_, sdma_, kiq_;
   uint32_t cp_stat_before_ = 0, me_cntl_before_ = 0;
   MmioRegion doorbells_;
   uint32_t cp_stat_started_ = 0;
-  bool gfx_on_ = false, sdma_on_ = false;
+  bool cp_on_ = false, kiq_on_ = false, gfx_on_ = false, sdma_on_ = false;
 };
 
 }  // namespace hardware
