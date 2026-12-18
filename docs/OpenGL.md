@@ -413,6 +413,9 @@ The desktop's 3D Test can draw its cube through the kernel GL path (the command 
 
 ## Not done
 
+- OpenGL does not go through the kernel Direct3D layer: it has its own entry points, CPU rasterizer and TGSI-only accelerator on the display GPU. The plan to
+  move it onto Dxgkrnl is [OpenGLOnDxgkrnl.md](OpenGLOnDxgkrnl.md).
+
 - GLSL: doubles (so none in transform feedback either), compute shaders, subroutines, SSBOs/images, implicit conversions beyond prototypes; `gl_Layer` and
   `gl_ViewportIndex` read by a fragment shader (`GL_ARB_fragment_layer_viewport`), viewport arrays, layered 1D array textures; unnamed blocks' members captured by xfb
   layouts are reported as `Block.member`; `sampler2DMS` and `samplerBuffer` (the textures can be made, not sampled).
