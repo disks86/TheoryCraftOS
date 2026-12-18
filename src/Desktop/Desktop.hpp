@@ -75,6 +75,7 @@
 #include "Desktop/WordProcessor.hpp"
 #include "Desktop/PdfViewer.hpp"
 #include "Desktop/Presenter.hpp"
+#include "Desktop/VideoEditor.hpp"
 #include "Desktop/Paint.hpp"
 #include "Desktop/InstalledApps.hpp"
 #include "Desktop/ProgramLauncher.hpp"
@@ -121,7 +122,7 @@ class Desktop {
  public:
   static constexpr int32_t kTaskbarHeight = 32;
   // What gui::Frame::app_kind() says about a program's windows.
-  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter, kAppTransfer, kAppRemote, kAppAssistant, kAppMaps, kAppBible, kAppKnowledge, kAppPdf, kAppEducation };
+  enum AppKind : uint8_t { kAppNone, kAppExplorer, kAppEditor, kAppPaint, kAppTerminal, kAppMedia, kAppSheet, kAppDatabase, kAppBrowser, kAppCalculator, kAppCalendar, kAppTodo, kAppAppManager, kAppWriter, kAppPresenter, kAppTransfer, kAppRemote, kAppAssistant, kAppMaps, kAppBible, kAppKnowledge, kAppPdf, kAppEducation, kAppVideoEditor };
 
   // The devices may be null (a machine without a mouse still shows the desktop).
   Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& renderer, hardware::IKeyboard* keyboard,
@@ -212,6 +213,8 @@ class Desktop {
     media_mixer_ = mixer;
     media_codecs_ = codecs;
     media_clock_ = clock;
+    video_editor_.set_media_services(mixer, codecs, clock);
+    for (auto& e : extra_video_editors_) e->set_media_services(mixer, codecs, clock);
     web_browser_.set_media_services(mixer, codecs, clock);
     for (uint64_t i = 0; i < extra_browsers_.count(); ++i) extra_browsers_[i]->set_media_services(mixer, codecs, clock);
     knowledge_.reader().set_media_services(mixer, codecs, clock);
@@ -281,6 +284,10 @@ class Desktop {
   Presenter* open_presenter(gui::TabFrame* into = nullptr);
   Presenter& presenter() { return presenter_; }
   uint32_t presenter_count() const;
+  // Opens a Video Editor window: the first one is video_editor() (when that is closed), further ones are made as needed and go away when closed.
+  VideoEditor* open_video_editor(gui::TabFrame* into = nullptr);
+  VideoEditor& video_editor() { return video_editor_; }
+  uint32_t video_editor_count() const;
   // Opens a PDF Viewer window: the first one is pdf_viewer() (when that is closed), further ones are made as needed and go away when closed.
   PdfViewer* open_pdf_viewer(gui::TabFrame* into = nullptr);
   PdfViewer& pdf_viewer() { return pdf_viewer_; }
@@ -508,6 +515,7 @@ class Desktop {
   static void on_spreadsheet(void* self, gui::Control&);
   static void on_word_processor(void* self, gui::Control&);
   static void on_presenter(void* self, gui::Control&);
+  static void on_video_editor(void* self, gui::Control&);
   static void on_pdf_viewer(void* self, gui::Control&);
   static void on_pdf_web(void* self, gui::Control& sender);
   static void on_pdf_file(void* self, gui::Control& sender);
@@ -610,6 +618,7 @@ class Desktop {
   void setup_spreadsheet(Spreadsheet& sheet);
   void setup_word_processor(WordProcessor& writer);
   void setup_presenter(Presenter& presenter);
+  void setup_video_editor(VideoEditor& editor);
   void setup_pdf_viewer(PdfViewer& viewer);
   void setup_database_query(DatabaseQuery& query);
   void setup_web_browser(WebBrowser& web);
@@ -632,6 +641,7 @@ class Desktop {
   Spreadsheet* spreadsheet_for(StringView path);
   WordProcessor* word_processor_for(StringView path);
   Presenter* presenter_for(StringView path);
+  VideoEditor* video_editor_for(StringView path);
   PdfViewer* pdf_viewer_for(StringView path);
   DatabaseQuery* database_query_for(StringView path);
 
@@ -673,6 +683,7 @@ class Desktop {
   Spreadsheet spreadsheet_;
   WordProcessor word_processor_;
   Presenter presenter_;
+  VideoEditor video_editor_;
   PdfViewer pdf_viewer_;
   UniquePointer<DatabaseSources> database_sources_;   // the saved database connections (declared before the windows that use it: it goes after them)
   DatabaseQuery database_query_;
@@ -762,6 +773,7 @@ class Desktop {
   List<UniquePointer<Spreadsheet>> extra_sheets_;
   List<UniquePointer<WordProcessor>> extra_writers_;
   List<UniquePointer<Presenter>> extra_presenters_;
+  List<UniquePointer<VideoEditor>> extra_video_editors_;
   List<UniquePointer<PdfViewer>> extra_pdfs_;
   List<UniquePointer<DatabaseQuery>> extra_queries_;
   List<UniquePointer<WebBrowser>> extra_browsers_;
