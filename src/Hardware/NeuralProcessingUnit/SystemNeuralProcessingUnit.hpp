@@ -43,6 +43,8 @@ class SystemNeuralProcessingUnit {
                              scheduling::ICPUScheduler& scheduler);
 
   INeuralProcessingUnit& npu() { return *active_; }
+  // The CPU's own unit (the one the machine has before a driver runs), to compare a hardware NPU with.
+  INeuralProcessingUnit& cpu_npu() { return *resting_; }
   // One line for the boot log: which NPU hardware was found (vendor and platform), what became of it, or that there is none.
   const char* description() const { return description_.c_str(); }
   // Looks at an Intel NPU's fuse and status registers, or an AMD NPU's PSP, SMU and firmware-alive registers (read only; nothing is powered up or
@@ -96,6 +98,7 @@ class SystemNeuralProcessingUnit {
   INeuralProcessingUnit* active_ = nullptr;
   INeuralProcessingUnit* resting_ = nullptr;  // the one in storage_: what the machine has before a driver runs
   FixedString<256> description_;
+  FixedString<96> name_;   // which NPU it is ("AMD NPU (npu5, Strix Halo (Ryzen AI Max))"): a start's report begins again from it, so the line stays short
   PciDeviceInfo intel_device_;
   IntelNpuInfo intel_info_;
   bool intel_found_ = false;

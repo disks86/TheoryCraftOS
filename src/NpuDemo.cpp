@@ -97,3 +97,52 @@ bool run_npu_demo(hardware::INeuralProcessingUnit& npu, allocators::IAllocator& 
   release_view(allocator, cf);
   return all_ok;
 }
+
+NpuBenchmark run_npu_benchmark(hardware::INeuralProcessingUnit& npu, hardware::INeuralProcessingUnit& cpu, allocators::IAllocator& allocator,
+                               const hardware::IClock& clock, uint32_t rows, uint32_t columns, uint32_t vectors) {
+  constexpr uint32_t kRuns = 8;
+  constexpr uint32_t kStrip = hardware::INeuralProcessingUnit::kStripColumns;
+  NpuBenchmark result;
+  result.rows = rows, result.columns = columns, result.vectors = vectors;
+  if (rows == 0 || columns == 0 || vectors == 0 || vectors > hardware::INeuralProcessingUnit::kMostVectors) [[unlikely]] return result;
+  const uint64_t weights = uint64_t{rows} * columns, inputs = uint64_t{vectors} * columns, sums = uint64_t{rows} * vectors;
+  const uint32_t strips = (columns + kStrip - 1) / kStrip;
+  ArrayView<int8_t> a = allocate_view<int8_t>(allocator, weights);
+  ArrayView<int8_t> v = allocate_view<int8_t>(allocator, inputs);    // [vectors x columns]: one vector after another
+  ArrayView<int8_t> b = allocate_view<int8_t>(allocator, inputs);    // [columns x vectors]: the same, as matmul_i8's right-hand matrix
+  ArrayView<int32_t> c = allocate_view<int32_t>(allocator, sums);
+  ArrayView<int32_t> row_sums = allocate_view<int32_t>(allocator, uint64_t{strips} * vectors);
+  if (!a.empty() && !v.empty() && !b.empty() && !c.empty() && !row_sums.empty()) {
+    for (int8_t& x : a) x = static_cast<int8_t>(next_random());
+    for (int8_t& x : v) x = static_cast<int8_t>(next_random());
+    for (uint32_t j = 0; j < vectors; ++j)
+      for (uint32_t k = 0; k < columns; ++k) b[uint64_t{k} * vectors + j] = v[uint64_t{j} * columns + k];
+    uint64_t start = clock.now_us();
+    const bool cpu_ok = cpu.matmul_i8(a, b, c, rows, vectors, columns);
+    result.cpu_us = clock.now_us() - start;
+    const hardware::INeuralProcessingUnit::MatrixId id = npu.keep_matrix(a, rows, columns);
+    bool npu_ok = id != 0 && npu.multiply_matrix(id, v, vectors);   // (the first run: the program's set-up is not timed)
+    start = clock.now_us();
+    for (uint32_t r = 0; npu_ok && r < kRuns; ++r) npu_ok = npu.multiply_matrix(id, v, vectors);
+    result.npu_us = (clock.now_us() - start) / kRuns;
+    result.runs = kRuns;
+    result.ran = cpu_ok && npu_ok;
+    bool same = result.ran;
+    for (uint32_t row = 0; same && row < rows; row += rows / 64 + 1) {   // (64 rows spread over the matrix)
+      same = npu.matrix_sums(row, row_sums);
+      for (uint32_t j = 0; same && j < vectors; ++j) {
+        int32_t total = 0;
+        for (uint32_t s = 0; s < strips; ++s) total += row_sums[uint64_t{s} * vectors + j];
+        same = total == c[uint64_t{row} * vectors + j];
+      }
+    }
+    result.correct = same;
+    if (id) npu.drop_matrix(id);
+  }
+  release_view(allocator, a);
+  release_view(allocator, v);
+  release_view(allocator, b);
+  release_view(allocator, c);
+  release_view(allocator, row_sums);
+  return result;
+}

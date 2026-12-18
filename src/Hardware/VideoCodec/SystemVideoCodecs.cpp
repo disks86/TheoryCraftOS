@@ -17,6 +17,8 @@
  */
 
 #include "Hardware/VideoCodec/SystemVideoCodecs.hpp"
+#include "FileSystem/FirmwareFiles.hpp"
+#include "Utility/ByteBuffer.hpp"
 #include "Hardware/VideoCodec/AMD/AmdUvd6VideoEngine.hpp"
 #include "Hardware/VideoCodec/AMD/AmdVcnVideoEngine.hpp"
 #include "Hardware/VideoCodec/Intel/IntelMediaVideoEngine.hpp"
@@ -138,7 +140,136 @@ void SystemVideoCodecs::add_amd(const PciDeviceInfo& d) {
     device->shutdown();
     return;
   }
+  if (!amd_vcn_) {
+    amd_vcn_ = device.get();
+    amd_vcn_device_ = d;
+  }
   devices_.push_back(UniquePointer<IVideoCodecDevice>(util::move(device)));
+}
+
+AmdSoc21State SystemVideoCodecs::probe_amd_soc21() const {
+  if (!amd_vcn_ || !bar_sizer_ || !amd_vcn_->engine_status().discovery.valid) return AmdSoc21State();
+  const AmdIpDiscoveryInfo& discovery = amd_vcn_->engine_status().discovery;
+  if (discovery.gc.major != 11) return AmdSoc21State();   // (SOC21 only: the register numbers are graphics 11's)
+  uint64_t size = 0;
+  if (!bar_sizer_->bar_size(amd_vcn_device_.address, 5, &size) || size == 0) return AmdSoc21State();
+  const MmioRegion bar = amd_registers(amd_vcn_device_, size);
+  if (!bar.valid()) return AmdSoc21State();
+  MmioVcnRegisters registers(bar);
+  return amd_soc21_probe(discovery, registers, size / 4);
+}
+
+namespace {
+// Reads a firmware file whole (the graphics 11 files are all under 1 MiB).
+bool read_whole_firmware(filesystem::IFileSystem& files, allocators::IAllocator& allocator, const char* name, ByteBuffer* out) {
+  constexpr uint64_t kMostBytes = 4u << 20;
+  UniquePointer<filesystem::IFile> file;
+  if (filesystem::open_firmware(files, allocator, StringView(name), &file) != filesystem::Status::Ok || !file) [[unlikely]] return false;
+  const uint64_t size = file->size();
+  if (size == 0 || size > kMostBytes || !out->put_zeros(size)) [[unlikely]] return false;
+  uint64_t got = 0;
+  return file->read(0, out->writable_view(), &got) == filesystem::Status::Ok && got == size;
+}
+}  // namespace
+
+SystemVideoCodecs::AmdGfx11Start SystemVideoCodecs::start_amd_gfx11(filesystem::IFileSystem& files, uint64_t framebuffer_base, uint64_t framebuffer_bytes,
+                                                                    const IClock* clock) {
+  AmdGfx11Start out;
+  if (amd_gfx11_ || !amd_vcn_ || !bar_sizer_ || !mmio_) return out;
+  const AmdIpDiscoveryInfo& discovery = amd_vcn_->engine_status().discovery;
+  if (!AmdGfx11Device::supported(discovery)) return out;
+  out.tried = true;
+  // The carve-out, as the firmware programmed the memory hub (MMHUB FB_LOCATION and FB_OFFSET, in 16 MiB units).
+  const AmdSoc21State state = probe_amd_soc21();
+  if (!state.valid || !state.fb_location_base.read || !state.fb_location_top.read || !state.fb_offset.read) [[unlikely]] {
+    out.skipped = "the memory hub could not be read";
+    return out;
+  }
+  const uint64_t base_units = state.fb_location_base.value & 0xFFFFFF, top_units = state.fb_location_top.value & 0xFFFFFF;
+  if (top_units < base_units || state.fb_offset.value == 0) [[unlikely]] {
+    out.skipped = "the firmware set up no video memory";
+    return out;
+  }
+  const uint64_t mc = base_units << 24, physical = uint64_t{state.fb_offset.value & 0xFFFFFF} << 24;
+  out.carve_out_bytes = (top_units - base_units + 1) << 24;
+  // The firmware's framebuffer, as an offset into the carve-out: BAR 0 shows the carve-out from its start.
+  const uint64_t bar0 = pci_.memory_bar(amd_vcn_device_.address, 0);
+  uint64_t fb_offset = UINT64_MAX;
+  if (framebuffer_bytes && framebuffer_base >= physical && framebuffer_base - physical < out.carve_out_bytes) fb_offset = framebuffer_base - physical;
+  else if (framebuffer_bytes && bar0 && framebuffer_base >= bar0 && framebuffer_base - bar0 < out.carve_out_bytes) fb_offset = framebuffer_base - bar0;
+  // A 192 MiB window at 256, 128 or 64 MiB that ends 64 MiB before the top and does not touch the framebuffer (Strix Halo's PSP alone asks for 140 MiB).
+  constexpr uint64_t kWindow = 192u << 20, kTopReserve = 64u << 20;
+  const uint64_t candidates[] = {256u << 20, 128u << 20, 64u << 20};
+  for (uint64_t offset : candidates) {
+    if (offset + kWindow + kTopReserve > out.carve_out_bytes) continue;
+    if (fb_offset != UINT64_MAX && fb_offset < offset + kWindow && fb_offset + framebuffer_bytes > offset) continue;
+    out.window_offset = offset;
+    out.window_bytes = kWindow;
+    break;
+  }
+  if (out.window_bytes == 0) [[unlikely]] {
+    out.skipped = "the carve-out has no free 192 MiB";
+    return out;
+  }
+  uint64_t bar_size = 0;
+  if (!bar_sizer_->bar_size(amd_vcn_device_.address, 5, &bar_size) || bar_size == 0) [[unlikely]] {
+    out.skipped = "the register BAR has no size";
+    return out;
+  }
+  const MmioRegion bar = amd_registers(amd_vcn_device_, bar_size);
+  MmioRegion window;
+  if (!bar.valid() || !mmio_->map_uncached(physical + out.window_offset, out.window_bytes, &window)) [[unlikely]] {
+    out.skipped = "the registers or the window could not be mapped (uncached)";
+    return out;
+  }
+  AmdCarveOut(window, 0, 0).flush_cpu_caches();   // (lines cached while the firmware's mapping was write-back)
+  // Is the window the GPU's memory? The last page is written from the CPU and read through BAR 0, then the other way round.
+  uint64_t bar0_size = 0;
+  if (bar0 && bar_sizer_->bar_size(amd_vcn_device_.address, 0, &bar0_size) && out.window_offset + out.window_bytes <= bar0_size) {
+    MmioRegion aperture;
+    if (mmio_->map_uncached(bar0 + out.window_offset + out.window_bytes - 4096, 4096, &aperture)) {
+      const uint64_t page = out.window_bytes - 4096;
+      out.alias_checked = true;
+      for (uint32_t i = 0; i < 1024; ++i) window.write32(page + i * 4, 0x5A000000u | i);
+      for (uint32_t i = 0; i < 1024; ++i) out.alias_cpu_to_bar += aperture.read32(i * 4) == (0x5A000000u | i);
+      for (uint32_t i = 0; i < 1024; ++i) aperture.write32(i * 4, 0xA5000000u | i);
+      for (uint32_t i = 0; i < 1024; ++i) out.alias_bar_to_cpu += window.read32(page + i * 4) == (0xA5000000u | i);
+      for (uint32_t i = 0; i < 1024; ++i) window.write32(page + i * 4, 0);
+    }
+  }
+  // The microcode, as linux-firmware names it for graphics 11.5.1 (Strix Halo). (11.5.0 and 11.5.2 have files of their own, not shipped here.)
+  if (discovery.gc.revision != 1) [[unlikely]] {
+    out.skipped = "only graphics 11.5.1's microcode is shipped";
+    return out;
+  }
+  ByteBuffer sdma(allocator_), pfp(allocator_), me(allocator_), mec(allocator_), mes(allocator_), mes1(allocator_), imu(allocator_), rlc(allocator_), toc(allocator_);
+  struct Want { const char* name; ByteBuffer* into; };
+  const Want wanted[] = {{"sdma_6_1_1.bin", &sdma}, {"gc_11_5_1_pfp.bin", &pfp}, {"gc_11_5_1_me.bin", &me}, {"gc_11_5_1_mec.bin", &mec},
+                         {"gc_11_5_1_mes_2.bin", &mes}, {"gc_11_5_1_mes1.bin", &mes1}, {"gc_11_5_1_imu.bin", &imu}, {"gc_11_5_1_rlc.bin", &rlc},
+                         {"psp_14_0_1_toc.bin", &toc}};
+  for (const Want& w : wanted) {
+    if (!read_whole_firmware(files, allocator_, w.name, w.into)) [[unlikely]] {
+      out.skipped = w.name;
+      out.report.image = "a firmware file could not be read";
+      return out;
+    }
+  }
+  amd_gfx11_ = UniquePointer<AmdGfx11Parts>::make(allocator_, bar, window, mc + out.window_offset, physical + out.window_offset, bar_size / 4, discovery, clock);
+  if (!amd_gfx11_) [[unlikely]] {
+    out.skipped = "out of memory";
+    return out;
+  }
+
+  const AmdGfx11Files gfx{sdma.view(), pfp.view(), me.view(), mec.view(), mes.view(), mes1.view(), imu.view(), rlc.view()};
+  AmdGfx11Device::VideoMemory vram;
+  vram.fb_start = mc;
+  vram.fb_end = mc + out.carve_out_bytes - 1;
+  vram.system_base = physical;
+  out.report = amd_gfx11_->device.start(gfx, toc.view(), vram);
+  if (out.report.step != AmdGfx11Device::Step::Done) {
+    amd_gfx11_->device.stop();   // the PSP's ring down again; the engine is left to the firmware
+  }
+  return out;
 }
 
 // What the engine driver needs of a Gen9.5 GPU, found from its PCI function: the first 2 MiB of the register BAR, the global GTT table (halfway into the 16 MiB BAR,
@@ -219,6 +350,8 @@ bool SystemVideoCodecs::add_device(UniquePointer<IVideoCodecDevice> device) {
 }
 
 void SystemVideoCodecs::shutdown() {
+  if (amd_gfx11_) amd_gfx11_->device.stop();
+  amd_gfx11_.reset();
   for (uint64_t i = devices_.count(); i > 0; --i) devices_[i - 1]->shutdown();
   devices_.clear();
 }

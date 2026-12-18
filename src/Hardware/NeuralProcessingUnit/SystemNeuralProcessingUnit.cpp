@@ -65,6 +65,7 @@ SystemNeuralProcessingUnit::SystemNeuralProcessingUnit(const IPciBus& pci, ICent
     }
   }
   hardware_present_ = active_ != nullptr;
+  name_.assign(description_.c_str());
   if (hardware_present_) description_.append(", computation on the CPU until it is started");
   else description_.assign("no NPU hardware found, computation on the CPU");
   if (!active_) active_ = new (storage_) SoftwareNeuralProcessingUnit(cpu, scheduler);
@@ -88,7 +89,11 @@ void map_amd_bars(const IPciBus& pci, IRegisterMapper& mmio, PciAddress address,
 void SystemNeuralProcessingUnit::probe_amd_registers(const IPciBus& pci, IRegisterMapper* mmio) {
   constexpr uint16_t kPciCommand = 0x04;
   constexpr uint32_t kMemorySpace = 1u << 1;
-  if (!amd_found_ || !mmio || !(pci.read32(amd_device_.address, kPciCommand) & kMemorySpace)) return;
+  if (!amd_found_ || !mmio) return;
+  if (!(pci.read32(amd_device_.address, kPciCommand) & kMemorySpace)) {
+    description_.append("; memory decoding off (the firmware does not use it)");
+    return;
+  }
   const AmdXdnaIdentity id = amd_identity();
   if (!id.valid()) return;
   const AmdXdnaLayout& layout = amd_xdna_layout(id.model);
@@ -163,6 +168,7 @@ IntelNpuDeviceError SystemNeuralProcessingUnit::start_intel_device(const IPciBus
   config.revision = static_cast<uint8_t>(pci.read32(intel_device_.address, kPciRevision) & 0xFF);
   config.pci_bus = intel_device_.address.bus;
   config.snoop = false;   // flush shared memory: the NPU is not assumed to snoop the CPU caches
+  description_.assign(name_.c_str());
   claim_device_dma(intel_device_.address);
   UniquePointer<IntelNpuDevice> device = UniquePointer<IntelNpuDevice>::make(allocator, config);
   if (!device) [[unlikely]] return IntelNpuDeviceError::Memory;
@@ -215,15 +221,40 @@ AmdXdnaError SystemNeuralProcessingUnit::start_amd_device(const IPciBus& pci, IR
   constexpr uint32_t kMemorySpace = 1u << 1, kBusMaster = 1u << 2;
   const AmdXdnaIdentity id = amd_identity();
   if (!amd_found_ || !id.valid()) return AmdXdnaError::NoDevice;
-  const uint32_t command = pci.read32(amd_device_.address, kPciCommand);
-  if (!mmio || amd_dev_ || !(command & kMemorySpace)) [[unlikely]] return AmdXdnaError::BadState;
+  description_.assign(name_.c_str());
+  if (!mmio || amd_dev_) [[unlikely]] {
+    description_.append("; not started: no register mapping");
+    return AmdXdnaError::BadState;
+  }
   const AmdXdnaLayout& layout = amd_xdna_layout(id.model);
+  // Every BAR the model reads must have an address: the system does not place BARs the firmware left empty.
+  for (uint8_t i = 0; i < 6; ++i) {
+    if (layout.bar_window[i] != 0 && pci.memory_bar(amd_device_.address, i) == 0) [[unlikely]] {
+      description_.append("; not started: the firmware gave BAR ");
+      description_.append_uint(i);
+      description_.append(" no address");
+      return AmdXdnaError::Registers;
+    }
+  }
+  // The firmware may leave the NPU's memory decoding off (it does not use the device): turn it on, as pci_enable_device() in amdxdna's probe.
+  // Writing the command register's low half also writes the status half, whose bits are write-one-to-clear: write zeros there.
+  uint32_t command = pci.read32(amd_device_.address, kPciCommand);
+  if (!(command & kMemorySpace)) {
+    command = (command & 0xFFFF) | kMemorySpace;
+    pci.write32(amd_device_.address, kPciCommand, command);
+    description_.append("; memory decoding on");
+  }
   MmioRegion regions[6];
   map_amd_bars(pci, *mmio, amd_device_.address, layout, regions);
   AmdXdnaBars bars;
   for (uint8_t i = 0; i < 6; ++i) {
     if (layout.bar_window[i] == 0) continue;
-    if (!regions[i].valid()) [[unlikely]] return AmdXdnaError::Registers;
+    if (!regions[i].valid()) [[unlikely]] {
+      description_.append("; not started: BAR ");
+      description_.append_uint(i);
+      description_.append(" could not be mapped");
+      return AmdXdnaError::Registers;
+    }
     amd_regs_[i] = UniquePointer<MmioNpuRegisters>::make(allocator, regions[i]);
     if (!amd_regs_[i]) [[unlikely]] return AmdXdnaError::NoMemory;
     bars.bar[i] = {amd_regs_[i].get(), regions[i].length()};

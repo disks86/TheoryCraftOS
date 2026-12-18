@@ -18,6 +18,11 @@ Microcode the OS loads at boot. The build copies this folder into the boot volum
 | `vcn_4_0_2.bin` | VCN 4.0.2 - Ryzen 7040/8040 "Phoenix", "Hawk Point" | Read and checked only |
 | `vcn_4_0_5.bin` | VCN 4.0.5 - Ryzen AI 300 "Strix Point", "Krackan Point" | Read and checked only |
 | `vcn_4_0_6.bin`, `vcn_4_0_6_1.bin` | VCN 4.0.6 - Ryzen AI Max "Strix Halo": first and second engine | Read and checked only (`_1` is not loaded yet) |
+| `psp_14_0_1_toc.bin` | PSP 14.0.1 (MP0) - Strix Halo: the trusted OS's table of contents (LOAD_TOC) | Loaded at boot by the graphics bring-up |
+| `gc_11_5_1_pfp.bin`, `gc_11_5_1_me.bin`, `gc_11_5_1_mec.bin` | Graphics 11.5.1 (Radeon 8050S/8060S, Strix Halo): the command processor (F32 PFP, ME and compute MEC) | Loaded at boot through the PSP |
+| `gc_11_5_1_mes_2.bin`, `gc_11_5_1_mes1.bin` | Graphics 11.5.1: the micro engine scheduler (scheduler pipe and KIQ pipe) | Loaded at boot through the PSP |
+| `gc_11_5_1_imu.bin`, `gc_11_5_1_rlc.bin` | Graphics 11.5.1: the IMU and the RLC (restore lists, IRAM/DRAM, RLC_P, RLC_G) | Loaded at boot through the PSP; RLC autoload starts the engine |
+| `sdma_6_1_1.bin` | SDMA 6.1.1 - Strix Halo: the DMA engine (both threads) | Loaded at boot through the PSP |
 | `amdnpu/1502_00/npu.sbin`, `npu_7.sbin` | AMD XDNA NPU (npu1) - Phoenix / Hawk Point (PCI 1022:1502 rev 0): firmware 1.5.2.380 and 1.5.5.391 | The driver tries `npu_7.sbin` first; loaded at boot |
 | `amdnpu/17f0_10/npu.sbin`, `npu_7.sbin` | XDNA 2 (npu4) - Strix Point (1022:17F0 rev 0x10), and Krackan Point (npu6, rev 0x20), which the driver points at the same directory: 1.0.0.63 and 1.1.2.64 | As above |
 | `amdnpu/17f0_11/npu.sbin`, `npu_7.sbin` | XDNA 2 (npu5) - Strix Halo, Ryzen AI Max (1022:17F0 rev 0x11): 1.0.0.166 and 1.1.2.65 | As above |
