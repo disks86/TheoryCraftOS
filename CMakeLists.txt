@@ -1642,6 +1642,7 @@ add_executable(BOOTX64
   src/Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11DrawTest.cpp
   src/Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11Draw.cpp
   src/Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11RenderDraw.cpp
+  src/Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdImageHeap.cpp
   src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Isa.cpp
   src/Hardware/GraphicsProcessingUnit/AMD/Rdna3/Rdna3Compiler.cpp
   src/Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGpuVm.cpp

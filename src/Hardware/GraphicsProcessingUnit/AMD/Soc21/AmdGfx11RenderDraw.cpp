@@ -19,6 +19,7 @@
 // AmdGfx11Rings::draw: a draw of the graphics device on the graphics ring (AmdGfx11Draw.hpp says what a request is).
 #include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11Rings.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11RingsDetail.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdImageHeap.hpp"
 
 namespace hardware {
 
@@ -27,40 +28,24 @@ using namespace gfx11;
 namespace {
 
 constexpr uint64_t kRenderTimeoutUs = 2000000;   // two seconds: a draw of a big target with heavy shaders, far above what one should take
-constexpr uint32_t kChunk = 256;                  // pixels converted at a time between the views and the window
 
-// Rows of 0xAARRGGBB pixels (with `rgba`: words already in R, G, B, A byte order) into the block as R, G, B, A bytes with `pitch` pixels a row.
+// Rows of `width` pixels into the block with `pitch` pixels a row, as they are (the descriptors say the byte order).
 void put_pixels(const AmdCarveOut& memory, const AmdCarveOut::Block& block, uint64_t offset, ArrayView<const uint32_t> pixels, uint32_t width,
-                uint32_t height, uint32_t pitch, bool rgba) {
-  // (the conversion as a mask: none for words already in the card's order)
-  const uint32_t convert = rgba ? 0u : ~0u;
-  uint32_t chunk[kChunk];
-  for (uint32_t y = 0; y < height; ++y) {
-    for (uint32_t x = 0; x < width; x += kChunk) {
-      const uint32_t n = width - x < kChunk ? width - x : kChunk;
-      const uint64_t from = uint64_t{y} * width + x;
-      for (uint32_t i = 0; i < n; ++i) {
-        const uint32_t p = pixels[from + i];
-        chunk[i] = (argb_to_rgba(p) & convert) | (p & ~convert);
-      }
-      memory.write_bytes(block, offset + (uint64_t{y} * pitch + x) * 4, bytes_of(chunk).subview(0, uint64_t{n} * 4));
-    }
-  }
+                uint32_t height, uint32_t pitch) {
+  for (uint32_t y = 0; y < height; ++y)
+    memory.write_bytes(block, offset + uint64_t{y} * pitch * 4, words_as_bytes(pixels.subview(uint64_t{y} * width, width)));
 }
 
 // The other way: the block's rows into the view, inside the rectangle only (the rest of the view is what the caller had).
 void get_pixels(const AmdCarveOut& memory, const AmdCarveOut::Block& block, uint64_t offset, ArrayView<uint32_t> pixels, uint32_t width, uint32_t pitch,
-                uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, bool rgba) {
-  const uint32_t convert = rgba ? 0u : ~0u;
-  uint32_t chunk[kChunk];
-  for (uint32_t y = y0; y < y0 + h; ++y) {
-    for (uint32_t x = x0; x < x0 + w; x += kChunk) {
-      const uint32_t n = x0 + w - x < kChunk ? x0 + w - x : kChunk;
-      memory.read_bytes(block, offset + (uint64_t{y} * pitch + x) * 4, bytes_of(chunk).subview(0, uint64_t{n} * 4));
-      const uint64_t to = uint64_t{y} * width + x;
-      for (uint32_t i = 0; i < n; ++i) pixels[to + i] = (rgba_to_argb(chunk[i]) & convert) | (chunk[i] & ~convert);
-    }
-  }
+                uint32_t x0, uint32_t y0, uint32_t w, uint32_t h) {
+  for (uint32_t y = y0; y < y0 + h; ++y)
+    memory.read_bytes(block, offset + (uint64_t{y} * pitch + x0) * 4, words_as_writable_bytes(pixels.subview(uint64_t{y} * width + x0, w)));
+}
+
+// The rows of the rectangle of a target in the video memory: its lines, for write_back_lines.
+ConstByteView target_rows(ArrayView<uint32_t> pixels, uint32_t width, uint32_t y0, uint32_t h) {
+  return words_as_bytes(ArrayView<const uint32_t>(pixels.data(), pixels.size()).subview(uint64_t{y0} * width, uint64_t{h} * width));
 }
 
 }  // namespace
@@ -73,6 +58,7 @@ AmdGfx11Rings::Error AmdGfx11Rings::draw(const Gfx11DrawRequest& r) {
   if (!render_memory_.valid() || layout.bytes > render_memory_.bytes) [[unlikely]] return Error::NoMemory;
   const AmdCarveOut::Block& m = render_memory_;
   const uint64_t base = m.mc;
+  const uint64_t began = now();
 
   // The data.
   memory_.write_bytes(m, layout.vertex_code, words_as_bytes(r.vertex_code));
@@ -83,13 +69,29 @@ AmdGfx11Rings::Error AmdGfx11Rings::draw(const Gfx11DrawRequest& r) {
   build_descriptor_table(r, layout, base, ArrayView<uint32_t>(table, rdna3::abi::kTableBytes / 4));
   memory_.write_bytes(m, layout.table, words_as_bytes(ArrayView<const uint32_t>(table, rdna3::abi::kTableBytes / 4)));
   memory_.write_bytes(m, layout.vertices, r.vertices.subview(0, uint64_t{r.vertex_count} * r.vertex_stride));
-  for (uint32_t n = 0; n < r.target_count; ++n)
-    put_pixels(memory_, m, layout.targets[n], ArrayView<const uint32_t>(r.targets[n].data(), r.targets[n].size()), r.width, r.height, layout.target_pitch,
-               r.target_rgba[n]);
-  for (uint32_t i = 0; i < rdna3::abi::kMaxSamplers; ++i)
-    if (r.pixel_info.samplers_used >> i & 1)
-      put_pixels(memory_, m, layout.textures[i], r.textures[i].pixels, r.textures[i].width, r.textures[i].height, layout.texture_pitch[i],
-                 r.textures[i].rgba);
+  // The targets and textures: copied into the block, or in place with the CPU's lines of them written back (what the CPU drew last is in
+  // memory for the engine, and no dirty line can be written back over what the engine draws).
+  for (uint32_t n = 0; n < r.target_count; ++n) {
+    const ArrayView<const uint32_t> pixels(r.targets[n].data(), r.targets[n].size());
+    if (layout.target_in_place[n]) {
+      write_back_lines(words_as_bytes(pixels.first(uint64_t{r.width} * r.height)));
+      ++render_stats_.targets_in_place;
+    } else {
+      put_pixels(memory_, m, layout.targets[n], pixels, r.width, r.height, layout.target_pitch);
+      ++render_stats_.targets_copied;
+    }
+  }
+  for (uint32_t i = 0; i < rdna3::abi::kMaxSamplers; ++i) {
+    if (!(r.pixel_info.samplers_used >> i & 1)) continue;
+    const Gfx11Texture& t = r.textures[i];
+    if (layout.texture_in_place[i]) {
+      write_back_lines(words_as_bytes(t.pixels.first(uint64_t{t.width} * t.height)));
+      ++render_stats_.textures_in_place;
+    } else {
+      put_pixels(memory_, m, layout.textures[i], t.pixels, t.width, t.height, layout.texture_pitch[i]);
+      ++render_stats_.textures_copied;
+    }
+  }
   const uint32_t sequence = ++render_sequence_;
   memory_.write32(m, layout.fence, sequence - 1);
 
@@ -118,14 +120,29 @@ AmdGfx11Rings::Error AmdGfx11Rings::draw(const Gfx11DrawRequest& r) {
   emit(gfx_, sequence);
   emit(gfx_, 0);
   emit(gfx_, 0);
+  const uint64_t submitted = now();
   commit(gfx_);
-  if (!poll(kRenderTimeoutUs, [&] { return memory_.read32(m, layout.fence) == sequence; })) [[unlikely]] return Error::Timeout;
+  if (!poll(kRenderTimeoutUs, [&] { return memory_.read32(m, layout.fence) == sequence; })) [[unlikely]] {
+    // (the CPU's lines of a target in place are dropped all the same: what the engine got to write is what the image holds)
+    for (uint32_t n = 0; n < r.target_count; ++n)
+      if (layout.target_in_place[n]) write_back_lines(target_rows(r.targets[n], r.width, r.scissor_y, r.scissor_height));
+    return Error::Timeout;
+  }
+  const uint64_t finished = now();
   ++render_draws_;
 
-  // The targets back, inside the scissor (outside it the draw changed nothing).
-  for (uint32_t n = 0; n < r.target_count; ++n)
-    get_pixels(memory_, m, layout.targets[n], r.targets[n], r.width, layout.target_pitch, r.scissor_x, r.scissor_y, r.scissor_width, r.scissor_height,
-               r.target_rgba[n]);
+  // The targets back, inside the scissor (outside it the draw changed nothing): copied, or in place with the CPU's lines of those rows
+  // dropped (one the CPU fetched while the engine wrote would hide the result).
+  for (uint32_t n = 0; n < r.target_count; ++n) {
+    if (layout.target_in_place[n]) write_back_lines(target_rows(r.targets[n], r.width, r.scissor_y, r.scissor_height));
+    else get_pixels(memory_, m, layout.targets[n], r.targets[n], r.width, layout.target_pitch, r.scissor_x, r.scissor_y, r.scissor_width, r.scissor_height);
+  }
+  const uint64_t done = now();
+  ++render_stats_.draws;
+  render_stats_.copy_in_us += submitted - began;
+  render_stats_.engine_us += finished - submitted;
+  render_stats_.copy_out_us += done - finished;
+  render_stats_.total_us += done - began;
   return Error::None;
 }
 

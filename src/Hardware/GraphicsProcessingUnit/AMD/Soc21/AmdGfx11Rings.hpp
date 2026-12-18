@@ -27,6 +27,8 @@
 
 namespace hardware {
 
+class AmdImageHeap;
+
 // The kernel's own rings on a booted graphics 11 engine (F32 command processor, SDMA 6), set up the way amdgpu does by default
 // (async_gfx_ring=1), with the KIQ on the compute micro-engine (MEC) as amdgpu runs it when the MES does not own the KIQ: the read pointers come
 // back by write-back to memory, and completion is polled (there is no interrupt handler yet). A new write pointer is handed over through the
@@ -153,11 +155,23 @@ class AmdGfx11Rings {
   [[nodiscard]] Error test_draw(DrawReport* report);
   // One draw for the graphics device (AmdGfx11Draw.hpp, AmdGfx11RenderDraw.cpp): the request's code, constants, descriptors, vertices,
   // textures and targets into the render block (carved out on first use, kRenderBytes), its stream on the graphics ring, a fence at the end
-  // of the pipe, and the targets read back into the request's views. BadState: the request is not drawable (Gfx11DrawLayout::compute);
-  // NoMemory: it does not fit the block; Timeout: the fence did not come (the engine is then left as it is).
+  // of the pipe, and the targets read back into the request's views. A target or texture in the video memory (Gfx11DrawRequest's addresses)
+  // is not copied: the CPU's lines of it are written back before the draw, and a target's dropped after it. BadState: the request is not
+  // drawable (Gfx11DrawLayout::compute); NoMemory: it does not fit the block; Timeout: the fence did not come (the engine is then left as it is).
   static constexpr uint64_t kRenderBytes = 40ull << 20;
   [[nodiscard]] Error draw(const Gfx11DrawRequest& request);
   uint64_t draws() const { return render_draws_; }
+  // Where the draws' time went (microseconds, from the clock; all 0 without one), and how many targets and textures were copied or drawn in place.
+  struct RenderStats {
+    uint64_t draws = 0;
+    uint64_t total_us = 0, copy_in_us = 0, engine_us = 0, copy_out_us = 0;
+    uint64_t targets_in_place = 0, targets_copied = 0, textures_in_place = 0, textures_copied = 0;
+  };
+  RenderStats render_stats() const { return render_stats_; }
+  uint64_t now_us() const { return now(); }   // (the rings' clock: 0 without one)
+  // The video memory images may be in for draw() to draw into and sample in place (null: none). Set once, before the first draw.
+  void set_image_heap(AmdImageHeap* heap) { image_heap_ = heap; }
+  AmdImageHeap* image_heap() const { return image_heap_; }
   [[nodiscard]] Error start_sdma();
   [[nodiscard]] Error test_sdma(Status* status);
   // gfx_v11_0_hw_fini and sdma_v6_0_hw_fini for these rings: SDMA's queue and IBs off and the engine halted, the gfx queues unmapped through
@@ -482,6 +496,8 @@ class AmdGfx11Rings {
   AmdCarveOut::Block render_memory_;   // the graphics device's draws (draw())
   uint32_t render_sequence_ = 0;
   uint64_t render_draws_ = 0;
+  RenderStats render_stats_;
+  AmdImageHeap* image_heap_ = nullptr;
   AmdCarveOut::Block writeback_, clear_state_, kiq_eop_, compute_eop_, ib_, shader_, output_, mes_eop_, mes_resource1_;
   Ring gfx_, gfx1_, sdma_, kiq_, compute_, mes_;
   uint64_t mes_start_[2] = {};

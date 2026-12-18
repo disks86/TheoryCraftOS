@@ -17,13 +17,14 @@
  */
 
 #include "Graphics/Graphics3D/Gfx11/Gfx11DrawOffload.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdImageHeap.hpp"
 #include "Utility/AllocatedView.hpp"
 #include "Utility/ByteStream.hpp"
 
 namespace graphics {
 
-Gfx11DrawOffload::Gfx11DrawOffload(allocators::IAllocator& allocator, hardware::AmdGfx11Rings& rings)
-    : allocator_(allocator), rings_(rings), programs_(allocator), scratch_(allocator) {
+Gfx11DrawOffload::Gfx11DrawOffload(allocators::IAllocator& allocator, hardware::AmdGfx11Rings& rings, const hardware::AmdImageHeap* images)
+    : allocator_(allocator), rings_(rings), images_(images), programs_(allocator), scratch_(allocator) {
   constants_ = allocate_view<float>(allocator, kMaxPushConstantBytes / 4);
 }
 
@@ -59,6 +60,7 @@ bool Gfx11DrawOffload::draw(const OffloadDraw& d) {
   for (uint32_t n = 0; n < d.target_count; ++n) {
     in.targets[n] = d.targets[n].pixels;
     in.target_rgba[n] = d.targets[n].rgba;
+    in.target_address[n] = engine_address(words_as_bytes(ArrayView<const uint32_t>(d.targets[n].pixels.data(), d.targets[n].pixels.size())));
   }
   in.viewport = d.viewport;
   in.scissor = d.scissor;
@@ -82,6 +84,7 @@ bool Gfx11DrawOffload::draw(const OffloadDraw& d) {
     in.textures[u].width = d.textures[u].width;
     in.textures[u].height = d.textures[u].height;
     in.textures[u].rgba = d.textures[u].rgba;
+    in.textures[u].address = engine_address(words_as_bytes(d.textures[u].pixels));
     in.textures[u].sampler = d.textures[u].sampler;
   }
   // (a texture unit beyond the engine's: the shader cannot sample it, link_program refused the pipeline if it did)
@@ -90,6 +93,12 @@ bool Gfx11DrawOffload::draw(const OffloadDraw& d) {
   if (const char* why = gfx11::run_draw(rings_, scratch_, *program, in)) return decline(why);
   ++counts_.drawn;
   return true;
+}
+
+uint64_t Gfx11DrawOffload::engine_address(ConstByteView pixels) const {
+  if (!images_) return 0;
+  const Optional<uint64_t> at = images_->gpu_address(pixels);
+  return at ? *at : 0;
 }
 
 void Gfx11DrawOffload::forget_pipeline(const IPipeline* pipeline) {

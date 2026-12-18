@@ -73,6 +73,25 @@ class RenderNode {
   [[nodiscard]] bool set_gfx11_display(hardware::IGraphicsProcessingUnit* display);
   // The draws the Strix Halo engine has drawn for the node's device (0 without one).
   uint64_t gfx11_engine_draws() const;
+  // Images in the Strix Halo's video memory, checked through the node's device: what was drawn in place and copied, whether the pixels came
+  // out right (each byte order of target, and a texture sampled in place), and what a draw of a screen-sized target costs each way.
+  struct Gfx11InPlaceCheck {
+    bool ran = false;                 // the node has the device, and its images can be in video memory
+    bool bgra_ok = false, rgba_ok = false, texture_ok = false, copied_ok = false;
+    uint32_t texture_wrong = 0;       // texels of the in-place texture drawn wrong (of 64 x 64)
+    uint32_t seen[4][3] = {};         // the corner, centre and far corner read back from each colour target (128 B8G8R8A8, 128 R8G8B8A8, 1920, 1900)
+    bool drew[4] = {};                // its draws were all submitted
+    // Where triangles land: kMapCases draws, each a 16 x 8 grid of the target's blocks, a bit set where the block's centre pixel has the
+    // triangle's colour (row-major, bit x of maps[case][y]).
+    static constexpr uint32_t kMapCases = 6;
+    uint16_t maps[kMapCases][8] = {};
+    bool mapped[kMapCases] = {};
+    uint64_t in_place_us = 0, copied_us = 0;   // a draw into a 1920 x 1080 target in the video memory, and into a 1900 x 1080 one copied (each the mean of kTimedDraws)
+    uint64_t engine_us = 0, copy_in_us = 0, copy_out_us = 0;   // of the copied draws, where the time went (the rings' figures)
+    uint64_t targets_in_place = 0, targets_copied = 0, textures_in_place = 0, textures_copied = 0;
+  };
+  static constexpr uint32_t kTimedDraws = 8;
+  Gfx11InPlaceCheck check_gfx11_in_place();
 
  private:
   // Look for a 3D engine on the GPU and use it if it works (sets the device, or the reason there is none); and give it back (RenderNodeAccel.cpp).
@@ -102,6 +121,7 @@ class RenderNode {
   allocators::IAllocator* vega_allocator_ = nullptr;
   Gfx11HybridDevice* gfx11_device_ = nullptr;        // (the Strix Halo's device, when it is the node's: allocated from gfx11_allocator_)
   allocators::IAllocator* gfx11_allocator_ = nullptr;
+  hardware::AmdGfx11Rings* gfx11_rings_ = nullptr;
   const char* reason_ = "";
   FixedString<96> reason_text_;
   IGraphicsDevice* gpu_device_ = nullptr;

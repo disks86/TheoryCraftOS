@@ -18,8 +18,12 @@
 
 // A draw call on the graphics engine of a graphics 11 APU (Strix Halo): what Gfx11GraphicsDevice hands the card. The shaders come from
 // rdna3::compile_tgsi; the vertices are records the device has already repacked (attribute i as four 32-bit floats at byte 16 * i), drawn in
-// order (an indexed draw is expanded into such a list by the caller); the colour targets are 32-bit pixels (0xAARRGGBB) that hold the picture
-// before the draw and receive it after.
+// order (an indexed draw is expanded into such a list by the caller); the colour targets are 32-bit pixels that hold the picture before the
+// draw and receive it after.
+//
+// A target or texture whose pixels are in the video memory (AmdImageHeap: its `address` set) and whose rows are a multiple of 64 pixels (the
+// linear pitch the engine needs) is drawn into or sampled where it is; the caller keeps the CPU's caches coherent around the draw
+// (AmdGfx11Rings::draw does it with write_back_lines). Any other is copied into the draw's block and, for a target, back.
 //
 // The memory is the GPU's own carve-out, which the CPU reaches through the same window (an APU: no copy engine in between): the draw's block
 // is laid out by Gfx11DrawLayout, filled, the state and the draw go on the graphics ring (gfx11::build_draw_stream, Mesa radeonsi's GFX11
@@ -38,10 +42,12 @@ namespace hardware {
 constexpr uint32_t kGfx11MaxTargets = 8;
 
 struct Gfx11Texture {
-  // Rows of `width` pixels, 0xAARRGGBB (as the device's images hold them), `height` rows; empty: not bound. With `rgba` the words hold
-  // the bytes R, G, B, A in memory order instead (the CPU renderer's R8G8B8A8 images), and go to the card as they are.
+  // Rows of `width` pixels, `height` rows; empty: not bound. The words are 0xAARRGGBB (the bytes B, G, R, A in memory: the CPU renderer's
+  // B8G8R8A8 images), or with `rgba` the bytes R, G, B, A (its R8G8B8A8 images); either goes to the card as it is, the descriptor's swizzle
+  // saying which.
   ArrayView<const uint32_t> pixels;
   bool rgba = false;
+  uint64_t address = 0;   // the engine's address of `pixels` (in the video memory, `width` a multiple of 64); 0: copied into the draw's block
   uint32_t width = 0, height = 0;
   // The sampler: SQ_TEX_CLAMP values (0 wrap, 1 mirror, 2 clamp to the last texel, 3 mirror once, 6 the border), filtering.
   uint8_t wrap_u = 0, wrap_v = 0;
@@ -69,7 +75,8 @@ struct Gfx11DrawRequest {
   uint32_t width = 0, height = 0;
   uint32_t target_count = 1;
   ArrayView<uint32_t> targets[kGfx11MaxTargets];   // rows of `width` pixels, in and out
-  bool target_rgba[kGfx11MaxTargets] = {};         // (that target's words hold R, G, B, A bytes in memory order, as Gfx11Texture::rgba)
+  bool target_rgba[kGfx11MaxTargets] = {};         // (that target's words hold R, G, B, A bytes in memory order, as Gfx11Texture::rgba: CB swap STD, else ALT)
+  uint64_t target_address[kGfx11MaxTargets] = {};  // the engine's address of the target (as Gfx11Texture::address); 0: copied
   Gfx11Blend blend;
   uint8_t cull = 0;                           // 0 none, 1 front, 2 back
   bool front_clockwise = false;
@@ -84,8 +91,10 @@ struct Gfx11DrawLayout {
   static constexpr uint64_t kAlignment = 256;
   static constexpr uint64_t kAttrRingPerSe = 0x80000, kShaderEngines = 4;   // the attribute ring: 512 KiB a shader engine, 64 KiB aligned
   uint64_t vertex_code = 0, pixel_code = 0, constants = 0, table = 0, vertices = 0, fence = 0;
-  uint64_t targets[kGfx11MaxTargets] = {};
+  uint64_t targets[kGfx11MaxTargets] = {};             // (offsets in the block; unused for a target drawn where it is)
   uint64_t textures[rdna3::abi::kMaxSamplers] = {};
+  bool target_in_place[kGfx11MaxTargets] = {};          // drawn at its own address (Gfx11DrawRequest::target_address)
+  bool texture_in_place[rdna3::abi::kMaxSamplers] = {};
   uint64_t attr_ring = 0;
   uint64_t bytes = 0;
   uint32_t target_pitch = 0;                              // pixels, a multiple of 64 (256 bytes: graphics 10.3 to 11's linear pitch)
@@ -103,9 +112,11 @@ constexpr uint32_t kDrawFenceValue = 0x5EED0002u;
 // they do not fit (kMaxStreamDwords always does).
 constexpr uint32_t kMaxStreamDwords = 1024;
 [[nodiscard]] uint32_t build_draw_stream(const Gfx11DrawRequest& r, const Gfx11DrawLayout& layout, uint64_t base, ArrayView<uint32_t> out);
-// The descriptor table (rdna3::abi::kTableBytes) for the request, at GPU address `base` + the layout's offsets.
+// The descriptor table (rdna3::abi::kTableBytes) for the request, at GPU address `base` + the layout's offsets (a texture in place: its own).
 void build_descriptor_table(const Gfx11DrawRequest& r, const Gfx11DrawLayout& layout, uint64_t base, ArrayView<uint32_t> table);
-// 0xAARRGGBB to the bytes R, G, B, A in memory (the target's and the textures' RGBA8 layout), and back.
+// The GPU address of target `n` and of texture `i`: its own when it is drawn in place, else in the block at `base`.
+uint64_t target_address(const Gfx11DrawRequest& r, const Gfx11DrawLayout& layout, uint64_t base, uint32_t n);
+uint64_t texture_address(const Gfx11DrawRequest& r, const Gfx11DrawLayout& layout, uint64_t base, uint32_t i);
 // SX_MRTn_BLEND_OPT for a blend state that is on, as radeonsi's si_create_blend_state computes it (the factors' and functions' meaning for the
 // SX's optimisation; it must agree with CB_BLENDn_CONTROL, or the SX changes the result).
 [[nodiscard]] uint32_t sx_blend_opt(const Gfx11Blend& blend);

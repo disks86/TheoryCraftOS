@@ -34,6 +34,9 @@ class IRegisterMapper {
   // (an APU's video-memory carve-out, which UEFI maps write-back). map_registers() keeps such a mapping, and the device would read stale memory.
   // False where that cannot be done; the default refuses.
   virtual bool map_uncached(uint64_t physical, uint64_t length, MmioRegion* region) { (void)physical; (void)length; (void)region; return false; }
+  // Maps [physical, physical + length) write-back: device memory the CPU caches and the driver keeps coherent by writing its lines back and
+  // dropping them around the device's use (an APU's carve-out holding images both draw into). False where that cannot be done; the default refuses.
+  virtual bool map_cached(uint64_t physical, uint64_t length, MmioRegion* region) { (void)physical; (void)length; (void)region; return false; }
 
  protected:
   constexpr IRegisterMapper() = default;

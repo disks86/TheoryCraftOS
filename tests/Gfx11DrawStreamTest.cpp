@@ -255,7 +255,7 @@ void test_stream() {
   CHECK(reg(0x28714) == 0x44 && reg(0x2823C) == 0xFF && reg(0x28238) == 0x77);
   CHECK(reg(0x28754) == 0x55 && reg(0x28758) == 0x66);                         // SX: 8_8_8_8 from FP16, epsilon half an 8-bit step
   CHECK(reg(0x28C60) == static_cast<uint32_t>((base + l.targets[0]) >> 8) && reg(0x28C9C) == static_cast<uint32_t>((base + l.targets[1]) >> 8));
-  CHECK((reg(0x28EC0) & 0x3FFF) == 127 && (reg(0x28EC0) >> 14 & 0x3FFF) == 49 && (reg(0x28EC4) & 0x3FFF) == 127);
+  CHECK((reg(0x28EC0) >> 14 & 0x3FFF) == 127 && (reg(0x28EC0) & 0x3FFF) == 49 && (reg(0x28EC4) >> 14 & 0x3FFF) == 127);   // MIP0_WIDTH the pitch, MIP0_HEIGHT
   CHECK((reg(0x28C70) & 31) == 10 && (reg(0x28CAC) & 31) == 10 && reg(0x28CE8) == 0);   // target 2 off
   const uint32_t blend = 4u | 5u << 8 | 1u << 16 | 5u << 24 | 1u << 29 | 1u << 30;
   CHECK(reg(0x28780) == blend && reg(0x28784) == blend);
@@ -268,7 +268,10 @@ void test_stream() {
   CHECK(reg(0x28204) == (0x80000000u | 3u | 4u << 16) && reg(0x28208) == (23u | 14u << 16));
   CHECK(reg(0x2843C) == f32(40) && reg(0x28440) == f32(50) && reg(0x28444) == f32(20) && reg(0x28448) == f32(25));
   CHECK(reg(0x2844C) == f32(0.5f) && reg(0x28450) == f32(0.25f) && reg(0x282D0) == f32(0.25f) && reg(0x282D4) == f32(0.75f));
-  CHECK((reg(0x28810) >> 19 & 1) && reg(0x28BE8) == f32(1.0f) && reg(0x28BF4) == f32(1.0f));
+  // the guard band: as far as 16383 pixels either way of the hardware's origin reach in viewport units (viewport 80 x 40 at 10, 5: half 40 and
+  // 20, centred at 50 and 25), discarding at the viewport's edges
+  CHECK((reg(0x28810) >> 19 & 1) && reg(0x28BE8) == f32((16383.0f - 25.0f) / 20.0f) && reg(0x28BF0) == f32((16383.0f - 50.0f) / 40.0f));
+  CHECK(reg(0x28BEC) == f32(1.0f) && reg(0x28BF4) == f32(1.0f));
   CHECK(reg(0x28040) == 0 && reg(0x28044) == 0);                              // no depth
   // NGG passthrough, wave32
   CHECK(reg(0x28B54) == (2u << 3 | 1u << 13 | 2u << 15 | 1u << 22 | 1u << 25 | 1u << 26));
@@ -306,6 +309,58 @@ void test_sx_blend_opt() {
   CHECK(gfx11::sx_blend_opt(b) == (2u | 3u << 4 | 2u << 8 | 7u << 16 | 7u << 20 | 1u << 24));
 }
 
+// Targets and textures in the video memory: drawn and sampled at their own addresses (no room in the block), only with the engine's pitch and
+// alignment; the byte order picks the colour unit's swap and the texture's swizzle.
+void test_in_place() {
+  const uint64_t base = 0x0000008000000000ull, own = 0x0000008123450000ull, tex = 0x0000008234560000ull;
+  Fixture f(128, 64);
+  f.add_texture(1, 64, 32);
+  f.r.target_address[0] = own;
+  f.r.textures[1].address = tex;
+  Gfx11DrawLayout l;
+  CHECK(l.compute(f.r));
+  CHECK(l.target_in_place[0] && l.texture_in_place[1]);
+  Gfx11DrawLayout copied;
+  Fixture g(128, 64);
+  g.add_texture(1, 64, 32);
+  CHECK(copied.compute(g.r) && !copied.target_in_place[0] && !copied.texture_in_place[1]);
+  CHECK(l.bytes <= copied.bytes && l.targets[0] == 0 && l.textures[1] == 0 && copied.targets[0] != 0);   // (neither takes room in the block)
+  CHECK(gfx11::target_address(f.r, l, base, 0) == own && gfx11::texture_address(f.r, l, base, 1) == tex);
+  CHECK(gfx11::target_address(g.r, copied, base, 0) == base + copied.targets[0]);
+  uint32_t words[gfx11::kMaxStreamDwords];
+  const uint32_t n = gfx11::build_draw_stream(f.r, l, base, ArrayView<uint32_t>(words, gfx11::kMaxStreamDwords));
+  const Parsed p = parse(words, n);
+  CHECK(n > 0 && p.ok);
+  auto reg = [&](uint32_t a) { auto it = p.regs.find(a); return it == p.regs.end() ? 0xDEADDEADu : it->second; };
+  CHECK(reg(0x28C60) == static_cast<uint32_t>(own >> 8) && reg(0x28E40) == static_cast<uint32_t>(own >> 40));
+  CHECK((reg(0x28C70) >> 11 & 3) == 1);                     // B, G, R, A bytes: SWAP_ALT
+  CHECK((reg(0x28EC0) >> 14 & 0x3FFF) == 127 && (reg(0x28EC0) & 0x3FFF) == 63);   // the pitch is the width
+  uint32_t table[rdna3::abi::kTableBytes / 4];
+  gfx11::build_descriptor_table(f.r, l, base, ArrayView<uint32_t>(table, rdna3::abi::kTableBytes / 4));
+  const uint32_t* t = table + (rdna3::abi::kImageOffset + rdna3::abi::kImageBytes) / 4;
+  CHECK(t[0] == static_cast<uint32_t>(tex >> 8) && (t[1] & 0xFF) == (tex >> 40 & 0xFF));
+  CHECK((t[3] & 0xFFF) == (6u | 5u << 3 | 4u << 6 | 7u << 9));   // B, G, R, A bytes: red and blue swapped
+  // R, G, B, A bytes: SWAP_STD and the swizzle as it is
+  f.r.target_rgba[0] = true;
+  f.r.textures[1].rgba = true;
+  const uint32_t m = gfx11::build_draw_stream(f.r, l, base, ArrayView<uint32_t>(words, gfx11::kMaxStreamDwords));
+  const Parsed q = parse(words, m);
+  CHECK(q.ok && (q.regs.at(0x28C70) >> 11 & 3) == 0);
+  gfx11::build_descriptor_table(f.r, l, base, ArrayView<uint32_t>(table, rdna3::abi::kTableBytes / 4));
+  CHECK((t[3] & 0xFFF) == (4u | 5u << 3 | 6u << 6 | 7u << 9));
+  // refused: a target whose rows are not the engine's pitch, an address off 256 bytes, a texture of 100 texels a row
+  Fixture odd(100, 50);
+  odd.r.target_address[0] = own;
+  CHECK(!l.compute(odd.r));
+  Fixture off(128, 64);
+  off.r.target_address[0] = own + 64;
+  CHECK(!l.compute(off.r));
+  Fixture wide(128, 64);
+  wide.add_texture(0, 100, 8);
+  wide.r.textures[0].address = tex;
+  CHECK(!l.compute(wide.r));
+}
+
 void test_colours() {
   CHECK(gfx11::argb_to_rgba(0x80112233u) == 0x80332211u);
   CHECK(gfx11::rgba_to_argb(gfx11::argb_to_rgba(0x12345678u)) == 0x12345678u);
@@ -319,6 +374,7 @@ int main() {
   test_stream();
   test_colours();
   test_sx_blend_opt();
+  test_in_place();
   if (g_failed) {
     printf("Gfx11DrawStreamTest: %d failed\n", g_failed);
     return 1;

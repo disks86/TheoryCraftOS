@@ -437,6 +437,90 @@ static void test_request() {
   CHECK(a.live == 0);
 }
 
+// Images in video memory: those the engine could use in place come from it (and go back to it), the others and those past a full one from
+// ordinary memory; a draw into one is offered with its pixels there.
+struct FakeVideoMemory final : allocators::IAllocator {
+  std::vector<uint8_t> bytes = std::vector<uint8_t>(1u << 20);
+  uint64_t next = 0;
+  int live = 0;
+  bool contains(const void* p) const { return p >= bytes.data() && p < bytes.data() + bytes.size(); }
+  void* allocate(uint64_t size) override {
+    if (size > bytes.size() - next) return nullptr;
+    void* p = bytes.data() + next;
+    next += (size + 4095) & ~uint64_t{4095};
+    ++live;
+    return p;
+  }
+  void* allocate_aligned(uint64_t size, uint64_t) override { return allocate(size); }
+  void deallocate(void* p) override { live -= p != nullptr; }
+};
+
+static void test_video_memory() {
+  FakeVideoMemory video;
+  {
+    Rig r(true);
+    r.device.set_video_memory(&video);
+    Options o;
+    o.format = Format::B8G8R8A8Unorm;
+    // (kSize is 16: not a row the engine can use in place, so ordinary memory)
+    CHECK(run(r, o));
+    CHECK(video.live == 0 && !video.contains(r.offload.last.targets[0].pixels.data()));
+    // 64 wide: video memory, and the offer's pixels are there
+    IImage* in_video = r.device.create_image({{64, 16}, Format::B8G8R8A8Unorm, kImageColorAttachment});
+    IImage* rgba = r.device.create_image({{128, 8}, Format::R8G8B8A8Unorm, kImageSampled});
+    IImage* srgb = r.device.create_image({{64, 16}, Format::B8G8R8A8Srgb, kImageColorAttachment});
+    ImageDesc levels_desc{{64, 64}, Format::B8G8R8A8Unorm, kImageSampled};
+    levels_desc.mip_levels = 2;
+    IImage* levels = r.device.create_image(levels_desc);
+    CHECK(in_video && rgba && srgb && levels && video.live == 2);
+    // (they work as any image: written and read back)
+    std::vector<uint32_t> px(64 * 16, 0x80402010u), back(64 * 16);
+    CHECK(in_video->write_pixels(ArrayView<const uint32_t>(px.data(), px.size())) && in_video->read_pixels(ArrayView<uint32_t>(back.data(), back.size())) && back == px);
+    // full: ordinary memory
+    IImage* big = r.device.create_image({{1024, 1024}, Format::B8G8R8A8Unorm, kImageColorAttachment});
+    CHECK(big && video.live == 2);
+    r.device.destroy_image(big);
+    r.device.destroy_image(levels);
+    r.device.destroy_image(srgb);
+    r.device.destroy_image(rgba);
+    r.device.destroy_image(in_video);
+    CHECK(video.live == 0);
+  }
+  CHECK(video.live == 0);
+}
+
+static void test_request_in_place() {
+  TestAllocator a;
+  {
+    gfx11::Stage vs(a), fs(a);
+    CHECK(gfx11::compile_stage(a, kVertexTgsi, ShaderStage::Vertex, &vs) && gfx11::compile_stage(a, kFragmentTgsi, ShaderStage::Fragment, &fs));
+    gfx11::Program p(a);
+    CHECK(gfx11::link_program(a, vs, fs, engine_pipeline(), &p));
+    gfx11::DrawScratch scratch(a);
+    std::vector<float> v;
+    for (int i = 0; i < 3; ++i) v.insert(v.end(), {0, 0, 0, 1, 0, 0, 1});
+    auto request = [&](uint32_t width, uint64_t address, hardware::Gfx11DrawRequest* r) {
+      std::vector<uint32_t> target(uint64_t{width} * 4);
+      gfx11::DrawInput in;
+      in.targets[0] = ArrayView<uint32_t>(target.data(), target.size());
+      in.target_address[0] = address;
+      in.target_count = 1, in.width = width, in.height = 4;
+      in.viewport = {0, 0, static_cast<float>(width), 4, 0, 1};
+      in.scissor = {0, 0, width, 4};
+      in.streams[0] = ConstByteView(reinterpret_cast<const uint8_t*>(v.data()), v.size() * 4);
+      in.count = 3;
+      return gfx11::build_request(scratch, p, in, r) == nullptr;
+    };
+    hardware::Gfx11DrawRequest r;
+    CHECK(request(128, 0x8000100000ull, &r) && r.target_address[0] == 0x8000100000ull);
+    CHECK(request(100, 0x8000100000ull, &r) && r.target_address[0] == 0);   // (rows the engine cannot use: copied)
+    CHECK(request(128, 0x8000100040ull, &r) && r.target_address[0] == 0);   // (off 256 bytes: copied)
+    CHECK(request(128, 0, &r) && r.target_address[0] == 0);
+    CHECK(gfx11::in_place(0x100, 64) && !gfx11::in_place(0, 64) && !gfx11::in_place(0x100, 65) && !gfx11::in_place(0x180, 64));
+  }
+  CHECK(a.live == 0);
+}
+
 static void test_samplers() {
   SamplerDesc s;
   CHECK(gfx11::sampler_supported(s));
@@ -469,6 +553,8 @@ int main() {
   test_link();
   test_request();
   test_samplers();
+  test_video_memory();
+  test_request_in_place();
   if (g_failed) {
     printf("DrawOffloadTest: %d failed\n", g_failed);
     return 1;

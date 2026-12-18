@@ -1112,6 +1112,11 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       return mapper.map(physical, length, hardware::MmioKind::Registers, region) && tables.query(physical, &after) && after.attributes.cache == kernel::CacheMode::Uncached &&
              tables.query(physical + length - 1, &after) && after.attributes.cache == kernel::CacheMode::Uncached;
     }
+    bool map_cached(uint64_t physical, uint64_t length, hardware::MmioRegion* region) override {
+      kernel::PageMapping after;
+      return mapper.map(physical, length, hardware::MmioKind::Cached, region) && tables.query(physical, &after) && after.attributes.cache == kernel::CacheMode::WriteBack &&
+             tables.query(physical + length - 1, &after) && after.attributes.cache == kernel::CacheMode::WriteBack;
+    }
     bool combine_writes(uint64_t physical, uint64_t length) override {
       kernel::PageMapping before, after;
       hardware::MmioRegion region;
@@ -3136,6 +3141,12 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
           e.text("; trusted OS sign of life ").hex(r.sos_version).text(", TMR ").dec(r.tmr_bytes >> 10).text(" KiB at ").hex(r.tmr_mc);
           e.text(", ").dec(r.images).text(" images, SMU ").hex(r.smu_response).text(", RLC ").hex(r.bootload_status).text(", CP ").hex(r.cp_stat).text(", ").dec(r.microseconds / 1000).text(" ms");
           e.text("; window ").dec(gfx.window_offset >> 20).text("+").dec(gfx.window_bytes >> 20).text(" of ").dec(gfx.carve_out_bytes >> 20).text(" MiB");
+          if (up) {
+            Entry im(gfx.images_bytes ? Level::Ok : Level::Warning, "GPU");
+            if (gfx.images_bytes) im.text("images in video memory: ").dec(gfx.images_offset >> 20).text("+").dec(gfx.images_bytes >> 20).text(" MiB of the carve-out, write-back (")
+                                      .dec(hardware::SystemVideoCodecs::kImageProbeBytes >> 20).text(" MiB written and read in ").dec(gfx.images_probe_us).text(" us)");
+            else im.text("images not in video memory: ").text(gfx.images_skipped).text(" (").dec(gfx.images_probe_us).text(" us)");
+          }
         }
         // The memory hub, as the firmware left it and afterwards (a fault the PSP's reads caused shows here).
         auto hub = [](Entry& h, const char* when, const hardware::AmdVmHubState& m) {
@@ -3333,6 +3344,32 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
             const uint64_t engine_before = gfx11_node->gfx11_engine_draws();
             kernel::run_on_large_stack([&] { wrong = dxg_conformance(index, reference); });
             Entry(Level::Info, "GPU").text("3D: the engine drew ").dec(gfx11_node->gfx11_engine_draws() - engine_before).text(" of the conformance draws, the CPU the rest");
+            graphics::RenderNode::Gfx11InPlaceCheck in_place;
+            kernel::run_on_large_stack([&] { in_place = gfx11_node->check_gfx11_in_place(); });
+            if (in_place.ran) {
+              const bool all = in_place.bgra_ok && in_place.rgba_ok && in_place.texture_ok && in_place.copied_ok && in_place.targets_in_place && in_place.textures_in_place;
+              Entry(all ? Level::Ok : Level::Warning, "GPU")
+                  .text("3D: images in video memory: B8G8R8A8 ").text(in_place.bgra_ok ? "right" : "WRONG").text(", R8G8B8A8 ").text(in_place.rgba_ok ? "right" : "WRONG")
+                  .text(", texture ").text(in_place.texture_ok ? "right" : "WRONG").text(" (").dec(in_place.texture_wrong).text(" texels wrong), copied target ")
+                  .text(in_place.copied_ok ? "right" : "WRONG").text("; in place ").dec(in_place.targets_in_place).text(" targets, ").dec(in_place.textures_in_place)
+                  .text(" textures, copied ").dec(in_place.targets_copied).text(" targets, ").dec(in_place.textures_copied).text(" textures");
+              Entry seen(Level::Info, "GPU");
+              seen.text("3D: colour targets read back (want ff ff 80 40):");
+              for (uint32_t k = 0; k < 4; ++k) seen.text(in_place.drew[k] ? " [" : " [not drawn ").hex(in_place.seen[k][0]).text(" ").hex(in_place.seen[k][1]).text(" ").hex(in_place.seen[k][2]).text("]");
+              for (uint32_t k = 0; k < graphics::RenderNode::Gfx11InPlaceCheck::kMapCases; ++k) {
+                Entry map(Level::Info, "GPU");
+                map.text("3D: coverage ").dec(k).text(in_place.mapped[k] ? ":" : ": not drawn");
+                for (uint32_t y = 0; y < 8 && in_place.mapped[k]; ++y) {
+                  char row[18] = {' '};
+                  for (uint32_t x = 0; x < 16; ++x) row[1 + x] = (in_place.maps[k][y] >> x & 1) ? '#' : '.';
+                  row[17] = 0;
+                  map.text(row);
+                }
+              }
+              Entry(Level::Info, "GPU")
+                  .text("3D: a draw into 1920 x 1080: ").dec(in_place.in_place_us).text(" us in video memory, ").dec(in_place.copied_us)
+                  .text(" us copied (1900 x 1080: in ").dec(in_place.copy_in_us).text(" us, engine ").dec(in_place.engine_us).text(" us, out ").dec(in_place.copy_out_us).text(" us)");
+            }
             // The engine becomes the default adapter (the first one listed: what a program gets when it names none) when it drew every scene it
             // takes as the CPU renderer does, and the screen goes with it while the first adapter is the CPU renderer on the firmware's
             // framebuffer, which is this APU's display engine showing it. Not when the first one is another GPU's driver: that one drives

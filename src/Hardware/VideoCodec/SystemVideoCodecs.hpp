@@ -20,6 +20,7 @@
 #include "Allocators/IAllocator.hpp"
 #include "Hardware/Bus/Pci/IPciBus.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11Device.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdImageHeap.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdSoc21Probe.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/IntelRegisterBank.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/IntelVcsDriver.hpp"
@@ -100,7 +101,12 @@ class SystemVideoCodecs {
     // that matched, of 1024 each way. 1024/1024 says the CPU's system address and the GPU's video-memory address are the same memory.
     uint32_t alias_cpu_to_bar = 0, alias_bar_to_cpu = 0;
     bool alias_checked = false;
+    // The images' part of the carve-out (AmdImageHeap: write-back for the CPU), once the engine runs: where, how big (0: none, `images_skipped`
+    // says why), and how long the CPU took to write and read back its first kImageProbeBytes (a check that the mapping is really cached).
+    uint64_t images_offset = 0, images_bytes = 0, images_probe_us = 0;
+    const char* images_skipped = "";
   };
+  static constexpr uint64_t kImageProbeBytes = 4u << 20;
   AmdGfx11Start start_amd_gfx11(filesystem::IFileSystem& files, uint64_t framebuffer_base, uint64_t framebuffer_bytes, const IClock* clock);
   // The graphics engine start_amd_gfx11 brought up, when it runs and drew its test triangle (for the 3D device); null otherwise.
   AmdGfx11Rings* amd_gfx11_draw_rings() { return amd_gfx11_ ? amd_gfx11_->device.draw_rings() : nullptr; }
@@ -114,6 +120,7 @@ class SystemVideoCodecs {
   MmioRegion amd_discovery_window(const PciDeviceInfo& d, uint64_t* bar_size) const;
   MmioRegion amd_registers(const PciDeviceInfo& d, uint64_t length) const;
   void add_amd(const PciDeviceInfo& d);
+  void start_amd_images(AmdGfx11Rings& rings, uint64_t mc, uint64_t physical, uint64_t fb_offset, uint64_t fb_bytes, const IClock* clock, AmdGfx11Start* out);
   bool intel_hardware_setup(const PciDeviceInfo& d, struct IntelHardware* out, uint64_t register_bytes = 0x200000, bool fixed_ggtt = false);
   void add_intel(const PciDeviceInfo& d);
   void add_amd_uvd6(const PciDeviceInfo& d);
@@ -130,6 +137,7 @@ class SystemVideoCodecs {
     MmioVcnRegisters registers;
     AmdCarveOut memory;
     AmdGfx11Device device;
+    UniquePointer<AmdImageHeap> images;   // (after the device: destroyed first; the device's rings point to it)
   };
   UniquePointer<AmdGfx11Parts> amd_gfx11_;   // the registers, the carve-out window and the device, kept while the engine runs
   bool intel_hardware_ = true;
