@@ -17,6 +17,7 @@
  */
 
 #pragma once
+#include "Graphics/Graphics3D/DrawOffload.hpp"
 #include "Allocators/IAllocator.hpp"
 #include "Graphics/Graphics3D/CommandRecorder.hpp"
 #include "Hardware/GraphicsProcessingUnit/IGraphicsProcessingUnit.hpp"
@@ -77,6 +78,13 @@ class SoftwareDevice final : public IGraphicsDevice {
   }
   void interrupt_clock() override { clock_interrupted_ = true; }
 
+  // The engine each draw is offered to before the CPU draws it (DrawOffload.hpp; nullptr: none). Set before the device is shared; it must
+  // outlive the device. How many draws it took.
+  void set_draw_offload(IDrawOffload* offload) { offload_ = offload; }
+  // The screen present() copies to (the constructor's, or another before the device is shared; nullptr: present() is refused).
+  void set_display(hardware::IGraphicsProcessingUnit* display) { display_ = display; }
+  uint64_t offloaded_draws() const { return offloaded_draws_; }
+
  private:
   allocators::IAllocator& allocator_;
   hardware::IGraphicsProcessingUnit* display_;
@@ -84,6 +92,8 @@ class SoftwareDevice final : public IGraphicsDevice {
   void* clock_context_ = nullptr;
   uint64_t counted_ns_ = 0;
   bool clock_interrupted_ = false;
+  IDrawOffload* offload_ = nullptr;
+  uint64_t offloaded_draws_ = 0;
 };
 
 }  // namespace graphics

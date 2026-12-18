@@ -998,6 +998,8 @@ add_executable(BOOTX64
   src/Graphics/Graphics3D/IntelGen9/IntelRenderStack.cpp
   src/Graphics/Graphics3D/Vega/VegaGraphicsDevice.cpp
   src/Graphics/Graphics3D/Gfx11/Gfx11GraphicsDevice.cpp
+  src/Graphics/Graphics3D/Gfx11/Gfx11Program.cpp
+  src/Graphics/Graphics3D/Gfx11/Gfx11DrawOffload.cpp
   src/Hardware/GraphicsProcessingUnit/QEMU/QemuStdVgaGpu.cpp
   src/Hardware/GraphicsProcessingUnit/Virtio/VirtioGpu.cpp
   src/Graphics/VirtGpu/VirtGpuSession.cpp

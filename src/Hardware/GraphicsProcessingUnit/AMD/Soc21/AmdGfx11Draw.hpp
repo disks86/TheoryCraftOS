@@ -38,8 +38,10 @@ namespace hardware {
 constexpr uint32_t kGfx11MaxTargets = 8;
 
 struct Gfx11Texture {
-  // Rows of `width` pixels, 0xAARRGGBB (as the device's images hold them), `height` rows; empty: not bound.
+  // Rows of `width` pixels, 0xAARRGGBB (as the device's images hold them), `height` rows; empty: not bound. With `rgba` the words hold
+  // the bytes R, G, B, A in memory order instead (the CPU renderer's R8G8B8A8 images), and go to the card as they are.
   ArrayView<const uint32_t> pixels;
+  bool rgba = false;
   uint32_t width = 0, height = 0;
   // The sampler: SQ_TEX_CLAMP values (0 wrap, 1 mirror, 2 clamp to the last texel, 3 mirror once, 6 the border), filtering.
   uint8_t wrap_u = 0, wrap_v = 0;
@@ -67,6 +69,7 @@ struct Gfx11DrawRequest {
   uint32_t width = 0, height = 0;
   uint32_t target_count = 1;
   ArrayView<uint32_t> targets[kGfx11MaxTargets];   // rows of `width` pixels, in and out
+  bool target_rgba[kGfx11MaxTargets] = {};         // (that target's words hold R, G, B, A bytes in memory order, as Gfx11Texture::rgba)
   Gfx11Blend blend;
   uint8_t cull = 0;                           // 0 none, 1 front, 2 back
   bool front_clockwise = false;

@@ -3687,6 +3687,7 @@ Adapter::Adapter(allocators::IAllocator& allocator, graphics::IGraphicsDevice& d
   };
   if (info.kind == graphics::DeviceKind::Software) caps_.vendor_id = 0x10005, caps_.device_id = 1;
   else if (name_has("Intel")) caps_.vendor_id = 0x8086, caps_.device_id = 9;
+  else if (name_has("Radeon 8050S") || name_has("Radeon 8060S")) caps_.vendor_id = 0x1002, caps_.device_id = 0x1586;   // (Strix Halo: AmdGpuGenerations.cpp)
   else if (name_has("Radeon") || name_has("AMD")) caps_.vendor_id = 0x1002, caps_.device_id = 0x694C;
   else if (name_has("NVIDIA")) caps_.vendor_id = 0x10DE, caps_.device_id = 1;
   else if (name_has("VMware")) caps_.vendor_id = 0x15AD, caps_.device_id = 0x0405;

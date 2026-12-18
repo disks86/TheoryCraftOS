@@ -541,6 +541,9 @@ class TextureSet final : public ITextureSet {
     return true;
   }
   const SoftwareImage* image(uint32_t unit) const { return unit < kMaxTextureUnits ? bound_[unit].image : nullptr; }
+  // (what is bound to `unit`, below kMaxTextureUnits: the view and the sampler)
+  const Bound& bound(uint32_t unit) const { return bound_[unit]; }
+  const SamplerDesc& sampler(uint32_t unit) const { return samplers_[unit]; }
   // Whether the view of `unit` shows any of the layers first .. first + count - 1 of level `level` of `image` (a pass that draws there may not sample it).
   bool overlaps(uint32_t unit, const SoftwareImage* image, uint32_t level, uint32_t first, uint32_t count) const {
     const Bound& b = bound_[unit];
@@ -1345,6 +1348,7 @@ struct DrawState {
   }
   TextureSet textures;
   const uint8_t* constants = nullptr;
+  uint32_t constants_bytes = 0;        // (the most bytes pushed in the submit so far: what a draw offered to the offload is given)
   const ByteView* storage = nullptr;   // the storage buffers the shaders of a draw can read
   uint8_t constants_storage[kMaxPushConstantBytes] = {};
   uint32_t primitive_id = 0;   // the primitive of the draw being rasterized (SV_PrimitiveID)
@@ -3022,6 +3026,7 @@ IPipeline* SoftwareDevice::create_graphics_pipeline(const GraphicsPipelineDesc& 
 }
 void SoftwareDevice::destroy_pipeline(IPipeline* pipeline) {
   if (!pipeline) return;
+  if (offload_) offload_->forget_pipeline(pipeline);
   SoftwarePipelineKind* kind = static_cast<SoftwarePipelineKind*>(pipeline);
   if (kind->compute()) destroy(allocator_, static_cast<SoftwareComputePipeline*>(kind));
   else destroy(allocator_, static_cast<SoftwarePipeline*>(kind));
@@ -3031,6 +3036,95 @@ ICommandBuffer* SoftwareDevice::create_command_buffer() { return make<CommandRec
 void SoftwareDevice::destroy_command_buffer(ICommandBuffer* commands) {
   destroy(allocator_, static_cast<CommandRecorder*>(commands));
 }
+
+namespace {
+
+// One level and layer of an image the offload can read or write: 2D, one sample, the 8-bit unorm formats.
+bool offload_surface(const SoftwareImage* image, uint32_t level, uint32_t layer, ArrayView<uint32_t>* pixels, uint32_t* width, uint32_t* height, bool* rgba) {
+  if (!image || image->samples() != 1 || image->kind() != TextureKind::Texture2D) return false;
+  if (image->format() != Format::B8G8R8A8Unorm && image->format() != Format::R8G8B8A8Unorm) return false;
+  if (!image->has(level, layer)) [[unlikely]] return false;
+  const Surface s = image->surface(level, layer);
+  if (s.pixels.empty() || s.pixels.size() != uint64_t{s.width} * s.height) [[unlikely]] return false;
+  *pixels = s.pixels;
+  *width = s.width;
+  *height = s.height;
+  *rgba = image->format() == Format::R8G8B8A8Unorm;
+  return true;
+}
+
+// The bytes of `buffer` from `offset` (false when the offset is past its end).
+bool bytes_from(IBuffer* buffer, uint64_t offset, ConstByteView* out) {
+  const ByteView mapped = buffer->map();
+  if (offset > mapped.size()) [[unlikely]] return false;
+  ByteView region;
+  if (!mapped.try_subview(offset, mapped.size() - offset, &region)) [[unlikely]] return false;
+  *out = ConstByteView(region.data(), region.size());
+  return true;
+}
+
+// The draw `cmd` offered to the offload (DrawOffload.hpp says what is offered): true when it drew it.
+bool offer_draw(IDrawOffload& offload, const DrawState& s, const RecordedCommand& cmd, bool indexed, IBuffer* const* vertex_buffers,
+                                const uint64_t* vertex_offsets, IBuffer* index_buffer, uint64_t index_offset, IndexType index_type, PrimitiveTopology topology,
+                                bool queries_open) {
+  const GraphicsPipelineDesc& pd = s.pipeline->desc();
+  if (topology != PrimitiveTopology::TriangleList || cmd.instance_count != 1 || queries_open) return false;
+  if (s.sample_count != 1 || s.view_id || s.view_viewport || s.view_layer || s.coarse_shading() || s.depth_bounds) return false;
+  // (the offer has no depth or stencil image: a pipeline that tests or writes them stays on the CPU, whatever the offload could do)
+  if (pd.depth_test || pd.depth_write || pd.stencil.enable) return false;
+  const auto* vs = static_cast<const SoftwareShaderModule*>(pd.vertex_shader);
+  const auto* fs = static_cast<const SoftwareShaderModule*>(pd.fragment_shader);
+  if (!vs || !fs || !vs->desc().tgsi || !fs->desc().tgsi) return false;
+  // (texts that read the samplers' comparisons from constants the CPU does not fill, or that are the GL translator's)
+  if (vs->desc().sampler_constants || fs->desc().sampler_constants || vs->desc().tgsi_gl || fs->desc().tgsi_gl) return false;
+  if (pd.color_target_count == 0 || pd.color_target_count > kMaxColorTargets) [[unlikely]] return false;
+  OffloadDraw d;
+  d.pipeline = s.pipeline;
+  d.desc = &pd;
+  d.vertex_tgsi = vs->desc().tgsi;
+  d.fragment_tgsi = fs->desc().tgsi;
+  d.target_count = pd.color_target_count;
+  for (uint32_t n = 0; n < d.target_count; ++n) {
+    const SoftwareImage* image = n == 0 ? s.color : s.extra_colors[n - 1];
+    uint32_t width = 0, height = 0;
+    if (!offload_surface(image, s.level[n], s.first_layer[n], &d.targets[n].pixels, &width, &height, &d.targets[n].rgba)) return false;
+    if (width != s.extent.width || height != s.extent.height) return false;
+  }
+  d.width = s.extent.width;
+  d.height = s.extent.height;
+  // (the first viewport and scissor - the shaders cannot pick another -, the scissor narrowed to the viewport's pixels as the CPU does)
+  s.select_viewport(0);
+  d.viewport = s.viewport;
+  d.scissor = s.scissor;
+  const Viewport& v = d.viewport;
+  if (!(v.width > 0 && v.height > 0 && v.x >= -16384.0f && v.y >= -16384.0f && v.x + v.width <= 16384.0f && v.y + v.height <= 16384.0f && v.min_depth >= 0 && v.max_depth <= 1 &&
+        v.min_depth <= v.max_depth))
+    return false;
+  for (uint32_t k = 0; k < pd.attribute_count; ++k) {
+    const uint32_t slot = pd.attributes[k].slot;
+    if (slot >= kMaxVertexBuffers || !vertex_buffers[slot]) return false;   // (a slot with nothing bound reads zeros on the CPU)
+    if (d.streams[slot].empty() && !bytes_from(vertex_buffers[slot], vertex_offsets[slot], &d.streams[slot])) return false;
+  }
+  if (indexed && !bytes_from(index_buffer, index_offset, &d.indices)) return false;
+  d.index_type = index_type;
+  d.indexed = indexed;
+  d.count = cmd.count;
+  d.first = cmd.first;
+  d.base_vertex = cmd.vertex_offset;
+  d.constants = ConstByteView(s.constants, (uint64_t{s.constants_bytes} + 15) & ~uint64_t{15});
+  for (uint32_t u = 0; u < pd.texture_count && u < kMaxTextureUnits; ++u) {
+    const TextureSet::Bound& b = s.textures.bound(u);
+    OffloadTexture& t = d.textures[u];
+    ArrayView<uint32_t> pixels;
+    // (a unit the offer cannot describe stays empty: the offload declines the draw if its shader samples it)
+    if (b.kind != TextureKind::Texture2D || b.levels != 1 || b.layers != 1 || !offload_surface(b.image, b.base_level, b.first_layer, &pixels, &t.width, &t.height, &t.rgba)) continue;
+    t.pixels = ArrayView<const uint32_t>(pixels.data(), pixels.size());
+    t.sampler = s.textures.sampler(u);
+  }
+  return offload.draw(d);
+}
+
+}  // namespace
 
 bool SoftwareDevice::submit(ICommandBuffer* commands) {
   if (!commands) [[unlikely]] return false;
@@ -3396,6 +3490,7 @@ bool SoftwareDevice::submit(ICommandBuffer* commands) {
         ConstByteView block;
         if (!pool.try_subview(cmd.constants_offset, cmd.constants_size, &block)) [[unlikely]] return false;
         for (uint32_t k = 0; k < block.size(); ++k) s.constants_storage[k] = block[k];
+        if (block.size() > s.constants_bytes) s.constants_bytes = static_cast<uint32_t>(block.size());
         break;
       }
       case RecordedCommand::Type::BindTexture: {
@@ -3571,6 +3666,11 @@ bool SoftwareDevice::submit(ICommandBuffer* commands) {
           // (the geometry shader takes the primitives the draw makes)
           const GeometryPrimitive taken = geometry->desc().geometry_input;
           if (taken != (per_primitive == 6 ? GeometryPrimitive::TriangleAdjacency : per_primitive == 4 ? GeometryPrimitive::LineAdjacency : per_primitive == 3 ? GeometryPrimitive::Triangle : per_primitive == 2 ? GeometryPrimitive::Line : GeometryPrimitive::Point)) return false;
+        }
+        // (a draw the offload takes is done: it changed the targets as the CPU would have)
+        if (offload_ && offer_draw(*offload_, s, cmd, indexed, vertex_buffers, vertex_offsets, index_buffer, index_offset, index_type, topology, open_queries.count() != 0)) {
+          ++offloaded_draws_;
+          break;
         }
         s.count(PipelineStatistic::IaVertices, uint64_t{cmd.count} * instances);
         s.count(PipelineStatistic::IaPrimitives, uint64_t{cmd.count / per_primitive} * instances);

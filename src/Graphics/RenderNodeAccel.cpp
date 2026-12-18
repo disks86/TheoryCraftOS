@@ -29,6 +29,7 @@
 #include "Graphics/Graphics3D/Vega/VegaGraphicsDevice.hpp"
 #endif
 #include "Graphics/Graphics3D/Gfx11/Gfx11GraphicsDevice.hpp"
+#include "Graphics/Graphics3D/Gfx11/Gfx11HybridDevice.hpp"
 
 namespace graphics {
 
@@ -37,6 +38,8 @@ bool RenderNode::set_gfx11_display(hardware::IGraphicsProcessingUnit* display) {
   gfx11_device_->set_display(display);
   return true;
 }
+
+uint64_t RenderNode::gfx11_engine_draws() const { return gfx11_device_ ? gfx11_device_->engine_draws() : 0; }
 
 void RenderNode::build_accelerated(hardware::VirtioGpu* virtio, hardware::VmwareSvgaGpu* svga, hardware::IntelGpu* intel, hardware::AmdVegaM* vega, hardware::AmdGfx11Rings* gfx11,
                                    allocators::IAllocator& allocator, bool allow_acceleration, bool allow_intel_render) {
@@ -98,24 +101,48 @@ void RenderNode::build_accelerated(hardware::VirtioGpu* virtio, hardware::Vmware
     (void)vega;
 #endif
   } else if (gfx11) {
-    // The graphics engine of a Strix Halo APU, on the strength of its own tests: it must create every kind of object and draw the test picture, or the CPU renderer stays.
-    void* memory = allocator.allocate(sizeof(Gfx11GraphicsDevice));
-    Gfx11GraphicsDevice* device = memory ? new (memory) Gfx11GraphicsDevice(allocator, *gfx11) : nullptr;
-    if (device && device->usable() && self_test(*device) && drawing_test(*device)) {
-      gpu_device_ = device;
-      active_ = device;
-      gfx11_device_ = device;
-      gfx11_allocator_ = &allocator;
-    } else {
-      reason_text_.assign("the Strix Halo engine did not draw the test picture");
-      if (device && *device->last_error()) {
-        reason_text_.append(": ");
-        reason_text_.append(device->last_error());
+    // The graphics engine of a Strix Halo APU, on the strength of its own tests. First the engine alone (Gfx11GraphicsDevice): it must create
+    // every kind of object and draw the test picture. Then the node's device: the CPU renderer with the engine drawing the draws it can
+    // (Gfx11HybridDevice), which must pass the same tests with the test picture drawn by the engine, not by the CPU. Otherwise the CPU renderer
+    // stays. (The engine's own device is gone before the node's is made: the two would share its rings.)
+    bool engine_ok = false;
+    {
+      void* memory = allocator.allocate(sizeof(Gfx11GraphicsDevice));
+      Gfx11GraphicsDevice* engine = memory ? new (memory) Gfx11GraphicsDevice(allocator, *gfx11) : nullptr;
+      engine_ok = engine && engine->usable() && self_test(*engine) && drawing_test(*engine);
+      if (!engine_ok) {
+        reason_text_.assign("the Strix Halo engine did not draw the test picture");
+        if (engine && *engine->last_error()) {
+          reason_text_.append(": ");
+          reason_text_.append(engine->last_error());
+        }
+        reason_ = reason_text_.c_str();
       }
-      reason_ = reason_text_.c_str();
-      if (device) {
-        device->~Gfx11GraphicsDevice();
-        allocator.deallocate(device);
+      if (engine) {
+        engine->~Gfx11GraphicsDevice();
+        allocator.deallocate(engine);
+      }
+    }
+    if (engine_ok) {
+      void* memory = allocator.allocate(sizeof(Gfx11HybridDevice));
+      Gfx11HybridDevice* device = memory ? new (memory) Gfx11HybridDevice(allocator, *gfx11) : nullptr;
+      const uint64_t before = device ? device->engine_draws() : 0;
+      if (device && device->usable() && self_test(*device) && drawing_test(*device) && device->engine_draws() > before) {
+        gpu_device_ = device;
+        active_ = device;
+        gfx11_device_ = device;
+        gfx11_allocator_ = &allocator;
+      } else {
+        reason_text_.assign("the Strix Halo engine did not draw the CPU renderer's test picture");
+        if (device && *device->offload().last_decline()) {
+          reason_text_.append(": ");
+          reason_text_.append(device->offload().last_decline());
+        }
+        reason_ = reason_text_.c_str();
+        if (device) {
+          device->~Gfx11HybridDevice();
+          allocator.deallocate(device);
+        }
       }
     }
   } else if (intel && allow_intel_render) {
@@ -224,7 +251,7 @@ void RenderNode::destroy_accelerated() {
   }
 #endif
   if (gfx11_device_) {   // (after the locked wrapper that points to it)
-    gfx11_device_->~Gfx11GraphicsDevice();
+    gfx11_device_->~Gfx11HybridDevice();
     gfx11_allocator_->deallocate(gfx11_device_);
     gfx11_device_ = nullptr;
   }
