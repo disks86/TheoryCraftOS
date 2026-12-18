@@ -172,6 +172,69 @@ bool read_whole_firmware(filesystem::IFileSystem& files, allocators::IAllocator&
 }
 }  // namespace
 
+// The images' heap: the largest part of the carve-out below the window that the firmware's framebuffer does not touch (kept 2 MiB away from
+// it), mapped write-back. The top of the carve-out is left alone (the window's own rule: the firmware's tables live there). Then a check that
+// the CPU caches it (the memory-type registers could still make it uncached, and every image drawn by the CPU would crawl): the first
+// kImageProbeBytes written and read back must take under kImageProbeLimitUs.
+void SystemVideoCodecs::start_amd_images(AmdGfx11Rings& rings, uint64_t mc, uint64_t physical, uint64_t fb_offset, uint64_t fb_bytes, const IClock* clock,
+                                         AmdGfx11Start* out) {
+  constexpr uint64_t kAlign = 2u << 20, kLeast = 32u << 20, kImageProbeLimitUs = 4000;
+  uint64_t best_start = 0, best_end = 0;
+  auto consider = [&](uint64_t start, uint64_t end) {
+    start = (start + kAlign - 1) & ~(kAlign - 1);
+    end &= ~(kAlign - 1);
+    if (end > start && end - start > best_end - best_start) best_start = start, best_end = end;
+  };
+  const uint64_t below = out->window_offset;
+  if (fb_offset != UINT64_MAX && fb_bytes && fb_offset < below) {
+    const uint64_t fb_end = fb_offset + fb_bytes;
+    consider(0, fb_offset > kAlign ? fb_offset - kAlign : 0);
+    consider(fb_end + kAlign, below);
+  } else {
+    consider(0, below);
+  }
+  if (best_end - best_start < kLeast) {
+    out->images_skipped = "no 32 MiB of the carve-out outside the window and the framebuffer";
+    return;
+  }
+  MmioRegion region;
+  if (!mmio_->map_cached(physical + best_start, best_end - best_start, &region)) [[unlikely]] {
+    out->images_skipped = "the carve-out could not be mapped write-back";
+    return;
+  }
+  UniquePointer<AmdImageHeap> heap = UniquePointer<AmdImageHeap>::make(allocator_, region.address(), mc + best_start, region.length());
+  if (!heap || !heap->valid()) [[unlikely]] {
+    out->images_skipped = "out of memory";
+    return;
+  }
+  // (the probe through the heap's own allocation: writes, a read of every word, then the lines written back before the engine may use them)
+  void* probe = heap->allocate(kImageProbeBytes);
+  if (!probe) [[unlikely]] {
+    out->images_skipped = "the heap refused its first allocation";
+    return;
+  }
+  const ArrayView<uint32_t> words(static_cast<uint32_t*>(probe), kImageProbeBytes / 4);
+  const uint64_t began = clock ? clock->now_us() : 0;
+  for (uint64_t i = 0; i < words.size(); ++i) words[i] = static_cast<uint32_t>(i * 2654435761u);
+  uint32_t mismatches = 0;
+  for (uint64_t i = 0; i < words.size(); ++i) mismatches += words[i] != static_cast<uint32_t>(i * 2654435761u);
+  out->images_probe_us = clock ? clock->now_us() - began : 0;
+  write_back_lines(words_as_bytes(ArrayView<const uint32_t>(words.data(), words.size())));
+  heap->deallocate(probe);
+  if (mismatches != 0) [[unlikely]] {
+    out->images_skipped = "the carve-out did not keep what the CPU wrote";
+    return;
+  }
+  if (clock && out->images_probe_us > kImageProbeLimitUs) [[unlikely]] {
+    out->images_skipped = "the CPU does not cache the carve-out (too slow)";
+    return;
+  }
+  out->images_offset = best_start;
+  out->images_bytes = best_end - best_start;
+  amd_gfx11_->images = static_cast<UniquePointer<AmdImageHeap>&&>(heap);
+  rings.set_image_heap(amd_gfx11_->images.get());
+}
+
 SystemVideoCodecs::AmdGfx11Start SystemVideoCodecs::start_amd_gfx11(filesystem::IFileSystem& files, uint64_t framebuffer_base, uint64_t framebuffer_bytes,
                                                                     const IClock* clock) {
   AmdGfx11Start out;
@@ -272,7 +335,9 @@ SystemVideoCodecs::AmdGfx11Start SystemVideoCodecs::start_amd_gfx11(filesystem::
   out.report = amd_gfx11_->device.start(gfx, toc.view(), vram);
   if (out.report.step != AmdGfx11Device::Step::Done) {
     amd_gfx11_->device.stop();   // the PSP's ring down again; the engine is left to the firmware
+    return out;
   }
+  if (AmdGfx11Rings* rings = amd_gfx11_->device.draw_rings()) start_amd_images(*rings, mc, physical, fb_offset, framebuffer_bytes, clock, &out);
   return out;
 }
 

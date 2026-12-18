@@ -150,11 +150,22 @@ inline bool tiles_mapped(ConstByteView residency, uint64_t offset, uint64_t byte
   return true;
 }
 
+// The images worth video memory: those a draw offload can draw into or sample where they are (DrawOffload.hpp): 2D, one level and layer, one
+// sample, 8-bit RGBA, rows of a multiple of 64 pixels (the linear pitch of the engines that take them).
+bool suits_video_memory(const ImageDesc& d) {
+  return d.kind == TextureKind::Texture2D && d.mip_levels == 1 && d.layers == 1 && d.samples == 1 &&
+         (d.format == Format::B8G8R8A8Unorm || d.format == Format::R8G8B8A8Unorm) && d.extent.width % 64 == 0 &&
+         (d.usage & (kImageColorAttachment | kImageSampled)) != 0;
+}
+
 class SoftwareImage final : public IImage {
  public:
   // The storage holds every level one after the other, and in each level its layers (a volume's level: its slices) one after the other, each width * height * samples values (a
   // multisampled image keeps its samples one after the other for each pixel).
-  SoftwareImage(allocators::IAllocator& allocator, const ImageDesc& desc) : allocator_(allocator), desc_(desc) {
+  // `video`: memory a draw offload reaches the image in (SoftwareDevice::set_video_memory; null: none), tried first for the images it can draw
+  // into or sample there, and ordinary memory when it is full.
+  SoftwareImage(allocators::IAllocator& allocator, const ImageDesc& desc, allocators::IAllocator* video = nullptr)
+      : allocator_(allocator), color_allocator_(&allocator), desc_(desc) {
     uint64_t total = 0;
     for (uint32_t level = 0; level < desc.mip_levels && level < kMaxMipLevels; ++level) {
       level_offset_[level] = total;
@@ -166,7 +177,11 @@ class SoftwareImage final : public IImage {
     } else if (is_wide_format(desc.format)) {
       hdr_ = allocate_view<Vec4>(allocator, total);
     } else if (desc.format != Format::Undefined) {
-      color_ = allocate_view<uint32_t>(allocator, total);
+      if (video && suits_video_memory(desc)) {
+        color_ = allocate_view<uint32_t>(*video, total);
+        if (!color_.empty()) color_allocator_ = video;
+      }
+      if (color_.empty()) color_ = allocate_view<uint32_t>(allocator, total);
     }
     for (float& d : depth_) d = 1.0f;
     for (uint32_t& c : color_) c = 0;
@@ -175,7 +190,7 @@ class SoftwareImage final : public IImage {
   }
   ~SoftwareImage() {
     release_view(allocator_, residency_);
-    release_view(allocator_, color_);
+    release_view(*color_allocator_, color_);
     release_view(allocator_, hdr_);
     release_view(allocator_, depth_);
     release_view(allocator_, stencil_);
@@ -400,6 +415,7 @@ class SoftwareImage final : public IImage {
  private:
   uint64_t level_pixels(uint32_t level) const { return uint64_t{mip_extent(desc_.extent.width, level)} * mip_extent(desc_.extent.height, level) * desc_.samples; }
   allocators::IAllocator& allocator_;
+  allocators::IAllocator* color_allocator_;   // (where color_ came from: allocator_ or the video memory)
   ImageDesc desc_;
   ArrayView<uint32_t> color_;
   ArrayView<Vec4> hdr_;   // the pixels of a float format
@@ -2754,6 +2770,7 @@ IImage* SoftwareDevice::create_image(const ImageDesc& desc) {
     }
     return image;
   }
+  // (below: the images of one sample, which may go in the video memory)
   // (a storage image: a sampled colour image of one sample that is not sRGB or block-compressed; a cube's or a cube array's faces are an array of them to its shaders)
   if ((desc.usage & kImageStorage) && (!(desc.usage & kImageSampled) || desc.samples != 1 || desc.format == Format::D32Float || is_srgb_format(desc.format) || is_compressed_format(desc.format)))
     return nullptr;
@@ -2769,7 +2786,7 @@ IImage* SoftwareDevice::create_image(const ImageDesc& desc) {
   } else if (desc.layers != 1) {
     return nullptr;
   }
-  SoftwareImage* image = make<SoftwareImage>(allocator_, allocator_, desc);
+  SoftwareImage* image = make<SoftwareImage>(allocator_, allocator_, desc, video_memory_);
   if (image && !image->valid()) {
     destroy(allocator_, image);
     return nullptr;

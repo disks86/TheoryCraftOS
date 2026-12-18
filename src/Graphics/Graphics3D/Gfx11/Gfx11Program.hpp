@@ -65,6 +65,7 @@ struct DrawTexture {
   ArrayView<const uint32_t> pixels;   // rows of `width`, 0xAARRGGBB (with rgba: R, G, B, A bytes in memory order); empty: not bound
   uint32_t width = 0, height = 0;
   bool rgba = false;
+  uint64_t address = 0;               // the engine's address of `pixels` when they are in the video memory (AmdImageHeap); 0: they are not
   SamplerDesc sampler;
 };
 
@@ -72,6 +73,7 @@ struct DrawTexture {
 struct DrawInput {
   ArrayView<uint32_t> targets[hardware::kGfx11MaxTargets];   // the pass's colour targets, all `width` x `height`, in and out
   bool target_rgba[hardware::kGfx11MaxTargets] = {};
+  uint64_t target_address[hardware::kGfx11MaxTargets] = {};   // (as DrawTexture::address)
   uint32_t target_count = 0, width = 0, height = 0;
   Viewport viewport;
   Rect2D scissor;                        // the pixels the draw may change (inside the targets)
@@ -99,7 +101,12 @@ struct DrawScratch {
 // border colour, no comparison, anisotropy or reduction, normalised coordinates).
 [[nodiscard]] bool sampler_supported(const SamplerDesc& s);
 
-// The card's request for `program` run on `input` (the vertices repacked into `scratch`, the indices resolved). nullptr when it is made;
+// Whether the engine can draw into or sample, where it is, an image of rows of `width` pixels at engine address `address` (0: not in the
+// video memory): its rows must have the engine's linear pitch (a multiple of 64 pixels) and it must start on 256 bytes.
+constexpr bool in_place(uint64_t address, uint32_t width) { return address != 0 && width % 64 == 0 && address % 256 == 0; }
+
+// The card's request for `program` run on `input` (the vertices repacked into `scratch`, the indices resolved; a target or texture that is
+// in the video memory with rows the engine can use is drawn or sampled in place, any other copied). nullptr when it is made;
 // otherwise why not.
 [[nodiscard]] const char* build_request(DrawScratch& scratch, const Program& program, const DrawInput& input, hardware::Gfx11DrawRequest* out);
 

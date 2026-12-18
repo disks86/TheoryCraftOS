@@ -230,6 +230,7 @@ const char* build_request(DrawScratch& scratch, const Program& program, const Dr
   for (uint32_t n = 0; n < r.target_count; ++n) {
     r.targets[n] = a.targets[n];
     r.target_rgba[n] = a.target_rgba[n];
+    r.target_address[n] = in_place(a.target_address[n], a.width) ? a.target_address[n] : 0;
   }
   r.blend = program.blend;
   r.cull = pd.cull_mode == CullMode::Back ? 2 : pd.cull_mode == CullMode::Front ? 1 : 0;
@@ -310,6 +311,7 @@ const char* build_request(DrawScratch& scratch, const Program& program, const Dr
     hardware::Gfx11Texture& gt = r.textures[u];
     gt.pixels = t.pixels;
     gt.rgba = t.rgba;
+    gt.address = in_place(t.address, t.width) ? t.address : 0;
     gt.width = t.width;
     gt.height = t.height;
     gt.linear = t.sampler.filter == Filter::Linear;

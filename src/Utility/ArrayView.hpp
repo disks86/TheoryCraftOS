@@ -168,6 +168,11 @@ inline ConstByteView words_as_bytes(ArrayView<const uint32_t> words) {
   return ConstByteView(reinterpret_cast<const uint8_t*>(words.data()), words.size() * 4);
 }
 
+// The same, writable: what is written into the bytes is what the words hold (any byte pattern is a valid uint32_t). Safe for the same reasons.
+inline ByteView words_as_writable_bytes(ArrayView<uint32_t> words) {
+  return ByteView(reinterpret_cast<uint8_t*>(words.data()), words.size() * 4);
+}
+
 // 32-bit floats as their bytes (in memory order). Safe for the same reasons.
 inline ConstByteView floats_as_bytes(ArrayView<const float> floats) {
   return ConstByteView(reinterpret_cast<const uint8_t*>(floats.data()), floats.size() * 4);

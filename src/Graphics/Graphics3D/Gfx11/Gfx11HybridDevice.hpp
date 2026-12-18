@@ -24,6 +24,7 @@
 #include "Allocators/IAllocator.hpp"
 #include "Graphics/Graphics3D/Gfx11/Gfx11DrawOffload.hpp"
 #include "Graphics/Graphics3D/Software/SoftwareDevice.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdImageHeap.hpp"
 
 namespace graphics {
 
@@ -31,8 +32,11 @@ class Gfx11HybridDevice final : public IGraphicsDevice {
  public:
   static constexpr const char* kName = "AMD Radeon 8060S Graphics";
 
-  Gfx11HybridDevice(allocators::IAllocator& allocator, hardware::AmdGfx11Rings& rings) : cpu_(allocator, nullptr), offload_(allocator, rings) {
+  // The images the engine can draw into or sample where they are go in its video memory (the rings' image heap, when there is one).
+  Gfx11HybridDevice(allocators::IAllocator& allocator, hardware::AmdGfx11Rings& rings)
+      : cpu_(allocator, nullptr), offload_(allocator, rings, rings.image_heap()) {
     cpu_.set_draw_offload(&offload_);
+    cpu_.set_video_memory(rings.image_heap());
   }
   ~Gfx11HybridDevice() { cpu_.set_draw_offload(nullptr); }
   Gfx11HybridDevice(const Gfx11HybridDevice&) = delete;

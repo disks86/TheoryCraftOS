@@ -27,6 +27,7 @@ namespace hardware {
 enum class MmioKind : uint8_t {
   Registers,     // device registers: uncached
   FrameBuffer,   // video memory and the like: write-combining where the CPU can, else uncached
+  Cached,        // memory a device shares with the CPU behind the CPU's caches (an APU's carve-out): write-back; the driver writes lines back and drops them
 };
 
 // Makes ranges of physical addresses that belong to devices usable: maps them 1:1 into the page tables, uncached (or write-combining), no-execute, even if

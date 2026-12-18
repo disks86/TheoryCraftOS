@@ -80,6 +80,9 @@ class SoftwareDevice final : public IGraphicsDevice {
   // The engine each draw is offered to before the CPU draws it (DrawOffload.hpp; nullptr: none). Set before the device is shared; it must
   // outlive the device. How many draws it took.
   void set_draw_offload(IDrawOffload* offload) { offload_ = offload; }
+  // Memory the offload reaches images in where they are (an APU's video memory): images it could draw into or sample there are allocated from
+  // it first (ordinary memory when it is full). Before the first image; null: none. It must outlive every image.
+  void set_video_memory(allocators::IAllocator* memory) { video_memory_ = memory; }
   // The screen present() copies to (the constructor's, or another before the device is shared; nullptr: present() is refused).
   void set_display(hardware::IGraphicsProcessingUnit* display) { display_ = display; }
   uint64_t offloaded_draws() const { return offloaded_draws_; }
@@ -92,6 +95,7 @@ class SoftwareDevice final : public IGraphicsDevice {
   uint64_t counted_ns_ = 0;
   bool clock_interrupted_ = false;
   IDrawOffload* offload_ = nullptr;
+  allocators::IAllocator* video_memory_ = nullptr;
   uint64_t offloaded_draws_ = 0;
 };
 

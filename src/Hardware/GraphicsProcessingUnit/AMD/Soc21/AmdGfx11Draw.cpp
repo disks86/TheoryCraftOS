@@ -65,7 +65,12 @@ bool Gfx11DrawLayout::compute(const Gfx11DrawRequest& r) {
   fence = take(16);
   vertices = take(uint64_t{r.vertex_count} * r.vertex_stride);
   target_pitch = pitch_of(r.width);
-  for (uint32_t n = 0; n < r.target_count; ++n) targets[n] = take(uint64_t{target_pitch} * r.height * 4);
+  // (in place: the rows already have the engine's pitch, and the address its alignment)
+  for (uint32_t n = 0; n < r.target_count; ++n) {
+    target_in_place[n] = r.target_address[n] != 0;
+    if (target_in_place[n] && (target_pitch != r.width || r.target_address[n] % kAlignment != 0)) [[unlikely]] return false;
+    targets[n] = target_in_place[n] ? 0 : take(uint64_t{target_pitch} * r.height * 4);
+  }
   for (uint32_t i = 0; i < rdna3::abi::kMaxSamplers; ++i) {
     const Gfx11Texture& t = r.textures[i];
     const bool used = r.pixel_info.samplers_used >> i & 1;
@@ -73,7 +78,9 @@ bool Gfx11DrawLayout::compute(const Gfx11DrawRequest& r) {
     if (t.width == 0 || t.height == 0 || t.width > kMaxDimension || t.height > kMaxDimension || t.pixels.size() < uint64_t{t.width} * t.height) [[unlikely]]
       return false;
     texture_pitch[i] = pitch_of(t.width);
-    textures[i] = take(uint64_t{texture_pitch[i]} * t.height * 4);
+    texture_in_place[i] = t.address != 0;
+    if (texture_in_place[i] && (texture_pitch[i] != t.width || t.address % kAlignment != 0)) [[unlikely]] return false;
+    textures[i] = texture_in_place[i] ? 0 : take(uint64_t{texture_pitch[i]} * t.height * 4);
   }
   attr_ring = align_up(at, 0x10000);
   bytes = attr_ring + kAttrRingPerSe * kShaderEngines;
@@ -81,6 +88,14 @@ bool Gfx11DrawLayout::compute(const Gfx11DrawRequest& r) {
 }
 
 namespace gfx11 {
+
+uint64_t target_address(const Gfx11DrawRequest& r, const Gfx11DrawLayout& layout, uint64_t base, uint32_t n) {
+  return layout.target_in_place[n] ? r.target_address[n] : base + layout.targets[n];
+}
+
+uint64_t texture_address(const Gfx11DrawRequest& r, const Gfx11DrawLayout& layout, uint64_t base, uint32_t i) {
+  return layout.texture_in_place[i] ? r.textures[i].address : base + layout.textures[i];
+}
 
 void build_descriptor_table(const Gfx11DrawRequest& r, const Gfx11DrawLayout& layout, uint64_t base, ArrayView<uint32_t> table) {
   table.fill(0);
@@ -95,18 +110,20 @@ void build_descriptor_table(const Gfx11DrawRequest& r, const Gfx11DrawLayout& la
     table[at + 2] = r.vertex_count;
     table[at + 3] = kDstSelXyzw | 63u << 12;   // FORMAT 32_32_32_32_FLOAT, OOB_SELECT structured with offset, TYPE buffer
   }
-  // The textures: 2D, linear, R8G8B8A8_UNORM with the pitch in DEPTH (graphics 10.3+, a custom linear pitch), one level (SQ_IMG_RSRC_WORD*),
-  // and their samplers (SQ_IMG_SAMP_WORD*).
+  // The textures: 2D, linear, 8_8_8_8_UNORM with the pitch in DEPTH (graphics 10.3+, a custom linear pitch), one level (SQ_IMG_RSRC_WORD*),
+  // and their samplers (SQ_IMG_SAMP_WORD*). Bytes B, G, R, A in memory are read with red and blue swapped (DST_SEL Z, Y, X, W: radeonsi's
+  // swizzle for B8G8R8A8).
+  constexpr uint32_t kDstSelZyxw = 6u | 5u << 3 | 4u << 6 | 7u << 9;
   for (uint32_t i = 0; i < rdna3::abi::kMaxSamplers; ++i) {
     if (!(r.pixel_info.samplers_used >> i & 1)) continue;
     const Gfx11Texture& t = r.textures[i];
-    const uint64_t address = base + layout.textures[i];
+    const uint64_t address = texture_address(r, layout, base, i);
     const uint32_t w = t.width - 1, h = t.height - 1, pitch = layout.texture_pitch[i] - 1;
     const uint32_t at = (rdna3::abi::kImageOffset + i * rdna3::abi::kImageBytes) / 4;
     table[at] = lo32(address >> 8);
     table[at + 1] = (static_cast<uint32_t>(address >> 40) & 0xFFu) | 42u << 20 | (w & 3u) << 30;   // FORMAT 8_8_8_8_UNORM, WIDTH_LO
     table[at + 2] = (w >> 2) | h << 14;                                                            // WIDTH_HI, HEIGHT
-    table[at + 3] = kDstSelXyzw | 9u << 28;                                                         // SW_MODE linear, TYPE 2D
+    table[at + 3] = (t.rgba ? kDstSelXyzw : kDstSelZyxw) | 9u << 28;                               // SW_MODE linear, TYPE 2D
     table[at + 4] = (pitch & 0x1FFFu) | (pitch >> 13 & 1u) << 13;                                  // DEPTH: the pitch - 1, PITCH_MSB
     const uint32_t s = (rdna3::abi::kSamplerOffset + i * rdna3::abi::kSamplerBytes) / 4;
     table[s] = (t.wrap_u & 7u) | (t.wrap_v & 7u) << 3 | 2u << 6;                                   // CLAMP_X, _Y; Z clamped
@@ -284,7 +301,8 @@ uint32_t build_draw_stream(const Gfx11DrawRequest& r, const Gfx11DrawLayout& lay
   }
   s.ctx(0x2875C, opt_control);                       // SX_BLEND_OPT_CONTROL
 
-  // The colour targets: linear R8G8B8A8_UNORM with the pitch in MIP0_WIDTH (graphics 10.3+), one blend state for all.
+  // The colour targets: linear 8_8_8_8 UNORM with the pitch in MIP0_WIDTH (graphics 10.3+), one blend state for all; bytes R, G, B, A in
+  // memory are SWAP_STD, B, G, R, A SWAP_ALT (ac_translate_colorswap of B8G8R8A8).
   const Gfx11Blend& b = r.blend;
   const uint32_t blend = b.enable ? (b.color_src & 31u) | (b.color_op & 7u) << 5 | (b.color_dst & 31u) << 8 | (b.alpha_src & 31u) << 16 |
                                         (b.alpha_op & 7u) << 21 | (b.alpha_dst & 31u) << 24 | 1u << 29 | 1u << 30
@@ -295,15 +313,19 @@ uint32_t build_draw_stream(const Gfx11DrawRequest& r, const Gfx11DrawLayout& lay
       s.ctx(0x28C70 + cb, 0);                        // CB_COLORn_INFO: COLOR_INVALID
       continue;
     }
-    const uint64_t target = base + layout.targets[n];
+    const uint64_t target = target_address(r, layout, base, n);
     s.ctx(0x28C60 + cb, static_cast<uint32_t>(target >> 8));        // CB_COLORn_BASE
     s.ctx(0x28E40 + 4 * n, static_cast<uint32_t>(target >> 40));    // CB_COLORn_BASE_EXT
     s.ctx(0x28C6C + cb, 0);                                         // CB_COLORn_VIEW
-    s.ctx(0x28C70 + cb, 10u | 1u << 15 | 1u << 17);                 // CB_COLORn_INFO: COLOR_8_8_8_8, UNORM, SWAP_STD, BLEND_CLAMP, SIMPLE_FLOAT
+    const uint32_t swap = r.target_rgba[n] ? 0u : 1u;
+    s.ctx(0x28C70 + cb, 10u | swap << 11 | 1u << 15 | 1u << 17);    // CB_COLORn_INFO: COLOR_8_8_8_8, UNORM, COMP_SWAP, BLEND_CLAMP, SIMPLE_FLOAT
     s.ctx(0x28C74 + cb, 0);                                         // CB_COLORn_ATTRIB
     s.ctx(0x28C78 + cb, 0);                                         // CB_COLORn_FDCC_CONTROL: no DCC
     s.ctx(0x28C94 + cb, 0);                                         // CB_COLORn_DCC_BASE
-    s.ctx(0x28EC0 + 4 * n, (layout.target_pitch - 1) | (r.height - 1) << 14);   // CB_COLORn_ATTRIB2: MIP0_WIDTH (the pitch), MIP0_HEIGHT
+    // CB_COLORn_ATTRIB2: MIP0_HEIGHT in bits 0-13, MIP0_WIDTH (here the pitch) in 14-27 (sid.h). The other way round, every target that was
+    // not square came out as a picture of its height by its width (seen on the Framework Desktop: a 128 x 64 target drawn 64 wide, two
+    // rows of it in each row of the image).
+    s.ctx(0x28EC0 + 4 * n, (r.height - 1) | (layout.target_pitch - 1) << 14);
     s.ctx(0x28EE0 + 4 * n, 1u << 24);                               // CB_COLORn_ATTRIB3: RESOURCE_TYPE 2D
     s.ctx(0x28780 + 4 * n, blend);                                  // CB_BLENDn_CONTROL
   }
@@ -331,12 +353,23 @@ uint32_t build_draw_stream(const Gfx11DrawRequest& r, const Gfx11DrawLayout& lay
   s.ctx(0x282D0, f32(zmin));                         // PA_SC_VPORT_ZMIN_0
   s.ctx(0x282D4, f32(zmax));                         // PA_SC_VPORT_ZMAX_0
   s.ctx(0x28810, 1u << 19 | 1u << 24);               // PA_CL_CLIP_CNTL: DX_CLIP_SPACE_DEF, DX_LINEAR_ATTR_CLIP_ENA
-  // No guard band: the clipper cuts at the viewport's edges (1.0, si_state_viewport.c's value with no room around it), whatever the clear state
-  // left in these.
-  s.ctx(0x28BE8, f32(1.0f));                         // PA_CL_GB_VERT_CLIP_ADJ
-  s.ctx(0x28BEC, f32(1.0f));                         // PA_CL_GB_VERT_DISC_ADJ
-  s.ctx(0x28BF0, f32(1.0f));                         // PA_CL_GB_HORZ_CLIP_ADJ
-  s.ctx(0x28BF4, f32(1.0f));                         // PA_CL_GB_HORZ_DISC_ADJ
+  // The guard band (si_emit_guardband): a triangle is clipped only where it leaves what the rasteriser's coordinates can hold, and the
+  // scissors cut the rest. Clipping at the viewport's edges (a guard band of 1.0) lost parts of big triangles on the Framework Desktop: a
+  // triangle over 128 x 64 pixels from (-1, -1) to (3, 3) came out without its middle. The range is half of what the 16.8 fixed-point
+  // coordinates hold either way of the hardware screen offset (0 here), kept a step inside Mesa's 32767 since the offset is not centred.
+  // Discarding stays at the viewport's edges (1.0, as Mesa has it for triangles).
+  constexpr float kMaxRange = 16383.0f;
+  auto guard_band = [&](float half, float centre) {
+    const float scale = half < 0 ? -half : half;   // (a flipped viewport: the same band)
+    if (!(scale > 0.0f)) [[unlikely]] return 1.0f;
+    const float low = (-kMaxRange - centre) / scale, high = (kMaxRange - centre) / scale;
+    const float band = -low < high ? -low : high;
+    return band > 1.0f ? band : 1.0f;
+  };
+  s.ctx(0x28BE8, f32(guard_band(half_h, r.viewport_y + half_h)));   // PA_CL_GB_VERT_CLIP_ADJ
+  s.ctx(0x28BEC, f32(1.0f));                                         // PA_CL_GB_VERT_DISC_ADJ
+  s.ctx(0x28BF0, f32(guard_band(half_w, r.viewport_x + half_w)));   // PA_CL_GB_HORZ_CLIP_ADJ
+  s.ctx(0x28BF4, f32(1.0f));                                         // PA_CL_GB_HORZ_DISC_ADJ
   const uint32_t cull = (r.cull == 1 ? 1u : 0u) | (r.cull == 2 ? 2u : 0u);
   s.ctx(0x28814, cull | (r.front_clockwise ? 1u << 2 : 0u));      // PA_SU_SC_MODE_CNTL: CULL_FRONT, CULL_BACK, FACE (clockwise front)
   s.ctx(0x28A48, 1u << 1 | 1u << 5);                 // PA_SC_MODE_CNTL_0: VPORT_SCISSOR_ENABLE, ALTERNATE_RBS_PER_TILE

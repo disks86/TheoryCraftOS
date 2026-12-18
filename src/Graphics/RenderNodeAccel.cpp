@@ -132,6 +132,7 @@ void RenderNode::build_accelerated(hardware::VirtioGpu* virtio, hardware::Vmware
         active_ = device;
         gfx11_device_ = device;
         gfx11_allocator_ = &allocator;
+        gfx11_rings_ = gfx11;
       } else {
         reason_text_.assign("the Strix Halo engine did not draw the CPU renderer's test picture");
         if (device && *device->offload().last_decline()) {
@@ -330,6 +331,196 @@ bool RenderNode::drawing_test(IGraphicsDevice& device) {
   if (fs) device.destroy_shader_module(fs);
   if (vs) device.destroy_shader_module(vs);
   return ok;
+}
+
+namespace {
+
+// One render pass on `device`: `vertices` (3 a triangle) with `pipeline` into `target`, cleared first to `clear`; texture unit 0 is `texture` if
+// one is given (point sampling). The matrix is the identity.
+template <class Vertex>
+bool draw_once(IGraphicsDevice& device, IPipeline* pipeline, IImage* target, IBuffer* buffer, const Vertex* vertices, uint32_t count, IImage* texture,
+               Vec4 clear) {
+  ByteView memory = buffer->map();
+  if (memory.size() < sizeof(Vertex) * count) [[unlikely]] return false;
+  memory.subview(0, sizeof(Vertex) * count).copy_from(ConstByteView(reinterpret_cast<const uint8_t*>(vertices), sizeof(Vertex) * count));
+  buffer->unmap();
+  ICommandBuffer* commands = device.create_command_buffer();
+  if (!commands) [[unlikely]] return false;
+  const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+  RenderPassBegin pass;
+  pass.color = target;
+  pass.clear_color_value = clear;
+  commands->begin();
+  commands->begin_render_pass(pass);
+  commands->bind_pipeline(pipeline);
+  commands->bind_vertex_buffer(buffer);
+  if (texture) {
+    SamplerDesc sampler;
+    sampler.filter = Filter::Nearest;
+    commands->bind_texture(0, texture, sampler);
+  }
+  commands->push_constants(identity, sizeof identity);
+  commands->draw(count);
+  commands->end_render_pass();
+  const bool ok = commands->end() && device.submit(commands);
+  device.destroy_command_buffer(commands);
+  return ok;
+}
+
+bool near(uint32_t a, uint32_t b) {
+  for (uint32_t shift = 0; shift < 32; shift += 8) {
+    const int32_t d = static_cast<int32_t>(a >> shift & 0xFF) - static_cast<int32_t>(b >> shift & 0xFF);
+    if (d > 1 || d < -1) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+// Draws through the node's device (so through the CPU renderer's offer of each draw, as a program's draws go): a colour into targets of each
+// byte order in video memory, a texture in video memory sampled texel for texel, then kTimedDraws draws each into a screen-sized target in
+// video memory and into one of a width the engine cannot use in place (copied).
+RenderNode::Gfx11InPlaceCheck RenderNode::check_gfx11_in_place() {
+  Gfx11InPlaceCheck c;
+  if (!gfx11_device_ || !gfx11_rings_ || !gfx11_rings_->image_heap() || !gpu_device_) return c;
+  c.ran = true;
+  IGraphicsDevice& device = *gpu_device_;
+  const hardware::AmdGfx11Rings::RenderStats before = gfx11_rings_->render_stats();
+  IShaderModule* cvs = device.create_shader_module(colored_vertex_shader());
+  IShaderModule* cfs = device.create_shader_module(colored_fragment_shader());
+  IShaderModule* tvs = device.create_shader_module(textured_vertex_shader());
+  IShaderModule* tfs = device.create_shader_module(textured_fragment_shader());
+  GraphicsPipelineDesc colored;
+  describe_colored_pipeline(&colored);
+  colored.vertex_shader = cvs, colored.fragment_shader = cfs, colored.cull_mode = CullMode::None;
+  GraphicsPipelineDesc textured;
+  describe_textured_pipeline(&textured);
+  textured.vertex_shader = tvs, textured.fragment_shader = tfs, textured.cull_mode = CullMode::None;
+  IPipeline* cp = cvs && cfs ? device.create_graphics_pipeline(colored) : nullptr;
+  IPipeline* tp = tvs && tfs ? device.create_graphics_pipeline(textured) : nullptr;
+  IBuffer* buffer = device.create_buffer(sizeof(TexturedVertex) * 6 + sizeof(ColoredVertex) * 3, kBufferVertex);
+  // (the colour 1, 0.5, 0.25, 1: 0xFFFF8040 within a step, each channel told apart, so a swap of red and blue shows)
+  constexpr uint32_t kExpected = 0xFFFF8040u;
+  ColoredVertex tri[3];
+  const float corners[3][2] = {{-1, -1}, {3, -1}, {-1, 3}};
+  for (int i = 0; i < 3; ++i) {
+    tri[i].position[0] = corners[i][0], tri[i].position[1] = corners[i][1], tri[i].position[2] = 0.5f;
+    tri[i].color[0] = 1, tri[i].color[1] = 0.5f, tri[i].color[2] = 0.25f, tri[i].color[3] = 1;
+  }
+  uint32_t which = 0;
+  auto colour_into = [&](Format format, uint32_t width, uint32_t height, uint32_t draws, uint64_t* us, bool* ok) {
+    const uint32_t slot = which++ & 3;
+    IImage* image = device.create_image({{width, height}, format, kImageColorAttachment});
+    if (!image || !cp || !buffer) {
+      if (image) device.destroy_image(image);
+      return;
+    }
+    const uint64_t began = gfx11_rings_->now_us();
+    bool drew = true;
+    for (uint32_t k = 0; k < draws && drew; ++k) drew = draw_once(device, cp, image, buffer, tri, 3, nullptr, {0, 0, 1, 1});
+    if (us && draws) *us = (gfx11_rings_->now_us() - began) / draws;
+    c.drew[slot] = drew;
+    // (three pixels: a corner, the centre, the far corner)
+    uint32_t got[3] = {};
+    ByteBuffer pixels(*gfx11_allocator_);
+    if (drew && pixels.put_zeros(uint64_t{width} * height * 4)) {
+      ArrayView<uint32_t> view(reinterpret_cast<uint32_t*>(pixels.writable_view().data()), uint64_t{width} * height);
+      if (image->read_pixels(view)) {
+        got[0] = view[0], got[1] = view[uint64_t{height / 2} * width + width / 2], got[2] = view[uint64_t{width} * height - 1];
+        for (uint32_t k = 0; k < 3; ++k) c.seen[slot][k] = got[k];
+        *ok = near(got[0], kExpected) && near(got[1], kExpected) && near(got[2], kExpected);
+      }
+    }
+    device.destroy_image(image);
+  };
+  // The coverage maps: one triangle each, cleared to blue first.
+  {
+    struct Case {
+      uint32_t width, height;
+      float corners[3][2];
+    };
+    const Case cases[Gfx11InPlaceCheck::kMapCases] = {
+        {128, 64, {{-1, -1}, {3, -1}, {-1, 3}}},     // the big triangle (in place)
+        {128, 64, {{-1, -1}, {1, -1}, {-1, 1}}},     // the half inside the target (in place)
+        {64, 64, {{-1, -1}, {3, -1}, {-1, 3}}},      // the big triangle on a square (in place)
+        {120, 64, {{-1, -1}, {3, -1}, {-1, 3}}},     // the big triangle, copied
+        {128, 64, {{-1, 3}, {3, -1}, {-1, -1}}},     // the big triangle, its vertices the other way round
+        {128, 64, {{1, 1}, {-1, 1}, {1, -1}}},       // the other half inside the target
+    };
+    for (uint32_t k = 0; k < Gfx11InPlaceCheck::kMapCases; ++k) {
+      const Case& cs = cases[k];
+      IImage* image = device.create_image({{cs.width, cs.height}, Format::B8G8R8A8Unorm, kImageColorAttachment});
+      if (!image || !cp || !buffer) {
+        if (image) device.destroy_image(image);
+        continue;
+      }
+      ColoredVertex v[3];
+      for (int i = 0; i < 3; ++i) {
+        v[i] = tri[i];
+        v[i].position[0] = cs.corners[i][0], v[i].position[1] = cs.corners[i][1];
+      }
+      ByteBuffer pixels(*gfx11_allocator_);
+      if (draw_once(device, cp, image, buffer, v, 3, nullptr, {0, 0, 1, 1}) && pixels.put_zeros(uint64_t{cs.width} * cs.height * 4)) {
+        ArrayView<uint32_t> view(reinterpret_cast<uint32_t*>(pixels.writable_view().data()), uint64_t{cs.width} * cs.height);
+        if (image->read_pixels(view)) {
+          c.mapped[k] = true;
+          for (uint32_t y = 0; y < 8; ++y)
+            for (uint32_t x = 0; x < 16; ++x) {
+              const uint32_t px = x * cs.width / 16 + cs.width / 32, py = y * cs.height / 8 + cs.height / 16;
+              if (near(view[uint64_t{py} * cs.width + px], kExpected)) c.maps[k][y] |= static_cast<uint16_t>(1u << x);
+            }
+        }
+      }
+      device.destroy_image(image);
+    }
+  }
+  colour_into(Format::B8G8R8A8Unorm, 128, 64, 1, nullptr, &c.bgra_ok);
+  colour_into(Format::R8G8B8A8Unorm, 128, 64, 1, nullptr, &c.rgba_ok);
+  // The texture: 64 x 64 texels, each a colour of its own (x and y in red and green, x ^ y in blue), drawn by two triangles over a 64 x 64 target,
+  // a pixel's centre on a texel's centre.
+  {
+    constexpr uint32_t kSide = 64;
+    IImage* texture = device.create_image({{kSide, kSide}, Format::B8G8R8A8Unorm, kImageSampled});
+    IImage* target = device.create_image({{kSide, kSide}, Format::B8G8R8A8Unorm, kImageColorAttachment});
+    uint32_t texels[kSide * kSide];
+    for (uint32_t y = 0; y < kSide; ++y)
+      for (uint32_t x = 0; x < kSide; ++x) texels[y * kSide + x] = 0xFF000000u | (x * 4) << 16 | (y * 4) << 8 | ((x ^ y) * 4);
+    const TexturedVertex quad[6] = {{{-1, -1, 0.5f}, {0, 0}}, {{1, -1, 0.5f}, {1, 0}}, {{-1, 1, 0.5f}, {0, 1}},
+                                    {{1, -1, 0.5f}, {1, 0}}, {{1, 1, 0.5f}, {1, 1}}, {{-1, 1, 0.5f}, {0, 1}}};
+    if (texture && target && tp && buffer && texture->write_pixels(ArrayView<const uint32_t>(texels, kSide * kSide)) &&
+        draw_once(device, tp, target, buffer, quad, 6, texture, {0, 0, 0, 1})) {
+      uint32_t got[kSide * kSide] = {};
+      if (target->read_pixels(ArrayView<uint32_t>(got, kSide * kSide))) {
+        for (uint32_t i = 0; i < kSide * kSide; ++i) c.texture_wrong += got[i] != texels[i];
+        c.texture_ok = c.texture_wrong == 0;
+      }
+    }
+    if (texture) device.destroy_image(texture);
+    if (target) device.destroy_image(target);
+  }
+  bool big_ok = false;
+  colour_into(Format::B8G8R8A8Unorm, 1920, 1080, kTimedDraws, &c.in_place_us, &big_ok);
+  c.bgra_ok = c.bgra_ok && big_ok;
+  const hardware::AmdGfx11Rings::RenderStats mid = gfx11_rings_->render_stats();
+  colour_into(Format::B8G8R8A8Unorm, 1900, 1080, kTimedDraws, &c.copied_us, &c.copied_ok);
+  const hardware::AmdGfx11Rings::RenderStats after = gfx11_rings_->render_stats();
+  const uint64_t copied_draws = after.draws - mid.draws;
+  if (copied_draws) {
+    c.engine_us = (after.engine_us - mid.engine_us) / copied_draws;
+    c.copy_in_us = (after.copy_in_us - mid.copy_in_us) / copied_draws;
+    c.copy_out_us = (after.copy_out_us - mid.copy_out_us) / copied_draws;
+  }
+  c.targets_in_place = after.targets_in_place - before.targets_in_place;
+  c.targets_copied = after.targets_copied - before.targets_copied;
+  c.textures_in_place = after.textures_in_place - before.textures_in_place;
+  c.textures_copied = after.textures_copied - before.textures_copied;
+  if (buffer) device.destroy_buffer(buffer);
+  if (tp) device.destroy_pipeline(tp);
+  if (cp) device.destroy_pipeline(cp);
+  IShaderModule* modules[] = {tfs, tvs, cfs, cvs};
+  for (IShaderModule* m : modules)
+    if (m) device.destroy_shader_module(m);
+  return c;
 }
 
 }  // namespace graphics
