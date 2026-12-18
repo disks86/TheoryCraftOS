@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "Hardware/Mouse/Ps2/Ps2Packet.hpp"
+#include "Hardware/Mouse/VMware/VmwarePacket.hpp"
 
 using namespace hardware;
 
@@ -61,6 +62,16 @@ int main() {
       e.dx = 77;
       CHECK(!ps2_decode_packet(kind, ConstByteView(bytes, length), &e) && e.dx == 77);
     }
+  // VMware's absolute pointer (read as Linux's drivers/input/mouse/vmmouse.c reads it): buttons in the first word, the relative flag next to them, y
+  // counted upwards when relative, the wheel one signed byte toward the user; the sideways wheel is what the PS/2 mouse reported
+  {
+    MouseEvent e = vmware_decode_packet(0x20 | 0x08, 0x8000, 0x4000, 0xFFFFFFFFu, 0);
+    CHECK(e.absolute && e.x == 0x8000 && e.y == 0x4000 && e.buttons == (mouse_button::kLeft | mouse_button::kMiddle) && e.wheel == 1 && e.wheel_x == 0);
+    e = vmware_decode_packet(0x00010000u | 0x10, static_cast<uint32_t>(-5), 3, 2, -1);
+    CHECK(!e.absolute && e.dx == -5 && e.dy == -3 && e.buttons == mouse_button::kRight && e.wheel == -2 && e.wheel_x == -1);
+    e = vmware_decode_packet(0, 0x12345, 0x1FFFF, 0x1FE, 2);   // (positions are 16 bits; only the low byte of the wheel counts)
+    CHECK(e.absolute && e.x == 0x2345 && e.y == 0xFFFF && e.wheel == 2 && e.wheel_x == 2 && e.buttons == 0);
+  }
   if (g_failed) return 1;
   printf("PS/2 mouse tests passed\n");
   return 0;

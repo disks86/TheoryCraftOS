@@ -17,6 +17,7 @@
  */
 
 #include "Hardware/Mouse/VMware/VmwareMouse.hpp"
+#include "Hardware/Mouse/VMware/VmwarePacket.hpp"
 #include "Hardware/VMware/Backdoor.hpp"
 
 namespace hardware {
@@ -24,8 +25,7 @@ namespace hardware {
 namespace {
 constexpr uint32_t kCommandEnable = 0x45414552, kCommandDisable = 0x000000F5, kCommandRequestAbsolute = 0x53424152;
 constexpr uint32_t kVersionId = 0x3442554A;
-constexpr uint32_t kStatusError = 0xFFFF0000u, kStatusRelative = 0x00010000u;
-constexpr uint32_t kButtonLeft = 0x20, kButtonRight = 0x10, kButtonMiddle = 0x08;
+constexpr uint32_t kStatusError = 0xFFFF0000u;
 
 void command(uint32_t what) {
   BackdoorRegisters r;
@@ -67,27 +67,38 @@ void VmwareMouse::shutdown() {
 
 void VmwareMouse::fetch() {
   if (!enabled_) return;
-  MouseEvent discard;
-  while (ps2_.poll(&discard)) {}   // (their content arrives through the backdoor)
+  // The PS/2 mouse sends a packet for each report as well: its movement, buttons and wheel arrive through the backdoor and are thrown away, but the
+  // backdoor has no sideways wheel, so a wheel that tilts (an IntelliMouse Explorer packet) is taken from there.
+  int32_t sideways = 0;
+  MouseEvent ps2;
+  while (ps2_.poll(&ps2)) sideways += ps2.wheel_x;
   for (int n = 0; n < 16; ++n) {
     const uint32_t s = status();
-    if (s == kStatusError || (s & 0xFFFF) < 4) return;
+    if (s == kStatusError) [[unlikely]] return;
+    const uint32_t queued = s & 0xFFFF;
+    if (queued < 4) break;
+    if (queued % 4 != 0) [[unlikely]] {   // (out of step, as after a version word: what is queued is read one word at a time and dropped)
+      for (uint32_t w = 0; w < queued; ++w) {
+        BackdoorRegisters r;
+        r.ebx = 1;
+        r.ecx = Backdoor::kCommandAbsPointerData;
+        Backdoor::call(r);
+      }
+      continue;
+    }
     BackdoorRegisters r;
     r.ebx = 4;
     r.ecx = Backdoor::kCommandAbsPointerData;
     Backdoor::call(r);   // eax: buttons and flags, ebx/ecx: x and y, edx: wheel
+    const MouseEvent m = vmware_decode_packet(r.eax, r.ebx, r.ecx, r.edx, sideways);
+    sideways = 0;
+    buttons_ = m.buttons;
+    push(m);
+  }
+  if (sideways != 0) {   // (the host sent nothing through the backdoor with it: the tilt alone, with the buttons as they are)
     MouseEvent m{};
-    m.buttons = ((r.eax & kButtonLeft) ? mouse_button::kLeft : 0) | ((r.eax & kButtonRight) ? mouse_button::kRight : 0) |
-                ((r.eax & kButtonMiddle) ? mouse_button::kMiddle : 0);
-    m.wheel = -static_cast<int8_t>(r.edx);   // (VMware counts up as the wheel turns toward the user)
-    if (s & kStatusRelative) {
-      m.dx = static_cast<int32_t>(r.ebx);
-      m.dy = static_cast<int32_t>(r.ecx);
-    } else {
-      m.absolute = true;
-      m.x = r.ebx & 0xFFFF;
-      m.y = r.ecx & 0xFFFF;
-    }
+    m.buttons = buttons_;
+    m.wheel_x = sideways;
     push(m);
   }
 }

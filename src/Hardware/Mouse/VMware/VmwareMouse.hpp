@@ -23,7 +23,7 @@ namespace hardware {
 
 // VMware's absolute pointer ("vmmouse"), reached through the backdoor: while the pointer is over the VM window the host sends its absolute position
 // (0..0xFFFF), and when the VM has captured the pointer it sends relative movement instead. The emulated PS/2 mouse still sends a packet for each
-// report; they are read and thrown away here, so each movement is seen once.
+// report; they are read and thrown away here, so each movement is seen once - all but a sideways wheel, which the backdoor does not carry.
 class VmwareMouse final : public MouseBase {
  public:
   explicit VmwareMouse(IMouse& ps2) : ps2_(ps2) {}
@@ -41,6 +41,7 @@ class VmwareMouse final : public MouseBase {
 
   IMouse& ps2_;
   bool enabled_ = false;
+  uint8_t buttons_ = 0;   // the buttons of the last report
 };
 
 }  // namespace hardware
