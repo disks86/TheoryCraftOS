@@ -169,13 +169,13 @@ bool AmdVmHub::enable(const AmdVmHubLayout& m) {
   return flush_tlb(0);
 }
 
-bool AmdVmHub::flush_tlb(uint32_t vmid) {
+bool AmdVmHub::flush_tlb(uint32_t vmid, uint32_t flush_type) {
   constexpr uint32_t kEngine = 17, kPolls = 1000000;
   const uint32_t distance = r_.invalidate_eng1_req - r_.invalidate_eng0_req;
   const uint32_t sem = r_.invalidate_eng0_sem + kEngine * distance, req = r_.invalidate_eng0_req + kEngine * distance, ack = r_.invalidate_eng0_ack + kEngine * distance;
   // The hub's get_invalidate_req: legacy per-VMID, L2 PTEs and PDE0-2, L1 PTEs. Flush type 1, not the 0 amdgpu's gart_enable paths pass: on the
   // Framework Desktop (Strix Halo) the memory hub did not acknowledge a type-0 flush (amdgpu only logs that timeout and goes on), and does a type 1.
-  const uint32_t request = (1u << vmid) | 1u << 16 | 1u << 19 | 1u << 20 | 1u << 21 | 1u << 22 | 1u << 23;
+  const uint32_t request = (1u << (vmid & 0xF)) | (flush_type & 7) << 16 | 1u << 19 | 1u << 20 | 1u << 21 | 1u << 22 | 1u << 23;
   uint32_t polls = 0;
   if (r_.semaphore) {
     while (!(read(sem) & 1) && ++polls < kPolls) {

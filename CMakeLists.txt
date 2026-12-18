@@ -1635,6 +1635,8 @@ add_executable(BOOTX64
   src/Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdVmHub.cpp
   src/Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11Rings.cpp
   src/Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11Mes.cpp
+  src/Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11UserQueueTest.cpp
+  src/Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGpuVm.cpp
   src/Hardware/GraphicsProcessingUnit/AMD/AtomBios.cpp
   src/Hardware/GraphicsProcessingUnit/AMD/AtomConnectors.cpp
   src/Hardware/GraphicsProcessingUnit/AMD/AtomI2c.cpp

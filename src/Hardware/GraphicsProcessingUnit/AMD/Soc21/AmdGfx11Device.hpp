@@ -37,7 +37,7 @@ namespace hardware {
 // an IB and a shader dispatch, and SDMA 0, each with its test. Interrupts are not set up yet.
 class AmdGfx11Device {
  public:
-  enum class Step : uint8_t { None, Blocks, Memory, Psp, Toc, Tmr, Firmware, Autoload, Smu, Bootload, GraphicsHub, ClearState, KiqRing, KiqTest, GfxRing, GfxTest, ComputeRing, ComputeTest, ComputeIb, Dispatch, SdmaRing, SdmaTest, Mes, Done };
+  enum class Step : uint8_t { None, Blocks, Memory, Psp, Toc, Tmr, Firmware, Autoload, Smu, Bootload, GraphicsHub, ClearState, KiqRing, KiqTest, GfxRing, GfxTest, ComputeRing, ComputeTest, ComputeIb, Dispatch, SdmaRing, SdmaTest, UserQueue, Mes, Done };
   static const char* step_name(Step step);
 
   struct Report {
@@ -67,6 +67,8 @@ class AmdGfx11Device {
     AmdGfx11Rings::MesReport mes;
     AmdGfx11Rings::Status mes_kiq;
     bool mes_tried = false, mes_used = false;
+    AmdGfx11Rings::UserQueueReport user;   // the user-queue self-test (with the MES and a doorbell page)
+    bool user_tried = false;
     bool doorbells = false;                // the doorbell page was mapped
     uint32_t nbio_doorbell_before = 0, nbio_doorbell_after = 0;   // RCC_DEV0_EPF0_0_RCC_DOORBELL_APER_EN
   };
@@ -117,6 +119,18 @@ class AmdGfx11Device {
   const IClock* clock_;
   AmdPsp13 psp_;
   AmdGfx11Rings rings_;
+  // Pages for user queues: their address spaces' tables, MQDs and MES contexts.
+  static constexpr uint32_t kUserPoolPages = 64;
+  AmdCarvePagePool user_pool_;
+  // Both hubs' TLB flush for a process's VMID (gmc_v11_0_flush_gpu_tlb_pasid with all_hub): the graphics hub, then the memory hub.
+  class HubFlusher final : public AmdTlbFlusher {
+   public:
+    explicit HubFlusher(AmdGfx11Device& device) : device_(device) {}
+    [[nodiscard]] bool flush_vmid(uint32_t vmid, uint32_t flush_type) override;
+
+   private:
+    AmdGfx11Device& device_;
+  };
   AmdVmHubLayout layout_;
   bool running_ = false;
   bool hub_on_ = false;

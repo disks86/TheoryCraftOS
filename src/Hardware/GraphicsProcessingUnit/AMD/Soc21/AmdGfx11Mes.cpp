@@ -19,6 +19,7 @@
 // The MES (micro engine scheduler) of graphics 11, as amdgpu's mes_v11_0.c brings it up when it owns the KIQ: its two pipes started at their
 // programs, the KIQ on pipe 1 loaded through its registers, the scheduler queue on pipe 0 mapped through that KIQ, then the scheduler's API.
 #include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11RingsDetail.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGpuVm.hpp"
 
 namespace hardware {
 
@@ -178,6 +179,7 @@ AmdGfx11Rings::Error AmdGfx11Rings::start_mes(MesReport* r) {
   r->kiq_version = read(kCpMesGp3Lo);
   select(0, 0, 0, 0);
   mes_version_ = r->sched_version & kMesVersionMask;
+  mes_api_ = (r->sched_version >> 12) & 0xFFF;
   auto fail = [&](MesStep step, Error e) {
     r->step = step;
     mes_dump(r);
@@ -314,6 +316,128 @@ void AmdGfx11Rings::mes_stop() {
   select(0, 0, 0, 0);
   mes_on_ = false;
   mes_enable(false);
+}
+
+
+namespace {
+// A user queue's doorbell: inside the MEC's range (in the doorbell page, 64 bits) and not one of the kernel's queues'.
+bool user_doorbell_ok(uint32_t index) {
+  constexpr uint32_t kKernel[] = {AmdGfx11Rings::kKiqDoorbellIndex, AmdGfx11Rings::kComputeDoorbellIndex, AmdGfx11Rings::kMesSchedDoorbellIndex,
+                                  AmdGfx11Rings::kMesKiqDoorbellIndex};
+  bool clash = false;
+  for (uint32_t used : kKernel) clash |= (index | 1) == (used | 1);
+  const uint64_t bytes = uint64_t{index} * 4;
+  return !clash && (index & 1) == 0 && bytes >= AmdGfx11Rings::kMecDoorbellRangeLower && bytes + 8 <= AmdGfx11Rings::kMecDoorbellRangeUpper;
+}
+}  // namespace
+
+AmdGfx11Rings::Error AmdGfx11Rings::add_user_compute_queue(const UserProcess& process, const UserQueueSpec& spec, const AmdCarveOut::Block& mqd,
+                                                           const AmdCarveOut::Block& gang, UserQueue* queue, MesReport* report) {
+  if (!mes_on_ || queue == nullptr || queue->mapped) [[unlikely]] return Error::BadState;
+  // amdgpu_userq_create's checks: a process with an address space, its contexts, a ring of a power-of-two size, aligned addresses inside the
+  // process's half of the space, and a doorbell of its own.
+  const bool sizes = spec.ring_bytes >= 1024 && spec.ring_bytes <= (2u << 20) && (spec.ring_bytes & (spec.ring_bytes - 1)) == 0;
+  const bool aligned = ((spec.ring_va | spec.eop_va) & 0xFF) == 0 && ((spec.rptr_va | spec.wptr_va | spec.wptr_mc) & 7) == 0;
+  const uint64_t end = AmdGpuVm::kVaEnd;
+  const bool inside = spec.ring_va < end && spec.ring_bytes <= end - spec.ring_va && spec.rptr_va < end - 8 && spec.wptr_va < end - 8 &&
+                      spec.eop_va < end - kEopBytes;
+  if (process.pasid == 0 || process.pasid > 0xFFFF || !(process.page_table & 1) || process.context.bytes < 4096 || mqd.bytes < kMqdBytes ||
+      gang.bytes < 4096 || !sizes || !aligned || !inside || spec.wptr_mc == 0 || spec.priority > kMesPriorityRealtime ||
+      !user_doorbell_ok(spec.doorbell)) [[unlikely]]
+    return Error::BadState;
+
+  memory_.fill(mqd, 0, mqd.bytes, 0);
+  memory_.fill(gang, 0, gang.bytes, 0);
+  ComputeQueueAddresses q;
+  q.mqd = mqd.mc;
+  q.ring = spec.ring_va;
+  q.ring_bytes = spec.ring_bytes;
+  q.rptr = spec.rptr_va;
+  q.wptr = spec.wptr_va;
+  q.eop = spec.eop_va;
+  q.doorbell = spec.doorbell;
+  write_compute_mqd(mqd, q, false, false);
+
+  // mes_v11_0_add_hw_queue.
+  using A = MesAddQueue;
+  uint32_t f[kMesFrameDwords] = {};
+  f[0] = mes_header(kMesOpAddQueue);
+  auto put64 = [&](uint32_t dword, uint64_t value) {
+    f[dword] = lo(value);
+    f[dword + 1] = hi(value);
+  };
+  f[A::kProcessId] = process.pasid;
+  put64(A::kPageTableBase, process.page_table);
+  put64(A::kProcessVaStart, 0);
+  put64(A::kProcessVaEnd, kMesProcessVaEnd - 1);   // (max_pfn - 1, as mes_userq_map passes it)
+  put64(A::kProcessQuantum, kMesProcessQuantum);
+  put64(A::kProcessContext, process.context.mc);
+  put64(A::kGangQuantum, kMesGangQuantum);
+  put64(A::kGangContext, gang.mc);
+  f[A::kInprocessGangPriority] = kMesPriorityNormal;
+  f[A::kGangGlobalPriority] = spec.priority;
+  f[A::kDoorbellOffset] = spec.doorbell;
+  put64(A::kMqdAddr, mqd.mc);
+  put64(A::kWptrAddr, mes_api_ >= kMesApiWptrMc ? spec.wptr_mc : spec.wptr_va);
+  f[A::kQueueType] = kMesQueueTypeCompute;
+  f[A::kGdsSize] = spec.ring_bytes / 4;   // (for KFD's AQL queues the MES reads the queue's size here; amdgpu sets it for every queue)
+  f[A::kVmContextCntl] = read(kGcvmContext1Cntl);
+  const Error e = mes_submit(f, A::kApiStatus, report);
+  if (e != Error::None) [[unlikely]] return e;
+  queue->spec = spec;
+  queue->pasid = process.pasid;
+  queue->mqd = mqd;
+  queue->gang = gang;
+  queue->mapped = true;
+  return Error::None;
+}
+
+AmdGfx11Rings::Error AmdGfx11Rings::remove_user_queue(UserQueue* queue, MesReport* report) {
+  if (!mes_on_ || queue == nullptr || !queue->mapped) [[unlikely]] return Error::BadState;
+  // mes_v11_0_remove_hw_queue as mes_userq_unmap calls it (no unmap_legacy_queue, no remove_queue_after_reset).
+  using R = MesRemoveQueue;
+  uint32_t f[kMesFrameDwords] = {};
+  f[0] = mes_header(kMesOpRemoveQueue);
+  f[R::kDoorbellOffset] = queue->spec.doorbell;
+  f[R::kGangContext] = lo(queue->gang.mc);
+  f[R::kGangContext + 1] = hi(queue->gang.mc);
+  f[R::kQueueType] = kMesQueueTypeCompute;
+  const Error e = mes_submit(f, R::kApiStatus, report);
+  if (e != Error::None) [[unlikely]] return e;
+  queue->mapped = false;
+  return Error::None;
+}
+
+AmdGfx11Rings::Error AmdGfx11Rings::reset_user_queue(UserQueue* queue, MesReport* report) {
+  if (!mes_on_ || queue == nullptr || !queue->mapped) [[unlikely]] return Error::BadState;
+  using X = MesReset;
+  uint32_t f[kMesFrameDwords] = {};
+  f[0] = mes_header(kMesOpReset);
+  f[X::kFlags] = X::kResetQueueOnly;
+  f[X::kDoorbellOffset] = queue->spec.doorbell;
+  f[X::kQueueType] = kMesQueueTypeCompute;
+  return mes_submit(f, X::kApiStatus, report);
+}
+
+AmdGfx11Rings::Error AmdGfx11Rings::invalidate_tlbs(uint64_t page_table, AmdTlbFlusher& hubs, uint32_t* vmids) {
+  *vmids = 0;
+  if (!(page_table & 1)) [[unlikely]] return Error::BadState;
+  constexpr uint32_t kFlushType = 2;   // amdgpu_vm_update_range's flush: heavyweight, the PDEs too
+  bool acknowledged = true;
+  for (uint32_t vmid = 1; vmid < 16; ++vmid) {
+    const Reg lo_reg{kGcvmContext0Base.segment, kGcvmContext0Base.offset + vmid * 2};
+    const Reg hi_reg{kGcvmContext0Base.segment, kGcvmContext0Base.offset + vmid * 2 + 1};
+    if ((uint64_t{read(hi_reg)} << 32 | read(lo_reg)) != page_table) continue;
+    *vmids |= 1u << vmid;
+    acknowledged &= hubs.flush_vmid(vmid, kFlushType);
+  }
+  return acknowledged ? Error::None : Error::Timeout;
+}
+
+bool AmdGfx11Rings::ring_doorbell(uint32_t index, uint64_t wptr) {
+  if (!doorbells_.valid() || uint64_t{index} * 4 + 8 > doorbells_.length()) [[unlikely]] return false;
+  doorbells_.write64(uint64_t{index} * 4, wptr);
+  return true;
 }
 
 }  // namespace hardware

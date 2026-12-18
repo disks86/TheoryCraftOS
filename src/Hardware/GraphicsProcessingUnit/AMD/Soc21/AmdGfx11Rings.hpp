@@ -20,6 +20,7 @@
 #include <stdint.h>
 #include "Hardware/Clock/IClock.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdCarveOut.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGpuVm.hpp"
 #include "Hardware/Mmio.hpp"
 #include "Hardware/VideoCodec/AMD/AmdVcn1.hpp"
 
@@ -139,6 +140,87 @@ class AmdGfx11Rings {
   // the KIQ (amdgpu_gfx_disable_kgq: UNMAP_QUEUES, PREEMPT_QUEUES), then the ME, PFP and MEC halted (gfx_v11_0_cp_enable).
   void stop();
 
+  // Queues of a process (amdgpu's user queues, mes_userqueue.c): rings in the process's own GPU address space (AmdGpuVm), which the MES maps
+  // into one of the VMIDs it hands out (8 to 15) and schedules with the kernel's queues. Needs the MES running.
+  struct UserProcess {
+    uint32_t pasid = 0;              // the address space's id (1 to 0xFFFF): what TLB flushes name
+    uint64_t page_table = 0;         // AmdGpuVm::root_pde()
+    AmdCarveOut::Block context;      // the MES's process context: one zeroed page (AMDGPU_USERQ_PROC_CTX_SZ), the same for all its queues
+  };
+  struct UserQueueSpec {
+    uint64_t ring_va = 0;            // in the process's space, 256-byte aligned
+    uint32_t ring_bytes = 0;         // a power of two, 1 KiB to 2 MiB
+    uint64_t rptr_va = 0, wptr_va = 0;   // the write-back read pointer and the write pointer the CP polls (each 8 bytes, aligned)
+    uint64_t wptr_mc = 0;            // the same write pointer at its GPU address, which the MES reads (MES API 2 and later)
+    uint64_t eop_va = 0;             // the end-of-pipe buffer (kEopBytes), 256-byte aligned
+    uint32_t doorbell = 0;           // in dwords from the start of the doorbell page; inside the MEC's doorbell range, not a kernel queue's
+    uint32_t priority = kMesPriorityNormal;   // the gang's global priority (MES_AMD_PRIORITY_LEVEL)
+  };
+  struct UserQueue {
+    UserQueueSpec spec;
+    uint32_t pasid = 0;
+    AmdCarveOut::Block mqd, gang;    // the queue's MQD and the MES's gang context (one page each, the caller's)
+    bool mapped = false;
+  };
+  // mes_userq_mqd_create and mes_userq_map for a compute queue: its MQD in `mqd` (gfx_v11_0_compute_mqd_init for a user queue: not privileged,
+  // inactive, every address but the MQD's own in the process's space), the gang context in `gang` (zeroed), then ADD_QUEUE with the process's
+  // page table, the whole low half of its space, amdgpu's quanta (10 ms a process, 1 ms a gang) and the graphics hub's VM context control.
+  [[nodiscard]] Error add_user_compute_queue(const UserProcess& process, const UserQueueSpec& spec, const AmdCarveOut::Block& mqd,
+                                             const AmdCarveOut::Block& gang, UserQueue* queue, MesReport* report);
+  // mes_userq_unmap: REMOVE_QUEUE (the queue preempted, its state saved to its MQD, and its VMID let go once the process has no queue left).
+  [[nodiscard]] Error remove_user_queue(UserQueue* queue, MesReport* report);
+  // mes_userq_reset for a compute queue that hung (its wave halted at a fault, say), which the MES cannot preempt: REMOVE_QUEUE on it never
+  // finishes on the Framework Desktop. RESET with reset_queue_only (mes_v11_0_reset_hw_queue), naming the queue by its doorbell; the queue is
+  // then removed as usual (mes_userq_reset_hw).
+  [[nodiscard]] Error reset_user_queue(UserQueue* queue, MesReport* report);
+  // A process's translations dropped from every hub's TLBs, after unmapping pages a queue of the process may have used:
+  // amdgpu_gmc_flush_gpu_tlb_pasid as it runs with the MES, which marks the KIQ's ring not ready (mes_v11_0_kiq_hw_init), so the KIQ's
+  // INVALIDATE_TLBS is never sent (the MES's KIQ on the Framework Desktop never finished one). gmc_v11_0_flush_gpu_tlb_pasid: each VMID the
+  // process holds is flushed on every hub with flush type 2. amdgpu finds the VMIDs in IH_VMID_n_LUT; the MES writes the page table it was given
+  // into the VMID's GCVM_CONTEXTn_PAGE_TABLE_BASE_ADDR, which is what this matches (`page_table` as ADD_QUEUE got it). A process holding no VMID
+  // has nothing cached under one: the MES flushes a VMID it hands to a process. Fills a mask of the VMIDs flushed; false if a hub did not
+  // acknowledge.
+  [[nodiscard]] Error invalidate_tlbs(uint64_t page_table, AmdTlbFlusher& hubs, uint32_t* vmids);
+  // Writes a queue's write pointer to its doorbell (in place of the process, until programs ring their own). False without a doorbell page or
+  // for an index outside it.
+  [[nodiscard]] bool ring_doorbell(uint32_t index, uint64_t wptr);
+  bool doorbells_mapped() const { return doorbells_.valid(); }
+
+  // The self-test of user queues: two processes, each with its own address space holding the same addresses (one at each table level) backed
+  // by different pages, and a compute queue of its own. Each queue's ring test (WRITE_DATA to memory); a dispatch on both queues at once, whose
+  // results must land in each process's own page; in the first process an output page swapped for another under the same address, a TLB flush
+  // for its PASID, and a dispatch that must write the new page and leave the old one; a dispatch storing to an address the process never
+  // mapped, which must be refused by the graphics hub with a fault naming that address and a VMID the MES handed out; both queues removed.
+  enum class UserStep : uint8_t { None, NoDoorbells, Memory, AddressSpace, AddQueue, RingTest, Dispatch, Separation, TlbFlush, Fault, ResetQueue,
+                                  AfterFault, RemoveQueue, Done };
+  struct UserQueueReport {
+    UserStep step = UserStep::None;   // the step that failed, or Done
+    uint32_t pasid[2] = {}, doorbell[2] = {}, tables[2] = {};
+    uint32_t ring_value[2] = {}, fence[2] = {}, mismatches[2] = {}, first_mismatch[2] = {}, value[2] = {};
+    uint64_t ring_us[2] = {}, dispatch_us = 0, tlb_us = 0, fault_us = 0, microseconds = 0;
+    uint32_t tlb_mismatches = 0, old_page_changed = 0;   // the dispatch after the swap: wrong values in the new page, values changed in the old
+    uint32_t fault_status = 0, fault_addr_lo = 0, fault_addr_hi = 0, fault_vmid = 0, fault_fence = 0;
+    bool fault_fenced = false;        // the faulting queue still reached its fence (it does not on the Framework Desktop: the wave halts)
+    bool reset = false;               // the faulted queue was reset before it was removed
+    uint64_t reset_us = 0;
+    uint64_t remove_us[2] = {}, after_us = 0;   // REMOVE_QUEUE for each process (the faulted one first); the other process's dispatch after
+    uint32_t after_mismatches = 0;
+    uint32_t grbm_status = 0, cp_stat = 0;
+    MesReport mes;                    // the last MES frame
+    uint32_t flushed_vmids = 0;       // the VMIDs the TLB flush found for the first process (a mask)
+    uint64_t flush_us = 0;
+    // On a failure: the compute queues the MEC had loaded (ME 1, any pipe and queue), the page tables the VMIDs the MES hands out pointed at,
+    // the first queue's MQD as the MES left it, and each queue's write-back read pointer.
+    struct Hqd {
+      uint32_t pipe = 0, queue = 0, vmid = 0, doorbell = 0, control = 0, rptr = 0, wptr = 0, base_lo = 0, mqd_lo = 0;
+    };
+    Hqd hqd[6];
+    uint32_t hqds = 0;
+    uint64_t vmid_table[8] = {};      // VMIDs 8 to 15: GCVM_CONTEXTn_PAGE_TABLE_BASE_ADDR
+    uint32_t mqd_active = 0, mqd_vmid = 0, mqd_rptr = 0, mqd_doorbell = 0, rptr_written[2] = {}, wptr_written[2] = {};
+  };
+  [[nodiscard]] Error test_user_queues(AmdCarvePagePool& pool, AmdTlbFlusher& hubs, UserQueueReport* report);
+
   bool kiq_running() const { return kiq_on_; }
   bool mes_running() const { return mes_on_; }
   bool gfx_running() const { return gfx_on_; }
@@ -229,7 +311,7 @@ class AmdGfx11Rings {
   static constexpr uint32_t kMesMapMe = 2, kMesEngineSel = 5;
   // The MES API (mes_v11_api_def.h): 64-dword frames; the opcodes; the dword offsets of the fields amdgpu fills (pack 4, checked with gcc).
   static constexpr uint32_t kMesFrameDwords = 64, kMesApiScheduler = 1;
-  static constexpr uint32_t kMesOpSetHwResources = 0, kMesOpAddQueue = 2, kMesOpRemoveQueue = 3, kMesOpQueryStatus = 11, kMesOpSetHwResources1 = 19;
+  static constexpr uint32_t kMesOpSetHwResources = 0, kMesOpAddQueue = 2, kMesOpRemoveQueue = 3, kMesOpReset = 8, kMesOpQueryStatus = 11, kMesOpSetHwResources1 = 19;
   static constexpr uint32_t mes_header(uint32_t opcode) { return kMesApiScheduler | opcode << 4 | kMesFrameDwords << 12; }
   struct MesHwResources {
     static constexpr uint32_t kVmidMaskMmhub = 1, kVmidMaskGfxhub = 2, kGdsSize = 3, kPagingVmid = 4, kComputeHqdMask = 5, kGfxHqdMask = 13,
@@ -245,13 +327,38 @@ class AmdGfx11Rings {
     static constexpr uint32_t kDoorbellOffset = 18, kMqdAddr = 19, kWptrAddr = 21, kQueueType = 27, kFlags = 36, kApiStatus = 37, kPipeId = 48,
                               kQueueId = 49;
     static constexpr uint32_t kMapLegacyKq = 1u << 13;
+    // A process's queue (mes_v11_0_add_hw_queue).
+    static constexpr uint32_t kProcessId = 1, kPageTableBase = 2, kProcessVaStart = 4, kProcessVaEnd = 6, kProcessQuantum = 8,
+                              kProcessContext = 10, kGangQuantum = 12, kGangContext = 14, kInprocessGangPriority = 16, kGangGlobalPriority = 17,
+                              kGdsSize = 29, kVmContextCntl = 35;
   };
   struct MesRemoveQueue {
-    static constexpr uint32_t kDoorbellOffset = 1, kFlags = 4, kApiStatus = 5, kPipeId = 9, kQueueId = 10, kQueueType = 14;
+    static constexpr uint32_t kDoorbellOffset = 1, kGangContext = 2, kFlags = 4, kApiStatus = 5, kPipeId = 9, kQueueId = 10, kQueueType = 14;
     static constexpr uint32_t kUnmapLegacyQueue = 1u << 3;
+  };
+  // MESAPI__RESET (dword offsets checked with gcc against mes_v11_api_def.h): reset_queue_only is bit 0 of dword 1.
+  struct MesReset {
+    static constexpr uint32_t kFlags = 1, kGangContext = 2, kDoorbellOffset = 4, kQueueType = 7, kApiStatus = 24;
+    static constexpr uint32_t kResetQueueOnly = 1u << 0;
   };
   static constexpr uint32_t kMesQueryApiStatus = 2;
   static constexpr uint32_t kMesQueueTypeGfx = 0, kMesQueueTypeCompute = 1;
+  // MES_AMD_PRIORITY_LEVEL; amdgpu's user-queue quanta (100 ns units: 10 ms a process, 1 ms a gang); the end of a process's space in pages
+  // (adev->vm_manager.max_pfn - 1).
+  static constexpr uint32_t kMesPriorityLow = 0, kMesPriorityNormal = 1, kMesPriorityMedium = 2, kMesPriorityHigh = 3, kMesPriorityRealtime = 4;
+  static constexpr uint64_t kMesProcessQuantum = 100000, kMesGangQuantum = 10000, kMesProcessVaEnd = (1ull << 36) - 1;
+  // From MES API version 2 (CP_MES_GP3_LO bits 12 to 23) the MES takes a queue's write pointer at its GPU address.
+  static constexpr uint32_t kMesApiWptrMc = 2;
+  // INVALIDATE_TLBS (nvd.h): DST_SEL 1 (the KIQ's own), ALL_HUB, PASID, FLUSH_TYPE. Not sent while the MES runs (see invalidate_tlbs); the host
+  // test refuses it then.
+  static constexpr uint32_t kOpInvalidateTlbs = 0x98;
+  // The graphics hub's VM context control for VMID 1 (GCVM_CONTEXT1_CNTL): what the MES copies into a process's VMID.
+  static constexpr Reg kGcvmContext1Cntl{0, 0x168d};
+  // The graphics hub's protection-fault record (GCVM_L2_PROTECTION_FAULT_*): CNTL bit 0 clears it; STATUS has the VMID in bits 20 to 23; the
+  // address in pages (ADDR_LO32: bits 43 to 12, ADDR_HI32: bits 47 to 44).
+  // GCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32 (each context's LO32 and HI32 follow in pairs).
+  static constexpr Reg kGcvmContext0Base{0, 0x16f7};
+  static constexpr Reg kGcvmFaultCntl{0, 0x15c8}, kGcvmFaultStatus{0, 0x15cc}, kGcvmFaultAddrLo{0, 0x15cd}, kGcvmFaultAddrHi{0, 0x15ce};
   // amdgpu_mes_init's masks for graphics 11.5 (2 gfx pipes of 2 queues, 4 compute pipes of 4): the queues the MES may hand out, without the
   // kernel queues amdgpu keeps (queue 0 of each gfx pipe; 8 compute rings, so queues 0 and 1 of each compute pipe); SDMA 0xfc. VMIDs 8 to 15.
   static constexpr uint32_t kMesGfxHqdMask = 0x2, kMesComputeHqdMask = 0xC, kMesSdmaHqdMask = 0xFC, kMesVmidMask = 0xFF00, kMesGdsSize = 0x1000;
@@ -307,6 +414,11 @@ class AmdGfx11Rings {
   bool allocate_ring(Ring& ring, uint32_t bytes, uint64_t rptr_slot, uint64_t wptr_slot);
   bool allocate_page(AmdCarveOut::Block& block, uint32_t bytes);
   void init_compute_mqd(Ring& ring, const AmdCarveOut::Block& eop, bool active);
+  struct ComputeQueueAddresses {
+    uint64_t mqd = 0, ring = 0, rptr = 0, wptr = 0, eop = 0;
+    uint32_t ring_bytes = 0, doorbell = 0;
+  };
+  void write_compute_mqd(const AmdCarveOut::Block& mqd, const ComputeQueueAddresses& addresses, bool kernel, bool active);
   // gfx_v11_0_kiq_init_register for a compute queue, with its queue selected (`first`: the KIQ, which also turns write-pointer polling off).
   void init_hqd_registers(const Ring& ring, bool first);
   void dump_compute_hqd(Status* status);
@@ -322,6 +434,7 @@ class AmdGfx11Rings {
   void ring_sdma_doorbell();
   void dump_cp(Status* status);
   void dump_mec(Status* status);
+  void dump_user_queues(UserQueueReport* report);
   bool allocate_writeback();
   // The MES (AmdGfx11Mes.cpp).
   void mes_enable(bool enable);
@@ -340,10 +453,11 @@ class AmdGfx11Rings {
   Bases b_;
   AmdCarveOut& memory_;
   const IClock* clock_;
+  AmdCarveOut::Block user_memory_;   // the user-queue self-test's pages
   AmdCarveOut::Block writeback_, clear_state_, kiq_eop_, compute_eop_, ib_, shader_, output_, mes_eop_, mes_resource1_;
   Ring gfx_, gfx1_, sdma_, kiq_, compute_, mes_;
   uint64_t mes_start_[2] = {};
-  uint32_t mes_sequence_ = 0, mes_version_ = 0;
+  uint32_t mes_sequence_ = 0, mes_version_ = 0, mes_api_ = 0;
   bool mes_pipes_on_ = false, mes_on_ = false, mes_kiq_ = false, compute_by_mes_ = false;
   uint32_t fence_sequence_ = 0;
   uint32_t cp_stat_before_ = 0, me_cntl_before_ = 0;

@@ -180,11 +180,31 @@ struct FakeGpu final : IVcnRegisters {
   // on pipe 0 mapped by that KIQ, and the API frames the scheduler takes. Faults: the pipes never run; the scheduler never answers.
   static constexpr uint64_t kMesStart = 0xFFFFFFFFF0005000ull;
   bool mes_dead = false, mes_api_dead = false;
-  uint32_t mes_version = 0x80;   // CP_MES_GP3_LO on both pipes
+  uint32_t mes_version = 0x2080;   // CP_MES_GP3_LO on both pipes: API version 2, firmware 0x80
   uint32_t mes_pc[2] = {}, mes_pc_hi[2] = {};
   GfxQueue sched;
   uint64_t sched_rptr = 0, sched_doorbell_seen = 0;
   std::vector<uint32_t> sched_hqd = std::vector<uint32_t>(0x40, 0);
+  // Processes' queues (user queues): the MES gives each process (by PASID) one of VMIDs 8 to 15 with its page table; the graphics hub walks the
+  // 4-level tables and keeps what it found in a TLB per VMID until INVALIDATE_TLBS (or a new owner of the VMID) drops it; a store it cannot map
+  // is recorded in the fault registers and dropped. Each user queue runs from its doorbell, through its VMID.
+  enum class Access { Read, Write, Execute };
+  struct UserQ {
+    uint32_t pasid = 0, vmid = 0, doorbell = 0, cntl = 0;
+    uint64_t base = 0, rptr_va = 0, wptr_va = 0, wptr_mc = 0, eop_va = 0, mqd = 0, gang = 0, rptr = 0, doorbell_seen = 0;
+    bool stuck = false;   // a fault halted its wave: it never goes on (on the real GPU without a trap handler)
+    bool reset = false;   // the MES reset it (then it can be removed)
+  };
+  std::vector<UserQ> user_queues;
+  uint64_t vmid_root[16] = {};
+  uint32_t vmid_pasid[16] = {};
+  std::vector<std::pair<uint64_t, uint64_t>> tlb[16];   // (page, PTE) per VMID
+  uint32_t cur_vmid = 0;
+  bool halted_now = false;
+  uint64_t cur_eop = 0;
+  uint32_t user_resets = 0, removes_of_halted = 0;
+  uint32_t user_adds = 0, user_removes = 0, tlb_flushes = 0, mm_vmid_flushes = 0, faults = 0, walks = 0;
+  bool skip_flush_effect = false;   // a VMID flush is acknowledged but drops nothing (to show the test needs it)
   // The HQD registers are banked per queue. `regs` holds the bank of the queue the RLC names as the KIQ; the other KIQ candidate's (the MEC's
   // or the MES's pipe 1) are kept here and swapped in when RLC_CP_SCHEDULERS changes.
   static constexpr uint32_t kMesKiqSelection = Rings::kMesKiqPipe | Rings::kMesMe << 2;
@@ -307,6 +327,11 @@ struct FakeGpu final : IVcnRegisters {
       } else if (op == Rings::kOpWriteData && count == 3 && body[0] == 1u << 16 && body[1] < regs.size()) {
         regs[body[1]] = body[3];
         ++kiq_writes;
+      } else if (op == Rings::kOpInvalidateTlbs && mes_running()) {
+        // The MES's KIQ never finished one on the Framework Desktop (amdgpu does not send it there): the KIQ stops.
+        ++errors;
+        printf("  INVALIDATE_TLBS on the MES's KIQ\n");
+        return;
       } else if (op == Rings::kOpMapQueues && count == 5) {
         map_queue(body);
         if (kiq_hung) return;
@@ -332,32 +357,46 @@ struct FakeGpu final : IVcnRegisters {
   void run_compute(uint64_t wptr) {
     if (!compute.mapped || mec_dead || (regs[gc(Rings::kCpMecCntl)] & (1u << 30))) return;
     if (!gfxhub_ready()) { ++errors; return; }
-    const uint32_t mask = (2u << (compute.cntl & 0x3F)) - 1;
-    auto next = [&]() { return mem32(compute.base + (compute_rptr++ & mask) * 4); };
-    while (compute_rptr < wptr) {
+    run_queue(compute.base, compute.cntl, compute_rptr, wptr);
+    if (mem32(compute.wptr_addr) != static_cast<uint32_t>(wptr)) ++errors;
+    set_mem32(compute.rptr_addr, static_cast<uint32_t>(compute_rptr));
+  }
+  // A compute queue's packets, read and written through the current VMID (0: the GPU's own addresses): SET_UCONFIG_REG (privileged: kernel
+  // queues only), WRITE_DATA to memory, ACQUIRE_MEM, INDIRECT_BUFFER and RELEASE_MEM.
+  void run_queue(uint64_t base, uint32_t cntl, uint64_t& rptr, uint64_t wptr) {
+    const uint32_t mask = (2u << (cntl & 0x3F)) - 1;
+    // (The CP fetches its ring as instructions: through a process's tables that needs EXECUTABLE, as on the real hub.)
+    auto next = [&]() { return gmem32(base + (rptr++ & mask) * 4, Access::Execute); };
+    while (rptr < wptr) {
       const uint32_t header = next();
       if ((header >> 30) != 3) { ++errors; return; }
       const uint32_t op = (header >> 8) & 0xFF, count = (header >> 16) & 0x3FFF;
       if (op == 0x10 && count == 0x3FFF) continue;
       std::vector<uint32_t> body(count + 1);
       for (uint32_t& d : body) d = next();
+      if (halted_now) return;
       if (op == 0x79) {
+        if (cur_vmid != 0) { ++errors; printf("  privileged register write from a user queue\n"); continue; }
         for (uint32_t i = 0; i < count; ++i) regs[0xc000 + body[0] + i] = body[1 + i];
+      } else if (op == Rings::kOpWriteData && count == 3 && body[0] == (5u << 8 | 1u << 20)) {
+        set_gmem32(body[1] | uint64_t{body[2]} << 32, body[3]);
       } else if (op == Rings::kOpAcquireMem && count == 6 && body[1] == 0xFFFFFFFFu && body[6] == 0xC3B1u) {
         ++acquires;
       } else if (op == Rings::kOpIndirectBuffer && count == 2 && (body[2] & (1u << 23)) && (body[2] >> 24) == 0) {
         run_ib(body[0] | uint64_t{body[1]} << 32, body[2] & 0xFFFFF);
       } else if (op == Rings::kOpReleaseMem && count == 6 && (body[0] & 0xFF) == 0x14 && ((body[0] >> 8) & 0xF) == 5 && (body[0] & (1u << 21)) &&
                  (body[1] >> 29) == 1) {
-        set_mem32(body[2] | uint64_t{body[3]} << 32, body[4]);
+        // The fence goes through the queue's EOP buffer, which the CP reaches as it does its ring (it needs EXECUTABLE, as on the real hub).
+        uint64_t eop_mc;
+        if (cur_eop != 0 && !translate(cur_eop, Access::Execute, &eop_mc)) continue;
+        set_gmem32(body[2] | uint64_t{body[3]} << 32, body[4]);
         ++fences;
       } else {
         ++errors;
         printf("  unexpected compute op %x (%u dwords)\n", op, count);
       }
+      if (halted_now) return;
     }
-    if (mem32(compute.wptr_addr) != static_cast<uint32_t>(wptr)) ++errors;
-    set_mem32(compute.rptr_addr, static_cast<uint32_t>(compute_rptr));
   }
   // What llvm-mc 19 printed for the test shader (-mcpu=gfx1151, wave32): kept here apart from the driver's own copy.
   static constexpr uint8_t kAssembled[] = {0xff, 0x00, 0x02, 0x36, 0xff, 0x03, 0x00, 0x00, 0x03, 0x86, 0x04, 0x84, 0x04, 0x02, 0x02, 0x4a,
@@ -367,14 +406,14 @@ struct FakeGpu final : IVcnRegisters {
   void run_ib(uint64_t at, uint32_t dwords) {
     ++ibs;
     for (uint32_t i = 0; i < dwords;) {
-      const uint32_t header = mem32(at + i * 4);
+      const uint32_t header = gmem32(at + i * 4, Access::Execute);
       const uint32_t op = (header >> 8) & 0xFF, count = (header >> 16) & 0x3FFF;
       if ((header >> 30) != 3 || i + count + 2 > dwords) { ++errors; return; }
       std::vector<uint32_t> body(count + 1);
-      for (uint32_t k = 0; k <= count; ++k) body[k] = mem32(at + (i + 1 + k) * 4);
+      for (uint32_t k = 0; k <= count; ++k) body[k] = gmem32(at + (i + 1 + k) * 4, Access::Execute);
       i += count + 2;
       if (op == Rings::kOpWriteData && count == 3 && body[0] == (5u << 8 | 1u << 20)) {
-        set_mem32(body[1] | uint64_t{body[2]} << 32, body[3]);
+        set_gmem32(body[1] | uint64_t{body[2]} << 32, body[3]);
       } else if (op == Rings::kOpSetShReg && count >= 1 && body[0] + count <= sh.size() + 1) {
         for (uint32_t k = 0; k + 1 <= count; ++k) sh[body[0] + k] = body[1 + k];
       } else if (op == Rings::kOpDispatchDirect && count == 3) {
@@ -383,6 +422,7 @@ struct FakeGpu final : IVcnRegisters {
         ++errors;
         printf("  unexpected IB op %x\n", op);
       }
+      if (halted_now) return;
     }
   }
   void dispatch(uint32_t x, uint32_t y, uint32_t z, uint32_t initiator) {
@@ -391,7 +431,7 @@ struct FakeGpu final : IVcnRegisters {
     const uint64_t out = uint64_t{sh[gc(Rings::kComputeUserData0) + 1 - Rings::kSetShRegStart]} << 32 | shreg(Rings::kComputeUserData0);
     const uint32_t seed = sh[gc(Rings::kComputeUserData0) + 2 - Rings::kSetShRegStart];
     bool same = true;
-    for (uint32_t i = 0; i < sizeof(kAssembled); ++i) same &= (mem32(program + (i & ~3u)) >> ((i & 3) * 8) & 0xFF) == kAssembled[i];
+    for (uint32_t i = 0; i < sizeof(kAssembled); ++i) same &= (gmem32(program + (i & ~3u), Access::Execute) >> ((i & 3) * 8) & 0xFF) == kAssembled[i];
     const uint32_t rsrc1 = shreg(Rings::kComputePgmRsrc1), rsrc2 = shreg(Rings::kComputePgmRsrc2);
     // 4 VGPRs fit granule 0 in wave32; 3 user SGPRs then the workgroup id in s3; wave32, the shader on; no scratch.
     if (!same || (rsrc1 & 0x3F) != 0 || ((rsrc2 >> 1) & 0x1F) != 3 || !(rsrc2 & (1u << 7)) || (rsrc2 & 1) || initiator != (1u | 1u << 2 | 1u << 15) ||
@@ -402,7 +442,7 @@ struct FakeGpu final : IVcnRegisters {
     }
     if (shader_breaks) return;
     for (uint32_t g = 0; g < x * 64; ++g) {
-      set_mem32(out + g * 4, (g * 0x9E3779B1u) ^ seed);
+      set_gmem32(out + g * 4, (g * 0x9E3779B1u) ^ seed);
       ++threads_run;
     }
   }
@@ -443,13 +483,43 @@ struct FakeGpu final : IVcnRegisters {
       } else if (op == Rings::kMesOpAddQueue) {
         using A = Rings::MesAddQueue;
         status = A::kApiStatus;
-        good = hw_resources && f[A::kFlags] == A::kMapLegacyKq && f[A::kQueueId] == 0 &&
+        if (f[A::kFlags] == 0) good = hw_resources && mes_add_user(f);   // (a process's queue)
+        else good = hw_resources && f[A::kFlags] == A::kMapLegacyKq && f[A::kQueueId] == 0 &&
                mes_map(f[A::kQueueType], f[A::kPipeId], f[A::kDoorbellOffset], f[A::kMqdAddr] | uint64_t{f[A::kMqdAddr + 1]} << 32,
                        f[A::kWptrAddr] | uint64_t{f[A::kWptrAddr + 1]} << 32);
-        mes_adds += good;
+        mes_adds += good && f[A::kFlags] != 0;
+      } else if (op == Rings::kMesOpReset) {
+        using X = Rings::MesReset;
+        status = X::kApiStatus;
+        good = false;
+        for (UserQ& u : user_queues) {
+          if (u.doorbell != f[X::kDoorbellOffset] || f[X::kFlags] != X::kResetQueueOnly || f[X::kQueueType] != 1) continue;
+          u.reset = true;
+          good = true;
+        }
+        user_resets += good;
       } else if (op == Rings::kMesOpRemoveQueue) {
         using R = Rings::MesRemoveQueue;
         status = R::kApiStatus;
+        if (f[R::kFlags] == 0) {   // (a process's queue)
+          // A queue whose wave halted cannot be preempted: the MES never answers (as on the Framework Desktop) unless it was reset first.
+          bool halted = false;
+          for (const UserQ& u : user_queues) halted |= u.doorbell == f[R::kDoorbellOffset] && u.stuck && !u.reset;
+          if (halted) {
+            ++removes_of_halted;
+            continue;
+          }
+          good = mes_remove_user(f);
+          if (!good) {
+            ++errors;
+            printf("  MES refused REMOVE_QUEUE for a user queue\n");
+            continue;
+          }
+          const uint64_t at = f[status] | uint64_t{f[status + 1]} << 32;
+          set_mem32(at, f[status + 2]);
+          set_mem32(at + 4, f[status + 3]);
+          continue;
+        }
         const bool compute_queue = f[R::kQueueType] == 1;
         const uint32_t after_reset = compute_queue && (mes_version & 0xFFF) >= 0x60 ? 1u << 4 : 0;
         GfxQueue* q = compute_queue ? &compute : f[R::kPipeId] < 2 ? &queues[f[R::kPipeId]] : nullptr;
@@ -561,6 +631,170 @@ struct FakeGpu final : IVcnRegisters {
   }
   uint32_t mem32(uint64_t mc) { uint8_t* p = at(mc, 4); uint32_t v = 0; if (p) memcpy(&v, p, 4); return v; }
   void set_mem32(uint64_t mc, uint32_t v) { if (uint8_t* p = at(mc, 4)) memcpy(p, &v, 4); }
+  // A system address in the carve-out, at its GPU address (the window is at the same offset in both).
+  static uint64_t phys_to_mc(uint64_t physical) { return physical - kPhysical + kMcBase; }
+  // The current VMID's translation of `va` (VMID 0: the GPU's own addresses), or nothing after recording a fault.
+  bool translate(uint64_t va, Access access, uint64_t* mc) {
+    if (cur_vmid == 0) {
+      *mc = va;
+      return true;
+    }
+    const uint64_t page = va >> 12;
+    uint64_t pte = 0;
+    bool cached = false;
+    for (const auto& e : tlb[cur_vmid]) {
+      if (e.first == page) {
+        pte = e.second;
+        cached = true;
+      }
+    }
+    if (!cached) {
+      ++walks;
+      uint64_t table = vmid_root[cur_vmid];
+      if (!(table & 1) || va >= (1ull << 47)) return fault(va, access, 0);
+      for (uint32_t level = 0; level < 4; ++level) {
+        const uint32_t i = static_cast<uint32_t>(va >> (39 - 9 * level)) & 511;
+        const uint64_t at_mc = phys_to_mc(table & 0x0000FFFFFFFFF000ull) + i * 8;
+        const uint64_t e = mem32(at_mc) | uint64_t{mem32(at_mc + 4)} << 32;
+        if (!(e & 1)) return fault(va, access, 0);
+        if (level < 3 && (e & ~0x0000FFFFFFFFF001ull) != 0) ++errors;   // (a PDE: VALID and the address only, no system bit, no PTE bit)
+        table = e;
+      }
+      pte = table;
+      if ((pte & 2) || ((pte >> 48) & 7) > 3) ++errors;   // (video memory, never SYSTEM; MTYPE NC to UC)
+      tlb[cur_vmid].push_back({page, pte});
+    }
+    const bool allowed = access == Access::Read ? (pte & (1u << 5)) : access == Access::Write ? (pte & (1u << 6)) : (pte & (1u << 4)) && (pte & (1u << 5));
+    if (!allowed) return fault(va, access, access == Access::Read ? 2u : access == Access::Write ? 4u : 8u);
+    *mc = phys_to_mc(pte & 0x0000FFFFFFFFF000ull) + (va & 0xFFF);
+    return true;
+  }
+  // PERMISSION_FAULTS (bits 4-7): 2 read, 4 write, 8 execute; none means the page was not mapped (MAPPING_ERROR).
+  bool fault(uint64_t va, Access access, uint32_t permission) {
+    const bool mapped_but_denied = permission != 0;
+    halted_now |= cur_vmid != 0;
+    ++faults;
+    uint32_t& status = regs[gc(Rings::kGcvmFaultStatus)];
+    if (status == 0) {
+      status = cur_vmid << 20 | (mapped_but_denied ? permission << 4 : 1u << 8) | (access == Access::Write ? 1u << 18 : 0);   // (VMID, RW, PERMISSION_FAULTS or MAPPING_ERROR)
+      regs[gc(Rings::kGcvmFaultAddrLo)] = static_cast<uint32_t>(va >> 12);
+      regs[gc(Rings::kGcvmFaultAddrHi)] = static_cast<uint32_t>(va >> 44) & 0xF;
+    } else {
+      status |= 1;   // MORE_FAULTS
+    }
+    return false;
+  }
+  uint32_t gmem32(uint64_t va, Access access) {
+    uint64_t mc;
+    return translate(va, access, &mc) ? mem32(mc) : 0;
+  }
+  void set_gmem32(uint64_t va, uint32_t v) {
+    uint64_t mc;
+    if (translate(va, Access::Write, &mc)) set_mem32(mc, v);
+  }
+  // ADD_QUEUE for a process's queue (mes_v11_0_add_hw_queue), checked against what amdgpu's user queues send, and the MQD it names
+  // (gfx_v11_0_compute_mqd_init for a user queue).
+  bool mes_add_user(const uint32_t* f) {
+    using A = Rings::MesAddQueue;
+    using C = Rings::ComputeMqd;
+    auto q64 = [&](uint32_t d) { return f[d] | uint64_t{f[d + 1]} << 32; };
+    const uint64_t mqd = q64(A::kMqdAddr), wptr = q64(A::kWptrAddr), root = q64(A::kPageTableBase);
+    auto m = [&](uint32_t field) { return mem32(mqd + field * 4); };
+    const uint32_t control = m(C::kPqControl), doorbell = f[A::kDoorbellOffset], pasid = f[A::kProcessId];
+    const uint64_t wptr_va = m(C::kWptrPollLo) | uint64_t{m(C::kWptrPollHi)} << 32;
+    const bool api2 = ((mes_version >> 12) & 0xFFF) >= 2;
+    const bool frame = pasid != 0 && pasid <= 0xFFFF && (root & 1) && q64(A::kProcessVaStart) == 0 && q64(A::kProcessVaEnd) == (1ull << 36) - 2 &&
+                       q64(A::kProcessQuantum) == 100000 && q64(A::kGangQuantum) == 10000 && q64(A::kProcessContext) != 0 &&
+                       q64(A::kGangContext) != 0 && f[A::kInprocessGangPriority] == 1 && f[A::kGangGlobalPriority] <= 4 &&
+                       f[A::kQueueType] == 1 && f[A::kVmContextCntl] == regs[gc(Rings::kGcvmContext1Cntl)] && f[A::kVmContextCntl] != 0 &&
+                       f[A::kGdsSize] == (2u << (control & 0x3F)) && f[A::kPipeId] == 0 && f[A::kQueueId] == 0 && f[A::kFlags] == 0;
+    const bool queue = m(C::kHeader) == 0xC0310800u && (m(C::kMqdBaseLo) | uint64_t{m(C::kMqdBaseHi)} << 32) == mqd && m(C::kActive) == 0 &&
+                       !(control & (1u << 30)) && !(control & (1u << 31)) && (control & (1u << 28)) &&
+                       m(C::kDoorbellControl) == (doorbell << 2 | 1u << 30) && m(C::kEopBaseLo) != 0 &&
+                       (api2 ? (wptr != wptr_va && mem32(wptr) == gmem_at(root, wptr_va)) : wptr == wptr_va);
+    if (!frame || !queue) return false;
+    for (const UserQ& u : user_queues)
+      if (u.doorbell == doorbell) return false;
+    // The process's VMID: the one it has, or the lowest free one the MES may hand out.
+    uint32_t vmid = 0;
+    for (uint32_t v = 8; v < 16; ++v)
+      if (vmid_pasid[v] == pasid) vmid = v;
+    for (uint32_t v = 8; v < 16 && vmid == 0; ++v) {
+      if (vmid_pasid[v] == 0) {
+        vmid = v;
+        vmid_pasid[v] = pasid;
+        vmid_root[v] = root;
+        tlb[v].clear();   // (the MES flushes a VMID it hands out)
+        regs[gc(Rings::kGcvmContext0Base) + v * 2] = static_cast<uint32_t>(root);
+        regs[gc(Rings::kGcvmContext0Base) + v * 2 + 1] = static_cast<uint32_t>(root >> 32);
+      }
+    }
+    if (vmid == 0 || vmid_root[vmid] != root) return false;
+    UserQ u;
+    u.pasid = pasid;
+    u.vmid = vmid;
+    u.doorbell = doorbell;
+    u.cntl = control;
+    u.base = (m(C::kPqBaseLo) | uint64_t{m(C::kPqBaseHi)} << 32) << 8;
+    u.rptr_va = m(C::kRptrReportLo) | uint64_t{m(C::kRptrReportHi)} << 32;
+    u.wptr_va = wptr_va;
+    u.eop_va = (m(C::kEopBaseLo) | uint64_t{m(C::kEopBaseHi)} << 32) << 8;
+    u.wptr_mc = api2 ? wptr : 0;   // (before API 2 the MES reads it through the process's space)
+    u.mqd = mqd;
+    u.gang = q64(A::kGangContext);
+    user_queues.push_back(u);
+    ++user_adds;
+    return true;
+  }
+  // What a process's page table says is at `va`, read without the TLB (the MES checks the write pointer it was given against the MQD's).
+  uint32_t gmem_at(uint64_t root, uint64_t va) {
+    uint64_t table = root;
+    for (uint32_t level = 0; level < 4; ++level) {
+      if (!(table & 1)) return 0xFFFFFFFFu;
+      const uint64_t at_mc = phys_to_mc(table & 0x0000FFFFFFFFF000ull) + (static_cast<uint32_t>(va >> (39 - 9 * level)) & 511) * 8;
+      table = mem32(at_mc) | uint64_t{mem32(at_mc + 4)} << 32;
+    }
+    return (table & 1) ? mem32(phys_to_mc(table & 0x0000FFFFFFFFF000ull) + (va & 0xFFF)) : 0xFFFFFFFFu;
+  }
+  bool mes_remove_user(const uint32_t* f) {
+    using R = Rings::MesRemoveQueue;
+    const uint64_t gang = f[R::kGangContext] | uint64_t{f[R::kGangContext + 1]} << 32;
+    for (size_t i = 0; i < user_queues.size(); ++i) {
+      const UserQ& u = user_queues[i];
+      if (u.doorbell != f[R::kDoorbellOffset] || u.gang != gang || f[R::kQueueType] != 1 || f[R::kFlags] != 0) continue;
+      const uint32_t vmid = u.vmid;
+      user_queues.erase(user_queues.begin() + static_cast<long>(i));
+      bool used = false;
+      for (const UserQ& other : user_queues) used |= other.vmid == vmid;
+      if (!used) {
+        vmid_pasid[vmid] = 0;
+        vmid_root[vmid] = 0;
+        tlb[vmid].clear();
+        regs[gc(Rings::kGcvmContext0Base) + vmid * 2] = 0;
+        regs[gc(Rings::kGcvmContext0Base) + vmid * 2 + 1] = 0;
+      }
+      ++user_removes;
+      return true;
+    }
+    return false;
+  }
+  void run_user(UserQ& u, uint64_t wptr) {
+    if (!mes_running() || mec_dead) return;
+    if (u.stuck) return;
+    cur_vmid = u.vmid;
+    cur_eop = u.eop_va;
+    run_queue(u.base, u.cntl, u.rptr, wptr);
+    cur_eop = 0;
+    if (halted_now) {
+      halted_now = false;
+      u.stuck = true;
+      cur_vmid = 0;
+      return;
+    }
+    if (gmem32(u.wptr_va, Access::Read) != static_cast<uint32_t>(wptr) || (u.wptr_mc && mem32(u.wptr_mc) != static_cast<uint32_t>(wptr))) ++errors;
+    set_gmem32(u.rptr_va, static_cast<uint32_t>(u.rptr));
+    cur_vmid = 0;
+  }
 
   bool semaphore_taken = false;
   uint32_t read(uint32_t dword) override {
@@ -637,6 +871,15 @@ struct FakeGpu final : IVcnRegisters {
         run_mes(v);
       }
     }
+    for (size_t i = 0; i < user_queues.size(); ++i) {
+      UserQ& u = user_queues[i];
+      if (!in(Rings::kCpMecDoorbellRangeLower, Rings::kCpMecDoorbellRangeUpper, u.doorbell)) continue;
+      memcpy(&v, doorbell_page->data() + u.doorbell * 4, 8);
+      if (v != u.doorbell_seen) {
+        u.doorbell_seen = v;
+        run_user(u, v);
+      }
+    }
     if (compute.mapped && in(Rings::kCpMecDoorbellRangeLower, Rings::kCpMecDoorbellRangeUpper, compute.doorbell)) {
       memcpy(&v, doorbell_page->data() + compute.doorbell * 4, 8);
       if (v != compute_doorbell_seen) {
@@ -710,6 +953,11 @@ struct FakeGpu final : IVcnRegisters {
       return;
     }
     regs[dword] = value;
+    if (dword == gc(Rings::kGcvmFaultCntl) && (value & 1)) {   // CLEAR_PROTECTION_FAULT_STATUS_ADDR
+      regs[gc(Rings::kGcvmFaultStatus)] = 0;
+      regs[gc(Rings::kGcvmFaultAddrLo)] = 0;
+      regs[gc(Rings::kGcvmFaultAddrHi)] = 0;
+    }
     if (dword == gc(Rings::kCpHqdActive) && value == 1) {   // the KIQ loaded: it starts from its HQD's read pointer
       kiq_rptr = regs[gc(Rings::kCpHqdPqRptr)];
       kiq_polled = 0;
@@ -717,8 +965,17 @@ struct FakeGpu final : IVcnRegisters {
     }
     if (dword == kGc0 + kGfxReq17) {   // a graphics hub flush: no semaphore on this hub
       regs[kGc0 + kGfxAck17] = value & 0xFFFF;
-      ++gfx_flushes;
-      if ((value & 0xFFFF) != 1 || !gfxhub_ready()) ++errors;
+      const uint32_t vmids = value & 0xFFFF, type = (value >> 16) & 7;
+      if (vmids == 1) {   // the GART's, when the hub is enabled
+        ++gfx_flushes;
+        if (type != 1 || !gfxhub_ready()) ++errors;
+      } else {            // a process's VMID: heavyweight, the L2 PTEs and PDEs and the L1 too, for one VMID the MES handed out
+        const bool one = (vmids & (vmids - 1)) == 0 && vmids >= (1u << 8);
+        if (!one || type != 2 || (value & 0xF80000) != 0xF80000) ++errors;
+        for (uint32_t v = 8; v < 16; ++v)
+          if ((vmids & (1u << v)) && !skip_flush_effect) tlb[v].clear();
+        ++tlb_flushes;
+      }
     }
     // The MEC's HQD registers are the selected queue's: only the KIQ's selection may touch them here.
     if (dword == gc(Rings::kCpHqdPqWptrLo) && !doorbell_only) run_kiq(value);
@@ -729,8 +986,13 @@ struct FakeGpu final : IVcnRegisters {
     if (dword == gc(Rings::kSdmaRbWptr) && !doorbell_only) run_sdma(uint64_t{regs[gc(Rings::kSdmaRbWptrHi)]} << 32 | regs[gc(Rings::kSdmaRbWptr)]);
     if (dword == kMm1 + kReq17) {   // a TLB flush: acknowledged for the VMIDs asked
       regs[kMm1 + kAck17] = value & 0xFFFF;
-      ++flushes;
-      if ((value & 0xFFFF) != 1 || !(regs[kMm1 + kAmdMmhub33.l1_tlb_cntl] & 1)) ++errors;
+      if ((value & 0xFFFF) == 1) {
+        ++flushes;
+        if (!(regs[kMm1 + kAmdMmhub33.l1_tlb_cntl] & 1)) ++errors;
+      } else {   // a process's VMID (gmc_v11_0_flush_gpu_tlb_pasid's all_hub): one VMID of 8 to 15, heavyweight
+        ++mm_vmid_flushes;
+        if ((value & 0xFF) != 0 || ((value >> 16) & 7) != 2) ++errors;
+      }
     }
     if (dword == kMp0 + AmdPsp13::kC2pmsg64) {
       if (value == 0x00020000u && !hub_ready()) {   // the PSP reads through the memory hub: without it, no answer
@@ -863,7 +1125,7 @@ static void test_bring_up(const Files& f) {
   // SET_HW_RESOURCES_1 (firmware 0x80) and QUERY_SCHEDULER_STATUS, each followed by the status query whose fence says it is done; then
   // SET_RESOURCES on the KIQ for every queue. Without a doorbell page the scheduler takes its write pointer through its HQD register.
   CHECK(amd_gfx11_mes_start(view(f.mes)) == FakeGpu::kMesStart && amd_gfx11_mes_start(view(f.mes1)) == FakeGpu::kMesStart);
-  CHECK(r.mes_tried && r.mes_used && r.mes.step == Rings::MesStep::Done && r.mes.sched_version == 0x80 && r.mes.kiq_version == 0x80);
+  CHECK(r.mes_tried && r.mes_used && r.mes.step == Rings::MesStep::Done && r.mes.sched_version == 0x2080 && r.mes.kiq_version == 0x2080);
   CHECK(r.mes.kick == Rings::Status::Kick::Register && r.mes.api_status == 1 && r.mes.sched_active == 1 && r.mes.sched_ip == 0x100 && r.mes.kiq_ip == 0x101);
   CHECK(rig.gpu.sched_maps == 1 && rig.gpu.sched.doorbell == Rings::kMesSchedDoorbellIndex && rig.gpu.hw_resources == 1 && rig.gpu.hw_resources1 == 1);
   CHECK(rig.gpu.mes_adds == 3 && rig.gpu.mes_queries == 7 && r.mes.fence == 3 && rig.gpu.direct_loads == 0);
@@ -956,6 +1218,92 @@ static void test_mec_fallback(const Files& f) {
   }
 }
 
+// A process's GPU address space alone: the tables it builds, what it refuses, and the pages it gives back.
+static void test_gpu_vm() {
+  Rig rig;
+  AmdCarvePagePool pool;
+  CHECK(pool.init(rig.carve, 8) && !pool.init(rig.carve, 8) && pool.free_pages() == 8);
+  const AmdCarveOut::Block data = rig.carve.allocate(4 * 4096, 4096);
+  AmdGpuVm vm;
+  CHECK(vm.create(pool) == AmdGpuVm::Error::None && vm.tables() == 1 && pool.free_pages() == 7 && (vm.root_pde() & 1));
+  CHECK(vm.create(pool) == AmdGpuVm::Error::BadState);
+  using A = AmdGpuVm::Access;
+  // Two pages at an address that needs a table at every level; the entries as gmc_v11_0 makes them.
+  const uint64_t va = 0x00007F1234500000ull;
+  CHECK(vm.map(va, data, 4096, 2 * 4096, A{true, true, false, AmdGpuVm::Mtype::Uncached}) == AmdGpuVm::Error::None && vm.tables() == 4);
+  const uint64_t pte = vm.pte(va + 4096);
+  CHECK(pte == ((data.physical + 2 * 4096) | 1 | 1u << 5 | 1u << 6 | 3ull << 48) && vm.pte(va + 2 * 4096) == 0 && vm.pte(va - 4096) == 0);
+  // The root's entry points at the next table by its system address, VALID and nothing else.
+  const AmdCarveOut::Block root = pool.page_at(vm.root_pde() & ~0xFFFull);
+  const uint64_t pde = rig.carve.read32(root, (va >> 39 & 511) * 8) | uint64_t{rig.carve.read32(root, (va >> 39 & 511) * 8 + 4)} << 32;
+  CHECK(root.valid() && (pde & 1) && (pde & 0xFFF) == 1 && pool.page_at(pde & ~0xFFFull).valid());
+  // Refused: a page mapped already (nothing changes), unaligned, past the low half, past the block.
+  CHECK(vm.map(va + 4096, data, 0, 2 * 4096, A{}) == AmdGpuVm::Error::Overlap && vm.pte(va + 2 * 4096) == 0);
+  CHECK(vm.map(va + 8, data, 0, 4096, A{}) == AmdGpuVm::Error::BadAddress && vm.map(1ull << 47, data, 0, 4096, A{}) == AmdGpuVm::Error::BadAddress);
+  CHECK(vm.map((1ull << 47) - 4096, data, 0, 2 * 4096, A{}) == AmdGpuVm::Error::BadAddress && vm.map(0, data, 3 * 4096, 2 * 4096, A{}) == AmdGpuVm::Error::BadAddress);
+  CHECK(vm.map(0, data, 0, 0, A{}) == AmdGpuVm::Error::BadAddress);
+  // Executable and read-only; then out of tables: the root has room but 4 more tables do not fit 4 free pages minus one.
+  CHECK(vm.map(0x1000, data, 0, 4096, A{true, false, true, AmdGpuVm::Mtype::NonCoherent}) == AmdGpuVm::Error::None && vm.tables() == 7);
+  CHECK(vm.pte(0x1000) == (data.physical | 1 | 1u << 4 | 1u << 5) && pool.free_pages() == 1);
+  CHECK(vm.map(0x0000400000000000ull, data, 0, 4096, A{}) == AmdGpuVm::Error::NoMemory && vm.pte(0x0000400000000000ull) == 0);
+  // Unmapped: the page only; NotMapped if part of the range was not mapped.
+  CHECK(vm.unmap(va, 4096) == AmdGpuVm::Error::None && vm.pte(va) == 0 && vm.pte(va + 4096) != 0);
+  CHECK(vm.unmap(va, 2 * 4096) == AmdGpuVm::Error::NotMapped && vm.pte(va + 4096) == 0);
+  // Every table back to the pool, and a page given back twice refused.
+  vm.destroy();
+  CHECK(!vm.valid() && pool.free_pages() == 8 && !pool.give_back(root) && !pool.give_back(data.sub(0, 4096)));
+  // The pool hands out each page once, zeroed.
+  AmdCarveOut::Block pages[8];
+  for (AmdCarveOut::Block& p : pages) {
+    p = pool.take();
+    rig.carve.write32(p, 0, 0x55);
+  }
+  CHECK(!pool.take().valid() && pool.free_pages() == 0 && pages[0].physical != pages[7].physical);
+  CHECK(pool.give_back(pages[3]) && pool.take().physical == pages[3].physical && rig.carve.read32(pages[3], 0) == 0);
+}
+
+// Queues of processes through the MES (with a doorbell page: a user queue moves only on its doorbell).
+static void test_user_queues(const Files& f) {
+  auto run = [&](auto setup, auto check) {
+    Rig rig;
+    std::vector<uint8_t> page(4096, 0);
+    rig.gpu.doorbell_page = &page;
+    setup(rig.gpu);
+    AmdGfx11Device device(rig.gpu, 0x20000, rig.table, rig.carve, &rig.clock);
+    device.set_doorbells(MmioRegion(reinterpret_cast<uint64_t>(page.data()), page.size()));
+    const AmdGfx11Device::Report r = device.start(f.views(), view(f.toc), kVram);
+    check(r, rig.gpu);
+    device.stop();
+    CHECK(rig.gpu.user_queues.empty() && rig.gpu.errors == 0);
+  };
+  run([](FakeGpu&) {}, [](const AmdGfx11Device::Report& r, FakeGpu& gpu) {
+    const auto& u = r.user;
+    CHECK(r.step == AmdGfx11Device::Step::Done && r.user_tried && u.step == Rings::UserStep::Done && gpu.errors == 0);
+    // Two processes in VMIDs the MES handed out, each queue's ring test through its own address space.
+    CHECK(gpu.user_adds == 2 && gpu.user_removes == 2 && u.ring_value[0] == (Rings::kTestValue ^ u.pasid[0]) && u.ring_value[1] == (Rings::kTestValue ^ u.pasid[1]));
+    CHECK(u.pasid[0] != u.pasid[1] && u.doorbell[0] == 0x40 && u.doorbell[1] == 0x42 && u.tables[0] >= 10 && u.tables[1] == u.tables[0]);
+    // The same addresses, each process's own page; the swapped page written and the old one left; the fault on the right address and VMID.
+    CHECK(u.mismatches[0] == 0 && u.mismatches[1] == 0 && u.value[0] != u.value[1] && u.tlb_mismatches == 0 && u.old_page_changed == 0);
+    CHECK(gpu.tlb_flushes == 1 && gpu.mm_vmid_flushes == 1 && u.flushed_vmids == 1u << 8 && u.fault_vmid == 8 && (u.fault_status & (1u << 8)) && (u.fault_status & (1u << 18)) && u.fault_addr_lo == static_cast<uint32_t>(0x0000200000700000ull >> 12));
+    // The faulting queue stops before its fence; once it is removed the other process dispatches as before.
+    CHECK(u.fault_addr_hi == 2 && !u.fault_fenced && u.fault_fence == 2 && u.fence[0] == 1 && u.fence[1] == 1 && u.after_mismatches == 0);
+    CHECK(u.reset && gpu.user_resets == 1 && gpu.removes_of_halted == 0);
+    // Every VMID free again.
+    bool free = true;
+    for (uint32_t v = 8; v < 16; ++v) free &= gpu.vmid_pasid[v] == 0;
+    CHECK(free);
+  });
+  // A TLB flush that does nothing: the dispatch after the swap still writes the old page, and the test says so.
+  run([](FakeGpu& gpu) { gpu.skip_flush_effect = true; }, [](const AmdGfx11Device::Report& r, FakeGpu&) {
+    CHECK(r.step == AmdGfx11Device::Step::UserQueue && r.user.step == Rings::UserStep::TlbFlush && r.user.old_page_changed == 256 && r.user.tlb_mismatches == 256);
+    CHECK(r.dispatch.mismatches == 0 && r.sdma.value == Rings::kTestValue);
+  });
+  // MES firmware with API version 1: the write pointer is given by its address in the process (the fake checks which one it got).
+  run([](FakeGpu& gpu) { gpu.mes_version = 0x1080; }, [](const AmdGfx11Device::Report& r, FakeGpu&) {
+    CHECK(r.step == AmdGfx11Device::Step::Done && r.user.step == Rings::UserStep::Done);
+  });
+}
+
 static void test_failures(const Files& f) {
   {  // The PSP refuses one image: the report names it, nothing after it is loaded.
     Rig rig;
@@ -1032,10 +1380,13 @@ static void test_failures(const Files& f) {
     const AmdGfx11Device::Report r = device.start(f.views(), view(f.toc), kVram);
     CHECK(r.step == AmdGfx11Device::Step::Done && r.doorbells && rig.gpu.errors == 0);
     CHECK(r.gfx.kick == Rings::Status::Kick::Doorbell && r.sdma.kick == Rings::Status::Kick::Doorbell && r.sdma.value == Rings::kTestValue);
+    // The KIQ's three rounds (the user-queue test's TLB flush is through the hubs' registers).
     CHECK(r.kiq.kick == Rings::Status::Kick::Doorbell && rig.gpu.kiq_doorbell_seen == 768 && rig.gpu.maps == 2 && r.mes_used);
-    // The scheduler through its doorbell: three API frames, then three ADD_QUEUEs, each with its status query (128 dwords a frame pair).
-    CHECK(r.mes.kick == Rings::Status::Kick::Doorbell && rig.gpu.sched_doorbell_seen == 768 && rig.gpu.mes_adds == 3);
-    CHECK(r.compute.kick == Rings::Status::Kick::Doorbell && r.dispatch.mismatches == 0 && rig.gpu.threads_run == 256 && rig.gpu.compute_doorbell_seen == 768);
+    // The scheduler through its doorbell: three API frames, three ADD_QUEUEs for the kernel's queues, then two ADD_QUEUEs, a RESET and two REMOVE_QUEUEs
+    // for the user-queue test's, each with its status query (128 dwords a frame pair).
+    CHECK(r.mes.kick == Rings::Status::Kick::Doorbell && rig.gpu.sched_doorbell_seen == 1408 && rig.gpu.mes_adds == 3);
+    CHECK(r.compute.kick == Rings::Status::Kick::Doorbell && r.dispatch.mismatches == 0 && rig.gpu.compute_doorbell_seen == 768);
+    CHECK(r.user_tried && r.user.step == Rings::UserStep::Done && rig.gpu.user_adds == 2 && rig.gpu.user_removes == 2);
     CHECK(rig.gpu.gfx_doorbell_seen == 1280 && rig.gpu.gfx1_doorbell_seen == 256 && rig.gpu.sdma_doorbell_seen == 64 && rig.gpu.clear_states1 == 1);
     device.stop();
     CHECK(rig.gpu.mes_removes == 3 && rig.gpu.unmaps == 0 && !rig.gpu.compute.mapped && rig.gpu.errors == 0);
@@ -1107,6 +1458,8 @@ int main() {
   test_carve_out();
   test_bring_up(f);
   test_mec_fallback(f);
+  test_gpu_vm();
+  test_user_queues(f);
   test_failures(f);
   if (g_failed) { printf("AmdSoc21Test: %d failure(s)\n", g_failed); return 1; }
   printf("AmdSoc21Test passed\n");
