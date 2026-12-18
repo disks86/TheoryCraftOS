@@ -210,6 +210,12 @@ DeviceInfo VenusDevice::info() const {
   // (a slot with no buffer is VK_NULL_HANDLE, robustness2's null descriptor: its attributes read 0, 0, 0 and 0 or 1 as the format has; Vulkan takes bindings of stride 0)
   if (c.null_descriptor) i.features3 |= kFeature3NullVertexBuffers;
   i.features3 |= kFeature3ZeroStride;
+  // (VK_EXT_provoking_vertex's last vertex mode: OpenGL's flat varyings, PipelineDesc::provoking_last)
+  if (c.provoking_vertex_last) i.features3 |= kFeature3ProvokingVertexLast;
+  // (sized points: Vulkan's points are GL's square sprites; largePoints for sizes above 1, the size written by the last stage - the pipeline's when the text writes none -, PointCoord)
+  if (c.large_points) i.features3 |= kFeature3PointSize;
+  // (a point fill: VK_POLYGON_MODE_POINT, fillModeNonSolid, with the point size written - CompileOptions::write_point_size)
+  if (c.fill_mode_non_solid) i.features3 |= kFeature3PolygonModes;
   // (robustBufferAccess: an index that names a vertex past the end of a vertex buffer reads zeros or bytes of that same buffer - each is a VkBuffer of its own -, so
   // nobody has to read a draw's indices first to see that they stay inside)
   if (c.robust_buffer_access) i.features3 |= kFeature3BoundedVertexReads;
@@ -242,6 +248,8 @@ DeviceInfo VenusDevice::info() const {
   i.features3 |= kFeature3InterpolationModes;
   if (i.sample_counts && c.sample_rate_shading)
     i.features3 |= kFeature3MultisampleLoads | kFeature3MultisampleArrays | kFeature3MultisampleDepthLoads | kFeature3SampleShading | kFeature3EvaluateAttributes | kFeature3Coverage;
+  // (gl_CullDistance, TgsiSpirv's CullDistance member after the clip distances; Vulkan's maxCombinedClipAndCullDistances is 8 at least with both features)
+  if (c.shader_cull_distance) i.features4 |= kFeature4CullDistances;
   i.limits.texture_units = kMaxTextureUnits;
   i.limits.vertex_attributes = kMaxVertexAttributes;
   i.limits.varyings = 15;            // (as virgl's: the Direct3D layer's text keeps one more output, the position as written, after them)

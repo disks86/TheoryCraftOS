@@ -206,6 +206,10 @@ D3d9Writer::D D3d9Writer::destination(const Instr::Dst& in) {
       d.type = kTemp, d.number = in.number;
       break;
     case kRastOut:
+      if (in.slot == kSlotPointSize) {   // (the point size: not written out - the SVGA3D device takes no sized points)
+        unsupported_ = true;
+        break;
+      }
       if (sm3_) d.type = kTexCrdOut, d.number = 0;
       else d.type = kRastOut, d.number = 0;
       break;
@@ -516,6 +520,7 @@ NtStatus D3d9Writer::run(List<uint32_t>* out) {
 
 NtStatus D3d9Program::emit_d3d9_tokens(List<uint32_t>* out) const {
   if (uses_feedback_) [[unlikely]] return status::kNotSupported;   // (Direct3D 9 tokens have no residency feedback or per-lookup clamp)
+  if (clip_out_ || cull_out_ || distance_in_count_) [[unlikely]] return status::kNotSupported;   // (nor clip and cull distances: the SVGA3D host's user clip planes are not the shader's)
   D3d9Writer writer(*this, allocator_);
   return writer.run(out);
 }

@@ -86,6 +86,12 @@
 //   ResourceBarrier  count, then for each: type (0 transition, 1 unordered access, 2 aliasing), allocation_index (kNoAllocation: all, for the last two), state before, state after, flags (1 begin only, 2 end only)
 //                    (an allocation made with kAllocTrackState has the state it was left in; a transition names it, and what uses the allocation after that needs it in a state that allows the use)
 //   BindUav          slot, allocation_index, offset, size   (a storage buffer for compute shaders, outside a pass: slot below kMaxStorageBuffers, a kAllocUnorderedAccess buffer, offset and size multiples of 4)
+//   BindConstantBuffer stage, slot, allocation_index, offset, size   (the adapter's kFeature3BoundConstantBuffers, inside a pass or outside: constant buffer `slot` (below 14) of `stage`
+//                    (a graphics::ShaderStage: 0 vertex, 1 pixel, 2 compute, 3 geometry, 4 hull, 5 domain) - cb<slot> of the stage's shaders that were made with it in
+//                    ShaderDesc::bound_constant_buffers - is `size` bytes of the buffer from `offset`: a multiple of 256 (kConstantBufferOffsetAlignment), a multiple of 16 of at most 65536
+//                    (kMaxBoundConstantBytes), inside the buffer; a kAllocConstantBuffer, vertex, index, unordered access or stream output buffer, not a heap. kNoAllocation, with an offset
+//                    and size of 0, leaves the slot with nothing. A shader reads 0 past the end of what is bound, past its declared size, and from a slot with nothing bound; the
+//                    stream starts with nothing bound)
 //   Dispatch         groups_x, groups_y, groups_z   (outside a pass, with a compute pipeline bound by BindPipeline and every storage slot its shader uses bound; each count at most kMaxDispatchGroups)
 //   ResolveRegion    destination_index, source_index   (outside a pass: the samples of a multisampled colour render target averaged into an ordinary image of the same format and size, the adapter's kFeatureMultisample)
 //                    [, mode]: a graphics::ResolveMode; or kResolveCopySamples and then x, y, width, height of the source's region and x, y in the destination: every sample of the region
@@ -228,6 +234,7 @@ enum class Op : uint16_t {
   SetViewInstance = 58,
   SetShadingRate = 59,
   CopyTiles = 48,    // (numbered apart from the ones other work is adding)
+  BindConstantBuffer = 64,   // (the bound constant buffers, numbered apart as well)
 };
 constexpr uint32_t kMaxViewInstances = 4;   // D3D12_MAX_VIEW_INSTANCE_COUNT
 constexpr uint32_t kResolveCopySamples = 16;   // ResolveRegion's mode word for a copy of samples (past the graphics::ResolveMode values)
@@ -245,6 +252,8 @@ constexpr uint32_t kDecodeHistogram = 0x31474844;    // 'DHG1': DecodeFrame's hi
 
 // How the vertices (or indices) of a draw make triangles (D3D10 IASetPrimitiveTopology / D3D9 primitive types); the default is a list. A strip or fan is expanded to a list of
 // triangles by the kernel, so any device draws it; with an index buffer the index 0xFFFF (0xFFFFFFFF for 32-bit indices) ends a strip and starts the next.
+// (strips and fans are drawn as lists the kernel makes, each triangle in the order that keeps the strip's winding and puts the provoking vertex - the pipeline's
+// provoking_last, kFeature3ProvokingVertexLast - where the device takes it: docs/Direct3DKernelMode.md "OpenGL's rasterizer state")
 enum class Topology : uint32_t { TriangleList = 0, TriangleStrip = 1, TriangleFan = 2, LineList = 3, LineStrip = 4, PointList = 5, LineListAdjacency = 0x100, TriangleListAdjacency = 0x101 };   // (the adjacency lists need a geometry shader that takes them: kFeatureGeometryShaders)   // (lines and points: kFeatureLines of the adapter)
 
 // A list of patches of `n` control points (1 .. graphics::kMaxPatchControlPoints), for a pipeline with a hull and a domain shader (the adapter's kFeatureTessellation): Topology value kPatchListBase + n.
@@ -456,6 +465,10 @@ class CommandWriter {
     packet(Op::CopyTiles, {direction, reserved, first_tile, tile_count, buffer, offset});
   }
   void bind_uav(uint32_t slot, uint32_t allocation, uint32_t offset, uint32_t size) { packet(Op::BindUav, {slot, allocation, offset, size}); }
+  // Constant buffer `slot` of `stage` is `size` bytes of the buffer allocation from `offset`; kNoAllocation (offset and size 0) leaves it with nothing.
+  void bind_constant_buffer(graphics::ShaderStage stage, uint32_t slot, uint32_t allocation, uint32_t offset = 0, uint32_t size = 0) {
+    packet(Op::BindConstantBuffer, {static_cast<uint32_t>(stage), slot, allocation, offset, size});
+  }
   void bind_uav_image(uint32_t slot, uint32_t allocation, uint32_t level = 0, uint32_t first_layer = 0, uint32_t layer_count = 1, Format view = Format::Unknown) {
     packet(Op::BindUavImage, {slot, allocation, level, first_layer, layer_count, static_cast<uint32_t>(view)});
   }

@@ -99,10 +99,15 @@ class VirtioGpu : public FramebufferGpu, public IMonitorSource {
   // The colour targets the host blends with two sources (dual-source blending; 0: none), and how many viewports a draw has (GL_MAX_VIEWPORTS; 0 when it did not say).
   uint32_t virgl_max_dual_source_targets() const { return has_3d_ ? virgl_max_dual_source_ : 0; }
   uint32_t virgl_max_viewports() const { return has_3d_ ? virgl_max_viewports_ : 0; }
+  // The constant buffers a stage of the host's shaders has (virgl_caps_v1's max_uniform_blocks: the host's GL_MAX_VERTEX_UNIFORM_BLOCKS + 1, the + 1 for SET_CONSTANT_BUFFER's buffer 0;
+  // 0 when it did not say).
+  uint32_t virgl_max_uniform_blocks() const { return has_3d_ ? virgl_max_uniform_blocks_ : 0; }
   // Geometry shaders are core in OpenGL 3.2 / GLSL 1.50.
   // Tessellation is core in OpenGL 4.0 / GLSL 4.00.
   bool virgl_has_tessellation() const { return has_3d_ && virgl_glsl_level_ >= 400; }
   bool virgl_has_geometry() const { return has_3d_ && virgl_glsl_level_ >= 150; }
+  // gl_CullDistance (ARB_cull_distance, core in GL 4.5): virglrenderer says glsl_level 10 times the host's GL version, so 450 and above have it.
+  bool virgl_has_cull_distance() const { return has_3d_ && virgl_glsl_level_ >= 450; }
   bool virgl_has_compute() const { return has_3d_ && virgl_glsl_level_ >= 430; }
   uint32_t context_id() const { return kContextId; }
   uint32_t allocate_resource_id() { return __atomic_fetch_add(&next_resource_, 1u, __ATOMIC_RELAXED); }   // (the 3D device makes resources from several threads)
@@ -288,7 +293,7 @@ class VirtioGpu : public FramebufferGpu, public IMonitorSource {
   void read_capsets();
 
   bool has_3d_ = false;
-  uint32_t virgl_bset_ = 0, virgl_glsl_level_ = 0, virgl_max_samples_ = 0, virgl_max_texture_2d_ = 0, virgl_max_dual_source_ = 0, virgl_max_viewports_ = 0;
+  uint32_t virgl_bset_ = 0, virgl_glsl_level_ = 0, virgl_max_samples_ = 0, virgl_max_texture_2d_ = 0, virgl_max_dual_source_ = 0, virgl_max_viewports_ = 0, virgl_max_uniform_blocks_ = 0;
   uint32_t virgl_sampler_mask_[16] = {}, virgl_render_mask_[16] = {};
   uint32_t next_resource_ = 1;
   uint64_t resource_bytes_ = 0;   // live 3D resources, see add_resource_bytes()

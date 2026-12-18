@@ -76,10 +76,21 @@ struct CompileOptions {
   ValueType color_type[8] = {};
   // Image formats when the declaration has none (the ImageFormat of what is bound; None: the format-less access).
   ImageFormat image_format[kMaxImages] = {};
-  // The last stage before the rasterizer writes PointSize = 1.0 (for point primitives, as Vulkan needs a size; TGSI producers never write one).
+  // The last stage before the rasterizer writes PointSize = point_size (for point primitives, as Vulkan needs a size) when the text writes none; with ignore_text_point_size the text's
+  // PSIZE output is replaced by point_size as well (a pipeline without sized points: graphics::PointState, whose points are one pixel whatever the shader writes).
   bool write_point_size = false;
-  // The clip distances of the gl_PerVertex block (0 or 8, the same in every stage of the pipeline); clip_mask: those that clip (the others are written 1.0).
+  bool ignore_text_point_size = false;
+  float point_size = 1.0f;
+  // A fragment shader's PCOORD input (gl_PointCoord: Vulkan's origin is the upper left) is turned to the lower left origin (y = 1 - y).
+  bool point_coord_lower_left = false;
+  // The clip and cull distances (graphics::kMaxClipDistances in all), the same in every stage of the pipeline: the lengths of gl_PerVertex's ClipDistance and
+  // CullDistance arrays (and of a fragment shader's ClipDistance / CullDistance inputs). TGSI packs them in CLIPDIST[0].xyzw, CLIPDIST[1].xyzw: packed component
+  // el < clip_distances is ClipDistance[el], clip_distances <= el < clip_distances + cull_distances is CullDistance[el - clip_distances], the others are dropped
+  // (written) or 0 (read). A text whose NUM_CLIPDIST_ENABLED / NUM_CULLDIST_ENABLED says more than these is refused.
   uint32_t clip_distances = 0;
+  uint32_t cull_distances = 0;
+  // Of the clip distances, those that clip (bit el); the others are written 1.0. Only the last stage before the rasterizer is given a mask: an earlier one
+  // (0xFF) hands what it writes to the next stage as it is.
   uint8_t clip_mask = 0xFF;
   // A fragment shader with dual-source blending: COLOR[1] is location 0, index 1.
   bool dual_source = false;
@@ -130,6 +141,14 @@ struct CompileResult {
   bool sview_buffer[kMaxSviews] = {};          // SVIEW[u] is a texel buffer
   bool sview_multisampled[kMaxSviews] = {};
 };
+
+// What one stage's text says of the clip and cull distances: its NUM_CLIPDIST_ENABLED / NUM_CULLDIST_ENABLED, or eight clip distances for a text that writes
+// CLIPDIST without saying either (one that only reads them - a later stage, a fragment shader - says nothing). The pipeline's CompileOptions::clip_distances /
+// cull_distances are the largest of its stages'.
+struct DistanceCounts {
+  uint32_t clip = 0, cull = 0;
+};
+[[nodiscard]] DistanceCounts distance_counts(const Program& program);
 
 // Compiles `program` (parsed TGSI). False with result->error set when it uses something this compiler cannot express exactly.
 [[nodiscard]] bool compile_spirv(const Program& program, const CompileOptions& options, CompileResult* result);

@@ -50,6 +50,10 @@ namespace graphics {
 // checks the pipelines and bindings it is given against those, never against the capacities.
 constexpr uint32_t kMaxVertexAttributes = 16;
 constexpr uint32_t kMaxVaryings = 16;           // values passed from the vertex to the fragment shader
+// Clip and cull distances (kFeatureClipDistances, kFeature4CullDistances): what the last stage before the rasterizer writes, eight floats at most in all (Direct3D 11's
+// D3D11_CLIP_OR_CULL_DISTANCE_COUNT, in at most two registers: D3D11_CLIP_OR_CULL_DISTANCE_ELEMENT_COUNT), packed as TGSI packs them in CLIPDIST[0] and CLIPDIST[1] - the clip
+// distances first, the cull distances after them (ShaderIo::distance, GraphicsPipelineDesc::clip_distances / cull_distances).
+constexpr uint32_t kMaxClipDistances = 8;
 constexpr uint32_t kMaxVertexBuffers = 8;       // vertex buffers (input slots) bound at once
 // The most a command buffer may carry as shader constants; what a device really takes is DeviceInfo::max_push_constant_bytes (most take 128: eight vec4s). 960 vec4s:
 // with the rows the device fills after them (kSamplerCompareRegister .. kRasterizerRegister) a shader's constants stay under 1024 vec4s, what every GL 4 host
@@ -92,6 +96,7 @@ enum BufferUsage : uint32_t {
   // With kBufferStorage: only the GPU reads what is in it. It is written with IBuffer::write() alone; map() may be empty, and what it holds at first is undefined. A device whose GPU
   // has memory of its own keeps such a buffer there, where the shaders read it many times as fast; the others ignore this.
   kBufferGpuOnly = 1u << 4,
+  kBufferConstant = 1u << 5,   // kFeature3BoundConstantBuffers: a shader stage's constant buffer (bind_constant_buffer; virgl's uniform buffer)
 };
 
 constexpr uint64_t kBufferTileBytes = 65536;   // a tile of a tiled buffer (IBuffer::set_residency): Direct3D's 64 KiB
@@ -595,6 +600,13 @@ struct ShaderIo {
   // The shading rate of the primitive (SV_ShadingRate, kFeature2ShadingRate): written by a vertex or geometry shader, a D3D12_SHADING_RATE value (see ShadingRate below); the primitive takes
   // its first vertex's. It counts only where the combiners of set_shading_rate take it.
   uint32_t shading_rate = 0;
+  // The point's size in pixels (kFeature3PointSize; Direct3D 9's PSIZE, OpenGL's gl_PointSize, the DXBC signature's kDxbcNamePointSize): written by the last stage before the rasterizer
+  // when its module says so (ShaderModuleDesc::writes_point_size). Used only by a pipeline with GraphicsPipelineDesc::points.enable, for its points.
+  float point_size = 0.0f;
+  // The clip and cull distances (SV_ClipDistance / SV_CullDistance, gl_ClipDistance / gl_CullDistance), packed as kMaxClipDistances says: of the last stage before the rasterizer, those
+  // GraphicsPipelineDesc::clip_distances names cut the primitives and those cull_distances names cull them; of an earlier stage they are handed to the next one (a geometry shader's
+  // GeometryInputData::distance, a hull shader's HullInputData::distance, a domain shader's control points), as a varying would be.
+  float distance[kMaxClipDistances] = {};
 };
 
 // --- Storage images (DeviceInfo::features2 kFeature2StorageImages) -----------
@@ -750,6 +762,12 @@ struct FragmentContext {
   const void* evaluate_user = nullptr;
   // Where a shader that writes SV_Coverage (ShaderModuleDesc::writes_coverage) puts its mask: the samples its result reaches are only those of the coverage that are set in it.
   uint32_t* coverage_out = nullptr;
+  // The fragment's place in the point being drawn (kFeature3PointSize, a pipeline with points.enable: OpenGL's gl_PointCoord, the DXBC kDxbcNamePointCoord input): x from 0 at the point's
+  // left edge to 1 at its right, y from 0 at its top to 1 at its bottom (PointState::lower_left: from 0 at the bottom), at the pixel's centre. (0, 0) for the other primitives.
+  float point_x = 0.0f, point_y = 0.0f;
+  // The clip and cull distances (ShaderIo::distance) of the primitive's three vertices, in the order of vertex_varyings, as their last stage before the rasterizer wrote them: a fragment
+  // shader that reads SV_ClipDistance / SV_CullDistance interpolates them by `barycentrics` (they are perspective-correct varyings). Null where the device gives none.
+  const float* vertex_distances[3] = {};
 };
 using VertexShaderFnEx = void (*)(const Vec4* attributes, const uint8_t* constants, const VertexContext& context, ShaderIo* out);
 using FragmentShaderFnEx = bool (*)(const Vec4* varyings, const FragmentContext& context, const uint8_t* constants, const ITextureSet& textures, Vec4* color);
@@ -761,11 +779,13 @@ enum class GeometryPrimitive : uint8_t { Point, Line, Triangle, LineAdjacency, T
 constexpr uint32_t kMaxGeometryInputVertices = 6;
 enum class GeometryTopology : uint8_t { PointList, LineStrip, TriangleStrip };
 constexpr uint32_t kMaxGeometryVertices = 64;   // the most a module's maximum may be
-// Stream output (kFeatureStreamOutput): a geometry shader's vertices are written to buffers as well as (or instead of) being drawn. A geometry shader may have up to kMaxGeometryStreams
+// Stream output (kFeatureStreamOutput): the vertices of the last stage before the rasterizer - the geometry shader, else the domain shader, else the vertex shader - are written to buffers
+// as well as (or instead of) being drawn. A geometry shader may have up to kMaxGeometryStreams
 // output streams (with more than one, each stream is a list of points); each entry of a pipeline's declaration takes `component_count` components from `start_component` of one output of the
 // vertices of `stream` - output 0 the position (as the shader wrote it, +Y up), output n (1 .. kMaxVaryings) varying n - 1 - and puts them, one after the other with the entries before it
 // for the same buffer, in each record of that buffer (a record is `stride` bytes, the components 32-bit floats). A strip is written as a list: a triangle strip as triangles, with the
-// vertices of every second one swapped as for drawing, a line strip as lines; a primitive that does not fit in a buffer is not written (nor is any after it).
+// vertices of every second one swapped as for drawing, a line strip as lines (without a geometry shader the kernel hands the device lists: strips and fans in the order of their provoking
+// vertex, see Adapter.cpp draw_expanded); a primitive that does not fit in a buffer is not written (nor is any after it).
 constexpr uint32_t kMaxGeometryStreams = 4, kMaxStreamOutputEntries = 16, kMaxStreamOutputBuffers = 4;
 constexpr uint64_t kStreamOutputAppend = ~uint64_t{0};   // bind_stream_output's offset for "where the buffer's last stream output ended"
 constexpr uint64_t kStreamOutputNoEnd = ~uint64_t{0};    // bind_stream_output's end for "the buffer's end"
@@ -778,6 +798,7 @@ struct GeometryInputData {
   const ITextureSet* textures = nullptr;    // the textures bound for the draw (kFeatureTexelAccess): read at a level the shader names, as a vertex shader does
   Vec4 position[kMaxGeometryInputVertices];
   Vec4 varying[kMaxGeometryInputVertices][kMaxVaryings];
+  float distance[kMaxGeometryInputVertices][kMaxClipDistances] = {};   // each vertex's ShaderIo::distance (gl_in[].gl_ClipDistance)
   uint32_t primitive_id = 0;   // the number of the primitive in the draw
   uint32_t instance_id = 0;    // SV_GSInstanceID: which of the shader's instances this run is (it runs geometry_instances times for each primitive)
   uint32_t view_id = 0;        // SV_ViewID (kFeature2ViewInstancing)
@@ -811,6 +832,7 @@ struct HullInputData {
   uint32_t view_id = 0;        // SV_ViewID (kFeature2ViewInstancing)
   Vec4 position[kMaxPatchControlPoints];
   Vec4 varying[kMaxPatchControlPoints][kMaxVaryings];
+  float distance[kMaxPatchControlPoints][kMaxClipDistances] = {};   // each control point's ShaderIo::distance
 };
 struct HullOutputData {
   const ByteView* storage = nullptr;                // (the domain shader's views of buffers: the draw's)
@@ -833,9 +855,21 @@ constexpr uint32_t kMaxSrvBuffers = 128;                          // t0 .. t127 
 // The hidden counters of u0 .. u63 (append and consume buffers, counter views: imm_atomic_alloc / imm_atomic_consume): one 32-bit word each, a storage buffer bound like the others in
 // slot kCounterSlotBase + n (read and written by the shaders that have the counter of u<n>).
 constexpr uint32_t kCounterSlotBase = kMaxUavBuffers + kMaxSrvBuffers;
-constexpr uint32_t kMaxStorageBuffers = kCounterSlotBase + kMaxUavBuffers;
-// Whether storage slot `slot` is written by shaders (an unordered access view or a counter) or only read (a shader resource view of a buffer).
-constexpr bool storage_slot_writable(uint32_t slot) { return slot < kMaxUavBuffers || (slot >= kCounterSlotBase && slot < kMaxStorageBuffers); }
+// The bound constant buffers (kFeature3BoundConstantBuffers, ICommandBuffer::bind_constant_buffer): cb0 .. cb13 of each of the six stages, read-only storage buffers in the slots after
+// the counters - stage s's cb<n> in slot constant_buffer_slot(s, n) -, so that a stage's shader reads them as it reads its other storage buffers. Each is at most
+// kMaxBoundConstantBytes (Direct3D 11's 4096 vec4s, the 64 KiB of GL_MAX_UNIFORM_BLOCK_SIZE on desktop hosts), starts at a multiple of kConstantBufferOffsetAlignment in its buffer
+// (Direct3D 11.1's 256 bytes, GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT) and is a whole number of vec4s.
+constexpr uint32_t kMaxBoundConstantBuffers = 14;
+constexpr uint32_t kShaderStageCount = 6;
+constexpr uint32_t kMaxBoundConstantBytes = 65536;
+constexpr uint32_t kConstantBufferOffsetAlignment = 256;
+constexpr uint32_t kConstantBufferSlotBase = kCounterSlotBase + kMaxUavBuffers;
+constexpr uint32_t kMaxStorageBuffers = kConstantBufferSlotBase + kShaderStageCount * kMaxBoundConstantBuffers;
+// The storage slot of constant buffer `n` (below kMaxBoundConstantBuffers) of `stage`.
+constexpr uint32_t constant_buffer_slot(ShaderStage stage, uint32_t n) { return kConstantBufferSlotBase + static_cast<uint32_t>(stage) * kMaxBoundConstantBuffers + n; }
+constexpr bool constant_buffer_slot_of(uint32_t slot) { return slot >= kConstantBufferSlotBase && slot < kMaxStorageBuffers; }
+// Whether storage slot `slot` is written by shaders (an unordered access view or a counter) or only read (a shader resource view of a buffer, a bound constant buffer).
+constexpr bool storage_slot_writable(uint32_t slot) { return slot < kMaxUavBuffers || (slot >= kCounterSlotBase && slot < kConstantBufferSlotBase); }
 // A set of slot numbers (bit n: slot n), for the slot spaces above 32.
 template <uint32_t N>
 struct SlotMask {
@@ -888,11 +922,16 @@ enum class EuProgram : uint8_t { None, ColoredVertex, ColoredFragment, TexturedV
 // what is bound to IMAGE[k], IMGOFS<k> / IMGLEN<k> for the first element and the element count of a view of a buffer bound there, TBOFS<k> / TBLEN<k> for the elements the device's view of
 // SVIEW[kTgsiTexelViewBase + k] starts before the view's first (0 when the host's view starts there) and the view's element count: the device writes the numbers in their places.
 constexpr uint32_t kTgsiMaxBuffers = 32, kTgsiMaxImages = 32, kTgsiMaxTexelViews = 16, kTgsiTexelViewBase = kMaxTextureUnits;
+// The bound constant buffers (kFeature3BoundConstantBuffers): bit n of constant_buffers says the text declares CONST[n + 1][0 .. constant_rows[n] - 1], the stage's cb<n>, which the device
+// binds from storage slot constant_buffer_base + n (constant_buffer_slot of the module's stage; virgl's SET_UNIFORM_BUFFER of index n + 1). CONST[0] stays the push constants.
 struct TgsiBindings {
   uint16_t storage[kTgsiMaxBuffers] = {};
   uint16_t images[kTgsiMaxImages] = {};
   uint16_t texels[kTgsiMaxTexelViews] = {};
   uint32_t storage_count = 0, image_count = 0, texel_count = 0;
+  uint16_t constant_buffers = 0;
+  uint16_t constant_buffer_base = 0;
+  uint16_t constant_rows[kMaxBoundConstantBuffers] = {};
 };
 
 struct ShaderModuleDesc {
@@ -959,6 +998,9 @@ struct ShaderModuleDesc {
   uint8_t position_location = kAtCentre;
   bool sample_shading = false;
   bool writes_coverage = false;
+  // The module (a vertex, geometry or domain shader) writes ShaderIo::point_size (kFeature3PointSize): with GraphicsPipelineDesc::points.enable, when it is the last stage before the
+  // rasterizer, its points are that size (clamped to the pipeline's range) instead of points.size. A device without the feature refuses the module.
+  bool writes_point_size = false;
 };
 
 class IShaderModule {
@@ -1083,8 +1125,31 @@ constexpr uint32_t apply_logic_op(LogicOp op, uint32_t s, uint32_t d) {
 }
 
 // How triangles are filled (kFeature2RasterizerState): Wireframe draws the edges of each triangle that is not culled as lines (an edge the clipping or a strip's split made inside a
-// polygon is not drawn), with the triangle's depth and depth bias.
-enum class FillMode : uint8_t { Solid, Wireframe };
+// polygon is not drawn), with the triangle's depth and depth bias. Point (kFeature3PolygonModes; OpenGL's glPolygonMode GL_POINT) draws each vertex of a triangle that is not culled
+// as a point - culling first, as OpenGL does -, drawn as the pipeline draws points (PointState), front or back facing as the triangle is; a vertex the clipping made is not drawn, nor
+// is a vertex the clipping removed.
+enum class FillMode : uint8_t { Solid, Wireframe, Point };
+constexpr uint32_t kFillModeCount = 3;
+
+// How points are drawn (kFeature3PointSize; OpenGL's point rasterization without antialiasing, Direct3D 9's point size and point sprites). Without `enable` a point is the one pixel its
+// position falls in, as Direct3D 10+ draws it. With it a point of size s (the last stage's ShaderIo::point_size when its module writes one, else `size`, clamped to min_size ..
+// max_size and then to 1 .. kMaxPointSize) is the square of side s centred on the vertex: it covers every pixel whose centre lies inside the square (a centre on its left or top edge
+// is inside, on its right or bottom edge outside), each such pixel - every sample of it - is shaded once with every varying the vertex's, and FragmentContext::point_x / point_y say
+// where in the square the pixel's centre is (OpenGL's gl_PointCoord; lower_left: y runs up from the bottom, GL_POINT_SPRITE_COORD_ORIGIN GL_LOWER_LEFT).
+constexpr float kMaxPointSize = 256.0f;
+struct PointState {
+  bool enable = false;
+  bool lower_left = false;
+  float size = 1.0f;
+  float min_size = 0.0f, max_size = kMaxPointSize;
+  // The size a point of the size `size` the shader or the pipeline gave is drawn with.
+  float clamp(float s) const {
+    s = s > min_size ? s : min_size;
+    s = s < max_size ? s : max_size;
+    s = s > 1.0f ? s : 1.0f;
+    return s < kMaxPointSize ? s : kMaxPointSize;   // (a NaN of the shader takes min_size: the first comparison does not hold)
+  }
+};
 
 // Depth bias (kFeature2RasterizerState), as Direct3D 10+ defines it: what is added to the depth of every fragment of a triangle is
 //   bias = constant * r + slope * max(|dz/dx|, |dz/dy|)   (the slope of the triangle's window-space depth, per pixel)
@@ -1148,7 +1213,8 @@ struct GraphicsPipelineDesc {
   bool alpha_to_coverage = false;
   // kFeatureGeometryShaders: a geometry shader module run between the vertex and fragment shaders (nullptr: none). What it takes must be what the draws make (triangles, lines or points).
   const IShaderModule* geometry_shader = nullptr;
-  // kFeatureStreamOutput, with a geometry shader: where the vertices it emits are also written (see StreamOutputEntry), and which stream is drawn (-1: none).
+  // kFeatureStreamOutput: where the vertices of the last stage before the rasterizer (the geometry shader's emits, else the domain or vertex shader's) are also written (see
+  // StreamOutputEntry), and which stream is drawn (-1: none; without a geometry shader 0 or -1).
   uint32_t stream_output_count = 0;
   StreamOutputEntry stream_output[kMaxStreamOutputEntries] = {};
   uint32_t stream_output_stride[kMaxStreamOutputBuffers] = {};
@@ -1168,9 +1234,14 @@ struct GraphicsPipelineDesc {
   bool independent_blend = false;
   BlendState target_blend[kMaxColorTargets - 1];
   uint32_t color_target_count = 1;                    // kFeatureMultipleTargets: how many colour outputs the fragment shader writes (the render pass must have at least as many images); blend state applies to each
-  // kFeatureClipDistances: which clip distances the last stage before the rasterizer writes (TGSI: CLIPDIST[0] .x .. .w are 0 .. 3, CLIPDIST[1] 4 .. 7) cut the primitives:
-  // bit i, distance i (what is below zero is cut away).
+  // kFeatureClipDistances: which clip distances the last stage before the rasterizer writes (ShaderIo::distance; TGSI: CLIPDIST[0] .x .. .w are 0 .. 3, CLIPDIST[1] 4 .. 7) cut the
+  // primitives: bit i, distance i. A triangle or line is cut where the distance, interpolated linearly in clip space along its edges, is 0, and what is below zero is dropped (every
+  // varying, the depth and the other distances interpolated at the new corners); a point whose distance is below zero is dropped.
   uint8_t clip_distances = 0;
+  // kFeature4CullDistances: which of the distances are cull distances (bit i, distance i; none of clip_distances' bits): a primitive all of whose vertices have one of them below zero
+  // is not drawn (OpenGL's gl_CullDistance, Direct3D's SV_CullDistance; a NaN is not below zero). A TGSI text says how many with NUM_CULLDIST_ENABLED, after its
+  // NUM_CLIPDIST_ENABLED clip distances.
+  uint8_t cull_distances = 0;
   // kFeature2ConservativeRaster: a triangle covers every pixel (and every sample of it) whose square its area overlaps, not only those whose centre or samples it contains - Direct3D's
   // conservative rasterization, tier 1 (the attributes and depth are those of the triangle's plane at the pixel's centre, extrapolated where the centre is outside; degenerate triangles are
   // culled). Lines and points are drawn as without it.
@@ -1192,6 +1263,15 @@ struct GraphicsPipelineDesc {
   // passes of single-sample images and with no depth or stencil test or write, multisample and alpha_to_coverage off (Direct3D's rules for it); lines and points are drawn as without it
   // (aliased lines cover all of a pixel or none of it; the quadrilateral ones are triangles and take it).
   uint32_t forced_samples = 0;
+  // kFeature3ProvokingVertexLast: a flat (nointerpolation) varying takes the value of the primitive's last vertex - OpenGL's provoking vertex, Vulkan's
+  // VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT - instead of its first (Direct3D's leading vertex). The primitives are those of the list the device draws: a strip or fan the kernel expanded
+  // gives each triangle its vertices in the order that makes this OpenGL's provoking vertex of the strip's or fan's triangle (Topology, CommandStream.hpp).
+  bool provoking_last = false;
+  // kFeature3SeparateFillModes: back faces filled as back_fill_mode, front faces as fill_mode (OpenGL's glPolygonMode with GL_FRONT and GL_BACK apart). Without it both are fill_mode.
+  bool separate_back_fill = false;
+  FillMode back_fill_mode = FillMode::Solid;
+  // kFeature3PointSize: how points are drawn - PointList draws, FillMode::Point and a geometry or domain shader's points (PointState).
+  PointState points;
 };
 
 class IPipeline {
@@ -1209,7 +1289,7 @@ class IPipeline {
 
 enum class IndexType : uint8_t { Uint16, Uint32 };
 
-// What the vertices of a draw make (set_primitive_topology, DeviceFeature kFeatureLines for anything but triangles). Lines and points are one pixel wide.
+// What the vertices of a draw make (set_primitive_topology, DeviceFeature kFeatureLines for anything but triangles). Lines are one pixel wide (LineMode), points one pixel unless the pipeline sizes them (PointState).
 enum class ResolveMode : uint8_t { Average, Sample0, Min, Max };
 enum class QueryKind : uint8_t { Occlusion, OcclusionPredicate, IaVertices, IaPrimitives, VsInvocations, PsInvocations, Timestamp, SoPrimitivesWritten, SoPrimitivesNeeded, TimestampFrequency, TimestampDisjoint,
                                  PipelineStatistics };
@@ -1383,6 +1463,13 @@ class ICommandBuffer {
   virtual void bind_storage_buffer(uint32_t slot, IBuffer* buffer, uint64_t offset, uint64_t size) {
     (void)slot, (void)buffer, (void)offset, (void)size;
   }
+  // Bound constant buffers (kFeature3BoundConstantBuffers), inside a render pass or outside: makes `size` bytes of `buffer` from `offset` constant buffer `slot` (below
+  // kMaxBoundConstantBuffers) of `stage` for the draws and dispatches that follow; nullptr unbinds it. `offset` is a multiple of kConstantBufferOffsetAlignment, `size` a multiple of 16 of at
+  // most kMaxBoundConstantBytes. A shader reads 0 past the end of what is bound, and everywhere in a slot with nothing bound. The command buffers that keep the storage slots
+  // (CommandRecorder) record it as bind_storage_buffer of constant_buffer_slot(stage, slot); a device without the feature ignores it.
+  virtual void bind_constant_buffer(ShaderStage stage, uint32_t slot, IBuffer* buffer, uint64_t offset, uint64_t size) {
+    (void)stage, (void)slot, (void)buffer, (void)offset, (void)size;
+  }
   virtual void dispatch(uint32_t groups_x, uint32_t groups_y, uint32_t groups_z) { (void)groups_x, (void)groups_y, (void)groups_z; }
   // Storage images (kFeature2StorageImages; inside a pass kFeature2StorageImagesInDraws, for pixel shaders): makes `view` of `image` (a kImageStorage image; nullptr unbinds) slot
   // 0 .. kMaxStorageImages - 1 for the dispatches and draws that follow. What the shaders write is in the image after the submit. A device without the feature ignores it.
@@ -1401,7 +1488,7 @@ class ICommandBuffer {
   // Timestamp (kFeatureTimestampQueries): the time the query ends, in nanoseconds of a clock that never goes back (the software rasterizer's is a count that goes up by 1000 for each timestamp, unless the
   // kernel gives it a clock). TimestampFrequency (kFeatureTimestampQueries) is the ticks a second of the timestamps (1000000000: they are nanoseconds) and TimestampDisjoint 1 if the clock was
   // interrupted (a frequency change, a reset) while the query was open, else 0: a device that cannot tell says 0. Neither needs a draw. SoPrimitivesWritten / SoPrimitivesNeeded (kFeatureStatisticsQueries with kFeatureStreamOutput), of the output stream `stream`: the primitives the draws between begin and
-  // end wrote to stream output buffers, and those the geometry shader made for that stream, whether or not they fit. PipelineStatistics has kPipelineStatisticCount values (PipelineStatistic):
+  // end wrote to stream output buffers, and those the last stage before the rasterizer made for that stream, whether or not they fit. PipelineStatistics has kPipelineStatisticCount values (PipelineStatistic):
   // the vertices and primitives assembled, the vertex shader runs, the geometry shader runs (once for each primitive and instance it takes) and the primitives it made (on every stream), the
   // primitives given to the clipper and those that came out of it (not wholly outside the view volume), the fragment shader runs, the hull shader runs (one a patch), the domain shader runs and
   // the compute shader threads the dispatches ran.
@@ -1474,7 +1561,7 @@ enum DeviceFeature : uint32_t {
   kFeatureTextureKinds = 1u << 8,      // ImageDesc::kind other than Texture2D, layer_count / write_layer_pixels / read_layer_pixels, ITextureSet::sample_volume
   kFeatureOcclusionQueries = 1u << 7,  // ICommandBuffer::begin_occlusion_query / end_occlusion_query / occlusion_result
   kFeatureMultipleTargets = 1u << 5,   // RenderPassBegin::extra_colors and GraphicsPipelineDesc::color_target_count
-  kFeatureClipDistances = 1u << 28,    // GraphicsPipelineDesc::clip_distances (TGSI shaders' CLIPDIST outputs)
+  kFeatureClipDistances = 1u << 28,    // GraphicsPipelineDesc::clip_distances (ShaderIo::distance; TGSI shaders' CLIPDIST outputs), read back by fragment shaders (FragmentContext::vertex_distances)
   kFeatureVertexFormats = 1u << 29,    // VertexFormat values other than Float1 .. Float4
   kFeatureCompressedFormats = 1u << 30,   // Format::Bc1Unorm .. Bc3Srgb sampled images (any kind, mip levels): IImage::write_compressed; without it the memory manager decodes them
   kFeatureAddressModes = 1u << 31,     // AddressMode::MirrorRepeat, ClampToBorder and MirrorOnce, SamplerDesc::border
@@ -1568,9 +1655,26 @@ enum DeviceFeature3 : uint32_t {
   // buffer, and nothing else (Vulkan's robustBufferAccess; Direct3D reads zeros there). Whoever records for a device without it must look at the index values of
   // every indexed draw before it runs, since such a device follows an index wherever it points.
   kFeature3BoundedVertexReads = 1u << 26,
+  // Bound constant buffers (ICommandBuffer::bind_constant_buffer, kBufferConstant): a shader's cb0 .. cb13 of up to kMaxBoundConstantBytes each, read from buffers in place of the
+  // push constants (Direct3D 11's fourteen 64 KiB constant buffers a stage, OpenGL's uniform blocks). TgsiBindings::constant_buffers says which a TGSI text declares.
+  kFeature3BoundConstantBuffers = 1u << 27,
   // With kFeature2ShadingRate: the device's coarse pixels stop at 2x2 - the 2x4, 4x2 and 4x4 rates are made 2x2 (Direct3D's AdditionalShadingRatesSupported FALSE; the
   // Venus device on hosts such as RADV whose fragment sizes end there). Without it a device that has the feature takes every rate.
   kFeature3CoarsePixels2x2Only = 1u << 23,
+  // The rasterizer state of OpenGL (bits 28-31, the high end of the range, apart from the ones other work is adding): GraphicsPipelineDesc::provoking_last (flat varyings take the
+  // primitive's last vertex), GraphicsPipelineDesc::points (sized points, the size from the shader - ShaderModuleDesc::writes_point_size - or the pipeline, point sprite coordinates:
+  // FragmentContext::point_x / point_y), FillMode::Point (PolygonModes), and front and back faces filled apart (SeparateFillModes: GraphicsPipelineDesc::separate_back_fill - an OpenGL
+  // core profile host, virgl's, has one glPolygonMode for both).
+  kFeature3SeparateFillModes = 1u << 28,
+  kFeature3ProvokingVertexLast = 1u << 29,
+  kFeature3PointSize = 1u << 30,
+  kFeature3PolygonModes = 1u << 31,
+};
+// The fourth word of features (DeviceInfo::features4), for what DeviceFeature3 has no room left for. Carried as AdapterCaps::features4 and the user-mode KmtCaps::features4.
+enum DeviceFeature4 : uint32_t {
+  // Cull distances (GraphicsPipelineDesc::cull_distances: Direct3D's SV_CullDistance, OpenGL's gl_CullDistance, Vulkan's shaderCullDistance), beside the clip distances of
+  // kFeatureClipDistances, eight of both at most (kMaxClipDistances).
+  kFeature4CullDistances = 1u << 0,
 };
 // The sizes of the CPU renderer's waves (D3D12_FEATURE_DATA_D3D12_OPTIONS1 WaveLaneCountMin / Max): a pixel shader's quad, a compute shader's 32 lanes.
 constexpr uint32_t kWaveLanesPixel = 4, kWaveLanesCompute = 32, kWaveLanesOther = 4;
@@ -1593,6 +1697,7 @@ struct DeviceInfo {
   bool blend_constant = false;              // with kFeatureBlendState: the BlendFactor Constant* factors and BlendState::constant
   uint32_t features2 = 0;                   // DeviceFeature2 bits
   uint32_t features3 = 0;                   // DeviceFeature3 bits
+  uint32_t features4 = 0;                   // DeviceFeature4 bits
   // A multisampled image's samples are numbered as Direct3D's standard pattern (Vulkan's standard sample locations). virgl's host numbers 4x samples otherwise,
   // and the Direct3D layer's TGSI turns the index around for it unless this is set.
   bool d3d_sample_order = false;

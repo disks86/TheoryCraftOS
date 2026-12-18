@@ -114,6 +114,8 @@ class ShaderObject {
   D3d9Program::ImageDim image_dims_[graphics::kMaxImageSlots] = {};
   D3d9Program::ImageReturn image_returns_[graphics::kMaxImageSlots] = {};
   bool writes_layer_ = false;
+  // The clip and cull distances the shader writes (SV_ClipDistance, SV_CullDistance: D3d9Program::clip_distance_count): the pipeline's last stage before the rasterizer gives them to it.
+  uint8_t clip_distances_ = 0, cull_distances_ = 0;
   D3d9Binding d3d9_;              // Direct3D 9 bytecode being interpreted (the module's function finds the program through it)
 };
 
@@ -142,6 +144,8 @@ class PipelineObject {
   // The geometry shader's input (a draw must make triangles, lines or points to match), if the pipeline has one.
   // Does the pipeline blend (any target)? Draws into integer targets must not.
   bool blends() const { return blends_; }
+  // Flat varyings take the last vertex of a primitive (PipelineDesc::provoking_last): a strip or fan is expanded in the order that makes OpenGL's provoking vertex the last one.
+  bool provoking_last() const { return provoking_last_; }
   bool has_geometry() const { return static_cast<bool>(geometry_); }
   // Tessellation: the pipeline has a hull and a domain shader, which take patches of this many control points.
   bool has_tessellation() const { return static_cast<bool>(hull_); }
@@ -178,6 +182,7 @@ class PipelineObject {
   uint32_t stream_output_buffers_ = 0;
   bool compute_ = false;
   bool blends_ = false;
+  bool provoking_last_ = false;
   SharedPointer<ShaderObject> geometry_, hull_, domain_;
   uint32_t tess_input_points_ = 0;
   graphics::GeometryPrimitive geometry_input_ = graphics::GeometryPrimitive::Triangle;

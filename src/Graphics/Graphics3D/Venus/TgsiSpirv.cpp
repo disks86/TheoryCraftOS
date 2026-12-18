@@ -28,6 +28,7 @@ using namespace spirv;
 enum class Ty : uint8_t { F, I, U };
 
 constexpr uint32_t kMaxIn = 64, kMaxOut = 64, kMaxSv = 16, kMaxAddr = 4;
+constexpr uint32_t kMaxDistances = 8;   // clip and cull distances in all (graphics::kMaxClipDistances: CLIPDIST[0], CLIPDIST[1])
 
 // What an input or output register is.
 enum class IoKind : uint8_t {
@@ -38,6 +39,7 @@ enum class IoKind : uint8_t {
   Color,           // a fragment colour (location semantic_index)
   TessOuter, TessInner, Patch, InvocationId, VertexId, InstanceId, TessCoord, BlockId, ThreadId, GridSize, BlockSize, VerticesIn, Helper,
   ViewIndex,       // SV VIEWINDEX: the constants' system row (view instancing as a loop of draws)
+  PointCoord,      // PCOORD: the place in a point (gl_PointCoord, vec2)
   Barycentric,     // BaryCoordKHR / BaryCoordNoPerspKHR (a vec3)
   ShadingRate,     // a fragment's ShadingRateKHR, or a vertex or geometry shader's PrimitiveShadingRateKHR
 };
@@ -251,7 +253,16 @@ class Compiler {
   uint32_t in_vertices_ = 0;          // the length of per-vertex input arrays
   uint32_t out_vertices_ = 0;         // TCS outputs
   uint32_t invocation_var_ = 0;       // TCS: InvocationId (where literal control points are written)
-  uint32_t clip_count_ = 0;
+  // the clip and cull distances (CompileOptions::clip_distances / cull_distances): gl_PerVertex's ClipDistance member 2, CullDistance after it; a fragment shader's
+  // ClipDistance / CullDistance inputs
+  uint32_t clip_count_ = 0, cull_count_ = 0;
+  uint32_t frag_clip_var_ = 0, frag_cull_var_ = 0;
+  uint32_t cull_member() const { return clip_count_ ? 3 : 2; }
+  // Packed distance component el (CLIPDIST[el / 4], component el % 4): a clip distance (el < clip_count_), a cull distance after them, or neither.
+  enum class Distance : uint8_t { None, Clip, Cull };
+  Distance distance_of(uint32_t el) const { return el < clip_count_ ? Distance::Clip : el - clip_count_ < cull_count_ ? Distance::Cull : Distance::None; }
+  // A pointer to packed distance component el of `var` (the gl_PerVertex block or array `v` of them, or the fragment inputs), 0 when it is neither.
+  uint32_t distance_pointer(uint32_t storage, uint32_t var, bool per_vertex, uint32_t v, uint32_t el);
   // resources
   uint32_t constants_ = 0, constants_type_ = 0;
   uint32_t sview_var_[kMaxSviews] = {}, sview_type_[kMaxSviews] = {};
@@ -391,21 +402,33 @@ bool shape_of(Target t, TargetShape* s) {
 // ---- declarations -----------------------------------------------------------------------------------------------------------------------------------
 uint32_t Compiler::per_vertex_block(uint32_t storage, uint32_t array_length) {
   if (!block_struct_) {
-    // gl_PerVertex: the same members in every stage of the pipeline (Position, PointSize, the clip distances when the pipeline has them).
-    const uint32_t members = clip_count_ ? 3 : 2;
-    const uint32_t clip_array = clip_count_ ? b_.t_array(f_, clip_count_) : 0;
+    // gl_PerVertex: the same members in every stage of the pipeline (Position, PointSize, then the clip distances and the cull distances when the pipeline has them).
     block_struct_ = b_.id();
-    if (clip_count_) b_.op(Builder::kGlobals, OpTypeStruct, {block_struct_, f4_, f_, clip_array});
-    else b_.op(Builder::kGlobals, OpTypeStruct, {block_struct_, f4_, f_});
+    uint32_t words[5] = {block_struct_, f4_, f_, 0, 0};
+    uint32_t count = 3;
+    if (clip_count_) words[count++] = b_.t_array(f_, clip_count_);
+    if (cull_count_) words[count++] = b_.t_array(f_, cull_count_);
+    b_.op_list(Builder::kGlobals, OpTypeStruct, words, count);
     b_.decorate(block_struct_, DecBlock);
     b_.member_decorate(block_struct_, 0, DecBuiltIn, {BiPosition});
     b_.member_decorate(block_struct_, 1, DecBuiltIn, {BiPointSize});
-    if (members == 3) b_.member_decorate(block_struct_, 2, DecBuiltIn, {BiClipDistance});
+    if (clip_count_) b_.member_decorate(block_struct_, 2, DecBuiltIn, {BiClipDistance});
+    if (cull_count_) b_.member_decorate(block_struct_, cull_member(), DecBuiltIn, {BiCullDistance});
     if (p_.stage == Stage::Geometry) b_.capability(CapGeometryPointSize);
     if (p_.stage == Stage::TessControl || p_.stage == Stage::TessEval) b_.capability(CapTessellationPointSize);
   }
   const uint32_t type = array_length ? b_.t_array(block_struct_, array_length) : block_struct_;
   return b_.global(storage, type);
+}
+
+uint32_t Compiler::distance_pointer(uint32_t storage, uint32_t var, bool per_vertex, uint32_t v, uint32_t el) {
+  const Distance which = distance_of(el);
+  if (which == Distance::None) return 0;
+  const bool cull = which == Distance::Cull;
+  const uint32_t idx = b_.c_int(static_cast<int32_t>(cull ? el - clip_count_ : el));
+  if (storage == Input && p_.stage == Stage::Fragment) return chain(Input, f_, cull ? frag_cull_var_ : frag_clip_var_, {idx});
+  const uint32_t member = b_.c_int(static_cast<int32_t>(cull ? cull_member() : 2));
+  return per_vertex ? chain(storage, f_, var, {v, member, idx}) : chain(storage, f_, var, {member, idx});
 }
 
 uint32_t Compiler::make_io(uint32_t storage, uint32_t type, uint32_t array_length, uint32_t location, uint32_t builtin, bool flat_int) {
@@ -529,9 +552,21 @@ bool Compiler::declare_input(const Declaration& d) {
         io.kind = IoKind::ShadingRate, io.type = i_, io.value = ValueType::Sint;
         io.var = make_io(Input, i_, 0, 0, BiShadingRateKHR, true);
         break;
+      case Semantic::Pcoord:
+        if (p_.stage != Stage::Fragment) [[unlikely]] return fail("a point coordinate input outside the fragment stage", d.line);
+        io.kind = IoKind::PointCoord, io.type = f2_;
+        io.var = make_io(Input, f2_, 0, 0, BiPointCoord, false);
+        break;
       case Semantic::ClipDist:
         io.kind = IoKind::ClipDist, io.type = f_;
-        if (!per_vertex) [[unlikely]] return fail("a clip distance input outside the geometry and tessellation stages", d.line);
+        if (io.index > 1) [[unlikely]] return fail("a clip distance input past CLIPDIST[1]", d.line);
+        if (p_.stage == Stage::Fragment) {
+          // (gl_ClipDistance / gl_CullDistance in a fragment shader: the interpolated distances, arrays as long as the pipeline's gl_PerVertex ones)
+          if (clip_count_ && !frag_clip_var_) frag_clip_var_ = make_io(Input, b_.t_array(f_, clip_count_), 0, 0, BiClipDistance, false);
+          if (cull_count_ && !frag_cull_var_) frag_cull_var_ = make_io(Input, b_.t_array(f_, cull_count_), 0, 0, BiCullDistance, false);
+          break;
+        }
+        if (!per_vertex) [[unlikely]] return fail("a clip distance input outside the geometry, tessellation and fragment stages", d.line);
         if (!in_block_) in_block_ = per_vertex_block(Input, in_vertices_);
         io.var = in_block_;
         break;
@@ -569,7 +604,8 @@ bool Compiler::declare_output(const Declaration& d) {
         io.var = out_block_;
         break;
       case Semantic::ClipDist:
-        if (io.index > 1 || clip_count_ < 4 * (io.index + 1)) [[unlikely]] return fail("a clip distance output the pipeline has no room for", d.line);
+        if (p_.stage == Stage::Fragment || p_.stage == Stage::Compute) [[unlikely]] return fail("a clip distance output of a fragment or compute shader", d.line);
+        if (io.index > 1 || clip_count_ + cull_count_ <= 4 * io.index) [[unlikely]] return fail("a clip distance output the pipeline has no room for", d.line);
         io.kind = IoKind::ClipDist, io.type = f_;
         if (!out_block_) out_block_ = per_vertex_block(Output, n);
         io.var = out_block_;
@@ -1017,8 +1053,8 @@ uint32_t Compiler::load_input(const Operand& o) {
     case IoKind::ClipDist: {
       uint32_t parts[4];
       for (uint32_t c = 0; c < 4; ++c) {
-        const uint32_t el = io.index * 4 + c;
-        parts[c] = el < clip_count_ ? bitcast(u_, load(f_, chain(Input, f_, io.var, {v, b_.c_int(2), b_.c_int(static_cast<int32_t>(el))}))) : b_.c_uint(0);
+        const uint32_t ptr = distance_pointer(Input, io.var, io.per_vertex, v, io.index * 4 + c);
+        parts[c] = ptr ? bitcast(u_, load(f_, ptr)) : b_.c_uint(0);   // (one the pipeline does not have reads 0)
       }
       return emit(OpCompositeConstruct, u4_, {parts[0], parts[1], parts[2], parts[3]});
     }
@@ -1040,6 +1076,12 @@ uint32_t Compiler::load_input(const Operand& o) {
     }
     case IoKind::Barycentric: return to_bits(load(f3_, io.var), f3_, ValueType::Float, 3);
     case IoKind::ShadingRate: return splat(u4_, bitcast(u_, load(i_, io.var)));
+    case IoKind::PointCoord: {   // (x, y, 0, 0; y from the lower left with point_coord_lower_left)
+      const uint32_t pc = load(f2_, io.var);
+      if (!o_.point_coord_lower_left) return to_bits(pc, f2_, ValueType::Float, 2);
+      const uint32_t x = extract(f_, pc, 0), y = emit(OpFSub, f_, {b_.c_float(1.0f), extract(f_, pc, 1)});
+      return to_bits(emit(OpCompositeConstruct, f2_, {x, y}), f2_, ValueType::Float, 2);
+    }
     default: return fail("an input this compiler does not read"), zero4();
   }
 }
@@ -1229,18 +1271,18 @@ void Compiler::store_output(const Operand& d, uint32_t bits) {
     case IoKind::PointSize: {
       if (!(mask & 1)) break;
       const uint32_t ptr = io.per_vertex ? chain(Output, f_, io.var, {v, b_.c_int(1)}) : chain(Output, f_, io.var, {b_.c_int(1)});
-      store(ptr, bitcast(f_, extract(u_, bits, 0)));
+      store(ptr, o_.ignore_text_point_size ? b_.c_float(o_.point_size) : bitcast(f_, extract(u_, bits, 0)));
       break;
     }
     case IoKind::ClipDist:
       for (uint32_t c = 0; c < 4; ++c) {
         if (!(mask >> c & 1)) continue;
         const uint32_t el = io.index * 4 + c;
-        if (el >= clip_count_) continue;
-        const uint32_t value = (o_.clip_mask >> el & 1) ? bitcast(f_, extract(u_, bits, c)) : b_.c_float(1.0f);
-        const uint32_t idx = b_.c_int(static_cast<int32_t>(el));
-        const uint32_t ptr = io.per_vertex ? chain(Output, f_, io.var, {v, b_.c_int(2), idx}) : chain(Output, f_, io.var, {b_.c_int(2), idx});
-        store(ptr, value);
+        const uint32_t ptr = distance_pointer(Output, io.var, io.per_vertex, v, el);
+        if (!ptr) continue;   // (beyond the pipeline's distances: dropped)
+        // (a clip distance clip_mask leaves out is inside: 1.0; cull distances are written as they are)
+        const bool inside = distance_of(el) == Distance::Clip && !(o_.clip_mask >> el & 1);
+        store(ptr, inside ? b_.c_float(1.0f) : bitcast(f_, extract(u_, bits, c)));
       }
       break;
     case IoKind::FragDepth:
@@ -2172,12 +2214,12 @@ void Compiler::write_view_offsets() {
 
 void Compiler::finish_outputs() {
   const bool last = p_.stage == Stage::Vertex || p_.stage == Stage::TessEval;
-  if (last && o_.write_point_size && out_block_ && !out_has_kind(IoKind::PointSize)) store(chain(Output, f_, out_block_, {b_.c_int(1)}), b_.c_float(1.0f));
+  if (last && o_.write_point_size && out_block_ && !out_has_kind(IoKind::PointSize)) store(chain(Output, f_, out_block_, {b_.c_int(1)}), b_.c_float(o_.point_size));
   if (last) write_view_offsets();
 }
 
 void Compiler::emit_vertex(uint32_t stream) {
-  if (o_.write_point_size && out_block_ && !out_has_kind(IoKind::PointSize)) store(chain(Output, f_, out_block_, {b_.c_int(1)}), b_.c_float(1.0f));
+  if (o_.write_point_size && out_block_ && !out_has_kind(IoKind::PointSize)) store(chain(Output, f_, out_block_, {b_.c_int(1)}), b_.c_float(o_.point_size));
   write_view_offsets();
   if (multi_stream_) emit_void(OpEmitStreamVertex, {b_.c_uint(stream)});
   else emit_void(OpEmitVertex, {});
@@ -2343,8 +2385,13 @@ bool Compiler::run() {
   glsl_ = b_.id();
   b_.op_string(Builder::kImports, OpExtInstImport, {glsl_}, "GLSL.std.450", nullptr, 0);
   b_.op(Builder::kMemoryModel, OpMemoryModel, {0, 1});   // (Logical, GLSL450)
-  clip_count_ = o_.clip_distances;
+  clip_count_ = o_.clip_distances, cull_count_ = o_.cull_distances;
+  if (clip_count_ > kMaxDistances || cull_count_ > kMaxDistances - clip_count_) [[unlikely]] return fail("more than eight clip and cull distances");
+  // (the text's own counts: the pipeline sizes the arrays from them, so one that says more is a pipeline without room for its distances)
+  if (p_.has(Property::NumClipdistEnabled) && p_.get(Property::NumClipdistEnabled) > clip_count_) [[unlikely]] return fail("more clip distances than the pipeline has room for");
+  if (p_.has(Property::NumCulldistEnabled) && p_.get(Property::NumCulldistEnabled) > cull_count_) [[unlikely]] return fail("more cull distances than the pipeline has room for");
   if (clip_count_) b_.capability(CapClipDistance);
+  if (cull_count_) b_.capability(CapCullDistance);
   switch (p_.stage) {
     case Stage::Geometry: b_.capability(CapGeometry); break;
     case Stage::TessControl:
@@ -2483,6 +2530,20 @@ bool Compiler::run() {
 }
 
 }  // namespace
+
+DistanceCounts distance_counts(const Program& program) {
+  DistanceCounts n;
+  const bool clip = program.has(Property::NumClipdistEnabled), cull = program.has(Property::NumCulldistEnabled);
+  if (clip | cull) {
+    n.clip = clip ? program.get(Property::NumClipdistEnabled) : 0;
+    n.cull = cull ? program.get(Property::NumCulldistEnabled) : 0;
+    return n;
+  }
+  // (a text that writes them and says nothing: TGSI's eight, as many as CLIPDIST[0] and [1] hold)
+  for (const Declaration& d : program.declarations)
+    if (d.file == File::Out && d.semantic == Semantic::ClipDist) n.clip = kMaxDistances;
+  return n;
+}
 
 bool compile_spirv(const Program& program, const CompileOptions& options, CompileResult* result) {
   Compiler c(result->allocator, program, options, *result);

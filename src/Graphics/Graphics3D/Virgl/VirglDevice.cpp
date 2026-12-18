@@ -217,6 +217,7 @@ class VirglBuffer final : public IBuffer {
     if (usage & kBufferIndex) bind_ |= virgl::kBindIndexBuffer;
     if (usage & kBufferStorage) bind_ |= virgl::kBindShaderBuffer;
     if (usage & kBufferStreamOutput) bind_ |= virgl::kBindStreamOutput;
+    if (usage & kBufferConstant) bind_ |= virgl::kBindConstantBuffer;
     // The host takes a buffer with exactly one use (anything else is "Invalid texture bind flags"), but the use only picks the GL target the buffer object is first bound
     // to: any buffer object can then be bound as vertex, index, storage or stream output buffer. A buffer of several uses (every Direct3D 12 buffer is one) is made as a
     // vertex buffer, or as the first use it has.
@@ -952,6 +953,7 @@ class VirglShaderModule final : public IShaderModule {
   bool sampler_constants() const { return sampler_constants_; }   // (ShaderModuleDesc::sampler_constants)
   uint32_t constant_rows() const { return constant_rows_; }   // (the rows of the constants its text declares: declared_constant_rows)
   bool tgsi_gl() const { return tgsi_gl_; }   // (ShaderModuleDesc::tgsi_gl: a GL text, whose flat varyings take the last vertex)
+  bool writes_point_size() const { return desc_.writes_point_size; }   // (ShaderModuleDesc::writes_point_size: its PSIZE output)
   const TgsiBindings& bindings() const { return desc_.tgsi_bindings; }
   // What a variant of the shader is made for: the format of what is bound to each IMAGE[k] (VIRGL_FORMAT_*), the first element and the count of the views of buffers there, and those of
   // the buffer views SVIEW[kTgsiTexelViewBase + k] (the elements the host's view starts before the view's first, and the view's count).
@@ -1446,17 +1448,26 @@ class VirglPipeline final : public VirglPipelineBase {
     // (the winding is the same for both kinds of image: the viewport flip and Y_0_TOP, or neither, both put the picture's top row at the same place for the rasterizer)
     cmd[n++] = virgl::header(virgl::kCreateObject, virgl::kObjectRasterizer, 9);
     cmd[n++] = rasterizer_;
-    const uint32_t fill = desc.fill_mode == FillMode::Wireframe ? virgl::kPolygonLine : virgl::kPolygonFill;
+    // (the fill mode: PIPE_POLYGON_MODE_FILL, LINE and POINT are FillMode's Solid, Wireframe and Point; both faces' - the device refuses them apart)
+    const uint32_t fill = static_cast<uint32_t>(desc.fill_mode) < kFillModeCount ? static_cast<uint32_t>(desc.fill_mode) : virgl::kPolygonFill;
+    const bool point_fill = fill == virgl::kPolygonPoint;
+    // (OpenGL's flat varyings take the last vertex: provoking_last, or a GL text)
+    const bool flat_first = !(gl_text || desc.provoking_last);
+    // Sized points (kFeature3PointSize): GL's square points (point_quad_rasterization), the sprite coordinates' origin (sprite_coord_mode: 1 lower left), the size the last vertex
+    // processing stage writes (point_size_per_vertex, PSIZE) or else the pipeline's. Without them a point is the host's point of size 1.
+    const IShaderModule* last_stage = desc.geometry_shader ? desc.geometry_shader : desc.domain_shader ? desc.domain_shader : desc.vertex_shader;
+    const bool shader_size = desc.points.enable && last_stage && static_cast<const VirglShaderModule*>(last_stage)->writes_point_size();
+    const uint32_t points = desc.points.enable ? (1u << 7) | (desc.points.lower_left ? 1u << 6 : 0u) | (shader_size ? 1u << 24 : 0u) : 0u;
     // (kFeature2LineModes: alpha-antialiased lines are the host's smooth lines - GL_LINE_SMOOTH, whose coverage the host multiplies into the alpha -, quadrilateral lines its
     // multisampled lines, which GL draws as rectangles of the line width on a multisampled target - on a target of one sample the host draws its own aliased line)
     const bool quad_lines = desc.line_mode == LineMode::QuadrilateralWide || desc.line_mode == LineMode::QuadrilateralNarrow;
     const bool offset = desc.depth_bias.enabled() && !desc.depth_bias.unorm_bits;   // (a normalised format's bias is the fragment shader's)
-    cmd[n++] = (gl_text ? 0u : 1u << 4) /*flatshade first*/ | (desc.depth_clip ? 1u << 1 : 0u) /*depth clip*/ | (1u << 2) /*clip half z*/ | (desc.stream_output_count && desc.rasterized_stream < 0 ? 1u << 3 : 0u) /*rasterizer discard*/ | (cull << 8) |
+    cmd[n++] = (flat_first ? 1u << 4 : 0u) /*flatshade first*/ | points | (desc.depth_clip ? 1u << 1 : 0u) /*depth clip*/ | (1u << 2) /*clip half z*/ | (desc.stream_output_count && desc.rasterized_stream < 0 ? 1u << 3 : 0u) /*rasterizer discard*/ | (cull << 8) |
                (fill << 10) | (fill << 12) /*fill front, back*/ | (1u << 14) /*scissor*/ | ((front_ccw ? 1u : 0u) << 15) | (desc.depth_bias_modes ? ((desc.depth_bias_modes & 2u) ? 1u << 18 : 0u) | ((desc.depth_bias_modes & 4u) ? 1u << 19 : 0u) | ((desc.depth_bias_modes & 1u) ? 1u << 20 : 0u)
-                                                                                                  : offset ? (1u << 18) | (1u << 20) : 0u) /*offset line (a wireframe triangle's), point, tri; OpenGL's per primitive kind*/ |
+                                                                                                  : offset ? (1u << 18) | (point_fill ? 1u << 19 : 0u) | (1u << 20) : 0u) /*offset line (a wireframe triangle's), point (a point fill's), tri; OpenGL's per primitive kind*/ |
                (desc.multisample || quad_lines ? 1u << 25 : 0u) /*multisample*/ | (desc.line_mode == LineMode::AlphaAntialiased ? 1u << 26 : 0u) /*line smooth*/ |
                (1u << 29) /*half pixel center*/ | (1u << 30) /*bottom edge rule*/;
-    cmd[n++] = float_bits(1.0f);  // point size
+    cmd[n++] = float_bits(desc.points.enable ? desc.points.clamp(desc.points.size) : 1.0f);  // point size
     cmd[n++] = 0;                 // sprite coord enable
     cmd[n++] = uint32_t{desc.clip_distances} << 24;   // line stipple, clip planes (the clip distances enabled)
     cmd[n++] = float_bits(desc.line_mode == LineMode::QuadrilateralWide ? 1.4f : 1.0f);  // line width (Direct3D's quadrilateral lines: 1.4 or 1.0 pixels)
@@ -1776,11 +1787,21 @@ bool VirglDevice::wait_for_gpu() {
 VirglDevice::~VirglDevice() {
   for (uint32_t i = 0; i < sampler_state_count_; ++i) destroy_object(sampler_states_[i].handle);
   if (zero_vertex_buffer_) destroy_buffer(zero_vertex_buffer_);
+  if (zero_constant_buffer_) destroy_buffer(zero_constant_buffer_);
   while (spare_query_count_) {
     const SpareQuery& q = spare_queries_[--spare_query_count_];
     destroy_object(q.object);
     destroy(gpu_.allocator(), static_cast<VirglBuffer*>(q.buffer));
   }
+}
+
+// (Called from submit, one at a time.) A buffer of zeros as large as a bound constant buffer may be: what a stage's constant buffer with nothing bound reads (Direct3D's zeros).
+IBuffer* VirglDevice::zero_constant_buffer() {
+  if (!zero_constant_buffer_) {
+    zero_constant_buffer_ = create_buffer(kMaxBoundConstantBytes, kBufferConstant);
+    if (zero_constant_buffer_) zero_constant_buffer_->unmap();
+  }
+  return zero_constant_buffer_;
 }
 
 // (Called from submit, one at a time.) The attributes of a slot lie within the first 2048 bytes of an element plus the widest format (16 bytes) - the kernel's kMaxVertexStride -,
@@ -2018,6 +2039,8 @@ void VirglDevice::destroy_shader_module(IShaderModule* module) {
 IPipeline* VirglDevice::create_graphics_pipeline(const GraphicsPipelineDesc& desc) {
   // (no forced sample count: the pipe state rasterizes with the samples of the framebuffer - kFeature3ForcedSampleCount is not offered)
   if (desc.texture_count > kMaxTextureUnits || desc.fragment_shader == nullptr || desc.forced_samples) return nullptr;
+  if (static_cast<uint32_t>(desc.fill_mode) >= kFillModeCount || static_cast<uint32_t>(desc.back_fill_mode) >= kFillModeCount) [[unlikely]] return nullptr;
+  if (desc.separate_back_fill && desc.back_fill_mode != desc.fill_mode) [[unlikely]] return nullptr;   // (no kFeature3SeparateFillModes: see info())
   if (!desc.vertex_shader || !desc.fragment_shader || desc.attribute_count > limits().vertex_attributes ||
       desc.varying_count > limits().varyings)
     return nullptr;
@@ -2486,7 +2509,12 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
       } else if (k < kSamplerCompareRegister * 4) {
         stream.put(0);
       } else if (k >= kRasterizerRegister * 4) {
-        stream.put(k == kRasterizerRegister * 4 ? pass_samples : 0u);   // (the pass's samples per pixel, an unsigned integer)
+        // (x: the pass's samples per pixel, an unsigned integer; z and w: the bound pipeline's least and greatest point size, which a text that writes a point size clamps it to -
+        // at least 1, as PointState::clamp)
+        const uint32_t c = k - kRasterizerRegister * 4;
+        const PointState* points = pipeline ? &pipeline->desc().points : nullptr;
+        const float least = points && points->min_size > 1.0f ? points->min_size : 1.0f, most = points && points->max_size > 1.0f ? points->max_size : 1.0f;
+        stream.put(c == 0 ? pass_samples : c == 2 ? float_bits(least) : c == 3 ? float_bits(most) : 0u);
       } else {
         const uint32_t unit = k / 4 - kSamplerCompareRegister;
         float values[4];
@@ -2615,6 +2643,27 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
         stream.put(static_cast<uint32_t>(s.size));
         stream.put(s.buffer ? s.buffer->id() : 0);
       }
+    }
+    // The bound constant buffers its text declares (CONST[n + 1]: the host's uniform buffer n + 1 of the stage); one with nothing bound reads a buffer of zeros of the device's.
+    for (uint32_t n = 0; n < kMaxBoundConstantBuffers; ++n) {
+      if (!(b.constant_buffers >> n & 1)) continue;
+      const uint32_t slot = b.constant_buffer_base + n;
+      if (!constant_buffer_slot_of(slot)) [[unlikely]] return submit_failed(__LINE__);
+      const StorageBinding& c = storage[slot];
+      VirglBuffer* buffer = c.buffer;
+      uint64_t offset = c.offset, size = c.size;
+      if (!buffer) {
+        buffer = static_cast<VirglBuffer*>(zero_constant_buffer());
+        if (!buffer) [[unlikely]] return submit_failed(__LINE__);
+        offset = 0, size = uint64_t{b.constant_rows[n]} * 16;
+      }
+      use(buffer);
+      stream.command(virgl::kSetUniformBuffer, 0, 5);
+      stream.put(stage);
+      stream.put(n + 1);
+      stream.put(static_cast<uint32_t>(offset));
+      stream.put(static_cast<uint32_t>(size));
+      stream.put(buffer->id());
     }
     if (b.image_count) {
       stream.command(virgl::kSetShaderImages, 0, 2 + 5 * b.image_count);
@@ -2994,7 +3043,8 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
         break;
       }
       case RecordedCommand::Type::BindStorageBuffer:
-        if (cmd.unit >= kMaxStorageBuffers || !cmd.buffer) [[unlikely]] return submit_failed(__LINE__);   // (the bindings may change between draws)
+        // (the bindings may change between draws; a bound constant buffer's slot may be left with nothing: bind_stage then gives it zeros)
+        if (cmd.unit >= kMaxStorageBuffers || (!cmd.buffer && !constant_buffer_slot_of(cmd.unit))) [[unlikely]] return submit_failed(__LINE__);
         storage[cmd.unit] = {static_cast<VirglBuffer*>(cmd.buffer), cmd.offset, cmd.count};
         use(storage[cmd.unit].buffer);
         draw_bindings_dirty = compute_bindings_dirty = true;

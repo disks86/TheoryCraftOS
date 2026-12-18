@@ -98,6 +98,14 @@ IPipeline* VenusDevice::create_graphics_pipeline(const GraphicsPipelineDesc& des
   if (desc.texture_count > kMaxTextureUnits || !desc.vertex_shader || !desc.fragment_shader || desc.attribute_count > kMaxVertexAttributes || desc.varying_count > l.varyings) return nullptr;
   // (no forced sample count: Vulkan rasterizes with the attachments' samples, and the hosts' framebufferNoAttachmentsSampleCounts stop below 16 - kFeature3ForcedSampleCount is not offered)
   if (desc.forced_samples) return nullptr;
+  // (no back faces' own fill mode: Vulkan has one polygonMode for both faces - kFeature3SeparateFillModes is not offered; a point fill only with fillModeNonSolid -
+  // kFeature3PolygonModes -, sized points only with largePoints - kFeature3PointSize -, flat varyings from the last vertex only with VK_EXT_provoking_vertex's last vertex mode -
+  // kFeature3ProvokingVertexLast)
+  if (desc.separate_back_fill && desc.back_fill_mode != desc.fill_mode) [[unlikely]] return nullptr;
+  const uint32_t features3 = info().features3;
+  if ((desc.fill_mode == FillMode::Point && !(features3 & kFeature3PolygonModes)) || (desc.points.enable && !(features3 & kFeature3PointSize)) ||
+      (desc.provoking_last && !(features3 & kFeature3ProvokingVertexLast))) [[unlikely]]
+    return nullptr;
   if (desc.vertex_shader->stage() != ShaderStage::Vertex || desc.fragment_shader->stage() != ShaderStage::Fragment) return nullptr;
   if (desc.geometry_shader && desc.geometry_shader->stage() != ShaderStage::Geometry) return nullptr;
   if (!desc.hull_shader != !desc.domain_shader) return nullptr;
@@ -458,7 +466,7 @@ bool options_key(const tgsi::CompileOptions& o, ByteBuffer* key) {
   put(o.attribute_one_w);
   for (tgsi::ValueType t : o.color_type) put(static_cast<uint32_t>(t));
   for (tgsi::ImageFormat f : o.image_format) put(static_cast<uint32_t>(f));
-  put(o.write_point_size), put(o.clip_distances), put(o.clip_mask), put(o.dual_source), put(o.color_targets), put(o.patch_base), put(o.patch_vertices), put(o.shared_bytes);
+  put(o.write_point_size), put(o.ignore_text_point_size), put(__builtin_bit_cast(uint32_t, o.point_size)), put(o.point_coord_lower_left), put(o.clip_distances), put(o.cull_distances), put(o.clip_mask), put(o.dual_source), put(o.color_targets), put(o.patch_base), put(o.patch_vertices), put(o.shared_bytes);
   put(o.stream_output_count);
   for (uint32_t e = 0; e < o.stream_output_count && o.stream_output; ++e) {
     const tgsi::StreamOutputEntry& so = o.stream_output[e];
@@ -535,6 +543,21 @@ bool VenusPipeline::make(Variant& v) {
     for (const tgsi::Declaration& d : modules[s]->program().declarations)
       if (d.two_dimensional && d.semantic == tgsi::Semantic::Generic && d.semantic_index + (d.last - d.first) + 1 > patch_base) patch_base = d.semantic_index + (d.last - d.first) + 1;
   }
+  // the clip and cull distances: gl_PerVertex's arrays are the same in every stage, as long as the most any stage's text says (a fragment shader that reads
+  // them says nothing: it takes the pipeline's)
+  tgsi::DistanceCounts distances;
+  if (!compute_) {
+    for (uint32_t s = 0; s < count; ++s) {
+      const tgsi::DistanceCounts n = tgsi::distance_counts(modules[s]->program());
+      distances.clip = n.clip > distances.clip ? n.clip : distances.clip;
+      distances.cull = n.cull > distances.cull ? n.cull : distances.cull;
+    }
+    if (desc_.clip_distances && !distances.clip) distances.clip = kMaxClipDistances;   // (a clip mask whose text says no count: TGSI's eight)
+    // (without the device's support none: the compiler then refuses a text that writes or counts them, rather than dropping them)
+    if (!ctx.caps().shader_clip_distance) distances.clip = 0;
+    if (!ctx.caps().shader_cull_distance) distances.cull = 0;
+    if (desc_.cull_distances && !distances.cull) [[unlikely]] return false;   // (cull distances the device or the text does not have: kFeature4CullDistances)
+  }
   VkShaderModule shader_modules[5] = {};
   VkPipelineShaderStageCreateInfo stages[5] = {};
   bool ok = true;
@@ -568,8 +591,9 @@ bool VenusPipeline::make(Variant& v) {
           o.attribute_one_w |= static_cast<uint16_t>(1u << a.location);
       }
       for (uint32_t t = 0; t < kMaxColorTargets; ++t) o.color_type[t] = format_value_type(v.key.color_format[t]);
-      o.clip_distances = desc_.clip_distances && ctx.caps().shader_clip_distance ? 8 : 0;
-      o.clip_mask = desc_.clip_distances;
+      o.clip_distances = distances.clip, o.cull_distances = distances.cull;
+      // (only the last stage before the rasterizer clips: an earlier one hands its distances to the next stage as it wrote them)
+      o.clip_mask = s == last_vertex_stage ? desc_.clip_distances : 0xFF;
       o.dual_source = desc_.blend.uses_dual_source();
       o.color_targets = desc_.color_target_count ? desc_.color_target_count : 1;
       o.patch_base = patch_base;
@@ -579,7 +603,11 @@ bool VenusPipeline::make(Variant& v) {
       if (s == last_vertex_stage) {
         const bool gs_points = desc_.geometry_shader && static_cast<const VenusShaderModule*>(desc_.geometry_shader)->desc().geometry_output == GeometryTopology::PointList;
         const bool tes_points = desc_.domain_shader && static_cast<const VenusShaderModule*>(desc_.domain_shader)->desc().tess_output == TessOutput::Point;
-        o.write_point_size = desc_.geometry_shader ? gs_points : desc_.domain_shader ? tes_points : topology == PrimitiveTopology::PointList;
+        // (and a point fill draws the polygons' vertices as points, whatever the primitives)
+        o.write_point_size = (desc_.geometry_shader ? gs_points : desc_.domain_shader ? tes_points : topology == PrimitiveTopology::PointList) || desc_.fill_mode == FillMode::Point;
+        // (sized points, PointState: the text's size - clamped by the text to CONST[kRasterizerRegister].zw - or the pipeline's; without them one pixel whatever the text writes)
+        o.point_size = desc_.points.enable ? desc_.points.clamp(desc_.points.size) : 1.0f;
+        o.ignore_text_point_size = !desc_.points.enable;
         o.view_offsets = (v.key.flags & kVariantViewOffsets) != 0;
         o.stream_output = so_count ? so : nullptr;
         o.stream_output_count = so_count;
@@ -597,6 +625,7 @@ bool VenusPipeline::make(Variant& v) {
       o.shared_bytes = m.desc().shared_memory_bytes;
     }
     o.ddy_up = m.desc().tgsi_gl;
+    o.point_coord_lower_left = desc_.points.lower_left;   // (a fragment shader's PCOORD: Vulkan's origin is the upper left)
     o.pixel_interlock = m.desc().rasterizer_ordered;   // (a module with rasterizer ordered views: the device has the interlock, or it offers no kFeature3RasterizerOrderedViews)
     o.unnormalized_units = v.key.unnormalized;
     // Compiled with these options before (for another pipeline, or another variant of this one): that SPIR-V again.
@@ -778,7 +807,7 @@ bool VenusPipeline::make_graphics(Variant& v, const VkPipelineShaderStageCreateI
   vp.viewportCount = vp.scissorCount = ctx.caps().multi_viewport ? kMaxViewports : 1;
   // rasterizer
   VkPipelineRasterizationStateCreateInfo rs = vk_struct<VkPipelineRasterizationStateCreateInfo>(VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO);
-  rs.polygonMode = d.fill_mode == FillMode::Wireframe && ctx.caps().fill_mode_non_solid ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+  rs.polygonMode = !ctx.caps().fill_mode_non_solid ? VK_POLYGON_MODE_FILL : d.fill_mode == FillMode::Wireframe ? VK_POLYGON_MODE_LINE : d.fill_mode == FillMode::Point ? VK_POLYGON_MODE_POINT : VK_POLYGON_MODE_FILL;
   rs.cullMode = d.cull_mode == CullMode::Back ? VK_CULL_MODE_BACK_BIT : d.cull_mode == CullMode::Front ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_NONE;
   rs.frontFace = d.front_face == FrontFace::Clockwise ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;   // (both as seen on screen: Vulkan's framebuffer is +Y down)
   rs.lineWidth = 1.0f;
@@ -828,7 +857,7 @@ bool VenusPipeline::make_graphics(Variant& v, const VkPipelineShaderStageCreateI
     rs_next = &cons;
   }
   VkPipelineRasterizationProvokingVertexStateCreateInfoEXT provoke = vk_struct<VkPipelineRasterizationProvokingVertexStateCreateInfoEXT>(VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_PROVOKING_VERTEX_STATE_CREATE_INFO_EXT);
-  if (gl) {   // (GL's flat varyings come from the last vertex)
+  if (gl || d.provoking_last) {   // (GL's flat varyings come from the last vertex: a GL text's, or a pipeline's that asks for it)
     if (!ctx.caps().provoking_vertex_last) return false;
     provoke.provokingVertexMode = VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
     provoke.pNext = rs_next;

@@ -174,7 +174,7 @@ static void compile_all() {
   CHECK(system(mk.c_str()) == 0);
   const bool validate = have_validator();
   if (!validate) printf("spirv-val is not installed: modules are compiled, not validated\n");
-  int compiled = 0, valid = 0;
+  int compiled = 0, valid = 0, bound_constant_texts = 0;
   for (size_t i = 0; i < g_texts.size(); ++i) {
     const Text& t = g_texts[i];
     graphics::tgsi::Program p(a);
@@ -199,13 +199,30 @@ static void compile_all() {
       continue;
     }
     graphics::tgsi::CompileOptions o;
-    o.clip_distances = strstr(t.tgsi.c_str(), "CLIPDIST") ? 8 : 0;
+    // (the arrays as the text's counts say - a fragment shader that reads them says none: as a pipeline would give it, eight)
+    const graphics::tgsi::DistanceCounts n = graphics::tgsi::distance_counts(p);
+    o.clip_distances = n.clip | n.cull ? n.clip : strstr(t.tgsi.c_str(), "CLIPDIST") ? 8 : 0;
+    o.cull_distances = n.cull;
     o.ddy_up = t.where.compare(0, 2, "gl") == 0;
     o.color_targets = 1;
     o.output_layer_any_stage = true;
     o.shared_bytes = 32768;
     graphics::tgsi::CompileResult r(a);
     ++g_checks;
+    // (a Direct3D text with bound constant buffers - DCL CONST[n][...], n >= 1: kFeature3BoundConstantBuffers - is never given to Venus, which does not report the feature yet:
+    // the translator takes constant buffer 0 only. It must refuse such a text, not compile it wrong; docs/Direct3DKernelMode.md, "Bound constant buffers".)
+    bool bound_constants = false;
+    for (const char* at = strstr(t.tgsi.c_str(), "DCL CONST["); at; at = strstr(at + 1, "DCL CONST[")) {
+      const char* after = at + 10;
+      while (*after >= '0' && *after <= '9') ++after;
+      bound_constants |= after[0] == ']' && after[1] == '[';
+    }
+    if (bound_constants && t.where.compare(0, 3, "d3d") == 0) {
+      const bool refused = !graphics::tgsi::compile_spirv(p, o, &r) && strstr(r.error.c_str(), "constant buffers other than 0");
+      if (!refused) printf("FAILED %s #%zu: a text with bound constant buffers was not refused\n", t.where.c_str(), i), ++g_failed;
+      ++bound_constant_texts;
+      continue;
+    }
     if (!graphics::tgsi::compile_spirv(p, o, &r)) {
       printf("FAILED compile %s #%zu line %u: %s\n", t.where.c_str(), i, r.line, r.error.c_str());
       ++g_failed;
@@ -235,11 +252,12 @@ static void compile_all() {
       printf("\n");
     }
   }
-  printf("compiled %d of %zu, %d valid\n", compiled, g_texts.size(), valid);
+  printf("compiled %d of %zu, %d valid; %d with bound constant buffers refused (Venus has no kFeature3BoundConstantBuffers)\n", compiled, g_texts.size(), valid, bound_constant_texts);
+  CHECK(bound_constant_texts >= 1);
 }
 
 // ---- hand-written texts for what the corpus has little of ----------------------------------------------------------------------------------------------
-static void compile_one(const char* name, const char* text, const graphics::tgsi::CompileOptions& o, bool expect = true) {
+static void compile_one(const char* name, const char* text, const graphics::tgsi::CompileOptions& o, bool expect = true, std::vector<uint32_t>* words = nullptr) {
   HostAllocator a;
   graphics::tgsi::Program p(a);
   graphics::tgsi::ParseError pe;
@@ -256,6 +274,8 @@ static void compile_one(const char* name, const char* text, const graphics::tgsi
     printf("FAILED %s: compiled %d, expected %d (%s line %u)\n", name, ok, expect, r.error.c_str(), r.line);
     return;
   }
+  if (ok && words)
+    for (uint32_t w : r.words) words->push_back(w);
   if (!ok || !have_validator()) return;
   const std::string base = std::string(getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp") + "/tgsi-spirv-" + name;
   FILE* f = fopen((base + ".spv").c_str(), "wb");
@@ -375,6 +395,152 @@ static void test_hand_written() {
   compile_one("no end", "VERT\nDCL TEMP[0]\n  0: MOV TEMP[0], TEMP[0]\n", o, false);
 }
 
+// ---- clip and cull distances ------------------------------------------------------------------------------------------------------------------------
+// What the module says: a capability; the length of the gl_PerVertex member, or of the variable, decorated BuiltIn `builtin` (0: none).
+static bool spv_capability(const std::vector<uint32_t>& w, uint32_t cap) {
+  for (size_t i = 5; i < w.size() && (w[i] >> 16); i += w[i] >> 16)
+    if ((w[i] & 0xFFFF) == 17 && i + 1 < w.size() && w[i + 1] == cap) return true;
+  return false;
+}
+// (the instruction whose word `at` is `id` and whose opcode is `op`; its first word's index, or 0)
+static size_t spv_find(const std::vector<uint32_t>& w, uint32_t op, size_t at, uint32_t id) {
+  for (size_t i = 5; i < w.size() && (w[i] >> 16); i += w[i] >> 16)
+    if ((w[i] & 0xFFFF) == op && at < (w[i] >> 16) && i + at < w.size() && w[i + at] == id) return i;
+  return 0;
+}
+static uint32_t spv_array_length(const std::vector<uint32_t>& w, uint32_t array) {
+  const size_t a = spv_find(w, 28, 1, array);   // OpTypeArray result element length
+  if (!a || a + 3 >= w.size()) return 0;
+  const size_t c = spv_find(w, 43, 2, w[a + 3]);   // OpConstant type result value
+  return c && c + 3 < w.size() ? w[c + 3] : 0;
+}
+static uint32_t spv_member_length(const std::vector<uint32_t>& w, uint32_t builtin) {
+  for (size_t i = 5; i < w.size() && (w[i] >> 16); i += w[i] >> 16) {
+    // OpMemberDecorate struct member BuiltIn(11) builtin
+    if ((w[i] & 0xFFFF) != 72 || (w[i] >> 16) < 5 || i + 4 >= w.size() || w[i + 3] != 11 || w[i + 4] != builtin) continue;
+    const size_t s = spv_find(w, 30, 1, w[i + 1]);   // OpTypeStruct result members...
+    const uint32_t member = w[i + 2];
+    if (!s || 2 + member >= (w[s] >> 16)) return 0;
+    return spv_array_length(w, w[s + 2 + member]);
+  }
+  return 0;
+}
+static uint32_t spv_variable_length(const std::vector<uint32_t>& w, uint32_t builtin) {
+  for (size_t i = 5; i < w.size() && (w[i] >> 16); i += w[i] >> 16) {
+    // OpDecorate variable BuiltIn(11) builtin
+    if ((w[i] & 0xFFFF) != 71 || (w[i] >> 16) < 4 || i + 3 >= w.size() || w[i + 2] != 11 || w[i + 3] != builtin) continue;
+    const size_t v = spv_find(w, 59, 2, w[i + 1]);   // OpVariable type result storage
+    if (!v) return 0;
+    const size_t p = spv_find(w, 32, 1, w[v + 1]);   // OpTypePointer result storage type
+    return p && p + 3 < w.size() ? spv_array_length(w, w[p + 3]) : 0;
+  }
+  return 0;
+}
+
+static void test_distances() {
+  constexpr uint32_t kCapClip = 32, kCapCull = 33, kBiClip = 3, kBiCull = 4;
+  HostAllocator a;
+  // the Direct3D layer's: two clip distances and a cull distance, CLIPDIST[0].xyz
+  const char* vs =
+      "VERT\nPROPERTY NUM_CLIPDIST_ENABLED 2\nPROPERTY NUM_CULLDIST_ENABLED 1\nDCL IN[0]\nDCL OUT[0], POSITION\nDCL OUT[1], CLIPDIST[0]\nDCL TEMP[0]\n"
+      "  0: MOV OUT[0], IN[0]\n  1: MOV TEMP[0], IN[0].yzxw\n  2: MOV OUT[1].xyz, TEMP[0]\n  3: END\n";
+  {
+    graphics::tgsi::Program p(a);
+    graphics::tgsi::ParseError pe;
+    CHECK(graphics::tgsi::parse(StringView(vs), &p, &pe));
+    const graphics::tgsi::DistanceCounts n = graphics::tgsi::distance_counts(p);
+    CHECK(n.clip == 2 && n.cull == 1);
+  }
+  graphics::tgsi::CompileOptions o;
+  o.clip_distances = 2, o.cull_distances = 1, o.clip_mask = 0x3;
+  std::vector<uint32_t> w;
+  compile_one("clip and cull distances (vertex)", vs, o, true, &w);
+  CHECK(spv_capability(w, kCapClip) && spv_capability(w, kCapCull));
+  CHECK(spv_member_length(w, kBiClip) == 2 && spv_member_length(w, kBiCull) == 1);
+  // (the second clip distance left out of the mask: still compiled, written 1.0)
+  o.clip_mask = 0x1;
+  compile_one("clip and cull distances (vertex, one clipping)", vs, o);
+  // the pipeline's arrays shorter than the text says, or more than eight in all: refused
+  graphics::tgsi::CompileOptions on;
+  on.clip_distances = 8;
+  compile_one("cull distances without room", vs, on, false);
+  on.clip_distances = 1, on.cull_distances = 1;
+  compile_one("clip distances without room", vs, on, false);
+  on.clip_distances = 8, on.cull_distances = 1;
+  compile_one("nine distances", vs, on, false);
+  // an earlier stage's (a vertex shader before a geometry shader, mask 0xFF: as written), read per vertex by the geometry shader that writes its own
+  o.clip_mask = 0xFF;
+  const char* gs =
+      "GEOM\nPROPERTY GS_INPUT_PRIMITIVE TRIANGLES\nPROPERTY GS_OUTPUT_PRIMITIVE TRIANGLE_STRIP\nPROPERTY GS_MAX_OUTPUT_VERTICES 3\nPROPERTY GS_INVOCATIONS 1\n"
+      "PROPERTY NUM_CLIPDIST_ENABLED 2\nPROPERTY NUM_CULLDIST_ENABLED 1\nDCL IN[][0], POSITION\nDCL IN[][1], CLIPDIST[0]\nDCL OUT[0], POSITION\nDCL OUT[1], CLIPDIST[0]\n"
+      "IMM[0] UINT32 {0, 0, 0, 0}\n  0: MOV OUT[0], IN[0][0]\n  1: MOV OUT[1], IN[0][1]\n  2: EMIT IMM[0].xxxx\n  3: MOV OUT[0], IN[1][0]\n  4: MOV OUT[1], IN[1][1].zyxw\n"
+      "  5: EMIT IMM[0].xxxx\n  6: MOV OUT[0], IN[2][0]\n  7: MOV OUT[1].x, IN[2][1].yyyy\n  8: EMIT IMM[0].xxxx\n  9: END\n";
+  w.clear();
+  compile_one("clip and cull distances (geometry)", gs, o, true, &w);
+  CHECK(spv_capability(w, kCapClip) && spv_capability(w, kCapCull));
+  CHECK(spv_member_length(w, kBiClip) == 2 && spv_member_length(w, kBiCull) == 1);
+  // a tessellation evaluation shader reading them per control point
+  compile_one("clip and cull distances (tessellation evaluation)",
+              "TESS_EVAL\nPROPERTY TES_PRIM_MODE 4\nPROPERTY TES_SPACING 1\nPROPERTY TES_VERTEX_ORDER_CW 1\nPROPERTY TES_POINT_MODE 0\nPROPERTY NUM_CLIPDIST_ENABLED 2\n"
+              "PROPERTY NUM_CULLDIST_ENABLED 1\nDCL SV[0], TESSCOORD\nDCL IN[][0], POSITION\nDCL IN[][1], CLIPDIST[0]\nDCL OUT[0], POSITION\nDCL OUT[1], CLIPDIST[0]\n"
+              "DCL TEMP[0]\n  0: MUL TEMP[0], IN[0][1], SV[0].xxxx\n  1: MAD TEMP[0], IN[1][1], SV[0].yyyy, TEMP[0]\n  2: MAD OUT[1], IN[2][1], SV[0].zzzz, TEMP[0]\n"
+              "  3: MOV OUT[0], IN[0][0]\n  4: END\n",
+              o);
+  // a fragment shader reading them (no counts of its own: the pipeline's), CLIPDIST[1] wholly past them (zeros)
+  const char* fs =
+      "FRAG\nDCL IN[0], CLIPDIST[0], PERSPECTIVE\nDCL IN[1], CLIPDIST[1], PERSPECTIVE\nDCL OUT[0], COLOR\nDCL TEMP[0]\n  0: ADD TEMP[0], IN[0], IN[1]\n"
+      "  1: MOV OUT[0], TEMP[0]\n  2: END\n";
+  {
+    graphics::tgsi::Program p(a);
+    graphics::tgsi::ParseError pe;
+    CHECK(graphics::tgsi::parse(StringView(fs), &p, &pe));
+    const graphics::tgsi::DistanceCounts n = graphics::tgsi::distance_counts(p);
+    CHECK(n.clip == 0 && n.cull == 0);
+  }
+  w.clear();
+  compile_one("clip and cull distances (fragment)", fs, o, true, &w);
+  CHECK(spv_capability(w, kCapClip) && spv_capability(w, kCapCull));
+  CHECK(spv_variable_length(w, kBiClip) == 2 && spv_variable_length(w, kBiCull) == 1);
+  CHECK(spv_member_length(w, kBiClip) == 0);
+  // (clip distances only: no CullDistance anywhere)
+  graphics::tgsi::CompileOptions oc;
+  oc.clip_distances = 4;
+  w.clear();
+  compile_one("clip distances (fragment)", fs, oc, true, &w);
+  CHECK(spv_capability(w, kCapClip) && !spv_capability(w, kCapCull));
+  CHECK(spv_variable_length(w, kBiClip) == 4 && spv_variable_length(w, kBiCull) == 0);
+  // the GL translator's: NUM_CLIPDIST_ENABLED 8, CLIPDIST[0] and [1], a sparse mask, no cull distances
+  const char* gl =
+      "VERT\nPROPERTY NUM_CLIPDIST_ENABLED 8\nDCL IN[0]\nDCL OUT[0], POSITION\nDCL OUT[1], CLIPDIST[0]\nDCL OUT[2], CLIPDIST[1]\n  0: MOV OUT[0], IN[0]\n"
+      "  1: MOV OUT[1], IN[0]\n  2: MOV OUT[2], IN[0].wzyx\n  3: END\n";
+  {
+    graphics::tgsi::Program p(a);
+    graphics::tgsi::ParseError pe;
+    CHECK(graphics::tgsi::parse(StringView(gl), &p, &pe));
+    const graphics::tgsi::DistanceCounts n = graphics::tgsi::distance_counts(p);
+    CHECK(n.clip == 8 && n.cull == 0);
+  }
+  graphics::tgsi::CompileOptions og;
+  og.clip_distances = 8, og.clip_mask = 0x25;
+  w.clear();
+  compile_one("clip distances (GL translator)", gl, og, true, &w);
+  CHECK(spv_capability(w, kCapClip) && !spv_capability(w, kCapCull));
+  CHECK(spv_member_length(w, kBiClip) == 8 && spv_member_length(w, kBiCull) == 0);
+  // an older text writing them without counts: TGSI's eight
+  {
+    graphics::tgsi::Program p(a);
+    graphics::tgsi::ParseError pe;
+    CHECK(graphics::tgsi::parse(StringView("VERT\nDCL IN[0]\nDCL OUT[0], POSITION\nDCL OUT[1], CLIPDIST[0]\n  0: MOV OUT[0], IN[0]\n  1: MOV OUT[1], IN[0]\n  2: END\n"), &p, &pe));
+    const graphics::tgsi::DistanceCounts n = graphics::tgsi::distance_counts(p);
+    CHECK(n.clip == 8 && n.cull == 0);
+  }
+  // refusals: a vertex shader's input, a fragment shader's output, CLIPDIST[1] when the pipeline has four, any without the pipeline's distances
+  compile_one("clip distance input of a vertex shader", "VERT\nDCL IN[0], CLIPDIST[0]\nDCL OUT[0], POSITION\n  0: MOV OUT[0], IN[0]\n  1: END\n", o, false);
+  compile_one("clip distance output of a fragment shader", "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], CLIPDIST[0]\n  0: MOV OUT[0], IN[0]\n  1: END\n", o, false);
+  compile_one("CLIPDIST[1] past the pipeline's", "VERT\nDCL IN[0]\nDCL OUT[0], POSITION\nDCL OUT[1], CLIPDIST[1]\n  0: MOV OUT[0], IN[0]\n  1: MOV OUT[1], IN[0]\n  2: END\n", oc, false);
+  compile_one("clip distances without the pipeline's", gl, graphics::tgsi::CompileOptions{}, false);
+}
+
 // The reader must refuse or take any truncation and bit flip of a real text without reading out of bounds (ASan watches).
 static void test_damaged_texts() {
   HostAllocator a;
@@ -409,6 +575,7 @@ int main() {
   gather();
   compile_all();
   test_hand_written();
+  test_distances();
   test_damaged_texts();
   printf("%d checks, %d failed\n", g_checks, g_failed);
   return g_failed ? 1 : 0;

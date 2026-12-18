@@ -476,7 +476,7 @@ class Adapter::StreamRunner {
         rebind_unit(u, texture_sampler_[u]);
         mm_.touch(*texture_alloc_[u]);   // (the command buffer has it without having asked for it: in_recorded)
       }
-    return status::kSuccess;
+    return rebind_constant_buffers();
   }
   // Whether the commands recorded and not yet run may use `a`'s device object: it was asked for (VidMm::make_resident, which every command that records a use
   // calls) or bound again since the command buffer began. Another stream's asking counts too, which only makes this say yes more often.
@@ -734,6 +734,7 @@ class Adapter::StreamRunner {
       case Op::BeginQuery: return begin_query(p);
       case Op::EndQuery: return end_query(p);
       case Op::BindUav: return bind_uav(p);
+      case Op::BindConstantBuffer: return bind_constant_buffer(p);
       case Op::SetStreamOutput: return set_stream_output(p);
       case Op::ResolveRegion: return resolve(p);
       case Op::SetRootSignature: return set_root_signature(p);
@@ -1074,7 +1075,7 @@ class Adapter::StreamRunner {
     const uint32_t slot = p.le32(), index = p.le32(), offset = p.le32(), size = p.le32();
     const bool view = !graphics::storage_slot_writable(slot);   // (a shader resource view of a buffer: read-only, also by the shaders of a draw, and it may change between draws)
     const bool draws_write = (adapter_.caps_.features & (graphics::kFeatureFragmentStores | graphics::kFeatureVertexStores | graphics::kFeatureGeometryStores | graphics::kFeatureTessellationStores)) != 0;   // (pixel shaders write the unordered access ones: they are bound between draws too)
-    if (!exact(p) || slot >= graphics::kMaxStorageBuffers || (in_pass_ && !view && !draws_write) || !(adapter_.caps_.features & (graphics::kFeatureCompute | (view ? graphics::kFeatureStorageInDraws : graphics::kFeatureFragmentStores | graphics::kFeatureVertexStores | graphics::kFeatureGeometryStores | graphics::kFeatureTessellationStores)))) return kBad;
+    if (!exact(p) || slot >= graphics::kConstantBufferSlotBase || (in_pass_ && !view && !draws_write) || !(adapter_.caps_.features & (graphics::kFeatureCompute | (view ? graphics::kFeatureStorageInDraws : graphics::kFeatureFragmentStores | graphics::kFeatureVertexStores | graphics::kFeatureGeometryStores | graphics::kFeatureTessellationStores)))) return kBad;
     Allocation* a = alloc(index);
     const bool read_only = view;   // (the slots after the u# ones are shader resource views of buffers; after those the counters of the u# ones, written)
     if (!a || !(a->desc().flags & kAllocUnorderedAccess) || !use(a, read_only ? state::kNonPixelShaderResource | state::kPixelShaderResource : state::kUnorderedAccess) || size == 0 || offset % 4 || size % 4 || offset > a->desc().size || size > a->desc().size - offset) return kBad;
@@ -1085,6 +1086,48 @@ class Adapter::StreamRunner {
     if (s == status::kSuccess) s = ensure_cb();
     if (s != status::kSuccess) [[unlikely]] return s;
     cb_->bind_storage_buffer(slot, a->buffer(), offset, size);
+    return status::kSuccess;
+  }
+
+  // BindConstantBuffer: constant buffer `slot` of a stage (the bound constant buffers of its shaders, ShaderDesc::bound_constant_buffers) is `size` bytes of a buffer from `offset`, or
+  // nothing (kNoAllocation). Inside a pass or outside; the buffer is only read, so it is made resident as it is.
+  NtStatus bind_constant_buffer(ByteReader& p) {
+    const uint32_t stage = p.le32(), slot = p.le32(), index = p.le32(), offset = p.le32(), size = p.le32();
+    if (!exact(p) || stage >= graphics::kShaderStageCount || slot >= graphics::kMaxBoundConstantBuffers || !(adapter_.caps_.features3 & graphics::kFeature3BoundConstantBuffers)) [[unlikely]] return kBad;
+    const graphics::ShaderStage shader_stage = static_cast<graphics::ShaderStage>(stage);
+    BoundConstants& bound = bound_constants_[stage][slot];
+    if (index == kNoAllocation) {
+      if (offset || size) [[unlikely]] return kBad;
+      if (!exec_) return status::kSuccess;
+      bound = BoundConstants();
+      const NtStatus s = ensure_cb();
+      if (s != status::kSuccess) [[unlikely]] return s;
+      cb_->bind_constant_buffer(shader_stage, slot, nullptr, 0, 0);
+      return status::kSuccess;
+    }
+    Allocation* a = alloc(index);
+    // (a buffer the device has: a constant buffer allocation - resident on an adapter with the feature -, or a vertex, index, storage or stream output buffer; not a heap, query results or staging)
+    if (!a || !a->is_buffer() || !a->can_be_resident() || !use(a, state::kVertexAndConstantBuffer)) [[unlikely]] return kBad;
+    if (size == 0 || size % 16 || size > graphics::kMaxBoundConstantBytes || offset % graphics::kConstantBufferOffsetAlignment || offset > a->desc().size || size > a->desc().size - offset) [[unlikely]] return kBad;
+    if (!exec_) return status::kSuccess;
+    bound = BoundConstants{a, offset, size};
+    NtStatus s = resident(*a);
+    if (s == status::kSuccess) s = ensure_cb();
+    if (s != status::kSuccess) [[unlikely]] return s;
+    cb_->bind_constant_buffer(shader_stage, slot, a->buffer(), offset, size);
+    return status::kSuccess;
+  }
+  // (a command buffer begun in the middle of the stream - after a flush for the CPU, a slice's end - has none of the bound constant buffers: they are bound again, each brought up to
+  // date first - a copy the CPU made into it after the flush -; the stream's allocations are pinned from its begin to its end)
+  NtStatus rebind_constant_buffers() {
+    for (uint32_t stage = 0; stage < graphics::kShaderStageCount; ++stage)
+      for (uint32_t slot = 0; slot < graphics::kMaxBoundConstantBuffers; ++slot) {
+        const BoundConstants& b = bound_constants_[stage][slot];
+        if (!b.allocation) continue;
+        const NtStatus s = resident(*b.allocation);
+        if (s != status::kSuccess) [[unlikely]] return s;
+        cb_->bind_constant_buffer(static_cast<graphics::ShaderStage>(stage), slot, b.allocation->buffer(), b.offset, b.size);
+      }
     return status::kSuccess;
   }
 
@@ -1593,11 +1636,13 @@ class Adapter::StreamRunner {
   }
 
   // A strip or fan as a list: the triangles (or, for a line strip, the lines) are worked out from the vertex numbers (or the indices) and drawn with a buffer of indices made for
-  // this draw, which lives until the commands run. The winding of every second triangle of a strip is turned so that all face one way.
+  // this draw, which lives until the commands run. The winding of every second triangle of a strip is turned so that all face one way, and each triangle's vertices are in the order
+  // that puts its provoking vertex first or last (the pipeline's provoking_last), where the device takes it from.
   NtStatus draw_expanded(bool indexed, uint32_t count, uint32_t first, int32_t vertex_offset, uint32_t instance_count, uint32_t first_instance) {
     constexpr uint64_t kMaxExpandedIndices = 3u << 20;
     const bool fan = topology_ == Topology::TriangleFan;
     const bool lines = topology_ == Topology::LineStrip;
+    const bool last = pipeline_->provoking_last();
     ByteBuffer out(adapter_.allocator_);
     uint32_t run[3];   // the vertices of the strip so far (for a fan: the first, the previous and the current)
     uint32_t seen = 0;
@@ -1639,11 +1684,15 @@ class Adapter::StreamRunner {
       } else {
         run[0] = run[1], run[1] = run[2], run[2] = v;
       }
-      // (in a strip the triangle at an odd position has its first two vertices swapped, so that all face one way)
+      // The order of a triangle's vertices, Vulkan's (and VK_EXT_provoking_vertex's for the last vertex): a strip's triangle i is i, i + 1, i + 2, and at an odd i it is turned over so
+      // that all face one way - as i, i + 2, i + 1, its first vertex i (Direct3D's leading vertex), or with provoking_last as i + 1, i, i + 2, its last i + 2 (OpenGL's provoking
+      // vertex); a fan's triangle i is i + 1, i + 2, 0 - its first i + 1 -, or with provoking_last 0, i + 1, i + 2 - its last i + 2. (The flat varyings take that vertex's.)
       uint32_t a = run[0], b = run[1], c = run[2];
-      if (!fan && (strip_triangle_ & 1)) {
-        const uint32_t t = a;
-        a = b, b = t;
+      if (fan && !last) {
+        a = run[1], b = run[2], c = run[0];
+      } else if (!fan && (strip_triangle_ & 1)) {
+        if (last) a = run[1], b = run[0];
+        else b = run[2], c = run[1];
       }
       ++strip_triangle_;
       if (emitted + 3 > kMaxExpandedIndices) return kBad;
@@ -3540,6 +3589,11 @@ class Adapter::StreamRunner {
   bool bound_compute_ = false;   // the pipeline bound last is compute_ (whose textures a table set now is for)
   bool so_bound_[graphics::kMaxStreamOutputBuffers] = {};
   Allocation* so_alloc_[graphics::kMaxStreamOutputBuffers] = {};
+  struct BoundConstants {
+    Allocation* allocation = nullptr;   // (nullptr: nothing bound)
+    uint32_t offset = 0, size = 0;
+  };
+  BoundConstants bound_constants_[graphics::kShaderStageCount][graphics::kMaxBoundConstantBuffers];   // (BindConstantBuffer's, while running)
   bool uav_bound_[graphics::kMaxStorageBuffers] = {};
   Allocation* uav_alloc_[graphics::kMaxStorageBuffers] = {};
   bool image_bound_[graphics::kMaxImageSlots] = {};
@@ -3619,6 +3673,7 @@ Adapter::Adapter(allocators::IAllocator& allocator, graphics::IGraphicsDevice& d
   caps_.blend_constant = info.blend_constant;
   caps_.features2 = info.features2;
   caps_.features3 = info.features3;
+  caps_.features4 = info.features4;
   for (uint32_t f = kFirstExtraFormat; f <= kLastExtraFormat; ++f) caps_.format_caps[f - kFirstExtraFormat] = vidmm_.format_caps(static_cast<Format>(f));
   caps_.device_kind = static_cast<uint32_t>(info.kind);
   // The vendor the name says (the names are those of the devices in src/Graphics/Graphics3D); the virtual GPUs have their hypervisor's.
@@ -3803,6 +3858,9 @@ NtStatus Adapter::create_shader(const ShaderDesc& desc, SharedPointer<ShaderObje
   if (!shader) [[unlikely]] return status::kNoMemory;
   graphics::ShaderModuleDesc md;
   NtStatus no_functions = status::kSuccess;   // why a D3d9Bytecode shader has no native function, if it has none
+  // (bound constant buffers: a DXBC shader's, of the slots there are, on an adapter that binds them)
+  if (desc.bound_constant_buffers && (desc.kind != ShaderKind::Dxbc || (desc.bound_constant_buffers >> graphics::kMaxBoundConstantBuffers) != 0)) [[unlikely]] return status::kInvalidParameter;
+  if (desc.bound_constant_buffers && !(caps_.features3 & graphics::kFeature3BoundConstantBuffers)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
   switch (desc.kind) {
     case ShaderKind::ColoredVertex: md = graphics::colored_vertex_shader(); break;
     case ShaderKind::ColoredFragment: md = graphics::colored_fragment_shader(); break;
@@ -3834,7 +3892,7 @@ NtStatus Adapter::create_shader(const ShaderDesc& desc, SharedPointer<ShaderObje
     case ShaderKind::D3d9Bytecode:
     case ShaderKind::Dxbc: {
       UniquePointer<D3d9Program> program;
-      const NtStatus s = desc.kind == ShaderKind::Dxbc ? D3d9Program::compile_dxbc(allocator_, desc.code, &program, desc.constant_base) : D3d9Program::compile(allocator_, desc.code, &program);
+      const NtStatus s = desc.kind == ShaderKind::Dxbc ? D3d9Program::compile_dxbc(allocator_, desc.code, &program, desc.constant_base, desc.bound_constant_buffers) : D3d9Program::compile(allocator_, desc.code, &program);
       if (s != status::kSuccess) [[unlikely]] return pipeline_refused(s, desc.kind == ShaderKind::Dxbc && s == status::kNotSupported ? kDxbcLineBase + dxbc_refused_line() : __LINE__);   // (the program's code: D3d9Dxbc says where)
       if (program->constant_bytes() > caps_.max_push_constant_bytes) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
       if (program->attributes_used() > caps_.max_vertex_attributes) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);      // (a vertex input the device does not have)
@@ -3843,6 +3901,7 @@ NtStatus Adapter::create_shader(const ShaderDesc& desc, SharedPointer<ShaderObje
       if (program->required_features() & ~caps_.features) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);   // (system values, texel access: the device must have them)   // (more constants than this device is given)
       if (program->required_features2() & ~caps_.features2) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);   // (storage images, the layer output)
       if (program->required_features3() & ~caps_.features3) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+      if (program->required_features4() & ~caps_.features4) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);   // (cull distances)
       // A GPU device (virgl) takes the shader as TGSI text; the others run it through the interpreter's native function. Both are given: each device uses what it understands.
       // A shader the text cannot say (see D3d9Tgsi.cpp) is still fine for the interpreter.
       const graphics::ShaderStage stage = program->stage();
@@ -3850,7 +3909,8 @@ NtStatus Adapter::create_shader(const ShaderDesc& desc, SharedPointer<ShaderObje
       const NtStatus t = program->emit_tgsi(&text, caps_.max_varyings, &md.tgsi_bindings, caps_.d3d_sample_order, caps_.features2);
       if (t == status::kNoMemory) return t;
       if (t == status::kSuccess) {
-        md.sampler_constants = program->compare_units() != 0 || program->reads_rasterizer();   // (its comparisons read the bound samplers' from the constants, and the rasterizer's samples)
+        // (its comparisons read the bound samplers' from the constants, the rasterizer's samples, and a point size is clamped to the pipeline's range there)
+        md.sampler_constants = program->compare_units() != 0 || program->reads_rasterizer() || program->writes_point_size();
         shader->text_ = allocate_view<uint8_t>(allocator_, text.size() + 1);
         if (shader->text_.empty()) [[unlikely]] return status::kNoMemory;
         for (uint64_t i = 0; i < text.size(); ++i) shader->text_[i] = static_cast<uint8_t>(text[i]);
@@ -3858,6 +3918,7 @@ NtStatus Adapter::create_shader(const ShaderDesc& desc, SharedPointer<ShaderObje
         md.tgsi = text_pointer(shader->text_);
       }
       md.stage = stage;
+      md.writes_point_size = program->writes_point_size();   // (kFeature3PointSize, checked above)
       md.rasterizer_ordered = (program->required_features3() & graphics::kFeature3RasterizerOrderedViews) != 0;   // (its UAVs are rasterizer ordered: the device orders them)
       // The devices without a shader compiler: SVGA3D takes the (rewritten) Direct3D 9 tokens, Intel Gen9 runs a vertex function and one of two fixed pixel kernels.
       if (stage != graphics::ShaderStage::Compute && stage != graphics::ShaderStage::Geometry && stage != graphics::ShaderStage::Hull && stage != graphics::ShaderStage::Domain) {
@@ -3926,6 +3987,8 @@ NtStatus Adapter::create_shader(const ShaderDesc& desc, SharedPointer<ShaderObje
       shader->image_mask_ = program->image_mask();
       for (uint32_t u = 0; u < graphics::kMaxImageSlots; ++u) shader->image_dims_[u] = program->image_dim(u), shader->image_returns_[u] = program->image_return(u);
       shader->writes_layer_ = program->writes_layer();
+      shader->clip_distances_ = static_cast<uint8_t>(program->clip_distance_count());
+      shader->cull_distances_ = static_cast<uint8_t>(program->cull_distance_count());
       const NtStatus b = shader->d3d9_.bind(util::move(program), &md);
       if (b != status::kSuccess && !md.tgsi) return b;
       no_functions = b;   // (out of trampolines is no matter to a device that takes the text)
@@ -4027,14 +4090,26 @@ NtStatus Adapter::create_pipeline(const PipelineDesc& d, const SharedPointer<Sha
     for (const graphics::BlendState& t : d.target_blend) dual_source = dual_source || (t.custom && t.uses_dual_source());
   if (dual_source && !(caps_.features2 & graphics::kFeature2DualSourceBlend)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
   if (dual_source && d.color_target_count != 1) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
-  if (static_cast<uint32_t>(d.logic_op) >= graphics::kLogicOpCount || static_cast<uint32_t>(d.fill_mode) > 1) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
+  if (static_cast<uint32_t>(d.logic_op) >= graphics::kLogicOpCount || static_cast<uint32_t>(d.fill_mode) >= graphics::kFillModeCount || static_cast<uint32_t>(d.back_fill_mode) >= graphics::kFillModeCount) [[unlikely]]
+    return pipeline_refused(status::kInvalidParameter, __LINE__);
   if (d.logic_op_enable && !(caps_.features2 & graphics::kFeature2LogicOps)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
   const graphics::StencilState& back = d.back_stencil;
   if (static_cast<uint32_t>(back.compare) > 7 || static_cast<uint32_t>(back.fail_op) > 7 || static_cast<uint32_t>(back.depth_fail_op) > 7 || static_cast<uint32_t>(back.pass_op) > 7) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
   const graphics::DepthBias& bias = d.depth_bias;
   if ((bias.unorm_bits != 0 && bias.unorm_bits != 16 && bias.unorm_bits != 24) || bias.constant != bias.constant || bias.slope != bias.slope || bias.clamp != bias.clamp) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
-  const bool raster_state = d.fill_mode != graphics::FillMode::Solid || bias.enabled() || !d.depth_clip || d.separate_back_stencil;
+  const bool back_fill = d.separate_back_fill && d.back_fill_mode != d.fill_mode;   // (the back faces filled apart from the front ones)
+  const bool raster_state = d.fill_mode != graphics::FillMode::Solid || back_fill || bias.enabled() || !d.depth_clip || d.separate_back_stencil;
   if (raster_state && !(caps_.features2 & graphics::kFeature2RasterizerState)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+  // (OpenGL's rasterizer state: a point fill or the back faces' own fill mode, flat varyings from the last vertex, sized points - a size and range that are numbers in 0 ..
+  // kMaxPointSize, the least not above the greatest)
+  const bool point_fill = d.fill_mode == graphics::FillMode::Point || (back_fill && d.back_fill_mode == graphics::FillMode::Point);
+  if (point_fill && !(caps_.features3 & graphics::kFeature3PolygonModes)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+  if (back_fill && !(caps_.features3 & graphics::kFeature3SeparateFillModes)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+  if (d.provoking_last && !(caps_.features3 & graphics::kFeature3ProvokingVertexLast)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+  const graphics::PointState& points = d.points;
+  if (!(points.size >= 0.0f && points.size <= graphics::kMaxPointSize && points.min_size >= 0.0f && points.max_size >= points.min_size && points.max_size <= graphics::kMaxPointSize)) [[unlikely]]
+    return pipeline_refused(status::kInvalidParameter, __LINE__);
+  if (points.enable && !(caps_.features3 & graphics::kFeature3PointSize)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
   if (d.independent_blend && !(caps_.features & graphics::kFeatureIndependentBlend)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
   if ((d.multisample || d.alpha_to_coverage) && !(caps_.features & graphics::kFeatureMultisample)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
   if (d.alpha_to_coverage && !d.multisample) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
@@ -4105,6 +4180,17 @@ NtStatus Adapter::create_pipeline(const PipelineDesc& d, const SharedPointer<Sha
   for (uint32_t e = 0; e < d.stream_output_count; ++e) pd.stream_output[e] = d.stream_output[e];
   for (uint32_t b = 0; b < graphics::kMaxStreamOutputBuffers; ++b) pd.stream_output_stride[b] = d.stream_output_stride[b];
   pd.rasterized_stream = d.rasterized_stream;
+  {
+    // The clip and cull distances: the last stage before the rasterizer's (graphics::kMaxClipDistances' packing - the clip distances first; the shader checked the features). A distance
+    // the earlier stages write goes no further than the next stage, which reads it as an input.
+    const ShaderObject* last = geometry ? geometry.get() : domain ? domain.get() : vertex.get();
+    const uint32_t clip = last->clip_distances_, cull = last->cull_distances_;
+    if (clip + cull > graphics::kMaxClipDistances) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
+    if (clip && !(caps_.features & graphics::kFeatureClipDistances)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+    if (cull && !(caps_.features4 & graphics::kFeature4CullDistances)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+    pd.clip_distances = static_cast<uint8_t>((1u << clip) - 1);
+    pd.cull_distances = static_cast<uint8_t>(((1u << cull) - 1) << clip);
+  }
   pd.geometry_shader = geometry ? geometry->module() : nullptr;
   pd.hull_shader = hull ? hull->module() : nullptr;
   pd.domain_shader = domain ? domain->module() : nullptr;
@@ -4119,6 +4205,10 @@ NtStatus Adapter::create_pipeline(const PipelineDesc& d, const SharedPointer<Sha
   pd.logic_op_enable = d.logic_op_enable;
   pd.logic_op = d.logic_op;
   pd.line_mode = d.line_mode;
+  pd.provoking_last = d.provoking_last;
+  pd.separate_back_fill = back_fill;
+  pd.back_fill_mode = back_fill ? d.back_fill_mode : d.fill_mode;
+  pd.points = points;
 
   SharedPointer<PipelineObject> pipeline = SharedPointer<PipelineObject>::make(allocator_, device_);
   if (!pipeline) [[unlikely]] return status::kNoMemory;
@@ -4130,6 +4220,7 @@ NtStatus Adapter::create_pipeline(const PipelineDesc& d, const SharedPointer<Sha
   pipeline->hull_ = hull;
   pipeline->domain_ = domain;
   if (hull) pipeline->tess_input_points_ = hull->tess_input_points();
+  pipeline->provoking_last_ = d.provoking_last;
   pipeline->blends_ = d.alpha_blend || d.blend.enable || (d.independent_blend && (d.target_blend[0].enable || d.target_blend[1].enable || d.target_blend[2].enable));
   if (geometry) pipeline->geometry_input_ = geometry->geometry_input();
   for (uint32_t e = 0; e < d.stream_output_count; ++e) pipeline->stream_output_buffers_ |= 1u << d.stream_output[e].buffer;

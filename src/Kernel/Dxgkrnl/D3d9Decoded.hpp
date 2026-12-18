@@ -104,14 +104,17 @@ enum WaveType : uint8_t { kWaveF32 = 0, kWaveI32, kWaveU32, kWaveF64, kWaveI64, 
 enum WaveOp : uint8_t { kWaveSum = 0, kWaveProduct, kWaveMin, kWaveMax, kWaveAnd, kWaveOr, kWaveXor };
 
 enum RegType : uint8_t { kPatchOut = 21 /* a hull shader's patch constant output register (fork and join phases) */, kPatchIn = 22 /* a domain shader's patch constant input register */, kTemp = 0, kInput = 1, kConst = 2, kAddrTex = 3, kRastOut = 4, kAttrOut = 5, kTexCrdOut = 6, kColorOut = 8, kDepthOut = 9, kSampler = 10, kConstBool = 14, kCoverageOut = 23 /* (a pixel shader's SV_Coverage output, oMask: the integer in x) */,
+               kBoundConst = 24 /* (not in a token stream: element `number` of a bound constant buffer, Src::buffer its storage slot - graphics::constant_buffer_slot) */,
                kSysValue = 20 /* (not in a token stream: a Shader Model 4 system value; number: kSysPosition ...) */ };
 enum SysValue : uint8_t { kSysPosition = 0, kSysFrontFacing, kSysPrimitiveId, kSysVertexId, kSysInstanceId, kSysDispatchThreadId, kSysGroupId, kSysGroupThreadId, kSysGroupIndex, kSysOutputControlPointId, kSysForkInstanceId, kSysJoinInstanceId, kSysDomainLocation, kSysGsInstanceId,
                         // (Shader Model 6.1+, from the DXIL translator: SV_ViewID of every stage, a pixel shader's SV_Barycentrics - perspective-correct and noperspective - and SV_ShadingRate)
                         kSysViewId, kSysBarycentrics, kSysBarycentricsLinear, kSysShadingRate, kSysHelperLane /* (IsHelperLane: all ones or zero) */,
                         // (a pixel shader's SV_SampleIndex - it then runs for each sample -, SV_Coverage and SV_InnerCoverage: integers)
-                        kSysSampleIndex, kSysCoverage, kSysInnerCoverage, kSysValueCount };
+                        kSysSampleIndex, kSysCoverage, kSysInnerCoverage,
+                        // (a pixel shader's place in the point being drawn: the private kDxbcNamePointCoord input - graphics::FragmentContext::point_x / point_y in x and y -)
+                        kSysPointCoord, kSysValueCount };
 enum AtomicKind : uint8_t { kAtomicAdd = 0, kAtomicAnd, kAtomicOr, kAtomicXor, kAtomicIMax, kAtomicIMin, kAtomicUMax, kAtomicUMin, kAtomicExchange, kAtomicCompareExchange };
-enum Usage : uint8_t { kUsagePosition = 0, kUsageTexCoord = 5, kUsageColor = 10 };
+enum Usage : uint8_t { kUsagePosition = 0, kUsagePointSize = 4, kUsageTexCoord = 5, kUsageColor = 10 };
 enum Modifier : uint8_t { kModNone, kModNeg, kModBias, kModBiasNeg, kModSign, kModSignNeg, kModComp, kModX2, kModX2Neg, kModDz, kModDw, kModAbs, kModAbsNeg, kModNot };
 
 // Temporaries: Direct3D 9 programs have 32 at most; a program made from DXBC (Direct3D 10 and later, the Vulkan driver's translated SPIR-V) up to kMaxTemps. A run sets to zero only
@@ -121,6 +124,10 @@ constexpr uint32_t kMaxD3d9Temps = 32;   // r0 .. r31 of a Direct3D 9 token stre
 constexpr int8_t kSlotNone = -1, kSlotPosition = -2, kSlotLayer = -3;   // (kSlotLayer: a geometry shader's SV_RenderTargetArrayIndex output, a kRastOut register)
 constexpr int8_t kSlotViewport = -4;   // (SV_ViewportArrayIndex, the same way)
 constexpr int8_t kSlotShadingRate = -5;   // (SV_ShadingRate of a vertex or geometry shader, the same way)
+constexpr int8_t kSlotPointSize = -6;     // (the point size of a vertex, geometry or domain shader - Direct3D 9's oPts or PSIZE, DXBC's kDxbcNamePointSize -, a kRastOut register: x)
+// (a register that holds clip or cull distances and nothing that goes between the stages as a varying: an output a kRastOut register of its own - D3d9Program::distance_registers_ -,
+// an input read only for its distances; see D3d9Program::DistanceComponent)
+constexpr int8_t kSlotDistance = -7;
 
 }  // namespace d3d9
 
@@ -148,6 +155,7 @@ struct D3d9Program::Instruction {
     uint8_t relative_component = 0;
     int16_t relative_temp = -1;    // the temporary whose component (an integer) is added to the register number; -1: a0 (Direct3D 9)
     uint16_t relative_limit = 0;   // with a relative address: the register number it must stay below (a constant buffer's end); 0: no such check
+    uint16_t buffer = 0;           // kBoundConst: the storage slot of the bound constant buffer (graphics::constant_buffer_slot of the program's stage)
   };
   struct Dst {
     uint8_t type = 0;

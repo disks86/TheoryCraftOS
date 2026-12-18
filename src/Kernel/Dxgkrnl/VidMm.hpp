@@ -119,7 +119,8 @@ class Allocation {
   bool is_image() const { return !is_buffer(); }
   bool is_depth() const { return dxgk::is_depth(desc_.format); }
   bool is_staging() const { return (desc_.flags & kAllocStaging) != 0; }
-  bool can_be_resident() const { return !is_staging() && !is_query_result() && !is_constant_buffer() && !is_heap(); }
+  // (a constant buffer only on a device that binds them - kFeature3BoundConstantBuffers -, which gave it device bytes: VidMm::create)
+  bool can_be_resident() const { return !is_staging() && !is_query_result() && (!is_constant_buffer() || device_bytes_ != 0) && !is_heap(); }
   bool resident() const { return image_ != nullptr || buffer_ != nullptr; }
   bool gpu_newer() const { return gpu_newer_; }   // the device holds contents the backing lacks (or will: a GPU write recorded and not yet run)
   // Query results that a stream's last command buffer has yet to write into it, or copy into it (Adapter::complete_pending_results).

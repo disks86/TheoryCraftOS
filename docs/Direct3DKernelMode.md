@@ -56,7 +56,7 @@ backing: their contents are lost on eviction, and they cannot be locked. Formats
 ## The command stream
 
 Packets of little-endian words, `op | size << 16` then the payload (full layout in `CommandStream.hpp`): `BeginPass`, `EndPass`, `BindPipeline`, `BindVertexBuffer`,
-`BindIndexBuffer`, `PushConstants`, `BindTexture`, `SetViewport`, `SetScissor`, `Draw`, `DrawIndexed`, `CopyRegion`, `GenerateMipmaps`, `BeginQuery`, `EndQuery`, `BindUav`, `Dispatch`, `ResolveRegion`. Allocations are named by index into
+`BindIndexBuffer`, `PushConstants`, `BindTexture`, `SetViewport`, `SetScissor`, `Draw`, `DrawIndexed`, `CopyRegion`, `GenerateMipmaps`, `BeginQuery`, `EndQuery`, `BindUav`, `BindConstantBuffer` (see "Bound constant buffers"), `Dispatch`, `ResolveRegion`. Allocations are named by index into
 the allocation list passed with the stream, pipelines by handle. `render()` copies the stream, **validates all of it** (packet sizes, indices, flags, finite floats, pass /
 pipeline / buffer / texture state, ranges of draws against buffer sizes, a pass never draws into a bound texture, copies inside the images) and queues it; nothing is queued if
 it is wrong. When it runs, index values are checked against the vertex buffer (the buffer can change after the stream was checked); a failure there loses the context. A device that bounds the vertex reads itself (`kFeature3BoundedVertexReads`: Venus on a host with Vulkan's `robustBufferAccess`, where a read past a buffer's end stays in that buffer or gives zero) is not given this check: reading every index of every draw was the largest single cost of running a stream. A draw's root tables bind a texture unit again only when its binding differs, word for word, from the one the unit has in the command buffer (`lower_texture`): most units of a draw repeat the draw before it. The allocation's state and a pass drawing where the unit reads are still checked each time.
@@ -170,7 +170,8 @@ The kernel-mode driver is the D3DKMT layer, which Direct3D 9, 10, 11 and 12 all 
 - **Constant buffers:** `cb0..cb13`, any size up to 256 vec4s in all. The push-constant block is the declared buffers laid end to end in slot order (the user-mode driver sees the
   same `dcl_constant_buffer`s, so it builds the block), `cb[n][r1.x + 3]` indexes by an integer register (past the end of the buffer reads zero), and the immediate constant buffer
   (`icb[...]`, up to 512 vec4s) is part of the program. A device says how many bytes of constants it takes (`DeviceInfo::max_push_constant_bytes`: 4096 for the software device, 128
-  for the others); a shader that reads more is refused on a device that takes less (`kNotSupported`).
+  for the others); a shader that reads more is refused on a device that takes less (`kNotSupported`). On a device with `kFeature3BoundConstantBuffers` a shader may instead have any
+  of its `cb0..cb13` as **bound constant buffers** of up to 64 KiB each, buffers the stream binds - see "Bound constant buffers" below.
 - **Topologies:** `SetTopology` in the command stream selects triangle list, strip or fan (restart index 0xFFFF / 0xFFFFFFFF in strips); a strip or fan is expanded to a list of
   triangles by the kernel with an index buffer made for the draw, so every device draws them.
 - **Formats:** R8G8B8A8 / B8G8R8A8 colour (`A8B8G8R8` / `A8R8G8B8`), D32 and D24S8 depth - what the D3D10 swap chain and back buffers use.
@@ -907,7 +908,7 @@ ends the pixel shader invocations' host query segment around the draw.)
 
 `dcl_stream` and `emit_stream` / `cut_stream` / `emitthencut_stream` (gs_5_0; at most `kMaxGeometryStreams` = 4 streams, and D3D's rule that more than one stream means every one is a point list) write each vertex to the stream it names; the shader's outputs belong to the stream whose emit follows their writes (the `OSG5` signature names the stream of each). `PipelineDesc::stream_output_count` entries (`StreamOutputEntry{stream, output, start_component, component_count, buffer}`, at most 16, `output` 0 the position as the shader wrote it, +Y up, and n the vertex shader's varying n - 1), `stream_output_stride[4]` (bytes) and `rasterized_stream` (the stream that is drawn, -1 for none) say what is captured; entries of one buffer must be of one stream. The buffers are `kAllocStreamOutput` allocations (`kBufferStreamOutput`) bound with `CommandWriter::set_stream_output(slot, allocation, offset)`; a draw refuses when a buffer its pipeline writes is unbound. Records are appended from the bound offset on; a primitive that does not fit is dropped whole and its stream stops (strips are written as lists of triangles, with the rasterizer's swap of every second one). The escape ABI has trailing words after the hull / domain ones: the entry count and, when it is not 0, the rasterized stream, four strides and, for each entry, `stream | output << 8 | start << 16 | count << 24` and the buffer. `kFeatureStreamOutput` (the CPU renderer and virgl).
 
-**Later additions.** *Stages*: stream output also takes the outputs of a vertex shader (no geometry or tessellation: a primitive of the draw's list topology) or of a domain shader (the tessellator's primitives); only stream 0 exists there, and `rasterized_stream` is -1 or 0. *Drawing another stream*: `rasterized_stream` may name any stream of a geometry shader (its position and varyings go through the pipeline as stream 0's would). *Appending*: `set_stream_output(slot, allocation, kStreamOutputAppendOffset)` (`graphics::kStreamOutputAppend` on the device interface) starts where the last stream output into that buffer ended; the device keeps that in `IBuffer::stream_output_filled`, VidMm keeps it across a device object being dropped. *Queries*: `QueryKind::Timestamp` (`kFeatureTimestampQueries`; the CPU renderer's clock counts 1000 ns for every timestamp unless `SoftwareDevice::set_clock` gives it a real one; the value is taken when the query ends) and `SoPrimitivesWritten` / `SoPrimitivesNeeded` (the kind word's bits 8-9 are the output stream); a primitive that does not fit counts as needed, not as written, and the stream stays closed.
+**Later additions.** *Stages*: stream output also takes the outputs of a vertex shader (no geometry or tessellation: a primitive of the draw's list topology) or of a domain shader (the tessellator's primitives); only stream 0 exists there, and `rasterized_stream` is -1 or 0. The kernel draws strips and fans as lists in the order of their provoking vertex (see "OpenGL's rasterizer state"), so a vertex or domain shader's capture of a strip or fan is in that order - a strip's odd triangle i, i+2, i+1 with the first vertex leading and i+1, i, i+2 with the last (`provoking_last`), a fan's triangle i+1, i+2, 0 or 0, i+1, i+2 - while the primitives are drawn too (`rasterized_stream` 0); a buffer too small counts the rest as needed and not written (`test_stream_output_without_geometry`, the conformance scene "Direct3D 11 stream output of the vertex shader's strips and fans, drawn too"). *Drawing another stream*: `rasterized_stream` may name any stream of a geometry shader (its position and varyings go through the pipeline as stream 0's would). *Appending*: `set_stream_output(slot, allocation, kStreamOutputAppendOffset)` (`graphics::kStreamOutputAppend` on the device interface) starts where the last stream output into that buffer ended; the device keeps that in `IBuffer::stream_output_filled`, VidMm keeps it across a device object being dropped. *Queries*: `QueryKind::Timestamp` (`kFeatureTimestampQueries`; the CPU renderer's clock counts 1000 ns for every timestamp unless `SoftwareDevice::set_clock` gives it a real one; the value is taken when the query ends) and `SoPrimitivesWritten` / `SoPrimitivesNeeded` (the kind word's bits 8-9 are the output stream); a primitive that does not fit counts as needed, not as written, and the stream stays closed.
 
 virgl, in more detail than above: the declaration goes with the last vertex-processing stage (geometry, else domain, else vertex shader), which is why the vertex and domain shaders also write the unflipped position to `OUT[5]` (a geometry shader has `OUT[5 + stream]`, one for each stream, so that several streams can capture it). The host rasterizes stream 0 only, so for a pipeline that draws stream *n* the numbers of stream 0 and *n* are exchanged in a copy of the shader: the emits take their stream from an immediate that has `24064 + stream` in its fourth component (found by that marker in the text and patched) and the declaration's stream fields are exchanged too. A shader output that two streams capture cannot be had (the host gives a register one stream): the pipeline is refused. Timestamp is `PIPE_QUERY_TIMESTAMP` (2); the statistics are `PRIMITIVES_EMITTED` (6, written) and `PRIMITIVES_GENERATED` (5, needed) with the stream as the query index in the upper half. **The host's transform feedback**: it ends only when the target objects are destroyed, it resumes with the program it began with (another program's draw fails while the targets are set, so they are unset for draws without stream output and at the end of a pass), and it keeps its position in the buffer. The device therefore makes the target objects at the first draw with stream output and keeps them to the end of the submit (a pipeline with other shaders that has stream output ends the old ones: the buffers then start again at their bound offsets), and counts the primitives written with queries of its own (`PRIMITIVES_EMITTED`, per stream) to learn how far each buffer got for the next submit's appends; they are queries of ours like the submit's own (slots from `kMaxOcclusionQueries` on), so they share the host's target with a submit's `SoPrimitivesWritten` queries through segments. An append to a buffer that is full makes its target the buffer's last 4 bytes (GL refuses a range of none; no record of more than 4 bytes fits, so the primitives are needed and not written; records of 4 bytes or less are refused). Within a submit an append is only to a buffer already bound in that slot (it goes on); to another one that was written in the same submit it is refused. Rebinding a slot ends the targets of the others too (their positions start again at their bound offsets on virgl, on the CPU renderer they go on).
 
@@ -920,7 +921,7 @@ virgl, in more detail than above: the declaration goes with the last vertex-proc
 `src/Kernel/Dxgkrnl/D3d12.hpp` / `.cpp`. This is the *binding model* of Direct3D 12 on the existing devices; the command-list model, DXIL and resource heaps are not done (below).
 
 - **Root signatures**: `Kernel::create_root_signature(pid, device, blob, &handle)` parses what `D3D12SerializeRootSignature` writes (versions 1.0, 1.1 and 1.2) or the `RTS0` chunk of a DXBC container: up to 16 parameters (a descriptor table of up to 8 ranges of SRV / UAV / CBV / sampler with offsets, "append" and an unbounded last range; 32-bit root constants; root CBV / SRV / UAV descriptors), 8 static samplers, 64 DWORDs in all. A table is of views or of samplers, never both. The parser is bounds-checked and has truncation and bit-flip tests.
-- **Descriptor heaps**: `create_descriptor_heap(type, count <= 4096)` (views or samplers), `write_descriptor` (what `CreateShaderResourceView` and friends say: a texture, a buffer range as unordered access or constant buffer view, a sampler; the allocation is held by the heap), `copy_descriptors` (memmove semantics). A `kAllocConstantBuffer` allocation (16-byte multiples, system memory only, never resident) is what a constant buffer view names: the CPU reads it when a draw needs it.
+- **Descriptor heaps**: `create_descriptor_heap(type, count <= 4096)` (views or samplers), `write_descriptor` (what `CreateShaderResourceView` and friends say: a texture, a buffer range as unordered access or constant buffer view, a sampler; the allocation is held by the heap), `copy_descriptors` (memmove semantics). A `kAllocConstantBuffer` allocation (16-byte multiples) is what a constant buffer view names: the CPU reads it when a draw needs it (on an adapter with `kFeature3BoundConstantBuffers` it may also be made resident and bound with `BindConstantBuffer`; the root descriptors still read the CPU's copy, which the GPU never writes).
 - **Stream ops** (`CommandStream.hpp`): `SetRootSignature`, `SetDescriptorHeaps` (one of each type), `SetRootConstants`, `SetRootDescriptor` (CBV / UAV; a buffer SRV is refused: no device has buffer shader resources), `SetRootTable`, `ResourceBarrier`. Root signature and heaps are named by handle and collected at queue time like pipelines (`Submission::signatures` / `heaps`).
 - **Lowering**: at each draw and dispatch the runner turns the root arguments into the bindings the devices have, through the same code as the plain ops, so the checks are the same: `b0` (root constants, a root CBV, or the CBV at b0 of a table) becomes the push constants (one constant buffer; any other register or a non-zero space is refused), `t<n>` every texture unit the shaders read it through, each with the sampler of its pair (a sampler table, a static sampler, else `s0`, else the defaults: see "Depth buffers read as textures, comparisons, texture and sampler pairs"), `u<n>` storage slot *n*. A descriptor that was never written leaves its unit unbound; every allocation a descriptor names has to be in the stream's allocation list (D3D12's residency list), else the draw is refused.
 - **Resource states**: an allocation made with `kAllocTrackState` (any other flags as usual) has a state (`AllocationDesc::initial_state`, D3D12's bits: `state::kRenderTarget` ...). `ResourceBarrier` moves it (a transition names the state it expects; the same state twice, a writing state combined with another, and a state that does not exist are refused; split barriers begin/end; unordered access barriers need an allocation in that state; aliasing barriers are no-ops), and a pass target, a vertex / index / constant buffer, a bound texture, an unordered access view, a stream output buffer, a copy and a resolve each need the matching state (the common state is promoted for reads and copies, as D3D12 does). The states a stream leaves are kept for the next stream; a stream that is refused changes nothing. Allocations without the flag are not checked.
@@ -1209,6 +1210,52 @@ real virglrenderer 1.3.0); `test_rasterizer_state` (the refusals, a device witho
 `test_sampler_state` (Wine's `test_logic_op` table on an `R8G8B8A8_UINT` target, the depth formats' units, `MaxLOD` / `MinLOD` / `MipLODBias` of 0.3, anisotropy of 2 and 4
 on the CPU renderer).
 
+### OpenGL's rasterizer state: provoking vertex, sized points, point fill
+
+Three features of `DeviceFeature3` for OpenGL, each offered only by a device that does it (Direct3D 9's `D3DFILL_POINT` and `D3DRS_POINTSIZE*` could use them too; d3d9.dll does
+not send them yet):
+
+- **`kFeature3ProvokingVertexLast`** (bit 29): `GraphicsPipelineDesc::provoking_last` / `PipelineDesc::provoking_last`: flat (`nointerpolation`) varyings take the last vertex
+  of each primitive - OpenGL's provoking vertex - instead of the first (Direct3D's leading vertex). The kernel expands strips and fans into lists in the order that puts the
+  provoking vertex where the device takes it (Vulkan's orders, `VK_EXT_provoking_vertex`): a strip's triangle i is i, i+1, i+2, at an odd i i, i+2, i+1 (first) or i+1, i, i+2
+  (last); a fan's triangle i is i+1, i+2, 0 (first) or 0, i+1, i+2 (last); a line strip's line i is i, i+1. Every triangle keeps the winding of the list, so culling is the same in
+  both modes. CPU renderer: the flat varyings of a line or triangle come from its first or last vertex (and of a geometry shader's strips the same way); virgl: the rasterizer's
+  `flatshade_first` off (as for a GL text); Venus: `VkPipelineRasterizationProvokingVertexStateCreateInfoEXT` with `VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT` where the host has
+  `provokingVertexLast`.
+- **`kFeature3PointSize`** (bit 30): sized points, `GraphicsPipelineDesc::points` (`graphics::PointState`): `enable`, the pipeline's `size`, the clamp `min_size` .. `max_size`
+  (0 <= least <= greatest <= `graphics::kMaxPointSize`, 256) and the sprite coordinates' origin (`lower_left`: GL's `GL_POINT_SPRITE_COORD_ORIGIN` `GL_LOWER_LEFT`; else the upper
+  left). With it on a point is the square of the size centred on the vertex (GL's point sprites: every pixel whose centre is inside, the varyings the vertex's all over it), the
+  size the last vertex processing stage's point size output if it writes one (`ShaderModuleDesc::writes_point_size`), else the pipeline's - clamped to the range and to at least
+  1. Off (the default) a point is the single pixel it always was, whatever the shader writes. The point size output is a DXBC output whose system value is
+  **`kDxbcNamePointSize` (0x7C01)**, in the output signature or a `dcl_output_siv` (a private name in the range Microsoft's compilers do not use; no HLSL name reaches it, so a
+  GL front end writes the container itself), or Direct3D 9's `oPts` (vs_1_1 .. vs_2_x) and a vs_3_0 output of usage `PSIZE`; a pixel shader reads the place in the point
+  (x right, y down from the origin, 0 .. 1) as **`kDxbcNamePointCoord` (0x7C02)** in a `dcl_input_ps_siv` (red and green of the input's x and y; 0, 0 off a point). Either needs
+  the feature (`D3d9Program::required_features3`). CPU renderer: `raster_point`; virgl: `point_quad_rasterization`, `sprite_coord_mode`, `point_size_per_vertex` with a TGSI
+  `PSIZE` output clamped to `CONST[kRasterizerRegister].zw` (the device fills z and w with the pipeline's range, at least 1, `ShaderModuleDesc::sampler_constants`) and the
+  `PCOORD` input, and the rasterizer state's point size word; Venus (where the host has `largePoints`): the text's `PSIZE` (clamped the same way, the constant block's
+  `kRasterizerRegister` row) or the pipeline's size as `PointSize` (`CompileOptions::point_size`; without sized points 1.0 whatever the text writes,
+  `ignore_text_point_size`), `PCOORD` as `BuiltIn PointCoord` (turned to the lower left origin with `point_coord_lower_left`). SVGA3D refuses a program with a point size
+  (`emit_svga_tokens`).
+- **`kFeature3PolygonModes`** (bit 31): `FillMode::Point` (2): a point fill culls first and then draws each vertex of a polygon as a point (the pipeline's points: one
+  pixel, or sized), with the polygon's depth bias (with `kFeature2RasterizerState`). CPU renderer: `point_fill`, the polygon's facing picks the mode; virgl: `fill_front` /
+  `fill_back` `PIPE_POLYGON_MODE_POINT` (2), the offset-point bit with a bias; Venus (where the host has `fillModeNonSolid`): `VK_POLYGON_MODE_POINT`, the point size written by
+  the last stage whatever the primitives.
+- **`kFeature3SeparateFillModes`** (bit 28): the back faces' own fill mode (`GraphicsPipelineDesc::separate_back_fill`, `back_fill_mode`: GL's
+  `glPolygonMode(GL_FRONT / GL_BACK, ...)`; a back point fill needs `kFeature3PolygonModes` too). A back faces' mode the same as the front's is no separate mode and needs
+  nothing. Only the CPU renderer offers it: virgl's host runs a core profile, whose `glPolygonMode` takes `GL_FRONT_AND_BACK` only (virglrenderer fills both faces as the
+  front, which the conformance run showed), and Vulkan has one `polygonMode`.
+
+The escape `CreatePipeline` carries them in the tagged part **`kPipelineGlRasterTag` ('GLR1', 0x31524C47, `kPipelineGlRasterWords` 8)**: provoking vertex (0 first, 1 last),
+sized points (0, 1), the point size, the least and the greatest (floats' bits), the origin (0 upper left, 1 lower left), the back faces' own fill mode (0, 1) and that mode
+(0 .. 2). 'RST1''s fill mode takes 2 as well. A part with a count other than 8, cut short, given twice or with a value out of range (a NaN or a size outside 0 ..
+`kMaxPointSize`, the least above the greatest) is `kInvalidParameter`; a pipeline that needs a feature its device does not have is `kNotSupported`.
+
+Tests: `DxgkrnlTest`'s `test_gl_rasterizer_state` (flat varyings first and last for lists, strips, fans, lines and line strips; points of one pixel without sized points, from
+the shader, from the pipeline, clamped up, down and to at least 1; the sprite coordinates at both origins; the point fill with and without culling, the back faces filled
+apart and the other way round, sized points of a point fill; Direct3D 9 `oPts` and `PSIZE`; the TGSI; bad values and a device without the bits; the 'GLR1' part, cut short,
+twice, out of range and every bit flipped) and the conformance scenes "OpenGL provoking vertex", "OpenGL point sizes ...", "OpenGL point fill mode with culling" and "OpenGL point fill of the front
+faces, the back faces filled".
+
 Not done, in the order a program is likely to meet them: views of a typeless R8 / R8G8 / R16 / R16G16 texture in another kind on a device without that narrow format (the texture is
 kept widened there, its other views not made); a depth buffer read
 by shaders while it is also the pass's (read-only) depth buffer, depth buffers of several samples read as textures, SampleCmp of the levels of a mipmapped texture on virgl
@@ -1231,6 +1278,46 @@ state objects and shader tables, acceleration structures built on the device (a 
 program with a traversal loop and the hit groups called as functions (inline ray queries, `RayQuery`, are the smaller first step); **mesh and amplification shaders** -
 the two stages translated and run as compute dispatches whose output primitives feed an indirect draw; **sampler feedback** - `WriteSamplerFeedback` writing MinMip and
 MipRegionUsed maps (opaque formats) from the sampler's footprint; **work graphs** - node shaders and a scheduler of records between dispatches.
+
+### Clip and cull distances (kFeatureClipDistances, DeviceFeature4 kFeature4CullDistances)
+
+`SV_ClipDistance` and `SV_CullDistance`, written by the last stage before the rasterizer (the geometry shader, else the domain shader, else the vertex shader), up to eight in all
+(`graphics::kMaxClipDistances`) in up to two output registers, in any components - as Direct3D 11 allows (`D3D11_CLIP_OR_CULL_DISTANCE_COUNT` 8, `_ELEMENT_COUNT` 2). A
+clip distance below zero (or a NaN) at a point cuts the primitive there; a cull distance below zero at every vertex of a primitive drops it whole, and otherwise does nothing.
+The features: **`kFeatureClipDistances`** (bit 28 of `DeviceInfo::features`) for a program that writes or reads distances, **`kFeature4CullDistances`** (bit 0 of the fourth
+word, `DeviceInfo::features4`, `AdapterCaps::features4`, the user-mode `KmtCaps::features4` - the `QueryAdapterInfo` caps blob's next word after `features3`; a caller that asks
+for the shorter blob still gets it) for one that has a cull distance as well.
+
+- **Packing** (`ShaderIo::distance`, the same on every device): the clip distances first, then the cull distances, each kind in the order of its semantic index and within an
+  element in the order of the components of its mask - for vs_clip.hlsl (`SV_ClipDistance0` in o2.x, `SV_ClipDistance1` in o2.yz, `SV_CullDistance0` in o2.w) clip 0, 1, 2 and
+  cull 3. `GraphicsPipelineDesc::clip_distances` (bits 0 .. c-1) and **`cull_distances`** (bits c .. c+k-1) say which are which; the kernel sets both from the last stage's
+  shader (`ShaderObject::clip_distances_` / `cull_distances_`, refused with `kNotSupported` on a device without the feature). TGSI's convention: `CLIPDIST[0]`.xyzw are
+  distances 0 .. 3, `CLIPDIST[1]` 4 .. 7, with `PROPERTY NUM_CLIPDIST_ENABLED c` and `NUM_CULLDIST_ENABLED k`.
+- **The DXBC front end** (`D3d9Dxbc.cpp`, `pack_distances`): the elements are found by their system value in the signature (2, 3) or their name, in the output signature
+  (stream 0's) and in the input signature of a pixel, geometry, hull or domain shader. A register that holds only distances is a register of its own (`kSlotDistance`,
+  `D3d9Program::distance_registers_`, `State::distance_reg`); a distance in a component of a varying's register (the compiler packs `TEXCOORD0` in o2.xy and a distance in o2.z)
+  is taken from that varying. More than eight, or distances in three registers, is `kInvalidParameter`; a distance in the position's (or another system value's) register is
+  refused. `dcl_output_siv` / `dcl_input(_ps)_siv` with the names 2 and 3 are taken.
+- **The interpreter** (`D3d9Shader.cpp`): `distances_out` fills `ShaderIo::distance` at the end of a vertex or domain shader, at every `emit` of a geometry shader and for every
+  output control point of a hull shader (a pass-through hull shader passes them on); an input register's distance components come from `GeometryInputData::distance`,
+  `HullInputData::distance`, the hull shader's output control points, and for a pixel shader from `FragmentContext::vertex_distances` weighted by the perspective-correct
+  barycentrics (interpolated as a perspective-correct varying).
+- **CPU renderer**: the clip distances are planes of the clipper after the near and far planes (`clip_plane_count`, `clip_distance`: the varyings, the distances and the
+  barycentrics of the new vertices interpolated as at the near plane), for triangles and lines; a point is dropped by one below zero; cull distances by `culled_by_distance`.
+  Both features.
+- **virgl**: the TGSI `CLIPDIST` outputs and properties, the rasterizer's clip plane enable bits from `clip_distances` (virglrenderer turns `NUM_CLIPDIST_ENABLED` into
+  `gl_ClipDistance` and enables `GL_CLIP_DISTANCEi`); pixel, geometry, hull and domain shader inputs `DCL IN[...], CLIPDIST[n]` (the pixel shader's `PERSPECTIVE`). Cull
+  distances where the host's GLSL is 4.50 or newer (`VirtioGpu::virgl_has_cull_distance`; GL_ARB_cull_distance is core there).
+- **Venus**: `TgsiSpirv` declares `ClipDistance[c]` and `CullDistance[k]` in the stages' `gl_PerVertex` (the counts from the text's properties, `tgsi::distance_counts`, the
+  pipeline's largest), the pixel shader's `CLIPDIST` inputs as the `ClipDistance` / `CullDistance` built-in arrays; cull distances where the host has `shaderCullDistance`.
+- **SVGA3D, Intel Gen9, the Raspberry Pi and the other fixed backends**: no bit; a program with distances is refused (`emit_d3d9_tokens` has no distances to write).
+
+Tests: `DxgkrnlTest`'s `test_clip_distances` (the packing and the interpreter's outputs; one distance, two in a register, two in two registers, one beside a varying - each
+cut picture against the whole one, so the varyings at the new vertices are checked; through a geometry shader; lines and points; cull distances alone and with a clip
+distance; a pixel shader reading them interpolated; the TGSI; too many; Microsoft's compiler's packing; the refusals on a device without each feature) and the
+conformance scene "Direct3D 11 clip and cull distances, read by the pixel shader (DXBC)" (vs_clip.hlsl / ps_clip_show.hlsl, built with Microsoft's d3dcompiler_47 -
+Wine's has no `SV_ClipDistance`). Not done: stream output of a distance (a `StreamOutputEntry::output` names the position or a varying; an entry for `SV_ClipDistance`
+is refused); the Vulkan driver's SPIR-V translator (`src/Vulkan`) still drops `ClipDistance` / `CullDistance` writes and reports `maxClipDistances` 0.
 
 ### Direct3D 12's optional rasterizer features: depth bounds, sample positions, view instancing, variable-rate shading, barycentrics
 
@@ -1368,6 +1455,42 @@ Where each stands, and what it would take:
 - **Intel Gen9**: the vertex stage runs on the CPU and the pixel stage is one of three fixed EU kernels. Programmable shaders need an EU compiler and a simulator that runs
   EU code; raising the limits without them would promise what cannot be drawn.
 - **Raspberry Pi V3D**: fixed programs and a small straight-line compiler; the device is not in the render nodes, so nothing reaches it.
+
+### Bound constant buffers (kFeature3BoundConstantBuffers)
+
+The push-constant block holds every constant buffer of a pipeline's shaders end to end: at most 960 vec4s for all stages together, and 128 bytes on most hardware adapters. That is
+far from Direct3D 11's fourteen 64 KiB constant buffers a stage, or OpenGL 3.3's twelve 16 KiB uniform blocks a stage. A device with `graphics::kFeature3BoundConstantBuffers`
+(bit 27 of `DeviceFeature3`) reads constant buffers from buffers instead, slot by slot:
+
+- **The shader opts in.** `ShaderDesc::bound_constant_buffers` (the escape `CreateShader`'s tagged part after the code: `kShaderBoundConstantsTag` 'CBB1', then the mask) names the
+  DXBC shader's constant buffers that are bound buffers (bit n: `cb<n>`, n below 14). Those may be declared up to 4096 vec4s (64 KiB) each and are not in the push-constant block;
+  the others are laid end to end in it as before, without the bound ones, so a d3d11.dll, d3d12.dll or Vulkan driver that does not set the mask is unchanged. A mask on an adapter
+  without the feature is refused (`kNotSupported`), a mask on a shader of another kind or past `cb13` too (`kInvalidParameter`). DXIL goes through the same path.
+- **The stream binds them.** `BindConstantBuffer stage, slot, allocation_index, offset, size` (op 64) makes `size` bytes from `offset` of a buffer allocation `cb<slot>` of
+  `stage` (`graphics::ShaderStage`: 0 vertex, 1 pixel, 2 compute, 3 geometry, 4 hull, 5 domain), inside a pass or outside, for the draws and dispatches that follow; `kNoAllocation`
+  with 0, 0 unbinds it. The offset is a multiple of 256 (Direct3D 11.1's constant buffer offsets, `GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT`), the size a multiple of 16 of at most 65536,
+  inside the buffer. The buffer is a `kAllocConstantBuffer` allocation - on an adapter with the feature it gets a device buffer (`graphics::kBufferConstant`) when bound, and is
+  never written by the GPU, so the CPU's copy stays right for Direct3D 12's root descriptors - or any vertex, index, unordered access or stream output buffer (OpenGL binds any
+  buffer object as a uniform buffer); not a heap, query results or staging memory. The stream starts with nothing bound; a command buffer begun in the middle of a stream (a
+  flush for the CPU, a slice) has the bindings made again, each buffer brought up to date first.
+- **What a shader reads.** Element `i` of a bound `cb<n>` (constant or relative index) is the i-th vec4 of what is bound. Past the end of what is bound, past the declared size, or
+  in a slot with nothing bound it reads zero (Direct3D's rule).
+- **CPU renderer.** A bound constant buffer is the read-only storage slot `graphics::constant_buffer_slot(stage, n)` (`kConstantBufferSlotBase` - after the counters, 256 - plus
+  stage * 14 + n; `kMaxStorageBuffers` is 340), which every stage's context already carries: `CommandRecorder::bind_constant_buffer` records a storage binding of that slot, and the
+  interpreter's `kBoundConst` source reads it. `BindUav` does not reach these slots, and the TGSI bindings never number them as `BUFFER`s.
+- **virgl.** The TGSI text declares `DCL CONST[n + 1][0..rows - 1]` for each bound `cb<n>` and reads `CONST[n + 1][i]` / `CONST[n + 1][ADDR[0].x + i]` (`CONST[0]` stays the
+  push constants); `TgsiBindings::constant_buffers` says which, and the device binds each with `SET_UNIFORM_BUFFER` (virgl command 27, uniform buffer n + 1 of the stage, the
+  resource made with `VIRGL_BIND_CONSTANT_BUFFER`) before the draw or dispatch, a 64 KiB buffer of zeros where nothing is bound. The device reports the feature when the host
+  has 14 uniform blocks a stage besides the default one (`virgl_caps_v1::max_uniform_blocks` >= 15). Open points: the host's GL decides what a relative index past the declared
+  size, or a binding smaller than the declared block, reads (the interpreter's zero is Direct3D's; Mesa's drivers clamp uniform buffer reads to the buffer), and the host's
+  `GL_MAX_UNIFORM_BLOCK_SIZE` is taken to be 64 KiB, as on Mesa and the desktop drivers - virgl's caps do not say it, so a host with 16 KiB would refuse larger declarations.
+- **Venus does not have it yet.** Its TGSI to SPIR-V translator takes constant buffer 0 only (a uniform block at one binding of the push constants' descriptor set); bound
+  buffers need a uniform-buffer descriptor for each stage and slot in the pipeline layout and the descriptor writes in `VenusSubmit`. Until then the Venus device does not report the
+  bit and such shaders are refused there; the other hardware adapters (SVGA3D, Intel Gen9, the Raspberry Pi, AMD and NVIDIA's) do not report it either.
+- **Tests.** `DxgkrnlTest` `test_bound_constant_buffers` (the interpreter with constant and relative indices, zeros past the end and with nothing bound, 64 KiB buffers, the
+  TGSI text and bindings; through the kernel a vertex and a pixel shader with bound and push constants together, rebinding and unbinding between draws, a copy into the buffer
+  inside a stream, every refusal, truncated and bit-flipped packets and escapes, an adapter without the feature), and the conformance scene "Direct3D 11 bound constant buffer,
+  indexed (DXBC)", which draws ps_cbuf.dxbc with its cb0 bound on virgl against the CPU renderer.
 
 ### Feature levels 11_1 and up
 

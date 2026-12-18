@@ -462,10 +462,12 @@ NtStatus VidMm::create(const AllocationDesc& requested, SharedPointer<Allocation
     if (desc.size < 256 || desc.size % 256 || desc.size > kMaxBufferBytes) [[unlikely]] return status::kInvalidParameter;
     cpu_bytes = desc.size;
   } else if (desc.flags & kAllocConstantBuffer) {
-    // (read by the CPU when a draw takes the constants: no device object)
+    // (read by the CPU when a draw takes the constants; on a device that binds constant buffers - kFeature3BoundConstantBuffers - also a device buffer, made when a stream binds it:
+    // BindConstantBuffer)
     if (desc.flags & ~(kAllocConstantBuffer | kAllocShared)) [[unlikely]] return status::kInvalidParameter;
     if (desc.size < 16 || desc.size % 16 || desc.size > kMaxBufferBytes) [[unlikely]] return status::kInvalidParameter;
     cpu_bytes = desc.size;
+    if (device_.info().features3 & graphics::kFeature3BoundConstantBuffers) device_bytes = desc.size;
   } else if (buffer) {
     if (desc.flags & (kAllocTexture | kAllocRenderTarget | kAllocDepthStencil | kAllocPresent | kAllocStaging)) [[unlikely]] return status::kInvalidParameter;
     if (desc.size == 0 || desc.size > kMaxBufferBytes) [[unlikely]] return status::kInvalidParameter;
@@ -683,6 +685,7 @@ bool VidMm::create_device_object(Allocation& a) {
     if (d.flags & kAllocIndexBuffer) usage |= graphics::kBufferIndex;
     if (d.flags & kAllocUnorderedAccess) usage |= graphics::kBufferStorage;
     if (d.flags & kAllocStreamOutput) usage |= graphics::kBufferStreamOutput;
+    if (d.flags & kAllocConstantBuffer) usage |= graphics::kBufferConstant;
     a.buffer_ = device_.create_buffer(d.size, usage);
     if (a.buffer_) a.buffer_->set_stream_output_filled(a.so_filled_);
     return a.buffer_ != nullptr;

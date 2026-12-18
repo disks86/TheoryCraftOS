@@ -32,7 +32,8 @@
 //  - Supported: the arithmetic, dot-product, matrix, comparison and sincos / pow / exp / log / lit / dst / lrp / cmp / dp2add instructions, texld (with the project flag) and
 //    texkill, if / else / endif (on a def'd boolean or with ifc), relative addressing of constants with a0 in vertex shaders, write masks, swizzles, source modifiers
 //    (negate, bias, sign, complement, x2, abs), result saturate and shift. Not supported (refused when the shader is made): loops, calls, rep, predication, integer and
-//    boolean registers other than defb, ps_1_x, depth output, point size / fog outputs, cube and volume samplers.
+//    boolean registers other than defb, ps_1_x, depth output, fog outputs, cube and volume samplers. The point size output (oPts, a Shader Model 3 output of usage PSIZE) is
+//    graphics::ShaderIo::point_size (the adapter's kFeature3PointSize).
 #pragma once
 #include "Kernel/Dxgkrnl/DxgTypes.hpp"
 #include "ObjectContainer/List.hpp"
@@ -59,6 +60,7 @@ class D3d9Program {
   static constexpr uint32_t kMaxInstructions = 65536;
   static constexpr uint32_t kMaxSteps = 1u << 20;   // instructions one run may execute
   static constexpr uint32_t kPushConstantRegisters = 8;
+  static constexpr uint32_t kMaxBoundConstantRegisters = graphics::kMaxBoundConstantBytes / 16;   // a bound constant buffer (compile_dxbc's bound_mask): 4096 vec4s
   static constexpr uint32_t kMaxConstantRegisters = graphics::kMaxPushConstantBytes / 16;   // a program made from DXBC may declare constant buffers up to this much in all (the push constants: 960 vec4s)
 
   // Decodes and checks the token stream (little-endian words). kInvalidParameter for a malformed stream, kNotSupported for one that is fine but uses something not supported.
@@ -69,10 +71,13 @@ class D3d9Program {
   static NtStatus compile_ps1(allocators::IAllocator& allocator, ConstByteView tokens, UniquePointer<D3d9Program>* out);
   // `constant_base`: where the program's constant buffers begin in the block of constants a pipeline's stages share, in registers (16 bytes each).
   // Direct3D 12 gives every stage the same b0; a Direct3D 11 runtime has constant buffers a stage, and puts the pixel shader's after the vertex shader's.
-  static NtStatus compile_dxbc(allocators::IAllocator& allocator, ConstByteView container, UniquePointer<D3d9Program>* out, uint32_t constant_base = 0);
+  // `bound_mask`: the constant buffers (bit n: cb<n>, n below graphics::kMaxBoundConstantBuffers) that are bound buffers of their own (graphics::kFeature3BoundConstantBuffers, the
+  // stream's BindConstantBuffer) instead of a part of the block: each may be up to kMaxBoundConstantRegisters, and the others are laid end to end in the block without them. A
+  // program given a mask needs the feature (required_features3).
+  static NtStatus compile_dxbc(allocators::IAllocator& allocator, ConstByteView container, UniquePointer<D3d9Program>* out, uint32_t constant_base = 0, uint32_t bound_mask = 0);
   // A DXIL container (Shader Model 6.0 .. 6.x vertex, pixel and compute shaders): the LLVM bitcode is translated to the Shader Model 5 tokens of the same shader (DxilTranslate.cpp), which
   // compile_dxbc then takes. compile_dxbc hands such a container over itself.
-  static NtStatus compile_dxil(allocators::IAllocator& allocator, ConstByteView container, UniquePointer<D3d9Program>* out, uint32_t constant_base = 0);
+  static NtStatus compile_dxil(allocators::IAllocator& allocator, ConstByteView container, UniquePointer<D3d9Program>* out, uint32_t constant_base = 0, uint32_t bound_mask = 0);
 
   graphics::ShaderStage stage() const { return stage_; }
   // How many bytes of push constants the program reads (a Direct3D 9 program: eight registers; a DXBC one: its constant buffers laid end to end in slot order). A device whose
@@ -125,10 +130,23 @@ class D3d9Program {
   bool writes_images() const { return writes_images_; }         // (a u# image is declared: the shader may write it)
   // A geometry shader that writes SV_RenderTargetArrayIndex (ShaderIo::layer) or SV_ViewportArrayIndex (ShaderIo::viewport) - or a vertex or domain shader that does (layer_before_geometry).
   bool writes_layer() const { return writes_layer_; }
+  // Whether it writes the point size (graphics::ShaderIo::point_size, kFeature3PointSize): Direct3D 9's oPts / a PSIZE output, a DXBC output of kDxbcNamePointSize.
+  bool writes_point_size() const { return writes_point_size_; }
   bool writes_viewport() const { return writes_viewport_; }
+  // Clip and cull distances (SV_ClipDistance / SV_CullDistance, graphics::ShaderIo::distance, packed as graphics::kMaxClipDistances says: the clip distances first, each kind in the
+  // order of its semantic index and then its components in the register): how many of each the program writes (a vertex, hull, domain or geometry shader), and whether it reads any
+  // (a pixel shader - interpolated, graphics::FragmentContext::vertex_distances -, or a geometry, hull or domain shader's input vertices).
+  uint32_t clip_distance_count() const { return clip_out_; }
+  uint32_t cull_distance_count() const { return cull_out_; }
+  bool reads_distances() const { return distance_in_count_ != 0; }
+  // The graphics::DeviceFeature4 bits the program needs (cull distances).
+  uint32_t required_features4() const { return extra_features4_; }
   // The graphics::DeviceFeature2 bits the program needs (storage images; the layer output).
   uint32_t required_features2() const;
   uint32_t required_features3() const { return extra_features3_; }   // graphics::DeviceFeature3 bits the program needs
+  // The bound constant buffers the program declares (bit n: cb<n>, read from storage slot graphics::constant_buffer_slot(stage(), n)) and the vec4s each is declared with.
+  uint32_t bound_constant_buffers() const { return bound_constant_buffers_; }
+  uint32_t bound_constant_rows(uint32_t n) const { return n < graphics::kMaxBoundConstantBuffers ? bound_constant_rows_[n] : 0; }
   // What the pixel shader declared texture unit `unit` to be (a DXBC dcl_resource; the others: 2D). Binding another kind to the unit makes a draw wrong, so the kernel refuses it.
   graphics::TextureKind texture_kind(uint32_t unit) const { return unit < graphics::kMaxTextureUnits ? texture_kind_[unit] : graphics::TextureKind::Texture2D; }
   // A pixel shader's inputs (graphics::ShaderModuleDesc::interpolation): how the varying of slot `slot` is interpolated (graphics::interpolation_word) and where the position is taken;
@@ -248,10 +266,31 @@ class D3d9Program {
   ImageMask image_mask_;
   bool writes_images_ = false;
   bool writes_layer_ = false, writes_viewport_ = false, layer_before_geometry_ = false;
+  bool writes_point_size_ = false;
+  // Where the clip and cull distances are (compile_dxbc, from the signatures): distance `index` (packed) is component `component` of register `reg`; the outputs in the order of the
+  // packing, distance_out_slot_ the varying slot of the register (>= 0) or kSlotDistance for one of distance_registers_ (the registers that hold nothing else: State::distance_reg).
+  struct DistanceComponent {
+    uint8_t reg = 0, component = 0, index = 0;
+  };
+  DistanceComponent distance_out_[graphics::kMaxClipDistances] = {};
+  int8_t distance_out_slot_[graphics::kMaxClipDistances] = {};
+  uint8_t clip_out_ = 0, cull_out_ = 0;
+  uint8_t distance_registers_[2] = {0xFF, 0xFF};
+  DistanceComponent distance_in_[graphics::kMaxClipDistances] = {};
+  uint8_t distance_in_count_ = 0;
+  uint32_t extra_features4_ = 0;
+  // The distances of a run's outputs (graphics::ShaderIo::distance; zero past the ones written).
+  void distances_out(const State& s, float* out) const;
+  // Puts into `value` (input register `reg` as read) the components of it that are distances, from `distances` (the input vertex's packed ones; null: zero) - or, for a pixel shader,
+  // interpolated from the primitive's vertices by the perspective-correct barycentrics.
+  void distances_in(uint32_t reg, const float* distances, float* value) const;
+  void distances_in_fragment(uint32_t reg, const graphics::FragmentContext& context, float* value) const;
   // The graphics::DeviceFeature2 bits of what the front end met besides (SV_Barycentrics and GetAttributeAtVertex: kFeature2Barycentrics; SV_ShadingRate read or written:
   // kFeature2ShadingRate; SV_ViewID needs none: without view instancing it is 0).
   uint32_t extra_features2_ = 0;
   uint32_t extra_features3_ = 0;
+  uint32_t bound_constant_buffers_ = 0;
+  uint16_t bound_constant_rows_[graphics::kMaxBoundConstantBuffers] = {};
   // The components of their output registers the layer and the viewport are in, and whether the viewport is in the layer's register (both integers packed into one).
   uint8_t layer_component_ = 0, viewport_component_ = 0;
   bool viewport_shares_layer_ = false;

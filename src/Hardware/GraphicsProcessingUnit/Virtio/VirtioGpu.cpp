@@ -596,7 +596,8 @@ bool VirtioGpu::setup_3d() {
           virgl_max_dual_source_ = in.le32();
           in.skip(4);       // (max_render_targets)
           virgl_max_samples_ = in.le32();
-          in.skip(3 * 4);   // (prim_mask, max_tbo_size, max_uniform_blocks)
+          in.skip(2 * 4);   // (prim_mask, max_tbo_size)
+          virgl_max_uniform_blocks_ = in.le32();
           virgl_max_viewports_ = in.le32();
           if (version == 2) {
             ByteReader v2{ConstByteView(caps.data, sizeof(caps.data))};
@@ -605,7 +606,7 @@ bool VirtioGpu::setup_3d() {
             if (!v2.ok()) virgl_max_texture_2d_ = 0;
           }
           if (!in.ok()) {
-            virgl_bset_ = virgl_glsl_level_ = virgl_max_samples_ = virgl_max_texture_2d_ = virgl_max_dual_source_ = virgl_max_viewports_ = 0;
+            virgl_bset_ = virgl_glsl_level_ = virgl_max_samples_ = virgl_max_texture_2d_ = virgl_max_dual_source_ = virgl_max_viewports_ = virgl_max_uniform_blocks_ = 0;
             for (uint32_t& w : virgl_sampler_mask_) w = 0;
             for (uint32_t& w : virgl_render_mask_) w = 0;
           }

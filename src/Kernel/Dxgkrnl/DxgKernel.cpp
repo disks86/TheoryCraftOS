@@ -2207,7 +2207,16 @@ NtStatus Kernel::escape(ProcessId pid, Handle device, ConstByteView request, Byt
       desc.constant_base = kind_word >> 8;
       desc.stage = static_cast<graphics::ShaderStage>(stage);
       desc.code = in.take(bytes);
-      if (!in.ok() || !in.at_end()) [[unlikely]] return status::kInvalidParameter;
+      if (!in.ok()) [[unlikely]] return status::kInvalidParameter;
+      // (the tagged parts after the code: kShaderBoundConstantsTag, the bound constant buffers of a Dxbc shader - each part at most once)
+      bool have_bound = false;
+      while (!in.at_end()) {
+        const uint32_t tag = in.le32();
+        if (!in.ok() || tag != kShaderBoundConstantsTag || have_bound || kind != static_cast<uint32_t>(ShaderKind::Dxbc)) [[unlikely]] return status::kInvalidParameter;
+        desc.bound_constant_buffers = in.le32();
+        if (!in.ok() || desc.bound_constant_buffers == 0 || (desc.bound_constant_buffers >> graphics::kMaxBoundConstantBuffers) != 0) [[unlikely]] return status::kInvalidParameter;
+        have_bound = true;
+      }
       if (reply.size() < 4) return status::kBufferTooSmall;
       Handle h = 0;
       const NtStatus st = create_shader_locked(*p, device, desc, &h);
@@ -2339,7 +2348,7 @@ NtStatus Kernel::escape(ProcessId pid, Handle device, ConstByteView request, Byt
                           for (graphics::BlendState& t : desc.target_blend) t.constant[c] = constant[c];
                         }
                         // (and, after that, tagged parts in any order, each at most once: a tag, the count of the words that follow, the words)
-                        bool seen_raster = false, seen_step_rates = false, seen_lines = false, seen_forced = false;
+                        bool seen_raster = false, seen_step_rates = false, seen_lines = false, seen_forced = false, seen_gl = false;
                         while (!in.at_end()) {
                           const uint32_t tag = in.le32(), words = in.le32();
                           if (!in.ok()) [[unlikely]] return status::kInvalidParameter;
@@ -2357,6 +2366,27 @@ NtStatus Kernel::escape(ProcessId pid, Handle device, ConstByteView request, Byt
                             if (seen_forced || words != kPipelineForcedSamplesWords || !in.ok() || count > 16 || (count & (count - 1)) != 0) [[unlikely]] return status::kInvalidParameter;
                             seen_forced = true;
                             desc.forced_samples = count;
+                            continue;
+                          }
+                          if (tag == kPipelineGlRasterTag) {
+                            // kPipelineGlRasterTag: provoking vertex, sized points (on, size, least, greatest, origin), the back faces' own fill mode (on, mode)
+                            const uint32_t provoking = in.le32(), sized = in.le32(), size = in.le32(), least = in.le32(), greatest = in.le32(), origin = in.le32();
+                            const uint32_t back = in.le32(), back_mode = in.le32();
+                            if (seen_gl || words != kPipelineGlRasterWords || !in.ok() || provoking > 1 || sized > 1 || origin > 1 || back > 1 || back_mode >= graphics::kFillModeCount) [[unlikely]]
+                              return status::kInvalidParameter;
+                            graphics::PointState points;
+                            points.enable = sized != 0, points.lower_left = origin != 0;
+                            __builtin_memcpy(&points.size, &size, 4);
+                            __builtin_memcpy(&points.min_size, &least, 4);
+                            __builtin_memcpy(&points.max_size, &greatest, 4);
+                            if (!(points.size >= 0.0f && points.size <= graphics::kMaxPointSize && points.min_size >= 0.0f && points.max_size >= points.min_size &&
+                                  points.max_size <= graphics::kMaxPointSize)) [[unlikely]]   // (NaNs and sizes out of range)
+                              return status::kInvalidParameter;
+                            seen_gl = true;
+                            desc.provoking_last = provoking != 0;
+                            desc.points = points;
+                            desc.separate_back_fill = back != 0;
+                            desc.back_fill_mode = static_cast<graphics::FillMode>(back_mode);
                             continue;
                           }
                           if (tag == kPipelineStepRateTag) {
@@ -2377,7 +2407,7 @@ NtStatus Kernel::escape(ProcessId pid, Handle device, ConstByteView request, Byt
                           const uint32_t fill = in.le32(), clip = in.le32(), bias = in.le32(), slope = in.le32(), clamp = in.le32(), bits = in.le32();
                           const uint32_t separate = in.le32(), bcompare = in.le32(), bfail = in.le32(), bdepth_fail = in.le32(), bpass = in.le32(), bcompare_mask = in.le32(), bwrite_mask = in.le32();
                           const uint32_t logic = in.le32(), logic_op = in.le32(), breference = in.le32();
-                          if (!in.ok() || fill > 1 || clip > 1 || (bits != 0 && bits != 16 && bits != 24) || separate > 1 || bcompare > 7 || bfail > 7 || bdepth_fail > 7 || bpass > 7 || bcompare_mask > 255 ||
+                          if (!in.ok() || fill >= graphics::kFillModeCount || clip > 1 || (bits != 0 && bits != 16 && bits != 24) || separate > 1 || bcompare > 7 || bfail > 7 || bdepth_fail > 7 || bpass > 7 || bcompare_mask > 255 ||
                               bwrite_mask > 255 || logic > 1 || logic_op >= graphics::kLogicOpCount || breference > 255) [[unlikely]]
                             return status::kInvalidParameter;
                           desc.fill_mode = static_cast<graphics::FillMode>(fill);

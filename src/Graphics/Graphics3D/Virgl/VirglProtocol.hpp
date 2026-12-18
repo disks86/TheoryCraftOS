@@ -42,6 +42,7 @@ enum Command : uint32_t {
   kSetScissorState,
   kBlit = 16,
   kSetStreamoutTargets = 25,
+  kSetUniformBuffer = 27,   // shader type, index, offset, length, resource (0: none) - a uniform buffer of a stage; index 0 is SET_CONSTANT_BUFFER's
   kBindSamplerStates = 18,
   kBeginQuery = 19,
   kEndQuery = 20,
@@ -154,6 +155,7 @@ constexpr uint32_t kBindRenderTarget = 1u << 1;
 constexpr uint32_t kBindSamplerView = 1u << 3;
 constexpr uint32_t kBindVertexBuffer = 1u << 4;
 constexpr uint32_t kBindIndexBuffer = 1u << 5;
+constexpr uint32_t kBindConstantBuffer = 1u << 6;   // a uniform buffer (SET_UNIFORM_BUFFER)
 constexpr uint32_t kBindCustom = 1u << 17;   // a buffer kept in the host's system memory: where query results are written (read back with a transfer)
 constexpr uint32_t kBindScanout = 1u << 18;
 
@@ -179,7 +181,7 @@ constexpr uint32_t kBlendAdd = 0;   // (PIPE_BLEND_ADD, SUBTRACT, REVERSE_SUBTRA
 constexpr uint32_t kBlendFactors[] = {0x11, 1, 2, 0x12, 3, 0x13, 5, 0x15, 4, 0x14, 6, 7, 0x17, 8, 0x18, 9, 0x19, 0x0A, 0x1A};   // by BlendFactor: ZERO ONE SRC_COLOR INV_SRC_COLOR SRC_ALPHA INV_SRC_ALPHA DST_COLOR INV_DST_COLOR DST_ALPHA INV_DST_ALPHA SRC_ALPHA_SATURATE CONST_COLOR INV_CONST_COLOR CONST_ALPHA INV_CONST_ALPHA SRC1_COLOR INV_SRC1_COLOR SRC1_ALPHA INV_SRC1_ALPHA
 // PIPE_LOGICOP_* by graphics::LogicOp (Direct3D's order: CLEAR SET COPY COPY_INVERTED NOOP INVERT AND NAND OR NOR XOR EQUIV AND_REVERSE AND_INVERTED OR_REVERSE OR_INVERTED)
 constexpr uint32_t kLogicOps[] = {0, 15, 12, 3, 10, 5, 8, 7, 14, 1, 6, 9, 4, 2, 13, 11};
-constexpr uint32_t kPolygonFill = 0, kPolygonLine = 1;   // (PIPE_POLYGON_MODE_FILL, _LINE)
+constexpr uint32_t kPolygonFill = 0, kPolygonLine = 1, kPolygonPoint = 2;   // (PIPE_POLYGON_MODE_FILL, _LINE, _POINT: FillMode's numbers)
 constexpr uint32_t kStencilOps[] = {0, 1, 2, 3, 4, 7, 5, 6};   // by StencilOp (Keep Zero Replace IncrementClamp DecrementClamp Invert IncrementWrap DecrementWrap): PIPE_STENCIL_OP_*
 constexpr uint32_t kBlendFactorOne = 1, kBlendFactorSrcAlpha = 3, kBlendFactorInvSrcAlpha = 0x13, kBlendFactorZero = 0x11;
 constexpr uint32_t kClearDepth = 1u << 0, kClearStencil = 1u << 1, kClearColor0 = 1u << 2;

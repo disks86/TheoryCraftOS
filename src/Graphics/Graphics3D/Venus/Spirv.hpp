@@ -57,7 +57,7 @@ enum Op : uint16_t {
 
 enum Capability : uint32_t {
   CapShader = 1, CapGeometry = 2, CapTessellation = 3, CapFloat64 = 10, CapTessellationPointSize = 23, CapGeometryPointSize = 24, CapImageGatherExtended = 25,
-  CapStorageImageMultisample = 27, CapClipDistance = 32, CapImageCubeArray = 34, CapSampleRateShading = 35, CapSampled1D = 43, CapImage1D = 44,
+  CapStorageImageMultisample = 27, CapClipDistance = 32, CapCullDistance = 33, CapImageCubeArray = 34, CapSampleRateShading = 35, CapSampled1D = 43, CapImage1D = 44,
   CapSampledCubeArray = 45, CapSampledBuffer = 46, CapImageBuffer = 47, CapStorageImageExtendedFormats = 49, CapImageQuery = 50, CapDerivativeControl = 51,
   CapTransformFeedback = 53, CapGeometryStreams = 54, CapStorageImageReadWithoutFormat = 55, CapStorageImageWriteWithoutFormat = 56, CapMultiViewport = 57,
   CapSparseResidency = 41, CapMinLod = 42, CapInterpolationFunction = 52, CapShaderLayer = 69, CapShaderViewportIndex = 70, CapFragmentShadingRateKHR = 4422,
@@ -75,8 +75,8 @@ enum Decoration : uint32_t {
 };
 
 enum BuiltIn : uint32_t {
-  BiPosition = 0, BiPointSize = 1, BiClipDistance = 3, BiPrimitiveId = 7, BiInvocationId = 8, BiLayer = 9, BiViewportIndex = 10, BiTessLevelOuter = 11,
-  BiTessLevelInner = 12, BiTessCoord = 13, BiPatchVertices = 14, BiFragCoord = 15, BiFrontFacing = 17, BiSampleId = 18, BiSamplePosition = 19, BiSampleMask = 20,
+  BiPosition = 0, BiPointSize = 1, BiClipDistance = 3, BiCullDistance = 4, BiPrimitiveId = 7, BiInvocationId = 8, BiLayer = 9, BiViewportIndex = 10, BiTessLevelOuter = 11,
+  BiTessLevelInner = 12, BiTessCoord = 13, BiPatchVertices = 14, BiFragCoord = 15, BiPointCoord = 16, BiFrontFacing = 17, BiSampleId = 18, BiSamplePosition = 19, BiSampleMask = 20,
   BiFragDepth = 22, BiHelperInvocation = 23, BiNumWorkgroups = 24, BiWorkgroupId = 26, BiLocalInvocationId = 27, BiGlobalInvocationId = 28,
   BiLocalInvocationIndex = 29, BiVertexIndex = 42, BiInstanceIndex = 43, BiBaseVertex = 4424, BiBaseInstance = 4425,
   BiPrimitiveShadingRateKHR = 4432, BiShadingRateKHR = 4444, BiBaryCoordKHR = 5286, BiBaryCoordNoPerspKHR = 5287,

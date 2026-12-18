@@ -203,8 +203,9 @@ enum AllocationFlags : uint32_t {
   kAllocStaging = 1u << 6,
   kAllocShared = 1u << 7,        // may be shared with other processes (Kernel::share_allocation)
   kAllocUnorderedAccess = 1u << 9,   // a buffer compute shaders read and write (BindUav; the adapter's kFeatureCompute); may also be a vertex or index buffer
-  kAllocStreamOutput = 1u << 10,   // a buffer a geometry shader's stream output is written to (SetStreamOutput; the adapter's kFeatureStreamOutput): read by locking it
-  kAllocConstantBuffer = 1u << 11,   // a buffer of constants (Direct3D 12 root constant buffer views and descriptors); system memory only, never resident: read by the CPU when a draw needs it
+  kAllocStreamOutput = 1u << 10,   // a buffer stream output is written to (of the geometry, domain or vertex shader) (SetStreamOutput; the adapter's kFeatureStreamOutput): read by locking it
+  kAllocConstantBuffer = 1u << 11,   // a buffer of constants (Direct3D 12 root constant buffer views and descriptors): read by the CPU when a draw needs it; on an adapter with
+                                     // graphics::kFeature3BoundConstantBuffers also a device buffer (kBufferConstant) the stream's BindConstantBuffer makes resident, never written by the GPU
   kAllocHeap = 1u << 13,             // Direct3D 12 resource heap: memory other allocations are placed in (AllocationDesc::heap / heap_offset); system memory only, never resident, no other flags but kAllocShared-free
   kAllocReserved = 1u << 14,         // Direct3D 12 reserved (tiled) buffer or texture (VidMm::create, tile_shape, AllocationDesc::tile_narrow). A buffer: with the flags of a vertex, index, storage or stream output buffer; its size a multiple of kTileBytes; no memory of its own - Kernel::update_tile_mappings maps its 64 KiB tiles to places in heaps (an unmapped tile reads as zero and drops writes).
                                      // A texture: of a colour or block-compressed format, one sample, any kind (2D, array, cube, volume), any levels; sampled (kAllocTexture), and also drawn into (kAllocRenderTarget) or a storage image - not block-compressed
@@ -349,6 +350,7 @@ struct AdapterCaps {
   // What allocations of each format numbered from 64 may be (graphics::FormatCap bits: VidMm::format_caps), index format - kFirstExtraFormat.
   uint32_t format_caps[kLastExtraFormat - kFirstExtraFormat + 1] = {};
   uint32_t features3 = 0;            // graphics::DeviceFeature3 bits
+  uint32_t features4 = 0;            // graphics::DeviceFeature4 bits (cull distances)
   char name[64] = {};
 };
 
@@ -388,12 +390,26 @@ enum class SyncType : uint32_t { Fence, Semaphore };
 // (D3d9Shader.hpp) for the devices that run native functions (the software rasterizer).
 enum class ShaderKind : uint32_t { ColoredVertex, ColoredFragment, TexturedVertex, TexturedFragment, Tgsi, D3d9Tokens, D3d9Bytecode, Dxbc };
 
+// The private system values of the DXBC this kernel takes (D3D_NAME numbers far past Direct3D's own, which end below 100): what a user-mode driver that writes DXBC for OpenGL or
+// Direct3D 9 (which have them, and Direct3D 10+ has not) puts in a signature element's system value field or a dcl_*_siv declaration. Both need the adapter's kFeature3PointSize.
+//  - kDxbcNamePointSize: an output (x) of a vertex, geometry or domain shader - in the output signature (OSGN / OSG5) or a dcl_output_siv - is the point's size in pixels
+//    (graphics::ShaderIo::point_size: gl_PointSize, Direct3D 9's PSIZE).
+//  - kDxbcNamePointCoord: a pixel shader's input declared with dcl_input_ps_siv is the fragment's place in the point (gl_PointCoord: x and y in 0 .. 1, z 0, w 0;
+//    graphics::FragmentContext::point_x / point_y).
+constexpr uint32_t kDxbcNamePointSize = 0x7C01;
+constexpr uint32_t kDxbcNamePointCoord = 0x7C02;
+
 struct ShaderDesc {
   ShaderKind kind = ShaderKind::ColoredVertex;
   graphics::ShaderStage stage = graphics::ShaderStage::Vertex;   // for Tgsi and D3d9Tokens
   ConstByteView code;                                            // Tgsi: the text; D3d9Tokens, D3d9Bytecode: little-endian 32-bit tokens (bytecode: the stage is the one it says)
   uint32_t constant_base = 0;   // Dxbc: where the program's constant buffers begin in the pipeline's block of constants, in 16-byte registers (D3d9Program::compile_dxbc)
+  // Dxbc: the constant buffers that are bound buffers of their own (bit n: cb<n>, n below graphics::kMaxBoundConstantBuffers), set with the stream's BindConstantBuffer and not laid
+  // into the block of constants (D3d9Program::compile_dxbc's bound_mask). Not 0 needs the adapter's graphics::kFeature3BoundConstantBuffers.
+  uint32_t bound_constant_buffers = 0;
 };
+// The escape CreateShader's tagged part after the code: the bound constant buffers (ShaderDesc::bound_constant_buffers), one word; Dxbc only, at most once.
+constexpr uint32_t kShaderBoundConstantsTag = 0x31424243;   // 'CBB1'
 
 // The escape CreatePipeline's tagged parts after the constant blend colour (DxgKernel.cpp): the rasterizer state of PipelineDesc (fill mode .. logic_op, and the back faces' stencil
 // reference), 16 words; the step rates of the per-instance attributes (graphics::VertexAttribute::step_rate), a word for each attribute from the first (a per-vertex
@@ -407,6 +423,13 @@ constexpr uint32_t kPipelineLineWords = 1;
 // ... and the forced sample count (graphics::GraphicsPipelineDesc::forced_samples: 0, 1, 2, 4, 8 or 16; kFeature3ForcedSampleCount), one word.
 constexpr uint32_t kPipelineForcedSamplesTag = 0x31435346;   // 'FSC1'
 constexpr uint32_t kPipelineForcedSamplesWords = 1;
+// ... and OpenGL's rasterizer state (PipelineDesc::provoking_last, points, separate_back_fill / back_fill_mode), 8 words: the provoking vertex (0 first, 1 last;
+// kFeature3ProvokingVertexLast), sized points (0 off, 1 on), the point size, the least and the greatest point size (floats' bits: numbers, 0 <= least <= greatest <=
+// graphics::kMaxPointSize, 0 <= size <= kMaxPointSize; kFeature3PointSize when sized points are on), the point sprite coordinates' origin (0 upper left, 1 lower left), the back faces'
+// own fill mode (0 off, 1 on) and that fill mode (graphics::FillMode: 0 solid, 1 wireframe, 2 point; kFeature3SeparateFillModes when on, and kFeature3PolygonModes for a point fill). The front faces' fill mode is the 'RST1'
+// part's, which takes 2 (FillMode::Point, kFeature3PolygonModes) as well.
+constexpr uint32_t kPipelineGlRasterTag = 0x31524C47;   // 'GLR1'
+constexpr uint32_t kPipelineGlRasterWords = 8;
 // The escape CreatePipeline's flags word: 1 depth test, 2 depth write, 4 alpha blend, 8 the fragment shader stands in for none (PipelineDesc::stand_in_fragment).
 constexpr uint32_t kPipelineFlagStandInFragment = 8;
 
@@ -432,8 +455,9 @@ struct PipelineDesc {
   bool independent_blend = false;    // needs kFeatureIndependentBlend: target n (1..3) blends with target_blend[n - 1], target 0 with `blend` (see graphics::GraphicsPipelineDesc)
   graphics::BlendState target_blend[graphics::kMaxColorTargets - 1];
   bool multisample = false;          // needs kFeatureMultisample: coverage per sample in a pass of multisampled images (see graphics::GraphicsPipelineDesc::multisample)
-  // Stream output (the adapter's kFeatureStreamOutput, with a geometry shader): see graphics::StreamOutputEntry. The entries of one buffer are all of one stream. `rasterized_stream` is the
-  // stream that is drawn (-1: none).
+  // Stream output (the adapter's kFeatureStreamOutput) of the last stage before the rasterizer - the geometry shader, else the domain shader, else the vertex shader: see
+  // graphics::StreamOutputEntry. The entries of one buffer are all of one stream (stream 0 without a geometry shader). `rasterized_stream` is the stream that is drawn (-1: none; 0 or -1
+  // without a geometry shader).
   uint32_t stream_output_count = 0;
   graphics::StreamOutputEntry stream_output[graphics::kMaxStreamOutputEntries];
   uint32_t stream_output_stride[graphics::kMaxStreamOutputBuffers] = {};
@@ -454,6 +478,12 @@ struct PipelineDesc {
   graphics::LogicOp logic_op = graphics::LogicOp::Noop;
   graphics::LineMode line_mode = graphics::LineMode::Aliased;   // kFeature2LineModes for the others (the tagged part kPipelineLineTag)
   uint32_t forced_samples = 0;   // kFeature3ForcedSampleCount when not 0 (the tagged part kPipelineForcedSamplesTag; see graphics::GraphicsPipelineDesc::forced_samples)
+  // OpenGL's rasterizer state (the tagged part kPipelineGlRasterTag; see graphics::GraphicsPipelineDesc): flat varyings from the last vertex (kFeature3ProvokingVertexLast), sized points
+  // (kFeature3PointSize) and the back faces' own fill mode (kFeature3SeparateFillModes; a point fill, kFeature3PolygonModes, with kFeature2RasterizerState).
+  bool provoking_last = false;
+  graphics::PointState points;
+  bool separate_back_fill = false;
+  graphics::FillMode back_fill_mode = graphics::FillMode::Solid;
 };
 
 // --- Presenting -----------------------------------------------------------------------

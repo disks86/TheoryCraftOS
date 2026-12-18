@@ -90,6 +90,8 @@ struct D3d9Program::State {
   Q layer = {{0, 0, 0, 0}};             // a geometry shader's SV_RenderTargetArrayIndex output (the integer in x)
   Q viewport = {{0, 0, 0, 0}};          // ... and its SV_ViewportArrayIndex (of a vertex or domain shader too)
   Q shading_rate = {{0, 0, 0, 0}};      // ... and a vertex or geometry shader's SV_ShadingRate (the integer in x)
+  Q point_size = {{0, 0, 0, 0}};        // ... and the point size of a vertex, geometry or domain shader (x)
+  Q distance_reg[2] = {};               // ... and the output registers that hold clip or cull distances and nothing else (D3d9Program::distance_registers_)
   const graphics::GeometryInputData* geometry_in = nullptr;
   const graphics::HullInputData* hull_in = nullptr;        // a hull shader's input control points
   const graphics::HullOutputData* patch_in = nullptr;      // a domain shader's patch (control points and constants)
@@ -178,6 +180,38 @@ uint32_t D3d9Program::required_features2() const {
   return needed | extra_features2_;
 }
 
+void D3d9Program::distances_out(const State& s, float* out) const {
+  const uint32_t n = uint32_t{clip_out_} + cull_out_;
+  for (uint32_t k = 0; k < graphics::kMaxClipDistances; ++k) out[k] = 0.0f;
+  for (uint32_t k = 0; k < n && k < graphics::kMaxClipDistances; ++k) {
+    const DistanceComponent& d = distance_out_[k];
+    const int8_t slot = distance_out_slot_[k];
+    const Q& reg = slot >= 0 ? s.var[slot < static_cast<int8_t>(graphics::kMaxVaryings) ? slot : 0] : s.distance_reg[d.reg == distance_registers_[0] ? 0 : 1];
+    out[d.index & 7] = reg.f[d.component & 3];
+  }
+}
+
+void D3d9Program::distances_in(uint32_t reg, const float* distances, float* value) const {
+  for (uint32_t k = 0; k < distance_in_count_ && k < graphics::kMaxClipDistances; ++k) {
+    const DistanceComponent& d = distance_in_[k];
+    if (d.reg == reg) value[d.component & 3] = distances ? distances[d.index & 7] : 0.0f;
+  }
+}
+
+void D3d9Program::distances_in_fragment(uint32_t reg, const graphics::FragmentContext& context, float* value) const {
+  // (perspective-correct, as the varyings: the barycentrics are the weights of the primitive's vertices, whose distances are the last stage's)
+  const float* const* v = context.vertex_distances;
+  const float b[3] = {context.barycentrics.x, context.barycentrics.y, context.barycentrics.z};
+  for (uint32_t k = 0; k < distance_in_count_ && k < graphics::kMaxClipDistances; ++k) {
+    const DistanceComponent& d = distance_in_[k];
+    if (d.reg != reg) continue;
+    float sum = 0.0f;
+    for (uint32_t n = 0; n < 3; ++n)
+      if (v[n]) sum += b[n] * v[n][d.index & 7];
+    value[d.component & 3] = sum;
+  }
+}
+
 uint32_t D3d9Program::required_features() const {
   uint32_t kinds = (uses_fragment_stores_ ? graphics::kFeatureFragmentStores : 0u) | (uses_vertex_stores_ ? graphics::kFeatureVertexStores : 0u) | (uses_geometry_stores_ ? graphics::kFeatureGeometryStores : 0u) | (uses_tessellation_stores_ ? graphics::kFeatureTessellationStores : 0u);
   for (graphics::TextureKind k : texture_kind_)
@@ -186,7 +220,8 @@ uint32_t D3d9Program::required_features() const {
   if (stage_ == graphics::ShaderStage::Geometry) kinds |= graphics::kFeatureGeometryShaders;
   if (stage_ == graphics::ShaderStage::Hull || stage_ == graphics::ShaderStage::Domain) kinds |= graphics::kFeatureTessellation;
   return kinds | (uses_system_values_ ? graphics::kFeatureSystemInputs : 0u) | (uses_texel_access_ ? graphics::kFeatureTexelAccess : 0u) |
-         (color_outputs_ > 1 ? graphics::kFeatureMultipleTargets : 0u) | (uses_graphics_storage_ ? graphics::kFeatureStorageInDraws : 0u);
+         (color_outputs_ > 1 ? graphics::kFeatureMultipleTargets : 0u) | (uses_graphics_storage_ ? graphics::kFeatureStorageInDraws : 0u) |
+         (clip_out_ | cull_out_ | distance_in_count_ ? graphics::kFeatureClipDistances : 0u);   // (clip or cull distances written or read)
 }
 
 bool d3d9_op_writes_register(uint16_t op) {
@@ -286,8 +321,10 @@ NtStatus D3d9Program::compile(allocators::IAllocator& allocator, ConstByteView b
         if (vertex && d->number == 0) return status::kSuccess;
         return status::kNotSupported;
       case kRastOut:
-        if (!vertex || d->number != 0) [[unlikely]] return status::kNotSupported;   // fog and point size
-        d->slot = kSlotPosition;
+        // (oPos, oFog - not taken - and oPts, the point size: kFeature3PointSize)
+        if (!vertex || (d->number != 0 && d->number != 2)) [[unlikely]] return status::kNotSupported;
+        d->slot = d->number == 2 ? kSlotPointSize : kSlotPosition;
+        if (d->number == 2) program->writes_point_size_ = true, program->extra_features3_ |= graphics::kFeature3PointSize;
         return status::kSuccess;
       case kAttrOut:
         if (!vertex || major >= 3 || d->number >= 2) [[unlikely]] return status::kNotSupported;
@@ -297,6 +334,7 @@ NtStatus D3d9Program::compile(allocators::IAllocator& allocator, ConstByteView b
         if (!vertex || d->number >= kMaxOutputs) [[unlikely]] return status::kNotSupported;
         if (major >= 3) {
           d->slot = decl_slot[d->number];
+          if (d->slot == kSlotPointSize) program->writes_point_size_ = true, program->extra_features3_ |= graphics::kFeature3PointSize;
           return d->slot == kSlotNone ? status::kNotSupported : status::kSuccess;
         }
         if (d->number >= 2) [[unlikely]] return status::kNotSupported;
@@ -334,6 +372,7 @@ NtStatus D3d9Program::compile(allocators::IAllocator& allocator, ConstByteView b
       } else if (major >= 3 && ((vertex && type == kTexCrdOut) || (!vertex && type == kInput))) {
         if (number >= kMaxOutputs) [[unlikely]] return status::kInvalidParameter;
         if (vertex && usage == kUsagePosition && index == 0) decl_slot[number] = kSlotPosition;
+        else if (vertex && usage == kUsagePointSize && index == 0) decl_slot[number] = kSlotPointSize;   // (the point size: kFeature3PointSize)
         else decl_slot[number] = semantic_slot(usage, index);
         if (decl_slot[number] == kSlotNone) [[unlikely]] return status::kNotSupported;
       }
@@ -542,6 +581,7 @@ void D3d9Program::execute(State& s, uint64_t begin, uint64_t end) const {
               else if (src.slot >= 0 && src.slot < static_cast<int8_t>(graphics::kMaxVaryings)) a = s.patch_in->control_point[cp].varying[src.slot];
             }
             v = {{a.x, a.y, a.z, a.w}};
+            if (distance_in_count_) distances_in(src.number, s.hull_in ? s.hull_in->distance[cp] : s.patch_in->control_point[cp].distance, v.f);   // (its clip and cull distances)
           }
           break;
         }
@@ -552,6 +592,7 @@ void D3d9Program::execute(State& s, uint64_t begin, uint64_t end) const {
             const graphics::Vec4 a = s.geometry_in->varying[src.vertex][src.slot];
             v = {{a.x, a.y, a.z, a.w}};
           }
+          if (distance_in_count_ && src.vertex < graphics::kMaxGeometryInputVertices) distances_in(src.number, s.geometry_in->distance[src.vertex], v.f);
           break;
         }
         if (src.at_vertex) {   // (a pixel shader's input at one vertex of the primitive: GetAttributeAtVertex)
@@ -560,11 +601,16 @@ void D3d9Program::execute(State& s, uint64_t begin, uint64_t end) const {
             const graphics::Vec4 a = at ? at[src.slot] : s.varyings[src.slot];
             v = {{a.x, a.y, a.z, a.w}};
           }
+          if (distance_in_count_) distances_in(src.number, s.fragment && src.vertex < 3 ? s.fragment->vertex_distances[src.vertex] : nullptr, v.f);
           break;
         }
         if (src.slot >= 0) {
           const graphics::Vec4 a = s.attributes ? s.attributes[src.slot] : s.varyings[src.slot];
           v = {{a.x, a.y, a.z, a.w}};
+        }
+        if (distance_in_count_ && !s.attributes) {   // (a pixel shader's SV_ClipDistance / SV_CullDistance: interpolated)
+          if (s.fragment) distances_in_fragment(src.number, *s.fragment, v.f);
+          else distances_in(src.number, nullptr, v.f);
         }
         break;
       case kAddrTex:
@@ -584,6 +630,21 @@ void D3d9Program::execute(State& s, uint64_t begin, uint64_t end) const {
           in_range = !src.relative_limit || (index >= 0 && index < src.relative_limit);   // (past the end of a constant buffer: zero)
         }
         v = (index < 0 || !in_range) ? Q{{0, 0, 0, 0}} : constant(static_cast<uint32_t>(index > 0x7FFF ? 0x7FFF : index));
+        break;
+      }
+      case kBoundConst: {
+        // (a bound constant buffer: the storage slot of the stage's cb<n>; past what is bound, past the declared size, or with nothing bound, zero - Direct3D's rule)
+        int64_t index = int64_t{src.number} + offset;
+        if (src.relative) {
+          if (src.relative_temp >= 0) index += __builtin_bit_cast(int32_t, s.r[src.relative_temp].f[src.relative_component]);
+          else index += static_cast<int64_t>(floor_(s.a0.f[src.relative_component]));
+        }
+        ConstByteView element;
+        if (index >= 0 && index < src.relative_limit && s.storage && src.buffer < graphics::kMaxStorageBuffers &&
+            ConstByteView(s.storage[src.buffer]).try_subview(static_cast<uint64_t>(index) * 16, 16, &element)) {
+          ByteReader in(element);
+          for (float& c : v.f) c = from_bits(in.le32());
+        }
         break;
       }
       default: break;
@@ -622,9 +683,12 @@ void D3d9Program::execute(State& s, uint64_t begin, uint64_t end) const {
       case kTemp: target = &s.r[d.number]; break;
       case kAddrTex: target = &s.a0; break;
       case kPatchOut: target = d.number < graphics::kMaxPatchRegisters ? &s.patch_out[d.number] : nullptr; break;
-      case kRastOut: target = d.slot == kSlotLayer ? &s.layer : d.slot == kSlotViewport ? &s.viewport : d.slot == kSlotShadingRate ? &s.shading_rate : &s.pos; break;
+      case kRastOut:
+        target = d.slot == kSlotLayer ? &s.layer : d.slot == kSlotViewport ? &s.viewport : d.slot == kSlotShadingRate ? &s.shading_rate : d.slot == kSlotPointSize ? &s.point_size
+                 : d.slot == kSlotDistance ? &s.distance_reg[d.number == distance_registers_[0] ? 0 : 1] : &s.pos;
+        break;
       case kAttrOut:
-      case kTexCrdOut: target = d.slot == kSlotPosition ? &s.pos : d.slot >= 0 ? &s.var[d.slot] : nullptr; break;
+      case kTexCrdOut: target = d.slot == kSlotPosition ? &s.pos : d.slot == kSlotPointSize ? &s.point_size : d.slot >= 0 ? &s.var[d.slot] : nullptr; break;
       case kColorOut: target = d.slot >= 0 && d.slot < static_cast<int8_t>(graphics::kMaxColorTargets) ? &s.color[d.slot] : nullptr; break;
       case kCoverageOut: target = &s.coverage_out, s.coverage_written = true; break;
       default: break;
@@ -832,6 +896,8 @@ void D3d9Program::execute(State& s, uint64_t begin, uint64_t end) const {
         v.layer = layer_out(s.layer.f, s.viewport.f);
         v.viewport = viewport_out(s.layer.f, s.viewport.f);
         v.shading_rate = bits_of(s.shading_rate.f[0]);
+        v.point_size = s.point_size.f[0];
+        distances_out(s, v.distance);
         const uint32_t stream = ins.control < graphics::kMaxGeometryStreams ? ins.control : 0;
         out->restart[out->count] = s.geometry_cut[stream];
         out->stream[out->count] = static_cast<uint8_t>(stream);
@@ -1741,6 +1807,8 @@ void D3d9Program::run_vertex_ex(const graphics::Vec4* attributes, const uint8_t*
   out->layer = layer_out(s.layer.f, s.viewport.f);         // (SV_RenderTargetArrayIndex and SV_ViewportArrayIndex of a vertex shader: 0 when it writes neither)
   out->viewport = viewport_out(s.layer.f, s.viewport.f);
   out->shading_rate = bits_of(s.shading_rate.f[0]);
+  out->point_size = s.point_size.f[0];
+  distances_out(s, out->distance);
 }
 
 bool D3d9Program::run_fragment(const graphics::Vec4* varyings, const uint8_t* constants, const graphics::ITextureSet* textures, graphics::Vec4* color) const {
@@ -1765,6 +1833,7 @@ bool D3d9Program::run_fragment_ex(const graphics::Vec4* varyings, const graphics
   s.sys[kSysSampleIndex].f[0] = from_bits(context.sample_index);
   s.sys[kSysCoverage].f[0] = from_bits(context.coverage);
   s.sys[kSysInnerCoverage].f[0] = from_bits(context.inner_coverage ? 1u : 0u);
+  s.sys[kSysPointCoord] = {{context.point_x, context.point_y, 0.0f, 0.0f}};
   s.fragment = &context;
   s.storage = context.storage;
   s.images = context.images;
@@ -1815,6 +1884,7 @@ bool D3d9Program::run_fragment_wave(const graphics::Vec4* varyings, const graphi
     s.sys[kSysPrimitiveId].f[0] = from_bits(context.primitive_id);
     s.sys[kSysViewId].f[0] = from_bits(context.view_id);
     s.sys[kSysShadingRate].f[0] = from_bits(context.shading_rate);
+    s.sys[kSysPointCoord] = {{context.point_x, context.point_y, 0.0f, 0.0f}};   // (a point's lanes: its own place - points have no quad, their derivatives are zero)
     s.sys[kSysHelperLane].f[0] = from_bits((helper || (k == own && context.helper)) ? 0xFFFFFFFFu : 0u);
     s.sys[kSysBarycentrics] = {{bary.x, bary.y, bary.z, 0.0f}};
     s.sys[kSysBarycentricsLinear] = {{bary_linear.x, bary_linear.y, bary_linear.z, 0.0f}};
@@ -1859,11 +1929,14 @@ void D3d9Program::run_hull(const graphics::HullInputData& input, const uint8_t* 
     if (hs_pass_through_) {      // (no control point phase: the input control point as it came, in the hull shader's space)
       out.position = upright.position[cp];
       for (uint32_t i = 0; i < graphics::kMaxVaryings; ++i) out.varying[i] = upright.varying[cp][i];
+      for (uint32_t i = 0; i < graphics::kMaxClipDistances; ++i) out.distance[i] = upright.distance[cp][i];
       continue;
     }
+    s.distance_reg[0] = s.distance_reg[1] = {{0, 0, 0, 0}};
     execute(s, hs_cp_begin_, hs_cp_end_);
     out.position = {s.pos.f[0], s.pos.f[1], s.pos.f[2], s.pos.f[3]};
     for (uint32_t i = 0; i < graphics::kMaxVaryings; ++i) out.varying[i] = {s.var[i].f[0], s.var[i].f[1], s.var[i].f[2], s.var[i].f[3]};
+    distances_out(s, out.distance);
   }
   if (hs_fork_end_ > hs_fork_begin_) execute(s, hs_fork_begin_, hs_fork_end_);
   if (hs_join_end_ > hs_join_begin_) execute(s, hs_join_begin_, hs_join_end_);
@@ -1887,6 +1960,8 @@ void D3d9Program::run_domain(const graphics::HullOutputData& patch, float u, flo
   for (uint32_t i = 0; i < graphics::kMaxVaryings; ++i) out->varying[i] = {s.var[i].f[0], s.var[i].f[1], s.var[i].f[2], s.var[i].f[3]};
   out->layer = layer_out(s.layer.f, s.viewport.f);
   out->viewport = viewport_out(s.layer.f, s.viewport.f);
+  out->point_size = s.point_size.f[0];
+  distances_out(s, out->distance);
 }
 
 void D3d9Program::run_geometry(const graphics::GeometryInputData& input, const uint8_t* constants, graphics::GeometryOutputData* output) const {
@@ -2196,7 +2271,7 @@ NtStatus D3d9Binding::bind(UniquePointer<D3d9Program> program, graphics::ShaderM
   if (kind_ == 0) desc->vertex_function = decltype(kTrampolines)::vertex[slot];
   else if (kind_ == 1) desc->fragment_function = decltype(kTrampolines)::fragment[slot];
   else desc->textured_fragment_function = decltype(kTrampolines)::textured[slot];
-  if (program->uses_system_values() || program->required_features()) {
+  if (program->uses_system_values() || program->required_features() || program->bound_constant_buffers()) {   // (bound constant buffers: read through the context's storage views)
     // (a second function for the devices that pass system values and answer texel access)
     const D3d9Program** table_ex = kind_ == 0 ? g_vertex_ex : g_fragment_ex;
     uint32_t slot_ex = 0;

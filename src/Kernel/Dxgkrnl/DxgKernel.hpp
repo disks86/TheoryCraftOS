@@ -71,6 +71,8 @@ class IWaitHook {
 // The private driver data of D3DKMTEscape, all little-endian 32-bit words (the user-mode driver and the kernel agree on it; the kernel checks everything):
 //   request:  op, then the operation's words        reply (to the buffer given): the words listed
 //   CreateShader     kind (| constant base << 8, Dxbc only), stage, code_bytes, code (padded to a word)   reply: handle
+//                    [, kShaderBoundConstantsTag, mask]   (after the code, Dxbc only: the bound constant buffers, ShaderDesc::bound_constant_buffers - bit n cb<n>, n below 14, not 0;
+//                    the adapter's kFeature3BoundConstantBuffers)
 //   CreatePipeline   vertex_shader, fragment_shader, vertex_stride, attribute_count, varying_count, texture_count, cull (| kCullConservative), front_face, flags (1 depth test, 2 depth write,
 //                    4 blend), then per attribute (4 of them): location, format, offset; then stencil: enable, compare, fail_op, depth_fail_op, pass_op, masks (compare,
 //                    write, reference: one word each)                                                                                       reply: handle
@@ -81,6 +83,9 @@ class IWaitHook {
 //                    then, if the pipeline has more than four vertex attributes, a vertex buffer other than 0 or a fifth to eighth colour target with independent blending: the number of attributes beyond the fourth, for
 //                    each three words (location, format | slot << 8, offset), the per-instance bits of those (bit n: the (4 + n)th attribute), the slots of the first four attributes (four bits each), the number
 //                    of further vertex buffer strides (slots 1 ..), then those strides, then the number of further blend states and nine words (as above) for each, of targets 4 ...)
+//                    (and after the constant blend colour, tagged parts in any order, each at most once - a tag, the count of the words after it, the words -: the rasterizer state
+//                    'RST1', the step rates 'STP1', the line mode 'LIN1', the forced sample count 'FSC1' and OpenGL's rasterizer state 'GLR1' - provoking vertex, sized points and their
+//                    sprite coordinates' origin, the back faces' fill mode -: DxgTypes.hpp kPipelineRasterTag ...)
 //   DestroyShader / DestroyPipeline   handle
 //   CreateComputePipeline   shader (a Compute stage shader)                                                                           reply: handle
 //   Direct3D 12 objects (D3d12.hpp), what d3d12.dll makes its root signatures, descriptor heaps and tiled resources of:

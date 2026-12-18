@@ -466,8 +466,8 @@ class SoftwarePipeline final : public SoftwarePipelineKind {
     bool writes_coverage = false;
   };
   SoftwarePipeline(const GraphicsPipelineDesc& desc, VertexShaderFn vs, FragmentShaderFn fs, TexturedFragmentShaderFn textured, VertexShaderFnEx vs_ex, FragmentShaderFnEx fs_ex,
-                   const ShaderModuleDesc& fragment)
-      : SoftwarePipelineKind(false), desc_(desc), vertex_(vs), fragment_(fs), textured_(textured), vertex_ex_(vs_ex), fragment_ex_(fs_ex) {
+                   const ShaderModuleDesc& fragment, bool shader_point_size)
+      : SoftwarePipelineKind(false), desc_(desc), vertex_(vs), fragment_(fs), textured_(textured), vertex_ex_(vs_ex), fragment_ex_(fs_ex), shader_point_size_(shader_point_size) {
     inputs_.position_location = fragment.position_location;
     inputs_.sample_shading = fragment.sample_shading;
     inputs_.writes_coverage = fragment.writes_coverage;
@@ -491,6 +491,9 @@ class SoftwarePipeline final : public SoftwarePipelineKind {
   FragmentShaderFnEx fragment_ex() const { return fragment_ex_; }
   // Does the fragment shader read textures (so that a pixel needs the derivatives of its quad)?
   bool samples_textures() const { return textured_ != nullptr || fragment_ex_ != nullptr; }
+  // The size of a point whose last stage before the rasterizer wrote `written` (ShaderIo::point_size): with sized points (PointState) the shader's, when its module writes one, or the
+  // pipeline's, clamped; 0 without them (the one pixel the position falls in).
+  float point_size(float written) const { return desc_.points.enable ? desc_.points.clamp(shader_point_size_ ? written : desc_.points.size) : 0.0f; }
 
  private:
   GraphicsPipelineDesc desc_;
@@ -500,6 +503,7 @@ class SoftwarePipeline final : public SoftwarePipelineKind {
   VertexShaderFnEx vertex_ex_;
   FragmentShaderFnEx fragment_ex_;
   Inputs inputs_;
+  bool shader_point_size_;   // the last stage before the rasterizer writes ShaderIo::point_size
 };
 
 // The textures bound for the draws being made, and the sampling itself (see SamplerDesc for what the coordinates mean). A unit sees its image through a view (bind_texture_view): the
@@ -1227,8 +1231,21 @@ struct ClipVertex {
   uint32_t layer = 0;      // (SV_RenderTargetArrayIndex: a primitive goes to its first vertex's)
   uint32_t viewport = 0;   // (SV_ViewportArrayIndex: the same)
   uint32_t shading_rate = 0;   // (SV_ShadingRate: the same)
+  float point_size = 0.0f;     // (ShaderIo::point_size, for points: PointState)
   Vec4 bary = {1, 0, 0, 0};    // (while a triangle is clipped: the weights of its three vertices at this one)
+  float distance[kMaxClipDistances] = {};   // (ShaderIo::distance: the clip and cull distances, interpolated with the position where the clipping cuts)
 };
+
+// The values a primitive's vertex takes from what its last stage before the rasterizer made.
+inline void take_outputs(ClipVertex& c, const ShaderIo& io) {
+  c.position = io.position;
+  for (uint32_t k = 0; k < kMaxVaryings; ++k) c.varying[k] = io.varying[k];
+  c.layer = io.layer;
+  c.viewport = io.viewport;
+  c.shading_rate = io.shading_rate;
+  c.point_size = io.point_size;
+  for (uint32_t k = 0; k < kMaxClipDistances; ++k) c.distance[k] = io.distance[k];
+}
 
 inline float lerp(float a, float b, float t) { return a + (b - a) * t; }
 
@@ -1237,9 +1254,11 @@ ClipVertex mix(const ClipVertex& a, const ClipVertex& b, float t, uint32_t varyi
   r.layer = a.layer;
   r.viewport = a.viewport;
   r.shading_rate = a.shading_rate;
+  r.point_size = a.point_size;
   r.bary = {lerp(a.bary.x, b.bary.x, t), lerp(a.bary.y, b.bary.y, t), lerp(a.bary.z, b.bary.z, t), 0};
   r.position = {lerp(a.position.x, b.position.x, t), lerp(a.position.y, b.position.y, t),
                 lerp(a.position.z, b.position.z, t), lerp(a.position.w, b.position.w, t)};
+  for (uint32_t i = 0; i < kMaxClipDistances; ++i) r.distance[i] = lerp(a.distance[i], b.distance[i], t);
   for (uint32_t i = 0; i < varyings; ++i)
     r.varying[i] = {lerp(a.varying[i].x, b.varying[i].x, t), lerp(a.varying[i].y, b.varying[i].y, t),
                     lerp(a.varying[i].z, b.varying[i].z, t), lerp(a.varying[i].w, b.varying[i].w, t)};
@@ -1343,7 +1362,12 @@ struct DrawState {
   bool coarse_shading() const { return shading_rate != 0 || rate_combiner[0] != ShadingRateCombiner::Passthrough || rate_combiner[1] != ShadingRateCombiner::Passthrough || rate_image; }
   // The vertices of the primitive being rasterized as the last stage before the rasterizer made them (barycentrics, GetAttributeAtVertex) and its first vertex's shading rate.
   mutable const Vec4* primitive_varyings[3] = {};
+  mutable const float* primitive_distances[3] = {};   // (... and their clip and cull distances: FragmentContext::vertex_distances)
   mutable uint32_t primitive_rate = 0;
+  // The varyings a flat (nointerpolation) input takes: the primitive's first vertex's, or its last one's (GraphicsPipelineDesc::provoking_last).
+  mutable const Vec4* flat_varyings = nullptr;
+  // The fragment's place in the point being drawn (FragmentContext::point_x / point_y; 0 outside a sized point).
+  mutable float point_x = 0.0f, point_y = 0.0f;
   QueryCounters* counters = nullptr;   // what the draws and dispatches of the submit did (for its queries; null outside a submit)
   // The stream output targets (BindStreamOutput): where each buffer's next record goes. `closed` is set once a primitive did not fit.
   struct StreamOutputTarget {
@@ -1639,7 +1663,10 @@ void raster_triangle(const DrawState& s, const ScreenVertex& a, const ScreenVert
     if (c.z > max_z) max_z = c.z;
     bias = depth_bias_value(pd.depth_bias, sx > sy ? sx : sy, max_z);
   }
-  if (!line && pd.fill_mode == FillMode::Wireframe) {
+  // (the fill mode of the triangle's facing: point fills were drawn by draw_triangle - point_fill -, from the polygon before it was split into these)
+  const FillMode fill = line ? FillMode::Solid : !front && pd.separate_back_fill ? pd.back_fill_mode : pd.fill_mode;
+  if (fill == FillMode::Point) return;
+  if (fill == FillMode::Wireframe) {
     if (outline & 1) raster_line(s, a, b, bias, front);
     if (outline & 2) raster_line(s, b, c, bias, front);
     if (outline & 4) raster_line(s, c, a, bias, front);
@@ -1796,7 +1823,7 @@ void raster_triangle(const DrawState& s, const ScreenVertex& a, const ScreenVert
   };
 
   // The fragment shader's inputs (ShaderModuleDesc::interpolation): each varying by its kind at a point of the plane - perspective-correct; noperspective, from the linear barycentrics of
-  // the primitive's vertices (exact for the pieces the clipping made too); flat, the value of the primitive's first vertex.
+  // the primitive's vertices (exact for the pieces the clipping made too); flat, the value of the primitive's provoking vertex (its first, or its last: provoking_last).
   const SoftwarePipeline::Inputs& inputs = s.pipeline->inputs();
   auto kinds_at = [&](float qx, float qy, Vec4* out) {
     if (inputs.all_perspective) return varyings_at(qx, qy, out);
@@ -1810,7 +1837,7 @@ void raster_triangle(const DrawState& s, const ScreenVertex& a, const ScreenVert
     const bool vertices = pv[0] && pv[1] && pv[2];
     for (uint32_t i = 0; i < pd.varying_count; ++i) {
       switch (interpolation_kind(inputs.interpolation[i])) {
-        case kInterpolateFlat: out[i] = pv[0] ? pv[0][i] : v0->varying[i]; break;
+        case kInterpolateFlat: out[i] = s.flat_varyings ? s.flat_varyings[i] : v0->varying[i]; break;
         case kInterpolateNoPerspective:
           out[i] = vertices ? interpolate(pv[0][i], pv[1][i], pv[2][i], lin.y, lin.z) : interpolate(v0->varying[i], v1->varying[i], v2->varying[i], b1, b2);
           break;
@@ -1885,7 +1912,7 @@ void raster_triangle(const DrawState& s, const ScreenVertex& a, const ScreenVert
         Vec4 qb[2];
         barycentrics_at(ql[0], ql[1], ql[2], qb);
         quad_context.barycentrics = qb[0], quad_context.barycentrics_linear = qb[1];
-        for (uint32_t n = 0; n < 3; ++n) quad_context.vertex_varyings[n] = s.primitive_varyings[n];
+        for (uint32_t n = 0; n < 3; ++n) quad_context.vertex_varyings[n] = s.primitive_varyings[n], quad_context.vertex_distances[n] = s.primitive_distances[n];
         quad_context.sample_count = sample_count, quad_context.sample_index = at.sample >= 0 ? static_cast<uint32_t>(at.sample) : 0, quad_context.sample_positions = positions;
         quad_context.coverage = at.coverage, quad_context.inner_coverage = at.inner;
         quad_context.centre_x = xs[k], quad_context.centre_y = ys[k], quad_context.centroid_x = at.centroid_dx, quad_context.centroid_y = at.centroid_dy;
@@ -1908,7 +1935,7 @@ void raster_triangle(const DrawState& s, const ScreenVertex& a, const ScreenVert
     Vec4 bary[2];
     barycentrics_at(l[0], l[1], l[2], bary);
     context.barycentrics = bary[0], context.barycentrics_linear = bary[1];
-    for (uint32_t n = 0; n < 3; ++n) context.vertex_varyings[n] = s.primitive_varyings[n];
+    for (uint32_t n = 0; n < 3; ++n) context.vertex_varyings[n] = s.primitive_varyings[n], context.vertex_distances[n] = s.primitive_distances[n];
     context.sample_count = sample_count;
     context.sample_index = at.sample >= 0 ? static_cast<uint32_t>(at.sample) : 0;
     context.sample_positions = positions;
@@ -2154,8 +2181,9 @@ void fragment_at(const DrawState& s, int32_t x, int32_t y, float z, float inv_w,
   context.view_id = s.view_id;
   context.barycentrics = bary;
   context.barycentrics_linear = bary_lin;
-  for (uint32_t k = 0; k < 3; ++k) context.vertex_varyings[k] = s.primitive_varyings[k];
-  // (the inputs by their kinds - ShaderModuleDesc::interpolation: a flat one is the first vertex's, a noperspective one linear in the screen from the line's or point's vertices; a line or
+  context.point_x = s.point_x, context.point_y = s.point_y;
+  for (uint32_t k = 0; k < 3; ++k) context.vertex_varyings[k] = s.primitive_varyings[k], context.vertex_distances[k] = s.primitive_distances[k];
+  // (the inputs by their kinds - ShaderModuleDesc::interpolation: a flat one is the provoking vertex's, a noperspective one linear in the screen from the line's or point's vertices; a line or
   // point covers its pixel whole, so the centroid is the centre)
   const SoftwarePipeline::Inputs& inputs = s.pipeline->inputs();
   Vec4 own[kMaxVaryings];
@@ -2164,7 +2192,7 @@ void fragment_at(const DrawState& s, int32_t x, int32_t y, float z, float inv_w,
     for (uint32_t i = 0; i < pd.varying_count && i < kMaxVaryings; ++i) {
       own[i] = varying[i];
       const InterpolationKind kind = interpolation_kind(inputs.interpolation[i]);
-      if (kind == kInterpolateFlat && pv[0]) own[i] = pv[0][i];
+      if (kind == kInterpolateFlat && s.flat_varyings) own[i] = s.flat_varyings[i];
       else if (kind == kInterpolateNoPerspective && pv[0] && pv[1] && pv[2]) own[i] = pv[0][i] * bary_lin.x + pv[1][i] * bary_lin.y + pv[2][i] * bary_lin.z;
     }
     varying = own;
@@ -2239,7 +2267,85 @@ void count_clipped(const DrawState& s, const ClipVertex* v, uint32_t count) {
   if (!outside) s.count(PipelineStatistic::ClipperPrimitives);
 }
 
-// One pixel for a point (the pixel its position falls in).
+// The first pixel whose centre is at v or after it: ceil(v - 0.5), kept within +-2^30.
+inline int64_t first_centre_at(float v) {
+  const float t = v - 0.5f;
+  if (!(t > -1073741824.0f)) return -1073741824;
+  if (!(t < 1073741824.0f)) return 1073741824;
+  int64_t i = static_cast<int64_t>(t);
+  i += static_cast<float>(i) < t;
+  return i;
+}
+
+// A sized point (PointState): the square of side `size` centred on the window position of `v` covers the pixels whose centres lie in it - a centre on its left or top edge is inside,
+// on its right or bottom edge outside -, each shaded once (every sample of it) with the vertex's varyings and depth (plus `bias`, a point-filled triangle's), and told where in the
+// square its centre is (point_x / point_y).
+void raster_point(const DrawState& s, const ScreenVertex& v, float size, bool front, float bias) {
+  const float half = size * 0.5f, x0 = v.x - half, y0 = v.y - half;
+  const int64_t sx0 = s.scissor.x, sy0 = s.scissor.y, sx1 = sx0 + s.scissor.width, sy1 = sy0 + s.scissor.height;
+  int64_t px0 = first_centre_at(x0), px1 = first_centre_at(v.x + half), py0 = first_centre_at(y0), py1 = first_centre_at(v.y + half);
+  // (within the scissor rectangle, which the viewport is a part of: select_viewport)
+  px0 = px0 > sx0 ? px0 : sx0, py0 = py0 > sy0 ? py0 : sy0;
+  px1 = px1 < sx1 ? px1 : sx1, py1 = py1 < sy1 ? py1 : sy1;
+  const float inv = 1.0f / size;
+  const bool lower_left = s.pipeline->desc().points.lower_left;
+  for (int64_t y = py0; y < py1; ++y) {
+    const float t = (static_cast<float>(y) + 0.5f - y0) * inv;
+    s.point_y = lower_left ? 1.0f - t : t;
+    for (int64_t x = px0; x < px1; ++x) {
+      s.point_x = (static_cast<float>(x) + 0.5f - x0) * inv;
+      fragment_at(s, static_cast<int32_t>(x), static_cast<int32_t>(y), v.z + bias, v.inv_w, v.varying, front);
+    }
+  }
+  s.point_x = s.point_y = 0.0f;
+}
+
+// The planes a primitive is clipped against: with depth clipping the near (z >= 0) and far (z <= w) planes, without it only w >= a little above 0 (what the division by w needs).
+// After them, the clip distances the pipeline has (GraphicsPipelineDesc::clip_distances): plane 2 + i (1 + i without depth clipping) is the i-th of those, by bit.
+uint32_t depth_plane_count(const DrawState& s) { return s.pipeline->desc().depth_clip ? 2 : 1; }
+uint32_t clip_plane_count(const DrawState& s) { return depth_plane_count(s) + static_cast<uint32_t>(__builtin_popcount(s.pipeline->desc().clip_distances)); }
+float clip_distance(const DrawState& s, uint32_t plane, const ClipVertex& v) {
+  const Vec4& p = v.position;
+  const uint32_t depth_planes = depth_plane_count(s);
+  if (plane >= depth_planes) {
+    // (the n-th set bit of the mask: n lowest bits cleared, then the lowest that is left)
+    uint32_t mask = s.pipeline->desc().clip_distances;
+    for (uint32_t n = plane - depth_planes; n > 0 && mask; --n) mask &= mask - 1;
+    if (!mask) [[unlikely]] return 0.0f;
+    const float d = v.distance[__builtin_ctz(mask)];
+    return d == d ? d : -1.0f;   // (a NaN distance is outside: the vertex is clipped, as GPUs do)
+  }
+  if (!s.pipeline->desc().depth_clip) return p.w - 1e-6f;
+  return plane == 0 ? p.z : p.w - p.z;
+}
+
+// Whether a primitive of `count` vertices is culled by a cull distance (GraphicsPipelineDesc::cull_distances): one of them below zero at every vertex.
+bool culled_by_distance(const DrawState& s, const ClipVertex* v, uint32_t count) {
+  const uint32_t cull = s.pipeline->desc().cull_distances;
+  if (!cull) return false;
+  uint32_t all_below = cull;
+  for (uint32_t k = 0; k < count; ++k) {
+    uint32_t below = 0;
+    for (uint32_t i = 0; i < kMaxClipDistances; ++i) below |= uint32_t{v[k].distance[i] < 0.0f} << i;   // (a NaN is not below zero)
+    all_below &= below;
+  }
+  return all_below != 0;
+}
+
+// Whether a point is clipped away by a clip distance below zero (or a NaN), or culled by a cull distance below zero.
+bool point_outside_distances(const DrawState& s, const ClipVertex& a) {
+  const GraphicsPipelineDesc& pd = s.pipeline->desc();
+  if (!(pd.clip_distances | pd.cull_distances)) return false;
+  uint32_t outside = 0;
+  for (uint32_t i = 0; i < kMaxClipDistances; ++i) {
+    const float d = a.distance[i];
+    outside |= (uint32_t{!(d >= 0.0f)} & (pd.clip_distances >> i)) | (uint32_t{d < 0.0f} & (pd.cull_distances >> i));
+  }
+  return (outside & 1u) != 0;
+}
+
+// A point: without sized points (PointState) the one pixel its position falls in; with them the square of its size, dropped when its position is outside the view volume (OpenGL
+// clips a point by its vertex).
 void draw_point(const DrawState& s, const ClipVertex& a) {
   const uint32_t varyings = s.pipeline->desc().varying_count;
   count_clipped(s, &a, 1);
@@ -2247,22 +2353,23 @@ void draw_point(const DrawState& s, const ClipVertex& a) {
   s.select_viewport(a.viewport);
   if (!(a.position.w > 1e-9f)) return;
   if (s.pipeline->desc().depth_clip && (a.position.z < 0 || a.position.z > a.position.w)) return;   // (outside the near or far plane)
+  if (point_outside_distances(s, a)) return;   // (a clip or cull distance below zero)
   const ScreenVertex v = to_screen(s, a, varyings);
   if (!(v.x > -1e6f && v.x < 1e6f && v.y > -1e6f && v.y < 1e6f)) return;
-  const int32_t x = static_cast<int32_t>(v.x < 0 ? v.x - 1 : v.x), y = static_cast<int32_t>(v.y < 0 ? v.y - 1 : v.y);   // (floor, as far as the pixel it falls in goes)
   for (const Vec4*& p : s.primitive_varyings) p = a.varying;   // (a point is its one vertex three times over)
+  for (const float*& p : s.primitive_distances) p = a.distance;
+  s.flat_varyings = a.varying;
   s.primitive_rate = a.shading_rate;
+  const float size = s.pipeline->point_size(a.point_size);
+  if (size > 0.0f) {
+    if (a.position.x < -a.position.w || a.position.x > a.position.w || a.position.y < -a.position.w || a.position.y > a.position.w) return;
+    return raster_point(s, v, size, true, 0.0f);
+  }
+  const int32_t x = static_cast<int32_t>(v.x < 0 ? v.x - 1 : v.x), y = static_cast<int32_t>(v.y < 0 ? v.y - 1 : v.y);   // (floor, as far as the pixel it falls in goes)
   fragment_at(s, x, y, v.z, v.inv_w, v.varying);
 }
 
 // A line one pixel wide: a step per pixel along the longer axis, the other coordinate and the varyings interpolated (perspective-correct) along it.
-// The planes a primitive is clipped against: with depth clipping the near (z >= 0) and far (z <= w) planes, without it only w >= a little above 0 (what the division by w needs).
-uint32_t clip_plane_count(const DrawState& s) { return s.pipeline->desc().depth_clip ? 2 : 1; }
-float clip_distance(const DrawState& s, uint32_t plane, const Vec4& p) {
-  if (!s.pipeline->desc().depth_clip) return p.w - 1e-6f;
-  return plane == 0 ? p.z : p.w - p.z;
-}
-
 void draw_line(const DrawState& s, const ClipVertex& a, const ClipVertex& b) {
   const uint32_t varyings = s.pipeline->desc().varying_count;
   s.select_layer(a.layer);
@@ -2271,10 +2378,13 @@ void draw_line(const DrawState& s, const ClipVertex& a, const ClipVertex& b) {
   p.bary = {1, 0, 0, 0}, q.bary = {0, 1, 0, 0};
   const ClipVertex ends[2] = {a, b};
   count_clipped(s, ends, 2);
+  if (culled_by_distance(s, ends, 2)) return;
   s.primitive_varyings[0] = a.varying, s.primitive_varyings[1] = s.primitive_varyings[2] = b.varying;
+  s.primitive_distances[0] = a.distance, s.primitive_distances[1] = s.primitive_distances[2] = b.distance;
+  s.flat_varyings = s.pipeline->desc().provoking_last ? b.varying : a.varying;
   s.primitive_rate = a.shading_rate;
   for (uint32_t plane = 0; plane < clip_plane_count(s); ++plane) {
-    const float dp = clip_distance(s, plane, p.position), dq = clip_distance(s, plane, q.position);
+    const float dp = clip_distance(s, plane, p), dq = clip_distance(s, plane, q);
     if (dp < 0 && dq < 0) return;
     if (dp < 0) p = mix(p, q, dp / (dp - dq), varyings);
     else if (dq < 0) q = mix(p, q, dp / (dp - dq), varyings);
@@ -2374,21 +2484,75 @@ void raster_line(const DrawState& s, const ScreenVertex& v0, const ScreenVertex&
   }
 }
 
+// FillMode::Point (kFeature3PolygonModes): when the facing of the clipped polygon `sv` (`n` corners, `poly` before the division by w) is filled with points, draws the corners that are
+// vertices of the triangle - not those the clipping made - as points (PointState; with the triangle's facing and depth bias), unless it is culled, and returns true. False when the
+// facing is filled otherwise.
+bool point_fill(const DrawState& s, const ScreenVertex* sv, const ClipVertex* poly, uint32_t n) {
+  const GraphicsPipelineDesc& pd = s.pipeline->desc();
+  if (pd.fill_mode != FillMode::Point && !(pd.separate_back_fill && pd.back_fill_mode == FillMode::Point)) return false;
+  // (the facing: the sign of the polygon's area, y down - above 0 is clockwise on the screen, as raster_triangle has it)
+  float area = 0;
+  for (uint32_t i = 0; i < n; ++i) {
+    const ScreenVertex& p = sv[i];
+    const ScreenVertex& q = sv[i + 1 < n ? i + 1 : 0];
+    area += p.x * q.y - q.x * p.y;
+  }
+  if (area == 0) return true;   // (no facing: nothing, as a solid fill draws nothing)
+  const bool front = (pd.front_face == FrontFace::Clockwise) == (area > 0);
+  const FillMode fill = !front && pd.separate_back_fill ? pd.back_fill_mode : pd.fill_mode;
+  if (fill != FillMode::Point) return false;
+  if ((pd.cull_mode == CullMode::Back && !front) || (pd.cull_mode == CullMode::Front && front)) return true;
+  // (the triangle's depth bias, from the plane of its first three corners)
+  float bias = 0.0f;
+  if (pd.depth_bias.enabled()) {
+    const ScreenVertex &a = sv[0], &b = sv[1], &c = sv[2];
+    const float tri = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+    if (tri != 0) {
+      const float dzdx = ((b.z - a.z) * (c.y - a.y) - (c.z - a.z) * (b.y - a.y)) / tri, dzdy = ((c.z - a.z) * (b.x - a.x) - (b.z - a.z) * (c.x - a.x)) / tri;
+      const float ax = dzdx < 0 ? -dzdx : dzdx, ay = dzdy < 0 ? -dzdy : dzdy;
+      float max_z = a.z > b.z ? a.z : b.z;
+      max_z = c.z > max_z ? c.z : max_z;
+      bias = depth_bias_value(pd.depth_bias, ax > ay ? ax : ay, max_z);
+    }
+  }
+  for (uint32_t i = 0; i < n; ++i) {
+    const Vec4& w = poly[i].bary;
+    const bool own = (w.x == 1.0f && w.y == 0.0f && w.z == 0.0f) || (w.x == 0.0f && w.y == 1.0f && w.z == 0.0f) || (w.x == 0.0f && w.y == 0.0f && w.z == 1.0f);
+    if (!own) continue;
+    const Vec4& p = poly[i].position;
+    if (p.x < -p.w || p.x > p.w || p.y < -p.w || p.y > p.w) continue;   // (outside the view volume: clipped away, as OpenGL clips the polygon before it is drawn)
+    const ScreenVertex& v = sv[i];
+    if (!(v.x > -1e6f && v.x < 1e6f && v.y > -1e6f && v.y < 1e6f)) continue;
+    const float size = s.pipeline->point_size(poly[i].point_size);
+    if (size > 0.0f) {
+      raster_point(s, v, size, front, bias);
+    } else {
+      const int32_t x = static_cast<int32_t>(v.x < 0 ? v.x - 1 : v.x), y = static_cast<int32_t>(v.y < 0 ? v.y - 1 : v.y);
+      fragment_at(s, x, y, v.z + bias, v.inv_w, v.varying, front, v.bary, v.bary_lin);
+    }
+  }
+  return true;
+}
+
 // Clips a clip-space triangle against the planes of clip_distance (the near and far planes, or w > 0 without depth clipping), divides by w and rasterizes the polygon that
-// remains as a fan of triangles.
-void draw_triangle(const DrawState& s, const ClipVertex& a, const ClipVertex& b, const ClipVertex& c) {
+// remains as a fan of triangles. `leading` says which of the three is the primitive's first vertex in the draw's order (Direct3D's leading vertex: a geometry shader's strip turns
+// every second triangle over), the vertex whose flat varyings it takes unless the pipeline takes the last one's (provoking_last: `c`).
+void draw_triangle(const DrawState& s, const ClipVertex& a, const ClipVertex& b, const ClipVertex& c, uint32_t leading = 0) {
   const uint32_t varyings = s.pipeline->desc().varying_count;
   s.select_layer(a.layer);
   s.select_viewport(a.viewport);
-  constexpr uint32_t kMaxPolygon = 6;   // (a triangle cut by two planes has at most five corners)
+  constexpr uint32_t kMaxPolygon = 3 + 2 + kMaxClipDistances;   // (each plane - near, far and the clip distances - adds at most one corner to the triangle's three)
   ClipVertex polys[2][kMaxPolygon];
   {
     const ClipVertex corners[3] = {a, b, c};
     count_clipped(s, corners, 3);
+    if (culled_by_distance(s, corners, 3)) return;
   }
   polys[0][0] = a, polys[0][1] = b, polys[0][2] = c;
   polys[0][0].bary = {1, 0, 0, 0}, polys[0][1].bary = {0, 1, 0, 0}, polys[0][2].bary = {0, 0, 1, 0};
   s.primitive_varyings[0] = a.varying, s.primitive_varyings[1] = b.varying, s.primitive_varyings[2] = c.varying;
+  s.primitive_distances[0] = a.distance, s.primitive_distances[1] = b.distance, s.primitive_distances[2] = c.distance;
+  s.flat_varyings = s.pipeline->desc().provoking_last ? c.varying : leading == 1 ? b.varying : leading == 2 ? c.varying : a.varying;
   s.primitive_rate = a.shading_rate;
   uint32_t n = 3, current = 0;
   for (uint32_t plane = 0; plane < clip_plane_count(s); ++plane) {
@@ -2398,7 +2562,7 @@ void draw_triangle(const DrawState& s, const ClipVertex& a, const ClipVertex& b,
     for (uint32_t i = 0; i < n; ++i) {
       const ClipVertex& cur = in[i];
       const ClipVertex& next = in[(i + 1) % n];
-      const float dc = clip_distance(s, plane, cur.position), dn = clip_distance(s, plane, next.position);
+      const float dc = clip_distance(s, plane, cur), dn = clip_distance(s, plane, next);
       const bool cur_in = dc >= 0, next_in = dn >= 0;
       if (cur_in && m < kMaxPolygon) out[m++] = cur;
       if (cur_in != next_in && m < kMaxPolygon) out[m++] = mix(cur, next, dc / (dc - dn), varyings);
@@ -2422,6 +2586,8 @@ void draw_triangle(const DrawState& s, const ClipVertex& a, const ClipVertex& b,
     sv[i].bary = poly[i].bary;
     sv[i].bary_lin = linear_barycentrics(poly[i].bary, a.position.w, b.position.w, c.position.w);
   }
+  // (a polygon filled with points: its vertices that were the triangle's, by the fill mode of its facing after culling)
+  if (point_fill(s, sv, poly, n)) return;
   // (the fan's inner edges are not edges of the polygon: a wireframe fill leaves them out)
   for (uint32_t i = 1; i + 1 < n; ++i) raster_triangle(s, sv[0], sv[i], sv[i + 1], static_cast<uint8_t>((i == 1 ? 1u : 0u) | 2u | (i + 2 == n ? 4u : 0u)));
 }
@@ -2451,11 +2617,7 @@ ClipVertex run_vertex_shader(const SoftwarePipeline& pipeline, const VertexStrea
   if (pipeline.vertex_ex()) pipeline.vertex_ex()(attributes, constants, context, &io);
   else pipeline.vertex()(attributes, constants, &io);
   ClipVertex out;
-  out.position = io.position;
-  for (uint32_t i = 0; i < kMaxVaryings; ++i) out.varying[i] = io.varying[i];
-  out.layer = io.layer;         // (a vertex shader's SV_RenderTargetArrayIndex and SV_ViewportArrayIndex: kFeature2LayerFromAnyStage)
-  out.viewport = io.viewport;
-  out.shading_rate = io.shading_rate;   // (and SV_ShadingRate)
+  take_outputs(out, io);   // (with a vertex shader's SV_RenderTargetArrayIndex and SV_ViewportArrayIndex - kFeature2LayerFromAnyStage -, SV_ShadingRate and the distances)
   return out;
 }
 
@@ -2583,11 +2745,7 @@ void run_geometry_instance(const DrawState& s, const ShaderModuleDesc& md, const
   if (drawn_stream < 0) return;
   auto clip = [&](uint32_t i) {
     ClipVertex c;
-    c.position = output.vertex[i].position;
-    for (uint32_t k = 0; k < kMaxVaryings; ++k) c.varying[k] = output.vertex[i].varying[k];
-    c.layer = output.vertex[i].layer;
-    c.viewport = output.vertex[i].viewport;
-    c.shading_rate = output.vertex[i].shading_rate;
+    take_outputs(c, output.vertex[i]);
     return c;
   };
   uint32_t in_strip = 0;   // vertices of the strip so far
@@ -2606,7 +2764,7 @@ void run_geometry_instance(const DrawState& s, const ShaderModuleDesc& md, const
         first.layer = output.vertex[i - 2].layer;   // (the triangle's leading vertex in the strip's order names its layer and viewport)
         first.viewport = output.vertex[i - 2].viewport;
         first.shading_rate = output.vertex[i - 2].shading_rate;
-        draw_triangle(s, first, clip(i - 2), clip(i));
+        draw_triangle(s, first, clip(i - 2), clip(i), 1);   // (vertex i - 2, the second here, leads)
       }
       else draw_triangle(s, clip(i - 2), clip(i - 1), clip(i));
     }
@@ -2622,6 +2780,7 @@ void run_geometry_shader(const DrawState& s, const SoftwareShaderModule& module,
   for (uint32_t k = 0; k < count && k < kMaxGeometryInputVertices; ++k) {
     input.position[k] = v[k].position;
     for (uint32_t i = 0; i < kMaxVaryings; ++i) input.varying[k][i] = v[k].varying[i];
+    for (uint32_t i = 0; i < kMaxClipDistances; ++i) input.distance[k][i] = v[k].distance[i];
   }
   input.primitive_id = s.primitive_id;
   input.view_id = s.view_id;
@@ -2646,6 +2805,7 @@ void run_tessellation(allocators::IAllocator& allocator, const DrawState& s, Tes
   for (uint32_t k = 0; k < count && k < kMaxPatchControlPoints; ++k) {
     input.position[k] = v[k].position;
     for (uint32_t i = 0; i < kMaxVaryings; ++i) input.varying[k][i] = v[k].varying[i];
+    for (uint32_t i = 0; i < kMaxClipDistances; ++i) input.distance[k][i] = v[k].distance[i];
   }
   HullOutputData patch;
   s.count(PipelineStatistic::HsInvocations);
@@ -2681,10 +2841,8 @@ void run_tessellation(allocators::IAllocator& allocator, const DrawState& s, Tes
     s.count(PipelineStatistic::DsInvocations);
     ds(patch, p.u, p.v, triangles ? 1.0f - p.u - p.v : 0.0f, s.constants, &io);
     ClipVertex c;
-    c.position = io.position;
-    for (uint32_t k = 0; k < kMaxVaryings; ++k) c.varying[k] = io.varying[k];
-    c.layer = io.layer;
-    c.viewport = io.viewport;
+    take_outputs(c, io);
+    c.shading_rate = 0;   // (a domain shader's SV_ShadingRate does not reach the rasterizer)
     if (once) kept[index] = c, have[index] = 1;
     return c;
   };
@@ -2852,8 +3010,15 @@ IPipeline* SoftwareDevice::create_graphics_pipeline(const GraphicsPipelineDesc& 
   // shader that reads no texture)
   const bool vertex_reads = vs->desc().vertex_function_ex != nullptr || desc.geometry_shader || desc.hull_shader || desc.domain_shader;
   if (desc.texture_count > kMaxTextureUnits || (!fs->desc().fragment_function_ex && (textured ? desc.texture_count == 0 : desc.texture_count != 0 && !vertex_reads))) return nullptr;
+  // (the fill modes, and sized points of a size and range that are numbers in 0 .. kMaxPointSize)
+  if (static_cast<uint32_t>(desc.fill_mode) >= kFillModeCount || static_cast<uint32_t>(desc.back_fill_mode) >= kFillModeCount) [[unlikely]] return nullptr;
+  const PointState& points = desc.points;
+  if (!(points.size >= 0.0f && points.min_size >= 0.0f && points.max_size >= points.min_size && points.max_size <= kMaxPointSize && points.size <= kMaxPointSize)) [[unlikely]] return nullptr;
+  // (the size the points take from the shader: the last stage's before the rasterizer)
+  const IShaderModule* last = desc.geometry_shader ? desc.geometry_shader : desc.domain_shader ? desc.domain_shader : desc.vertex_shader;
+  const bool shader_point_size = static_cast<const SoftwareShaderModule*>(last)->desc().writes_point_size;
   return make<SoftwarePipeline>(allocator_, desc, vs->desc().vertex_function, fs->desc().fragment_function, fs->desc().textured_fragment_function, vs->desc().vertex_function_ex,
-                                fs->desc().fragment_function_ex, fs->desc());
+                                fs->desc().fragment_function_ex, fs->desc(), shader_point_size);
 }
 void SoftwareDevice::destroy_pipeline(IPipeline* pipeline) {
   if (!pipeline) return;
@@ -3128,7 +3293,13 @@ bool SoftwareDevice::submit(ICommandBuffer* commands) {
         break;
       }
       case RecordedCommand::Type::BindStorageBuffer: {
-        if (cmd.unit >= kMaxStorageBuffers || !cmd.buffer) return false;   // (the bindings may change between draws)
+        if (cmd.unit >= kMaxStorageBuffers) [[unlikely]] return false;   // (the bindings may change between draws)
+        if (!cmd.buffer) {
+          if (!constant_buffer_slot_of(cmd.unit)) [[unlikely]] return false;
+          storage[cmd.unit] = ByteView();   // (a bound constant buffer's slot unbound: its shaders read 0 there)
+          images.bind_buffer_residency(cmd.unit, ConstByteView(), 0);
+          break;
+        }
         ByteView whole = cmd.buffer->map(), part;
         if (!whole.try_subview(cmd.offset, cmd.count, &part)) [[unlikely]] return false;
         storage[cmd.unit] = part;
