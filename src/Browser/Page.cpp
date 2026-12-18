@@ -1181,6 +1181,10 @@ bool Page::step_objects(double now_ms) {
   (void)moved;
   objects_.update(static_cast<uint64_t>(now_ms));
   objects_.animate(doc_, this, object_environment(), base_address());
+  if (objects_.take_parts_moved()) {   // (an animation moved a <foreignObject>: its HTML is laid out where it is now, for the next picture and for scripts)
+    kept_.valid = false;
+    geometry_ready_ = hits_ready_ = false;
+  }
   deliver_object_events();
   bool changes = objects_.has_changes();   // (not taken: the host takes them, to know where to draw again)
   for (const UniquePointer<Frame>& f : frames_) changes = changes || (f->page && f->shown && f->page->objects_.has_changes());

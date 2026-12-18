@@ -334,6 +334,8 @@ struct DrawingPartPlace {
   uint32_t node = 0;   // the serial of the <foreignObject>
   IRect box;
   bool clips = true;   // what goes past the box is cut off (overflow)
+  double natural[6] = {1, 0, 0, 1, 0, 0};   // takes its box (origin at the top left corner) to its drawing at the natural size ...
+  double view_width = 0, view_height = 0;   // ... which is this large: only what falls in it can be seen (0: not known)
 };
 
 class DisplayList {

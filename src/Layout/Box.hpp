@@ -118,6 +118,7 @@ struct Box {
     LayoutUnit width, height;
     double natural[6] = {1, 0, 0, 1, 0, 0};   // on the drawing at its natural size
     double matrix[6] = {1, 0, 0, 1, 0, 0};
+    double view_width = 0, view_height = 0;   // the drawing's natural size: what of it can be seen (0: not known)
   };
   UniquePointer<Drawn> drawn;
   ControlLook look = ControlLook::None;

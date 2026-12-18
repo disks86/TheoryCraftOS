@@ -325,9 +325,39 @@ static const dom::Node* outermost_svg(const dom::Node* n) {
   return outer;
 }
 
+namespace {
+
+// (only told apart from the one before: FNV-1a over where the parts are)
+uint64_t part_places_hash(ArrayView<const DrawingPart> parts) {
+  uint64_t h = 1469598103934665603ull;
+  const auto mix = [&](uint64_t v) {
+    h ^= v;
+    h *= 1099511628211ull;
+  };
+  const auto bits = [](double d) { return __builtin_bit_cast(uint64_t, d); };
+  for (const DrawingPart& p : parts) {
+    mix(p.element), mix(bits(p.width)), mix(bits(p.height)), mix(uint64_t{p.clips} | uint64_t{p.drawing_clips} << 1);
+    for (const double m : p.matrix) mix(bits(m));
+  }
+  return h;
+}
+
+}  // namespace
+
 bool PageObjects::drawing_parts(const dom::Node* svg, List<DrawingPart>* out) {   // (asked when boxes are made, also before the drawing was shown once)
   Lock lock(*this);
-  return svg_parts(allocator_, svg, out, styles_, fonts_);
+  // where they are at this moment of the drawing's animations (an animated transform around one moves it)
+  SvgSlot* slot = svg->owner && dom::is_connected(svg) ? drawing_of(*svg->owner, svg) : nullptr;
+  slot = slot && slot->serial == svg->serial ? slot : nullptr;
+  {
+    const SvgMoment moment(allocator_, slot && !slot->motion.empty() ? &slot->motion : nullptr, styles_);
+    if (!svg_parts(allocator_, svg, out, styles_, fonts_)) [[unlikely]] return false;
+  }
+  if (slot) {
+    slot->has_parts = !out->empty();
+    slot->part_places = part_places_hash(out->view());
+  }
+  return true;
 }
 
 class PageObjects::SvgPictures final : public ISvgPictures {
@@ -440,6 +470,15 @@ void PageObjects::animate(dom::Document& doc, ISvgStyles* styles, IObjectEnviron
     if (slot->motion.time() < slot->due) continue;
     paint_svg(*slot, n, styles, env, base);
     mark_changed(slot->serial);
+    if (slot->has_parts && !parts_moved_) {   // (its <foreignObject>s: where the page laid them out may not be where they are now)
+      List<DrawingPart> parts(allocator_);
+      bool placed = false;
+      {
+        const SvgMoment moment(allocator_, &slot->motion, styles);
+        placed = svg_parts(allocator_, n, &parts, styles, fonts_);
+      }
+      parts_moved_ = !placed || part_places_hash(parts.view()) != slot->part_places;
+    }
   }
 }
 

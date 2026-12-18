@@ -386,6 +386,9 @@ class Builder {
         place.node = b.node;
         place.box = snap(ax, ay, b.width, b.height);
         place.clips = clips(b);
+        for (int i = 0; i < 6; ++i) place.natural[i] = b.drawn->natural[i];
+        place.view_width = b.drawn->view_width;
+        place.view_height = b.drawn->view_height;
         uint32_t index = 0;
         failed_ |= !out_.add_part(place, &index);
         op.part = index + 1;

@@ -350,6 +350,8 @@ class Builder final : public browser::IContainerSizes {
       failed_ = true;
       return;
     }
+    browser::ObjectInfo drawing_info;
+    if (!parts.empty() && !options_.objects->object_info(svg, &drawing_info)) drawing_info = browser::ObjectInfo();
     for (const browser::DrawingPart& part : parts) {
       const dom::Node* n = doc_.by_serial(part.element);
       constexpr uint32_t kDeepest = 64;
@@ -392,6 +394,8 @@ class Builder final : public browser::IContainerSizes {
       b.drawn->width = LayoutUnit::from_px100(s.width.px100);
       b.drawn->height = LayoutUnit::from_px100(s.height.px100);
       for (int i = 0; i < 6; ++i) b.drawn->natural[i] = part.matrix[i];
+      b.drawn->view_width = drawing_info.width;
+      b.drawn->view_height = drawing_info.height;
       b.establishes_bfc = b.holds_absolutes = b.holds_fixed = true;
       if (part.drawing_clips) tree_.box(drawing).style.overflow_x = tree_.box(drawing).style.overflow_y = Overflow::Hidden;
       add_pseudo(n, s, id, PseudoElement::Before);

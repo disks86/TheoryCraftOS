@@ -214,6 +214,7 @@ class SvgDrawer final : private ISvgFilterHost {
 
   void set_pictures(ISvgPictures* pictures) { pictures_ = pictures; }
   void set_parts(ISvgParts* parts) { part_pictures_ = parts; }
+  void set_nesting(uint32_t nesting) { nesting_ = nesting; }
 
   bool outline(const dom::Node* shape, StringView d, List<CanvasPoint>* points, List<uint32_t>* corners) {
     Path path(a_);
@@ -2567,7 +2568,7 @@ class SvgDrawer final : private ISvgFilterHost {
     ByteBuffer bytes(a_);
     String type(a_);
     if (!address.starts_with("data:") || !decode_data_url(a_, address, &bytes, &type)) return false;   // (a drawing in a file of its own does not load anything from elsewhere)
-    if (!media::decode_image(bytes.view(), own) && !rasterize_svg(a_, StringView(bytes.view()), own, fonts_)) return false;
+    if (!media::decode_image(bytes.view(), own) && !rasterize_nested_svg(a_, StringView(bytes.view()), own, fonts_, nesting_ + 1)) return false;
     if (own->width() == 0 || own->height() == 0) return false;
     *out = {own->frame(0), own->width(), own->height(), own->width()};
     return true;
@@ -2932,6 +2933,7 @@ class SvgDrawer final : private ISvgFilterHost {
   double view_w_ = 300, view_h_ = 150;
   ISvgPictures* pictures_ = nullptr;
   ISvgParts* part_pictures_ = nullptr;
+  uint32_t nesting_ = 0;   // (how deep in other pictures this drawing is)
   bool ok_ = true;
   bool clipping_ = false;          // the shapes of a clip path are drawn: all of them black
   bool in_marker_ = false;
@@ -3213,7 +3215,7 @@ void svg_natural_size(const dom::Node* svg, uint32_t* width, uint32_t* height, b
   *height = static_cast<uint32_t>(h < 1 ? 1 : h > 4096 ? 4096 : h);
 }
 
-bool draw_svg(const dom::Node* svg, CanvasBitmap* bitmap, ISvgStyles* styles, ICanvasFonts* fonts, ISvgPictures* pictures, ISvgParts* parts) {
+bool draw_svg(const dom::Node* svg, CanvasBitmap* bitmap, ISvgStyles* styles, ICanvasFonts* fonts, ISvgPictures* pictures, ISvgParts* parts, uint32_t nesting) {
   const double W = bitmap->width(), H = bitmap->height();
   double vb[4], vw = W, vh = H;
   ViewMap m;
@@ -3226,6 +3228,7 @@ bool draw_svg(const dom::Node* svg, CanvasBitmap* bitmap, ISvgStyles* styles, IC
   drawer.set_view(vw, vh);
   drawer.set_pictures(pictures);
   drawer.set_parts(parts);
+  drawer.set_nesting(nesting);
   return drawer.draw(svg);
 }
 
@@ -3374,6 +3377,8 @@ const dom::Node* SvgFile::root() const { return parts_ ? parts_->svg : nullptr; 
 void SvgFile::set_parts(ISvgParts* parts) {
   if (parts_) parts_->pictures = parts;
 }
+ISvgStyles* SvgFile::styles() { return parts_ && parts_->styles && parts_->styles->any() ? parts_->styles.get() : nullptr; }
+ICanvasFonts* SvgFile::canvas_fonts() { return parts_ ? &parts_->fonts : nullptr; }
 
 bool SvgFile::open(StringView text, font::FontSet* fonts) {
   if (!looks_like_svg(text)) return false;
@@ -3406,17 +3411,12 @@ bool SvgFile::draw(double seconds, media::Image* out) {
   ISvgStyles* const styles = p.styles->any() ? p.styles.get() : nullptr;
   {
     const SvgMoment moment(allocator_, &p.motion, styles);
-    if (!draw_svg(p.svg, &bitmap, styles, &p.fonts, nullptr, p.pictures)) return false;
+    if (!draw_svg(p.svg, &bitmap, styles, &p.fonts, nullptr, p.pictures, nesting_)) return false;
   }
   const ImageSource pixels = bitmap.snapshot();
   if (!pixels.valid() || ((out->width() != p.width || out->height() != p.height) && !out->create(p.width, p.height))) return false;
   for (uint32_t y = 0; y < p.height; ++y) (void)out->frame(0).subview(uint64_t{y} * p.width, p.width).copy_from(pixels.pixels.subview(uint64_t{y} * pixels.pitch, p.width));
   return true;
-}
-
-bool rasterize_svg(allocators::IAllocator& allocator, StringView text, media::Image* out, font::FontSet* fonts) {
-  SvgFile file(allocator);
-  return file.open(text, fonts) && file.draw(0, out);
 }
 
 }  // namespace browser

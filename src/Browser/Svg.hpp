@@ -83,8 +83,9 @@ class ISvgParts {
 
 // Draws the content of the <svg> onto `bitmap` (blank, any size): the viewBox is fitted into the bitmap. False if memory ran out.
 // `fonts`: for its text (null: the screen font); it hears which glyphs are drawn. `pictures`: null if it shows only those in data: addresses, as a drawing in a file does.
-// `parts`: the pictures of its <foreignObject>s (null: they are left empty).
-bool draw_svg(const dom::Node* svg, CanvasBitmap* bitmap, ISvgStyles* styles = nullptr, ICanvasFonts* fonts = nullptr, ISvgPictures* pictures = nullptr, ISvgParts* parts = nullptr);
+// `parts`: the pictures of its <foreignObject>s (null: they are left empty). `nesting`: how deep in other pictures this drawing is (kMaxSvgNesting).
+bool draw_svg(const dom::Node* svg, CanvasBitmap* bitmap, ISvgStyles* styles = nullptr, ICanvasFonts* fonts = nullptr, ISvgPictures* pictures = nullptr, ISvgParts* parts = nullptr,
+              uint32_t nesting = 0);
 // The effects of the <filter> (with the functions around its url()), <clipPath> and <mask> that the style of an HTML element names, and of the layers of its
 // mask-image; `sheet` has the style. The user space is that of the page with its origin at the corner of the border box; the element draws in `drawn`. Null if there are none, or the
 // property is to be left alone (an address that leads nowhere).
@@ -102,8 +103,14 @@ SharedPointer<const paint::IGroupEffect> make_group_effect(allocators::IAllocato
 [[nodiscard]] bool svg_parts(allocators::IAllocator& allocator, const dom::Node* svg, List<DrawingPart>* out, ISvgStyles* styles = nullptr, ICanvasFonts* fonts = nullptr);
 // Does this file look like an SVG (an <svg> element within its first bytes)?
 bool looks_like_svg(StringView text);
-// Reads an SVG file and draws it as a picture of its natural size (at most 2048 x 2048). False if it is not one.
+// Reads an SVG file and draws it as a picture of its natural size (at most 2048 x 2048), with what its <foreignObject>s hold (laid out with `fonts`; none
+// without). False if it is not one. (Defined in DrawingParts.cpp, which has the page's layout.)
 bool rasterize_svg(allocators::IAllocator& allocator, StringView text, media::Image* out, font::FontSet* fonts = nullptr);
+// How deep pictures may lie in pictures (an .svg in the <image> of a drawing, or in an <img> of a file's <foreignObject>, in another ...): deeper ones are not
+// drawn, so a file that holds itself many times over cannot use up the stack or the memory.
+constexpr uint32_t kMaxSvgNesting = 8;
+// rasterize_svg for a picture `nesting` deep in others; false past kMaxSvgNesting.
+bool rasterize_nested_svg(allocators::IAllocator& allocator, StringView text, media::Image* out, font::FontSet* fonts, uint32_t nesting);
 
 // The drawing of a .svg file that is used as a picture, for as long as its animations run.
 class SvgFile {
@@ -120,6 +127,12 @@ class SvgFile {
   const dom::Node* root() const;
   // The pictures of its <foreignObject>s; null: they are left empty. Kept, not owned.
   void set_parts(ISvgParts* parts);
+  // How deep in other pictures it is (kMaxSvgNesting); 0 by default.
+  void set_nesting(uint32_t nesting) { nesting_ = nesting; }
+  uint32_t nesting() const { return nesting_; }
+  // Its style sheets and fonts, for drawings in the HTML of its <foreignObject>s (after open(); null before).
+  ISvgStyles* styles();
+  ICanvasFonts* canvas_fonts();
   bool moves() const;
   // Puts what it looks like so many seconds after its start into `out`, which is made as large as the drawing if it is not.
   [[nodiscard]] bool draw(double seconds, media::Image* out);
@@ -130,6 +143,7 @@ class SvgFile {
   struct Parts;
   allocators::IAllocator& allocator_;
   UniquePointer<Parts> parts_;
+  uint32_t nesting_ = 0;
 };
 
 }  // namespace browser

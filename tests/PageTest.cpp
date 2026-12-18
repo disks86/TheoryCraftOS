@@ -7685,6 +7685,25 @@ static void test_foreign_object() {
     }
     CHECK(left.hit(10, 10, {}, &hit) && left.node(hit.node)->is_tag("svg") && left.hit(10, 108, {}, &hit) && hit.link != 0 && left.node(hit.link)->is_tag("a"));
   }
+  {   // ... and its animations: what is under the pointer, and where its HTML is, are where the drawing shows it now
+    TypingPage m(a, "<svg id=s width=200 height=100 style='display:block'><g><animateTransform attributeName=transform type=translate from='0 0' to='100 0' dur=1s fill=freeze />"
+                    "<foreignObject id=f width=50 height=20><p id=p style='margin:0;height:20px'></p></foreignObject></g></svg>");
+    const auto go = [&](uint64_t ms) {   // (no picture is made: a script asks before the next one)
+      m.env.clock += ms;
+      (void)m.page.step_objects(static_cast<double>(m.env.now_ms()));
+    };
+    const auto where = [&] { return m.run("const r = document.getElementById('p').getBoundingClientRect(); return [r.x, r.y, r.width, r.height, document.elementFromPoint(10, 10).id, document.elementFromPoint(110, 10).id].join()"); };
+    CHECK(where() == "0,0,50,20,p,s");
+    go(500);
+    CHECK(where() == "50,0,50,20,s,s");
+    go(600);
+    CHECK(where() == "100,0,50,20,s,p");
+    m.draw();
+    paint::HitResult moved;
+    CHECK(m.picture.hit(110, 10, {}, &moved) && moved.node == serial_of(m.page, "p"));
+    go(1000);   // (it stays there: nothing more to lay out)
+    CHECK(where() == "100,0,50,20,s,p");
+  }
   // it follows the drawing
   (void)t.run("document.getElementById('s').style.width = '100px'; document.getElementById('s').style.height = '100px'; document.getElementById('f').setAttribute('x', 10)");
   t.draw();
@@ -7726,6 +7745,46 @@ static void test_foreign_object_painting() {
   t.draw();
   WindowPixels moved(a, t.picture, t.fonts, &t.page.object_painter(), 400, 300, 0);
   CHECK(moved.at(5, 5) == 0xFFFFFF);
+  {   // HTML larger than one picture: what the drawing shows of it is all there (made smaller), and what it cannot show is not painted
+    TypingPage big(a, "<style>body{margin:0}</style><svg width=500 height=20 viewBox='0 0 5000 200' style='display:block'><foreignObject width=5000 height=200>"
+                      "<div style='width:5000px;height:200px;background:linear-gradient(to right, #f00 50%, #00f 50%)'></div></foreignObject></svg>"
+                      "<svg width=100 height=100 style='display:block'><foreignObject x=-10000 y=-9950 width=20000 height=20000><div style='width:20000px;height:20000px;"
+                      "background:linear-gradient(#000 50%, #0f0 50%) 0 0 / 100% 100%'></div></foreignObject></svg>");
+    big.draw();
+    WindowPixels w2(a, big.picture, big.fonts, &big.page.object_painter(), 500, 120, 0);
+    CHECK(w2.at(10, 10) == 0xFF0000 && w2.at(240, 10) == 0xFF0000 && w2.at(260, 10) == 0x0000FF && w2.at(490, 10) == 0x0000FF);   // (not cut off at 4096)
+    CHECK(w2.at(50, 45) == 0x000000 && w2.at(50, 95) == 0x00FF00);   // (the middle of a 20000 x 20000 box)
+  }
+  {   // the HTML in an .svg picture shows the pictures the file holds (data: addresses, its drawings), and nothing from elsewhere
+    const std::string file =
+        "<svg xmlns='http://www.w3.org/2000/svg' width='50' height='10'><foreignObject width='50' height='10'><div xmlns='http://www.w3.org/1999/xhtml' style='display:flex'>"
+        "<img src=\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10'%3E%3Crect width='10' height='10' fill='%2300f'/%3E%3C/svg%3E\" style='width:10px;height:10px;display:block'/>"
+        "<div style='width:10px;height:10px;background:url(data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%225%22%20height=%225%22%3E%3Crect%20width=%225%22%20height=%225%22%20fill=%22red%22/%3E%3C/svg%3E)'></div>"
+        "<svg width='10' height='10' style='display:block'><rect width='10' height='10' fill='lime'/></svg>"
+        "<img src='http://example.com/elsewhere.png' style='width:10px;height:10px;display:block'/>"
+        "<svg width='10' height='10' style='display:block'><foreignObject width='10' height='10'><div style='width:10px;height:10px;background:#ff0'></div></foreignObject></svg>"
+        "</div></foreignObject></svg>";
+    media::Image shown(a);
+    CHECK(rasterize_svg(a, StringView(file.data(), file.size()), &shown, &t.fonts) && shown.width() == 50 && shown.height() == 10);
+    const auto px = [&](uint32_t x) { return shown.frame(0)[uint64_t{5} * 50 + x]; };
+    CHECK((px(5) & 0xFFFFFFu) == 0x0000FF && (px(15) & 0xFFFFFFu) == 0xFF0000 && (px(25) & 0xFFFFFFu) == 0x00FF00 && px(35) >> 24 == 0 && (px(45) & 0xFFFFFFu) == 0xFFFF00);
+    // a picture in a picture in ... : past kMaxSvgNesting deep, nothing more is drawn (a file that holds itself over and over cannot use up the stack)
+    const auto nested = [&](uint32_t depth) {
+      std::string inner = "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'><rect width='4' height='4' fill='blue'/></svg>";
+      for (uint32_t i = 0; i < depth; ++i) {
+        std::string coded;
+        for (const char c : inner) {
+          char hex[4];
+          std::snprintf(hex, sizeof hex, "%%%02X", static_cast<unsigned char>(c));
+          coded += (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ? std::string(1, c) : std::string(hex);
+        }
+        inner = "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'><image href='data:image/svg+xml," + coded + "' width='4' height='4'/></svg>";
+      }
+      media::Image out(a);
+      return rasterize_svg(a, StringView(inner.data(), inner.size()), &out, &t.fonts) && (out.frame(0)[0] & 0xFFFFFFu) == 0x0000FF && out.frame(0)[0] >> 24 == 0xFF;
+    };
+    CHECK(nested(browser::kMaxSvgNesting) && !nested(browser::kMaxSvgNesting + 1));
+  }
 }
 
 static void test_svg_geometry() {

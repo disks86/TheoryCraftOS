@@ -27,6 +27,7 @@
 #include "Utility/UniquePointer.hpp"
 
 namespace font { class FontSet; }
+namespace paint { class DisplayPainter; }
 
 namespace browser {
 
@@ -50,9 +51,12 @@ class PartPictures final : public ISvgParts {
 
   bool svg_part(const dom::Node* foreign_object, SvgPartPicture* out) override;
 
-  // The largest picture of one part (what is past it is not shown).
+  // The largest picture of one part. A part whose HTML is larger (where its drawing can show it) is painted in tiles of kTile pixels, which are made smaller
+  // into a picture of this size: it is drawn over the whole of the part, less sharp. At most kMaxWork pixels of it are painted (from the top).
   static constexpr int32_t kMaxSide = 4096;
   static constexpr uint64_t kMaxPixels = uint64_t{4} << 20;
+  static constexpr int32_t kTile = 1024;
+  static constexpr uint64_t kMaxWork = uint64_t{64} << 20;
 
  private:
   struct Picture {
@@ -61,16 +65,21 @@ class PartPictures final : public ISvgParts {
     double x = 0, y = 0, width = 0, height = 0;   // in the element's box
     uint64_t hash = 0;
   };
+  // Paints the group of the list at `push` over `area` (page units) into `out`: at its own size, or made smaller (area may be cut to kMaxWork). False if
+  // memory ran out.
+  [[nodiscard]] bool paint_area(paint::DisplayPainter& painter, const paint::DisplayList& list, uint64_t push, paint::IRect& area, paint::Pixmap& out);
+
   allocators::IAllocator& allocator_;
   List<Picture> pictures_;
   const dom::Document* doc_ = nullptr;
 };
 
 // The <foreignObject>s of a drawing in a file of its own (a .svg picture): the HTML in them is laid out and painted (with the file's own style sheets, at the
-// drawing's natural size) when the drawing first asks for one.
+// drawing's natural size) when the drawing first asks for one. A picture loads nothing from elsewhere (the rule for SVG used as an image), so the HTML shows
+// only the pictures the file holds: data: addresses in <img> and CSS url(), and the drawings (<svg>) in it, with their own <foreignObject>s.
 class SvgFileParts final : public ISvgParts {
  public:
-  SvgFileParts(allocators::IAllocator& allocator, SvgFile& file, font::FontSet* fonts) : allocator_(allocator), file_(file), fonts_(fonts), pictures_(allocator) {}
+  SvgFileParts(allocators::IAllocator& allocator, SvgFile& file, font::FontSet* fonts) : allocator_(allocator), file_(file), fonts_(fonts), pictures_(allocator), again_(allocator) {}
 
   bool svg_part(const dom::Node* foreign_object, SvgPartPicture* out) override;
 
@@ -81,6 +90,8 @@ class SvgFileParts final : public ISvgParts {
   SvgFile& file_;
   font::FontSet* fonts_;
   PartPictures pictures_;
+  PartPictures again_;   // (a second painting, when the drawings in the HTML have <foreignObject>s of their own: with the first one's pictures of those)
+  PartPictures* shown_ = &pictures_;
   bool tried_ = false;
 };
 

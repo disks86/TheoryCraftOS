@@ -194,6 +194,14 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   // picture's), their serials in `nodes`: only where those are drawn needs drawing again. Clears what it reports, as take_dirty() does.
   static constexpr uint32_t kChangedEverything = 0xFFFFFFFFu;
   uint32_t take_changes(ArrayView<uint32_t> nodes);
+  // Did an animation move a <foreignObject> since the last call, so that the page has to be laid out again (where its HTML is: hit-testing,
+  // getBoundingClientRect)? Clears what it reports.
+  bool take_parts_moved() {
+    Lock lock(*this);
+    const bool moved = parts_moved_;
+    parts_moved_ = false;
+    return moved;
+  }
   // Whether take_changes() would report something (without taking it).
   bool has_changes() {
     Lock lock(*this);
@@ -403,6 +411,8 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
     uint64_t version = 0;       // the version of the document it was drawn for
     uint64_t fonts = 0;         // (and ICanvasFonts::fonts_version())
     uint64_t parts = 0;         // (and PartPictures::fingerprint())
+    uint64_t part_places = 0;   // where its <foreignObject>s were laid out (drawing_parts: a hash of the places, animations applied)
+    bool has_parts = false;     // ... it has some, so an animation that moves them has the page laid out again
     bool seen = false;
     UniquePointer<CanvasBitmap> bitmap;
     SvgMotion motion;
@@ -511,10 +521,12 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   bool lazy_images_ = false;
   bool restore_due_ = false;   // a released picture is wanted again: the next sync() decodes it
   MediaEnvironment media_;     // of the last sync()
+  uint64_t encoded_bytes_ = 0, encoded_order_ = 0;   // (keep_encoded)
   uint64_t image_pixels_ = 0;   // the decoded pixels of the pictures kept (frames counted): a page of many photos stays under kMaxTotalImagePixels
   ICanvasFonts* fonts_ = nullptr;
   ISvgStyles* styles_ = nullptr;
   bool dirty_ = false, accelerated_ = false;   // (dirty_: everything is to be drawn again)
+  bool parts_moved_ = false;                    // (take_parts_moved)
   // The elements whose picture alone changed since take_changes() (a video frame): only where they are is drawn again. A full list is everything.
   static constexpr uint32_t kMaxChanged = 16;
   uint32_t changed_[kMaxChanged] = {};

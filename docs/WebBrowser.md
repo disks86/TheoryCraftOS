@@ -70,9 +70,18 @@ It is painted by the drawing, in its place among the shapes. The paint builder m
 display painter skips those groups. Before the drawings are drawn, `PartPictures` (`DrawingParts.cpp`) paints each of them on its own into a picture of the box (with what
 overflows it, unless it clips); the drawer (`SvgDrawer::foreign_object`, through `ISvgParts`) draws that picture where the `<foreignObject>` is, so the shapes after it cover it
 and the clip paths, masks, filters, opacity and animations of the groups around it apply. Where a `<use>` shows one, the same picture is drawn again. In a `.svg` file used as a
-picture, `SvgFileParts` lays the file's own HTML out once, as a page without scripts, and hands its pictures to the drawer the same way. Its limits: hit testing and
-`getBoundingClientRect()` go by the place without animations; in a `.svg` picture, pictures inside its HTML are not drawn; what overflows is cut at 4096 pixels a side; and
-`rasterize_svg` (a drawing made into a bitmap elsewhere) leaves them out.
+picture, `SvgFileParts` lays the file's own HTML out once, as a page without scripts, and hands its pictures to the drawer the same way; `rasterize_svg`, which makes a
+drawing into a bitmap elsewhere (an `<image>` of another drawing), does the same.
+
+- **Animations.** `PageObjects::drawing_parts` gives the places at the drawing's current moment (`SvgMoment`). When an animation moves a part, `animate` notices that the
+  places changed (`take_parts_moved`) and the page is laid out again, so hit testing and `getBoundingClientRect()` follow it.
+- **Large parts.** Only what the drawing can show is painted: the drawing's rectangle, taken back through the part's matrix (`seen_in_drawing`). What is still larger than
+  one picture (4096 pixels a side, 4 million pixels) is painted 1024 pixels at a time and made smaller into a picture of the largest size, which is drawn over the whole part:
+  nothing is cut off, it is only less sharp. At most 64 million pixels of one part are painted (`PartPictures::kMaxWork`); past that, the lower rest is left out.
+- **Pictures in a `.svg` picture.** A drawing used as an image loads nothing from elsewhere, as SVG asks. Its HTML shows what the file holds (`FileObjects`): `<img>` and CSS
+  `url()` pictures at `data:` addresses (up to 16 million pixels for the file), and `<svg>` drawings, with `<foreignObject>`s of their own (painted a second time, with the
+  pictures of the first). Other addresses show the alternative text. Pictures inside pictures stop at 8 levels (`kMaxSvgNesting`), so a file that holds itself over and over
+  cannot use up the stack.
 
 A `.svg` file used as a picture is drawn at its natural size and then scaled; a picture that moves shows its first frame in an `<image>`.
 
