@@ -4613,6 +4613,11 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         if (!e.save_file("/Desktop/Video/selftest.tcvideo") || e.modified()) return say("the project was not saved"), false;
         if (!e.new_project() || !e.open_file("/Desktop/Video/selftest.tcvideo") || e.project().media_count() != 2 || e.project().duration() != frames)
           return say("the project did not come back"), false;
+        // As a Kdenlive project too, and back.
+        if (!e.save_file("/Desktop/Video/selftest.kdenlive") || e.modified()) return say("the Kdenlive project was not saved"), false;
+        if (!e.new_project() || !e.open_file("/Desktop/Video/selftest.kdenlive") || e.project().media_count() != 2 || e.project().duration() != frames)
+          return say("the Kdenlive project did not come back"), false;
+        say("kdenlive: saved and opened again");
         e.go_to(40);
         kernel::sleep_ms(1500);
         say("shown: the project again");

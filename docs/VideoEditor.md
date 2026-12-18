@@ -3,8 +3,8 @@
 Video Editor is the kernel-mode application for cutting videos, sounds, pictures and titles together on a timeline, in the manner of
 Kdenlive: media go into a bin, clips of them are laid on video and audio tracks, trimmed, split, moved, faded and mixed with
 transitions, and the result is played in the monitor and exported as an MP4 video (H.264 picture, AAC sound) or a WAV sound. It is in
-the Start menu, opens `.tcvideo` projects from the file explorer, and keeps its projects wherever the user saves them (by default in
-`/Desktop/Video`, where exported videos go too).
+the Start menu, opens `.tcvideo` projects and Kdenlive's `.kdenlive` projects (and MLT's `.mlt` documents) from the file explorer, saves in
+either format, and keeps its projects wherever the user saves them (by default in `/Desktop/Video`, where exported videos go too).
 
 ## Folders
 
@@ -14,6 +14,7 @@ the Start menu, opens `.tcvideo` projects from the file explorer, and keeps its 
 | `src/VideoEditor/Media.hpp` | What a media file holds (`probe_media`), and its pictures and sound read while the timeline is shown or exported (`MediaSource`, `SourcePool`) |
 | `src/VideoEditor/Render.hpp` | `Renderer`: one frame of the project at any size (tracks laid over each other, effects, transitions, titles), and its sound mixed |
 | `src/VideoEditor/Export.hpp` | `Exporter`: the project (or a part of it) as an MP4 or WAV file, a frame at a time |
+| `src/VideoEditor/Kdenlive.hpp` | Kdenlive projects: `kdenlive::read` (a `.kdenlive` or `.mlt` document into a project) and `kdenlive::write`, with a `Report` of what is not carried over |
 | `src/Media/Mp4Writer.hpp` | `media::Mp4Writer`: an MP4 file of an H.264 track and an AAC track (`moov` at the end, no fragments) |
 | `src/Media/ByteSink.hpp` | `media::IByteSink`, where written files go (a file, or memory in the tests) |
 | `src/Gui/Controls/TimelineView.hpp` | The timeline control: ruler, track headers with mute/hide/lock switches, clips moved, trimmed and dropped, zone, guides, snapping, zoom |
@@ -46,6 +47,79 @@ Everything can be undone: the project keeps snapshots of its XML, grouped where 
 audio, ripple delete). Projects are saved as XML (`.tcvideo`) holding the paths of the media, not the media themselves; a project
 file is at most 64 MB.
 
+## Kdenlive projects
+
+File > Open reads Kdenlive projects (`.kdenlive`) and plain MLT documents (`.mlt`); File > Save As writes one when its name ends in
+`.kdenlive` or `.mlt` (pick "Kdenlive Projects" in the dialog, or type the extension), and File > Save then keeps writing that format.
+What does not carry over is never dropped in silence: `kdenlive::Report` lists it, one line each with how often it happened, and the
+editor shows the list in a notice after opening (and after saving, when the list changed). A document that is no MLT project, or holds
+no track the editor can use, is refused and the open project stays as it was; a Kdenlive project is read into a project of its own
+first, then taken over whole.
+
+**Reading.** The document is an MLT XML tree: producers and chains (the media), playlists (a track's two layers), a tractor per track,
+the sequence's tractor that stacks them over the black track, and in Kdenlive 23.04 and later the project's tractor around the sequence.
+The reader takes the sequence the bin names as active (`kdenlive:docproperties.activetimeline` and the tractor's `kdenlive:uuid`), or
+otherwise the last tractor, entered through tractors that hold only one tractor, so that a Kdenlive 20.08 to 22.12 file (tracks straight
+in the last tractor) and a hand-made MLT file both work. Then:
+
+| Kdenlive / MLT | Video Editor |
+| --- | --- |
+| `<profile>` width, height, `frame_rate_num`/`den` | the project's size (made even, 16 to 8192) and frame rate (1 to 240; else 30, said) |
+| bin entries of `main_bin`, and any other producer a track uses | media items, in the bin's order; `kdenlive:clipname` is the name |
+| `avformat`, `avformat-novalidate`, `loader` (`video_index`, `audio_index` -1 = none, `length`, `meta.media.width`/`height`) | video or sound files; with the media services the file is probed for its real length and size |
+| `qimage`, `pixbuf` | pictures (slideshows of a folder or numbered files: left out, said) |
+| `color` / `colour` (`0xRRGGBBAA`, `#RRGGBB`, `#AARRGGBB`) | colours |
+| `kdenlivetitle` (`xmldata`) | titles: the first text item's text, `font-pixel-size` (in the title's height, scaled to 1080), `font-weight` (bold from 600 in Qt 6 units, 63 to 99 in Qt 5 units), `font-color`, `alignment`, the third of the frame it stands in, and a rectangle item's `brushcolor` as the box (other items, outline, shadow, italics, typewriter: said) |
+| `timewarp` producers (`warp_speed`, `warp_resource`, or a `speed:path` resource) | the clip's speed (10 to 1000 %; reversed clips play forwards, said); `in` is scaled from the warped frames |
+| a track tractor with `hide="video"` playlists or `kdenlive:audio_track` = 1 | an audio track, else a video track; `kdenlive:track_name`, `kdenlive:locked_track` |
+| the sequence's `<track hide="both">` | a muted audio track, a hidden video track |
+| entries (`in`/`out` inclusive) and blanks; times as frames, clock times (`hh:mm:ss.sss`, counted the way MLT does: floor(fps x h x 3600) + floor(fps x m x 60) + round(fps x s)) or SMPTE time codes (`;`: drop-frame) | clips where they stand |
+| two clips of a track's two playlists that overlap, with a `luma` (video) or `mix` (sound) transition over them | the later clip's transition over the overlap; the earlier clip is cut where the later starts (its media goes on under the transition in the editor, as it does in Kdenlive) |
+| luma `resource` empty / `linear_x.pgm` / `linear_y.pgm`, `reverse` | dissolve / wipe from the left (`reverse`: right) / from the top (`reverse`: bottom); other luma files become dissolves, said |
+| `qtblend` (or `affine`) `rect` "x y w h opacity" (pixels or %) | size (the smaller of the width and height shares), offset of its middle, opacity; keyframes: the first, said; rotation and blend modes: said |
+| `avfilter.eq` `av.brightness`, `av.contrast`, `av.saturation` | brightness x 100; contrast c from the factor f: (100 - 100/f)/0.9 for f >= 1, 100f - 100 below; saturation x 100 (gamma: said) |
+| `brightness` (Kdenlive's Brightness, a factor) | brightness (factor - 1) x 50: a middle grey matches, said |
+| `fade_from_black` / `fade_to_black` / `fadein` / `fadeout` | fade in / out over the filter's length |
+| `volume` `level` (dB; -100 or less is silence) or `gain` | volume (to 400 %) |
+| a video track's clips | muted when their media has sound: Kdenlive keeps a clip's sound on an audio track, which is read as a clip of its own |
+| `set.test_audio` on an audio track's producer (a disabled clip) | a muted clip |
+| guides (`kdenlive:sequenceproperties.guides`, or the bin's `kdenlive:docproperties.guides`: JSON `[{"comment", "pos", "type"}]`) | guides |
+
+Said and left out: other effects and compositions, effects on whole tracks or the timeline, more than one sequence (only the open one is
+read), sequences used as clips, time remapping, QML and other generators, clip groups, tracks beyond 32. A file named where it was on
+another machine is looked for next to the project (by its name) and taken from there when it is found, which is said too. Relative paths
+go from the project's folder (MLT's `root` names a folder on the machine that wrote the file).
+
+**Writing.** The editor writes a document of version 1.1, the layout of Kdenlive 23.04 and later: the profile, a producer per bin item
+(`<chain>` for files, as Kdenlive does) with `kdenlive:id`, `kdenlive:clip_type` and `kdenlive:clipname`, a timeline producer per item,
+kind of track and speed (a video track's with `set.test_audio`, an audio track's with `set.test_image`, a muted sound clip's with both
+off; `timewarp` producers for speeds other than 100 %), the black track, a tractor of two playlists per track (with the volume, panner
+and level filters Kdenlive puts on each audio track), the sequence tractor (`kdenlive:uuid`, `kdenlive:producer_type` 17, its
+properties and guides, and Kdenlive's own `mix` and `qtblend` compositing of each track), `main_bin` with the document's properties,
+and the project's tractor around the sequence. Media paths inside the project's folder are written relative to it. The same project is
+always written the same way (the uuid is made from it).
+
+The mapping is the reading table the other way round, with these choices:
+
+- A clip that comes in over the clip before it on its track becomes a Kdenlive mix: the clip before is lengthened by the transition's
+  length (as far as its media reaches; a shorter mix is said), and the two go in the track's two playlists. A run of mixes alternates
+  between the playlists, and Kdenlive reverses a mix whose incoming clip is in the first one, which mirrors a linear wipe; so each run
+  starts in the playlist that lets most of its wipes run the right way, and wipes that still come out mirrored are said.
+- A transition over the tracks below (no clip right before it) becomes a fade from black with transparency, which is what a dissolve
+  over the tracks below is; a wipe there shows as a dissolve in Kdenlive, said. The filter carries a `tcos:transition` property that
+  Kdenlive ignores, so the editor reads it back as the transition it was.
+- The sound of clips on video tracks is written on audio tracks of their own ("V1 sound"), between the audio and video tracks, with the
+  clip's volume and fades and crossfades for its mixes, as Kdenlive keeps it; the video track's copy has its sound off. Reading it back
+  gives those audio tracks and muted video clips (the same sound, but an extra track).
+- Transform: `qtblend` with the frame scaled about its middle and moved, in fractions of pixels; brightness, contrast and saturation:
+  Kdenlive's Video Equalizer (`avfilter.eq`), which works on brightness and colour apart, so colours come out close, not the same (said).
+- Volume: a `volume` filter in dB; fades: `fade_from_black`/`fade_to_black` (level and alpha) on video, `fadein`/`fadeout` on sound,
+  ending where the clip is cut (not where it runs on under the next clip's mix).
+- Titles: a `kdenlivetitle` producer with a text item 5 % in from the sides, as wide as the frame less those margins, aligned as the
+  title is, at the top, middle or bottom with the editor's margins; a line is taken as 1.2 times the font size, so the place is close
+  to, not exactly, where the editor draws it. The box is a rectangle item behind the text, as wide as the text item.
+- Lumas are named by Kdenlive's install path on Linux (`/usr/share/kdenlive/lumas/HD/linear_x.pgm`, `linear_y.pgm`).
+
 ## The window
 
 - **Bin** (left): the project's media, with their kind and length. Enter puts the selected item at the playhead; it can be dragged
@@ -73,11 +147,18 @@ can be used meanwhile (File > Stop Export ends it and deletes the unfinished fil
 - `tests/video_editor_qemu.sh` — the real kernel under QEMU: a clip and a sound made there are put on the timeline, played (the player's
   thread and the mixer), exported as MP4 (the export's thread), and the video is read back; the project is saved and opened again.
   On 2026-12-17 (`run-std`, software H.264): playback kept up with the clock (frame 44 after 1.5 s at 30 frames a second, counted from
-  the start of the request), and three seconds of a 1920 x 1080 project were exported in about 10 seconds (788 KB).
+  the start of the request), and three seconds of a 1920 x 1080 project were exported in about 10 seconds (788 KB). The project is also
+  saved as a Kdenlive project and opened from it.
+- `KDENLIVE_DUMP=<file> tests/run_host_tests.sh VideoEditorTest` keeps the Kdenlive document of the round-trip test, to open in Kdenlive
+  or to play with MLT's `melt`.
 
 ## Open gaps
 
-- Kdenlive's own project files (MLT XML) are not read or written; projects are `.tcvideo` only.
+- Kdenlive projects were checked against Kdenlive's file-format notes, its test projects and effect definitions, and MLT's sources,
+  not against Kdenlive or `melt` themselves (neither is on the build host). Not tried there: whether Kdenlive opens what the editor
+  writes without changing it, the direction of a reversed luma wipe (taken from the MLT source as read: `reverse` runs the mix
+  backwards), the Linux path of Kdenlive's luma files, and how Kdenlive's title renderer places the text. Clip groups (Kdenlive links a
+  clip's picture and sound) are not written, so Kdenlive moves the two apart.
 - Export is MP4 (H.264 and AAC) and WAV only: no WebM, no AVI, no other codecs, and no hardware encoder is chosen on purpose (the
   system's video codecs decide).
 - Sound of another sample rate is resampled linearly.
