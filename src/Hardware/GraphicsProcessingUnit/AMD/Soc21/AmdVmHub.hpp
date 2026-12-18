@@ -105,8 +105,9 @@ class AmdVmHub {
   // gmc_v11_0_gart_enable's part for the MMHUB, or gfx_v11_0_gfxhub_enable for the GFXHUB: the hub's gart_enable, the protection-fault defaults on
   // (amdgpu_vm_fault_stop is "never"), and a flush of VM 0's translations. False if the flush was never acknowledged.
   [[nodiscard]] bool enable(const AmdVmHubLayout& layout);
-  // gmc_v11_0_flush_gpu_tlb before KIQ and MES exist: invalidation engine 17 (with its semaphore on the MMHUB), flush type 1. False if it timed out.
-  [[nodiscard]] bool flush_tlb(uint32_t vmid);
+  // gmc_v11_0_flush_gpu_tlb's register path: invalidation engine 17 (with its semaphore on the MMHUB). Flush type 1 when the hub is enabled (see
+  // there); a process's flush passes 2. False if it timed out.
+  [[nodiscard]] bool flush_tlb(uint32_t vmid, uint32_t flush_type = 1);
   // The hub's gart_disable: every context off, the L1 TLBs and the L2 cache off.
   void disable();
 
