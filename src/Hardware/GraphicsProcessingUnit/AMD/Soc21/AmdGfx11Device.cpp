@@ -48,6 +48,7 @@ const char* AmdGfx11Device::step_name(Step step) {
     case Step::Bootload: return "graphics boot";
     case Step::GraphicsHub: return "graphics hub";
     case Step::ClearState: return "clear state";
+    case Step::Mes: return "MES";
     case Step::KiqRing: return "KIQ";
     case Step::KiqTest: return "KIQ ring test";
     case Step::ComputeRing: return "compute ring";
@@ -91,6 +92,14 @@ AmdGfx11Rings::Bases AmdGfx11Device::gc_bases(const AmdIpDiscoveryInfo& d) {
     b.gc0 = gc->instance.base[0];
     b.gc1 = gc->instance.base[1];
   }
+  // (amdgpu's reg_offset for SET_HW_RESOURCES: the bases the table lists, 0 past them.)
+  auto copy = [&d](uint16_t id, uint64_t (&out)[5]) {
+    const AmdIpBlock* block = d.find(id);
+    for (uint32_t i = 0; block && i < 5 && i < block->instance.base_count; ++i) out[i] = block->instance.base[i];
+  };
+  copy(kAmdHwIdGc, b.gc);
+  copy(kAmdHwIdMmhub, b.mmhub);
+  copy(kAmdHwIdOsssys, b.osssys);
   return b;
 }
 
@@ -221,13 +230,36 @@ AmdGfx11Device::Report AmdGfx11Device::start(const AmdGfx11Files& files, ConstBy
   }
   AmdGfx11Rings::Error re = rings_.init_clear_state();
   if (re != AmdGfx11Rings::Error::None) [[unlikely]] return ring_step(Step::ClearState, re);
-  // The KIQ, then the gfx queues it maps, then the compute queue (which needs only the MEC running); the first failure is reported, after
-  // the rest and SDMA have been tried anyway: the engines are independent, and every result says more than one.
+  // The MES first, as amdgpu runs graphics 11 (gfx_v11_0_cp_resume with enable_mes_kiq): its KIQ, its scheduler, then the queues it maps. If
+  // any of that fails, everything is stopped and the MEC's KIQ is brought up instead (gfx_v11_0_kiq_resume), so the rest is still tried.
+  const uint64_t mes_sched = amd_gfx11_mes_start(files.mes), mes_kiq = amd_gfx11_mes_start(files.mes1);
+  AmdGfx11Rings::Error mes_error = AmdGfx11Rings::Error::None;
+  if (mes_sched != 0 && mes_kiq != 0) {
+    r.mes_tried = true;
+    rings_.set_mes_start(mes_sched, mes_kiq);
+    mes_error = rings_.start_kiq(true);
+    if (mes_error != AmdGfx11Rings::Error::None) [[unlikely]] {
+      r.mes.step = AmdGfx11Rings::MesStep::KiqTest;
+    } else if ((mes_error = rings_.test_kiq(&r.mes_kiq)) != AmdGfx11Rings::Error::None) [[unlikely]] {
+      r.mes.step = AmdGfx11Rings::MesStep::KiqTest;
+    } else {
+      mes_error = rings_.start_mes(&r.mes);
+    }
+    r.mes_used = mes_error == AmdGfx11Rings::Error::None;
+    if (!r.mes_used) [[unlikely]] rings_.stop();
+  }
+  // Then the gfx queues, then the compute queue (which needs only the MEC running); the first failure is reported, after the rest and SDMA
+  // have been tried anyway: the engines are independent, and every result says more than one.
   Step cp_step = Step::None;
-  AmdGfx11Rings::Error cp_error = rings_.start_kiq();
+  AmdGfx11Rings::Error cp_error = AmdGfx11Rings::Error::None;
+  if (r.mes_used) {
+    r.kiq = r.mes_kiq;
+  } else {
+    cp_error = rings_.start_kiq(false);
+  }
   if (cp_error != AmdGfx11Rings::Error::None) [[unlikely]] {
     cp_step = Step::KiqRing;
-  } else if ((cp_error = rings_.test_kiq(&r.kiq)) != AmdGfx11Rings::Error::None) [[unlikely]] {
+  } else if (!r.mes_used && (cp_error = rings_.test_kiq(&r.kiq)) != AmdGfx11Rings::Error::None) [[unlikely]] {
     cp_step = Step::KiqTest;
   } else if ((cp_error = rings_.start_gfx()) != AmdGfx11Rings::Error::None) [[unlikely]] {
     cp_step = Step::GfxRing;
@@ -258,6 +290,7 @@ AmdGfx11Device::Report AmdGfx11Device::start(const AmdGfx11Files& files, ConstBy
   }
   if (cp_step != Step::None) [[unlikely]] return ring_step(cp_step, cp_error);
   if (re != AmdGfx11Rings::Error::None) [[unlikely]] return ring_step(r.sdma_tested ? Step::SdmaTest : Step::SdmaRing, re);
+  if (r.mes_tried && !r.mes_used) [[unlikely]] return ring_step(Step::Mes, mes_error);
   return finish(Step::Done, AmdPspError::None);
 }
 

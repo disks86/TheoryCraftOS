@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <functional>
 #include <vector>
 #include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11Device.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11Firmware.hpp"
@@ -118,13 +119,17 @@ static void test_damage(const Files& f) {
 // --- A model of the PSP's trusted OS and of the RLC, behind the register BAR, with the carve-out as host memory.
 struct FakeClock final : IClock {
   mutable uint64_t now = 0;
-  uint64_t now_us() const override { return now += 50; }
+  std::function<void()> tick;   // the hardware moving on while the driver waits (a doorbell is seen even when the driver polls only memory)
+  uint64_t now_us() const override {
+    if (tick) tick();
+    return now += 50;
+  }
   const char* name() const override { return "test clock"; }
   bool initialize() override { return true; }
   void shutdown() override {}
 };
 
-constexpr uint64_t kMp1 = 0x16800, kMp0 = 0x16000, kGc0 = 0x1260, kGc1 = 0xA000, kMm1 = 0x1A000;
+constexpr uint64_t kMp1 = 0x16800, kMp0 = 0x16000, kGc0 = 0x1260, kGc1 = 0xA000, kMm1 = 0x1A000, kOsssys0 = 0x10A0;
 constexpr uint32_t kSem17 = kAmdMmhub33.invalidate_eng0_sem + 17, kAck17 = kAmdMmhub33.invalidate_eng0_ack + 17, kReq17 = kAmdMmhub33.invalidate_eng0_req + 17;   // dword bases (Strix Halo's own come from its table)
 constexpr uint32_t kGfxAck17 = kAmdGfxhub115.invalidate_eng0_ack + 17, kGfxReq17 = kAmdGfxhub115.invalidate_eng0_req + 17;
 using Rings = AmdGfx11Rings;
@@ -171,6 +176,20 @@ struct FakeGpu final : IVcnRegisters {
   bool shader_breaks = false;   // the shader's stores never land
   bool kiq_hung = false;   // the KIQ stops for good at a compute MAP_QUEUES, as on the Framework Desktop (a driver error here)
   std::vector<uint32_t> compute_hqd = std::vector<uint32_t>(0x40, 0);   // the compute queue's HQD registers, from CP_MQD_BASE_ADDR on
+  // The MES: its two pipes (started where gc_11_5_1_mes_2.bin and _mes1.bin say), the KIQ on pipe 1 when the RLC names it, the scheduler queue
+  // on pipe 0 mapped by that KIQ, and the API frames the scheduler takes. Faults: the pipes never run; the scheduler never answers.
+  static constexpr uint64_t kMesStart = 0xFFFFFFFFF0005000ull;
+  bool mes_dead = false, mes_api_dead = false;
+  uint32_t mes_version = 0x80;   // CP_MES_GP3_LO on both pipes
+  uint32_t mes_pc[2] = {}, mes_pc_hi[2] = {};
+  GfxQueue sched;
+  uint64_t sched_rptr = 0, sched_doorbell_seen = 0;
+  std::vector<uint32_t> sched_hqd = std::vector<uint32_t>(0x40, 0);
+  // The HQD registers are banked per queue. `regs` holds the bank of the queue the RLC names as the KIQ; the other KIQ candidate's (the MEC's
+  // or the MES's pipe 1) are kept here and swapped in when RLC_CP_SCHEDULERS changes.
+  static constexpr uint32_t kMesKiqSelection = Rings::kMesKiqPipe | Rings::kMesMe << 2;
+  std::vector<uint32_t> other_kiq_hqd = std::vector<uint32_t>(0x40, 0);
+  uint32_t sched_maps = 0, hw_resources = 0, hw_resources1 = 0, mes_queries = 0, mes_adds = 0, mes_removes = 0, mes_set_resources = 0;
   std::vector<uint32_t> sh = std::vector<uint32_t>(0x400, 0);
   std::vector<uint32_t> context = std::vector<uint32_t>(0x400, 0);   // SET_CONTEXT_REG's registers, from 0xa000
   int errors = 0;
@@ -240,9 +259,24 @@ struct FakeGpu final : IVcnRegisters {
   // GRBM_GFX_CNTL's selection.
   uint32_t selected() const { return regs[gc(Rings::kGrbmGfxCntl)]; }
   static constexpr uint32_t kKiqSelection = Rings::kKiqPipe | Rings::kKiqMe << 2 | Rings::kKiqQueue << 8;
+  static constexpr uint32_t kSchedSelection = Rings::kMesSchedPipe | Rings::kMesMe << 2;
+  // The KIQ is the queue RLC_CP_SCHEDULERS names (0xB8: MEC 1 pipe 3; 0xE8: the MES's pipe 1), as a GRBM_GFX_CNTL selection.
+  uint32_t kiq_byte() const { return regs[gc(Rings::kRlcCpSchedulers)] & 0xFF; }
+  uint32_t kiq_selection() const { const uint32_t b = kiq_byte(); return ((b >> 3) & 3) | ((b >> 5) & 3) << 2 | (b & 7) << 8; }
+  bool mes_kiq() const { return kiq_byte() == 0xE8; }
+  bool mes_running() const {
+    const uint32_t cntl = regs[gc(Rings::kCpMesCntl)];
+    const uint64_t pc = kMesStart >> 2;
+    bool started = true;
+    for (uint32_t pipe = 0; pipe < 2; ++pipe) started &= mes_pc[pipe] == static_cast<uint32_t>(pc) && mes_pc_hi[pipe] == static_cast<uint32_t>(pc >> 32);
+    return !mes_dead && started && (cntl & (Rings::kMesPipe0Active | Rings::kMesPipe1Active)) == (Rings::kMesPipe0Active | Rings::kMesPipe1Active) &&
+           !(cntl & (Rings::kMesHalt | Rings::kMesPipe0Reset | Rings::kMesPipe1Reset));
+  }
   static constexpr uint32_t kComputeSelection = Rings::kComputePipe | Rings::kComputeMe << 2 | Rings::kComputeQueue << 8;
   bool kiq_ready() const {
-    return !mec_dead && !(regs[gc(Rings::kCpMecCntl)] & (1u << 30)) && (regs[gc(Rings::kCpHqdActive)] & 1) && (regs[gc(Rings::kRlcCpSchedulers)] & 0xFF) == 0xB8;
+    if (!(regs[gc(Rings::kCpHqdActive)] & 1)) return false;
+    if (kiq_byte() == 0xE8) return mes_running();
+    return kiq_byte() == 0xB8 && !mec_dead && !(regs[gc(Rings::kCpMecCntl)] & (1u << 30));
   }
   uint64_t reg64(Rings::Reg lo, Rings::Reg hi) const { return uint64_t{regs[gc(hi)]} << 32 | regs[gc(lo)]; }
   // The KIQ: its HQD registers as gfx_v11_0_kiq_init_register left them (only the KIQ's selection may write them), and the MQD they came from.
@@ -253,6 +287,9 @@ struct FakeGpu final : IVcnRegisters {
     if (!gfxhub_ready() || !(control & (1u << 31)) || !(control & (1u << 30))) { ++errors; return; }
     const uint64_t mqd = reg64(Rings::kCpMqdBaseAddr, Rings::kCpMqdBaseAddrHi);
     if (mem32(mqd) != 0xC0310800u || mem32(mqd + Rings::ComputeMqd::kActive * 4) != 1 || mem32(mqd + Rings::ComputeMqd::kPqControl * 4) != control) ++errors;
+    // The MES's KIQ: mes_v11_0_mqd_init's control (NO_UPDATE_RPTR, RPTR_BLOCK_SIZE 0) and doorbell.
+    if (mes_kiq() && (!(control & (1u << 27)) || ((control >> 8) & 0x3F) != 0 ||
+                      ((regs[gc(Rings::kCpHqdPqDoorbellControl)] >> 2) & 0x3FFFFFF) != Rings::kMesKiqDoorbellIndex)) ++errors;
     const uint64_t base = reg64(Rings::kCpHqdPqBase, Rings::kCpHqdPqBaseHi) << 8;
     const uint32_t mask = (2u << (control & 0x3F)) - 1;
     auto next = [&]() { return mem32(base + (kiq_rptr++ & mask) * 4); };
@@ -263,8 +300,10 @@ struct FakeGpu final : IVcnRegisters {
       if (op == 0x10 && count == 0x3FFF) continue;
       std::vector<uint32_t> body(count + 1);
       for (uint32_t& d : body) d = next();
-      if (op == Rings::kOpSetResources && count == 6 && (body[0] >> 29) == 0 && body[1] == 0 && body[2] == 0) {   // (no compute queue for the KIQ)
+      const uint32_t mask = mes_kiq() ? 0xFFFFFFFFu : 0;   // (the MES's KIQ: every queue, amdgpu_gfx_mes_enable_kcq; the MEC's: none)
+      if (op == Rings::kOpSetResources && count == 6 && (body[0] >> 29) == 0 && ((body[0] >> 16) & 0xFF) == 0xA && body[1] == mask && body[2] == mask) {
         ++set_resources;
+        if (mes_kiq() && hw_resources == 0) ++errors;   // (after the scheduler has its resources)
       } else if (op == Rings::kOpWriteData && count == 3 && body[0] == 1u << 16 && body[1] < regs.size()) {
         regs[body[1]] = body[3];
         ++kiq_writes;
@@ -367,11 +406,109 @@ struct FakeGpu final : IVcnRegisters {
       ++threads_run;
     }
   }
+  // The MES scheduler: 64-dword API frames (mes_v11_api_def.h). Each one done writes its MES_API_STATUS fence.
+  void run_mes(uint64_t wptr) {
+    if (!sched.mapped || !mes_running() || mes_api_dead) return;
+    if (!gfxhub_ready()) { ++errors; return; }
+    const uint32_t mask = (2u << (sched.cntl & 0x3F)) - 1;
+    auto next = [&]() { return mem32(sched.base + (sched_rptr++ & mask) * 4); };
+    while (sched_rptr < wptr) {
+      const uint32_t header = next();
+      if (header == 0) continue;   // (the ring's padding)
+      if ((header & 0xF) != 1 || ((header >> 12) & 0xFF) != 64) { ++errors; return; }
+      uint32_t f[64] = {header};
+      for (uint32_t i = 1; i < 64; ++i) f[i] = next();
+      const uint32_t op = (header >> 4) & 0xFF;
+      uint32_t status = 0;
+      bool good = true;
+      if (op == Rings::kMesOpSetHwResources) {
+        using H = Rings::MesHwResources;
+        status = H::kApiStatus;
+        bool masks = true;
+        for (uint32_t i = 0; i < 4; ++i) masks &= f[H::kComputeHqdMask + i] == 0xC;
+        for (uint32_t i = 4; i < 8; ++i) masks &= f[H::kComputeHqdMask + i] == 0;
+        good = masks && f[H::kVmidMaskMmhub] == 0xFF00 && f[H::kVmidMaskGfxhub] == 0xFF00 && f[H::kGdsSize] == 0x1000 && f[H::kGfxHqdMask] == 2 &&
+               f[H::kGfxHqdMask + 1] == 2 && f[H::kSdmaHqdMask] == 0xFC && f[H::kSdmaHqdMask + 1] == 0 && f[H::kSchedContext] != 0 &&
+               f[H::kQueryStatusFence] != 0 && f[H::kGcBase] == kGc0 && f[H::kGcBase + 1] == kGc1 && f[H::kMmhubBase + 1] == kMm1 &&
+               f[H::kOsssysBase] == kOsssys0 && f[H::kFlags] == 0x447 && f[H::kOversubscriptionTimer] == 0;
+        hw_resources += good;
+      } else if (op == Rings::kMesOpSetHwResources1) {
+        using H = Rings::MesHwResources1;
+        status = H::kApiStatus;
+        good = (mes_version & 0xFFF) >= 0x52 && hw_resources && f[H::kFlags] == 1 && f[H::kCleanerShaderFence] != 0;
+        hw_resources1 += good;
+      } else if (op == Rings::kMesOpQueryStatus) {
+        status = Rings::kMesQueryApiStatus;
+        ++mes_queries;
+      } else if (op == Rings::kMesOpAddQueue) {
+        using A = Rings::MesAddQueue;
+        status = A::kApiStatus;
+        good = hw_resources && f[A::kFlags] == A::kMapLegacyKq && f[A::kQueueId] == 0 &&
+               mes_map(f[A::kQueueType], f[A::kPipeId], f[A::kDoorbellOffset], f[A::kMqdAddr] | uint64_t{f[A::kMqdAddr + 1]} << 32,
+                       f[A::kWptrAddr] | uint64_t{f[A::kWptrAddr + 1]} << 32);
+        mes_adds += good;
+      } else if (op == Rings::kMesOpRemoveQueue) {
+        using R = Rings::MesRemoveQueue;
+        status = R::kApiStatus;
+        const bool compute_queue = f[R::kQueueType] == 1;
+        const uint32_t after_reset = compute_queue && (mes_version & 0xFFF) >= 0x60 ? 1u << 4 : 0;
+        GfxQueue* q = compute_queue ? &compute : f[R::kPipeId] < 2 ? &queues[f[R::kPipeId]] : nullptr;
+        good = f[R::kFlags] == (R::kUnmapLegacyQueue | after_reset) && q && q->mapped && q->doorbell == f[R::kDoorbellOffset];
+        if (good) q->mapped = false;
+        mes_removes += good;
+      } else {
+        good = false;
+      }
+      if (!good) {
+        ++errors;
+        printf("  MES refused API frame %u\n", op);
+        continue;
+      }
+      const uint64_t at = f[status] | uint64_t{f[status + 1]} << 32;
+      set_mem32(at, f[status + 2]);
+      set_mem32(at + 4, f[status + 3]);
+    }
+    if (mem32(sched.wptr_addr) != static_cast<uint32_t>(wptr)) ++errors;
+  }
+  // ADD_QUEUE with map_legacy_kq: a gfx queue as MAP_QUEUES would map it; the compute queue from gfx_v11_0_compute_mqd_init's MQD (not active).
+  bool mes_map(uint32_t type, uint32_t pipe, uint32_t doorbell, uint64_t mqd, uint64_t wptr) {
+    if (type == 0 && pipe < 2) {
+      const uint32_t before = maps;
+      map_queue({0u << 13 | pipe << 16 | 0u << 18 | 4u << 26 | 1u << 29, doorbell << 2, static_cast<uint32_t>(mqd), static_cast<uint32_t>(mqd >> 32),
+                 static_cast<uint32_t>(wptr), static_cast<uint32_t>(wptr >> 32)});
+      return maps == before + 1;
+    }
+    if (type != 1 || pipe != 0) return false;
+    using C = Rings::ComputeMqd;
+    auto m = [&](uint32_t field) { return mem32(mqd + field * 4); };
+    const uint32_t control = m(C::kPqControl);
+    if (m(C::kHeader) != 0xC0310800u || (m(C::kMqdBaseLo) | uint64_t{m(C::kMqdBaseHi)} << 32) != mqd || m(C::kActive) != 0 ||
+        m(C::kDoorbellControl) != (doorbell << 2 | 1u << 30) || (m(C::kWptrPollLo) | uint64_t{m(C::kWptrPollHi)} << 32) != wptr ||
+        !(control & (1u << 31)) || !(control & (1u << 30)) || m(C::kEopBaseLo) == 0 || m(C::kStaticThreadMgmtSe0) != 0xFFFFFFFFu)
+      return false;
+    compute = GfxQueue{true, (m(C::kPqBaseLo) | uint64_t{m(C::kPqBaseHi)} << 32) << 8, m(C::kRptrReportLo) | uint64_t{m(C::kRptrReportHi)} << 32, wptr, mqd,
+                       control, doorbell};
+    return true;
+  }
   void map_queue(const std::vector<uint32_t>& body) {
     const uint32_t queue = (body[0] >> 13) & 7, pipe = (body[0] >> 16) & 3, me = (body[0] >> 18) & 3, engine = (body[0] >> 26) & 7, n = body[0] >> 29;
     const uint32_t doorbell = (body[1] >> 2) & 0x3FFFFFF;
     const uint64_t mqd = body[2] | uint64_t{body[3]} << 32, wptr = body[4] | uint64_t{body[5]} << 32;
     auto m = [&](uint32_t field) { return mem32(mqd + field * 4); };
+    if (me == 2 && engine == 5) {   // the MES's scheduler queue, from mes_v11_0_mqd_init's MQD
+      using C = Rings::ComputeMqd;
+      const uint32_t control = m(C::kPqControl);
+      if (!mes_kiq() || queue != 0 || pipe != 0 || n != 1 || doorbell != Rings::kMesSchedDoorbellIndex || m(C::kHeader) != 0xC0310800u ||
+          (m(C::kMqdBaseLo) | uint64_t{m(C::kMqdBaseHi)} << 32) != mqd || m(C::kActive) != 1 || m(C::kDoorbellControl) != (doorbell << 2 | 1u << 30) ||
+          (m(C::kWptrPollLo) | uint64_t{m(C::kWptrPollHi)} << 32) != (wptr & ~uint64_t{7}) || !(control & (1u << 27)) || m(C::kEopBaseLo) == 0) {
+        ++errors;
+        return;
+      }
+      sched = GfxQueue{true, (m(C::kPqBaseLo) | uint64_t{m(C::kPqBaseHi)} << 32) << 8, m(C::kRptrReportLo) | uint64_t{m(C::kRptrReportHi)} << 32, wptr, mqd,
+                       control, doorbell};
+      ++sched_maps;
+      return;
+    }
     if (me == 1) {
       kiq_hung = true;
       ++errors;
@@ -435,6 +572,18 @@ struct FakeGpu final : IVcnRegisters {
     check_doorbells();
     const uint32_t pipe = selected() & 1;
     if (dword == gc(Rings::kCpGfxHqdActive)) return queues[pipe].mapped ? 1 : 0;
+    if (((selected() >> 2) & 3) == 3) {   // the MES's banked registers
+      if (dword == gc(Rings::kCpMesGp3Lo)) return mes_version;
+      if (dword == gc(Rings::kCpMesInstrPntr)) return mes_running() ? 0x100 + (selected() & 3) : 0;
+    }
+    if ((selected() == kKiqSelection || selected() == kMesKiqSelection) && selected() != kiq_selection() &&
+        dword >= gc(Rings::kCpMqdBaseAddr) && dword <= gc(Rings::kCpHqdPqWptrHi))
+      return other_kiq_hqd[dword - gc(Rings::kCpMqdBaseAddr)];
+    if (selected() == kSchedSelection && selected() != kiq_selection()) {
+      if (dword == gc(Rings::kCpHqdActive)) return sched.mapped ? 1 : 0;
+      if (dword == gc(Rings::kCpHqdPqRptr)) return static_cast<uint32_t>(sched_rptr);
+      if (dword >= gc(Rings::kCpMqdBaseAddr) && dword <= gc(Rings::kCpHqdPqWptrHi)) return sched_hqd[dword - gc(Rings::kCpMqdBaseAddr)];
+    }
     if (selected() == kComputeSelection) {
       if (dword == gc(Rings::kCpHqdActive)) return compute.mapped ? 1 : 0;
       if (dword == gc(Rings::kCpHqdPqRptr)) return static_cast<uint32_t>(compute_rptr);
@@ -465,7 +614,8 @@ struct FakeGpu final : IVcnRegisters {
     auto in = [&](Rings::Reg lower, Rings::Reg upper, uint32_t index) { return index * 4 >= regs[gc(lower)] && index * 4 <= regs[gc(upper)]; };
     const uint32_t kiq_control = regs[gc(Rings::kCpHqdPqDoorbellControl)], kiq_index = (kiq_control >> 2) & 0x3FFFFFF;
     memcpy(&v, doorbell_page->data() + kiq_index * 4, 8);
-    if (v != kiq_doorbell_seen && (kiq_control & (1u << 30)) && (regs[gc(Rings::kCpPqStatus)] & 2) &&
+    // (CP_PQ_STATUS's DOORBELL_ENABLE is the MEC's: gfx_v11_0_kiq_init_register sets it; amdgpu never does with the MES's KIQ.)
+    if (v != kiq_doorbell_seen && (kiq_control & (1u << 30)) && (mes_kiq() || (regs[gc(Rings::kCpPqStatus)] & 2)) &&
         in(Rings::kCpMecDoorbellRangeLower, Rings::kCpMecDoorbellRangeUpper, kiq_index)) {
       kiq_doorbell_seen = v;
       run_kiq(v);
@@ -478,6 +628,13 @@ struct FakeGpu final : IVcnRegisters {
       if (v != seen) {
         seen = v;
         run_cp(v, pipe);
+      }
+    }
+    if (sched.mapped && in(Rings::kCpMecDoorbellRangeLower, Rings::kCpMecDoorbellRangeUpper, sched.doorbell)) {
+      memcpy(&v, doorbell_page->data() + sched.doorbell * 4, 8);
+      if (v != sched_doorbell_seen) {
+        sched_doorbell_seen = v;
+        run_mes(v);
       }
     }
     if (compute.mapped && in(Rings::kCpMecDoorbellRangeLower, Rings::kCpMecDoorbellRangeUpper, compute.doorbell)) {
@@ -512,7 +669,27 @@ struct FakeGpu final : IVcnRegisters {
     }
     // The MEC's HQD registers are the selected queue's. The KIQ's are kept in `regs`; the compute queue (loaded by MAP_QUEUES) only takes its
     // write pointer here.
-    if (dword >= gc(Rings::kCpMqdBaseAddr) && dword <= gc(Rings::kCpHqdPqWptrHi) && selected() != kKiqSelection) {
+    if (dword == gc(Rings::kCpMesPrgrmCntrStart) || dword == gc(Rings::kCpMesPrgrmCntrStartHi)) {   // banked by MES pipe
+      if (((selected() >> 2) & 3) != 3 || (selected() & 3) > 1) { ++errors; return; }
+      (dword == gc(Rings::kCpMesPrgrmCntrStart) ? mes_pc : mes_pc_hi)[selected() & 1] = value;
+      return;
+    }
+    if (dword == gc(Rings::kRlcCpSchedulers) && (value & 0xFF) != kiq_byte() && ((value & 0xFF) == 0xB8 || (value & 0xFF) == 0xE8)) {
+      for (uint32_t i = 0; i < other_kiq_hqd.size(); ++i) std::swap(other_kiq_hqd[i], regs[gc(Rings::kCpMqdBaseAddr) + i]);
+    }
+    if ((selected() == kKiqSelection || selected() == kMesKiqSelection) && selected() != kiq_selection() &&
+        dword >= gc(Rings::kCpMqdBaseAddr) && dword <= gc(Rings::kCpHqdPqWptrHi)) {
+      other_kiq_hqd[dword - gc(Rings::kCpMqdBaseAddr)] = value;
+      if (dword == gc(Rings::kCpHqdDequeueRequest) && value == 1) other_kiq_hqd[gc(Rings::kCpHqdActive) - gc(Rings::kCpMqdBaseAddr)] = 0;
+      return;
+    }
+    if (dword >= gc(Rings::kCpMqdBaseAddr) && dword <= gc(Rings::kCpHqdPqWptrHi) && selected() != kiq_selection() && selected() == kSchedSelection) {
+      sched_hqd[dword - gc(Rings::kCpMqdBaseAddr)] = value;   // (mes_v11_0_kiq_dequeue, and the register way to hand over the write pointer)
+      if (dword == gc(Rings::kCpHqdDequeueRequest) && value == 1) sched.mapped = false;
+      if (dword == gc(Rings::kCpHqdPqWptrLo) && !doorbell_only) run_mes(value);
+      return;
+    }
+    if (dword >= gc(Rings::kCpMqdBaseAddr) && dword <= gc(Rings::kCpHqdPqWptrHi) && selected() != kiq_selection()) {
       if (selected() != kComputeSelection) { ++errors; return; }
       compute_hqd[dword - gc(Rings::kCpMqdBaseAddr)] = value;
       auto q = [&](Rings::Reg r) { return compute_hqd[gc(r) - gc(Rings::kCpMqdBaseAddr)]; };
@@ -533,6 +710,11 @@ struct FakeGpu final : IVcnRegisters {
       return;
     }
     regs[dword] = value;
+    if (dword == gc(Rings::kCpHqdActive) && value == 1) {   // the KIQ loaded: it starts from its HQD's read pointer
+      kiq_rptr = regs[gc(Rings::kCpHqdPqRptr)];
+      kiq_polled = 0;
+      kiq_doorbell_seen = 0;
+    }
     if (dword == kGc0 + kGfxReq17) {   // a graphics hub flush: no semaphore on this hub
       regs[kGc0 + kGfxAck17] = value & 0xFFFF;
       ++gfx_flushes;
@@ -623,6 +805,7 @@ static AmdIpDiscoveryInfo strix_halo_table() {
   add(kAmdHwIdMp0, 14, 0, 1, {kMp0});
   add(kAmdHwIdMp1, 14, 0, 1, {kMp1});
   add(kAmdHwIdMmhub, 3, 3, 1, {0x1A00000 /* (segment 0, unused) */, kMm1});
+  add(kAmdHwIdOsssys, 6, 1, 0, {kOsssys0});
   d.gc = AmdIpVersion{11, 5, 1};
   return d;
 }
@@ -636,6 +819,7 @@ struct Rig {
   AmdCarveOut carve{MmioRegion(reinterpret_cast<uint64_t>(memory.data()), memory.size()), window_mc, kPhysical + (128u << 20)};
   AmdIpDiscoveryInfo table = strix_halo_table();
   FakeClock clock;
+  Rig() { clock.tick = [this] { gpu.check_doorbells(); }; }
 };
 
 static void test_bring_up(const Files& f) {
@@ -674,21 +858,26 @@ static void test_bring_up(const Files& f) {
   CHECK(r.sdma.value == Rings::kTestValue && rig.gpu.sdma_writes == 1 && r.sdma.written_back == 16);
   // Ring 1 on pipe 1: CLEAR_STATE alone, as amdgpu sends it; the constants of gfx_v11_0_constants_init.
   CHECK(rig.gpu.clear_states1 == 1 && rig.gpu.cp1_rptr == 256 && r.gfx.hqd_active == 3);
-  // The KIQ: MEC 1 pipe 3 queue 0, known to the RLC, its HQD from its MQD; SET_RESOURCES, then its ring test, then both gfx queues mapped from their
-  // MQDs (doorbells 0x8B * 2 and 0x8C * 2) and a second ring test. Without a doorbell page the MEC polls the KIQ's write pointer, and the gfx
-  // queues take theirs through their HQD registers.
-  CHECK(r.kiq.value == Rings::kTestValue && r.kiq.kick == Rings::Status::Kick::Poll && r.kiq.hqd_active == 1 && r.gfx.kick == Rings::Status::Kick::Register);
-  CHECK(rig.gpu.set_resources == 1 && rig.gpu.maps == 2 && rig.gpu.kiq_writes == 2 && rig.gpu.queues[0].doorbell == Rings::kGfxDoorbellIndex);
-  CHECK(rig.gpu.queues[1].doorbell == Rings::kGfx1DoorbellIndex && rig.gpu.queues[0].cntl == (0x00A00000u | 13 | 11 << 8 | 1u << 29));
-  CHECK((rig.gpu.regs[gc(Rings::kRlcCpSchedulers)] & 0xFF) == 0xB8 && rig.gpu.regs[gc(Rings::kCpHqdPqControl)] == (0x0030890Au | 1u << 28 | 1u << 30 | 1u << 31));
-  CHECK(rig.gpu.regs[gc(Rings::kCpHqdPqDoorbellControl)] == 1u << 30 && rig.gpu.regs[gc(Rings::kCpHqdEopControl)] == 8 && (rig.gpu.regs[gc(Rings::kCpPqStatus)] & 2));
+  // The MES, as amdgpu runs graphics 11: both pipes started where the firmware headers say, the KIQ on its pipe 1 (known to the RLC as 0xE8),
+  // loaded from mes_v11_0_mqd_init's MQD; the scheduler queue mapped through it (ME 2, engine 5, doorbell 0xB * 2); SET_HW_RESOURCES,
+  // SET_HW_RESOURCES_1 (firmware 0x80) and QUERY_SCHEDULER_STATUS, each followed by the status query whose fence says it is done; then
+  // SET_RESOURCES on the KIQ for every queue. Without a doorbell page the scheduler takes its write pointer through its HQD register.
+  CHECK(amd_gfx11_mes_start(view(f.mes)) == FakeGpu::kMesStart && amd_gfx11_mes_start(view(f.mes1)) == FakeGpu::kMesStart);
+  CHECK(r.mes_tried && r.mes_used && r.mes.step == Rings::MesStep::Done && r.mes.sched_version == 0x80 && r.mes.kiq_version == 0x80);
+  CHECK(r.mes.kick == Rings::Status::Kick::Register && r.mes.api_status == 1 && r.mes.sched_active == 1 && r.mes.sched_ip == 0x100 && r.mes.kiq_ip == 0x101);
+  CHECK(rig.gpu.sched_maps == 1 && rig.gpu.sched.doorbell == Rings::kMesSchedDoorbellIndex && rig.gpu.hw_resources == 1 && rig.gpu.hw_resources1 == 1);
+  CHECK(rig.gpu.mes_adds == 3 && rig.gpu.mes_queries == 7 && r.mes.fence == 3 && rig.gpu.direct_loads == 0);
+  CHECK((rig.gpu.regs[gc(Rings::kRlcCpSchedulers)] & 0xFF) == 0xE8 && rig.gpu.regs[gc(Rings::kCpHqdPqControl)] == (0x0030800Au | 1u << 27 | 1u << 28 | 1u << 30 | 1u << 31));
+  CHECK(rig.gpu.regs[gc(Rings::kCpHqdPqDoorbellControl)] == (Rings::kMesKiqDoorbellIndex << 2 | 1u << 30) && r.kiq.value == Rings::kTestValue);
+  CHECK(r.kiq.kick == Rings::Status::Kick::Poll && r.kiq.hqd_active == 1 && r.gfx.kick == Rings::Status::Kick::Register);
+  // The KIQ's rounds: its test, the scheduler's MAP_QUEUES, SET_RESOURCES (every queue); the gfx queues mapped by the MES from their MQDs.
+  CHECK(rig.gpu.kiq_rptr == 768 && rig.gpu.set_resources == 1 && rig.gpu.kiq_writes == 3 && rig.gpu.maps == 2);
+  CHECK(rig.gpu.queues[0].doorbell == Rings::kGfxDoorbellIndex && rig.gpu.queues[1].doorbell == Rings::kGfx1DoorbellIndex);
   CHECK(rig.gpu.regs[gc(Rings::kCpMecDoorbellRangeUpper)] == 0x450 && rig.gpu.regs[gc(Rings::kCpRbDoorbellRangeLower)] == 0x458 && rig.gpu.regs[gc(Rings::kCpRbDoorbellRangeUpper)] == 0x7F8);
-  // SET_RESOURCES, the test, then the two MAP_QUEUES with the second test: each round padded to 256 dwords.
-  CHECK(rig.gpu.kiq_rptr == 768 && r.kiq.written_back == 512);
-  // The compute queue: loaded through its HQD registers from its MQD (doorbell 3 * 2), never through the KIQ; its ring test, the IB test and the dispatch, each IB between ACQUIRE_MEM and a fence;
-  // the dispatch's 256 values are the shader's, checked by the driver against its own arithmetic.
+  // The compute queue: mapped by the MES from its MQD (doorbell 3 * 2); its ring test, the IB test and the dispatch, each IB between ACQUIRE_MEM
+  // and a fence; the dispatch's 256 values are the shader's, checked by the driver against its own arithmetic.
   CHECK(r.compute_tested && r.compute.value == Rings::kTestValue && r.compute.kick == Rings::Status::Kick::Poll && r.compute.hqd_active == 1);
-  CHECK(rig.gpu.direct_loads == 1 && (r.compute_load.q_active & 1) && r.compute_load.q_control == rig.gpu.compute.cntl && r.gfx_tested);
+  CHECK((r.compute_load.q_active & 1) && r.gfx_tested);
   CHECK(rig.gpu.compute.doorbell == Rings::kComputeDoorbellIndex && r.ib.value == Rings::kTestValue && r.ib.fence == 1 && r.dispatch.fence == 2);
   CHECK(rig.gpu.ibs == 2 && rig.gpu.acquires == 2 && rig.gpu.fences == 2 && rig.gpu.dispatches == 1 && rig.gpu.threads_run == 256);
   CHECK(r.dispatch.mismatches == 0 && r.dispatch.value == Rings::dispatch_value(0) && Rings::dispatch_value(0) == Rings::kDispatchSeed);
@@ -706,10 +895,65 @@ static void test_bring_up(const Files& f) {
   CHECK(device.start(f.views(), view(f.toc), kVram).step == AmdGfx11Device::Step::Blocks);   // (already running)
   device.stop();
   CHECK(rig.gpu.ring_mc == 0 && !device.running());
-  // Stopped: SDMA's queue off and the engine halted, the gfx queues unmapped through the KIQ, the ME, PFP and MEC halted.
+  // Stopped: SDMA's queue off and the engine halted, the kernel queues removed by the MES (REMOVE_QUEUE), the scheduler queue dequeued and the
+  // MES halted, then the ME, PFP and MEC halted.
   CHECK(!(rig.gpu.regs[gc(Rings::kSdmaRbCntl)] & 1) && (rig.gpu.regs[gc(Rings::kSdmaF32Cntl)] & 1) && (rig.gpu.regs[gc(Rings::kCpMeCntl)] & (1u << 26 | 1u << 28)) == (1u << 26 | 1u << 28));
-  CHECK(rig.gpu.unmaps == 2 && !rig.gpu.queues[0].mapped && !rig.gpu.queues[1].mapped && !rig.gpu.compute.mapped && (rig.gpu.regs[gc(Rings::kCpMecCntl)] & 0x50000000u) == 0x50000000u);
+  CHECK(rig.gpu.mes_removes == 3 && rig.gpu.unmaps == 0 && !rig.gpu.queues[0].mapped && !rig.gpu.queues[1].mapped && !rig.gpu.compute.mapped && !rig.gpu.sched.mapped);
+  CHECK((rig.gpu.regs[gc(Rings::kCpMesCntl)] & Rings::kMesHalt) && !rig.gpu.mes_running() && (rig.gpu.regs[gc(Rings::kCpMecCntl)] & 0x50000000u) == 0x50000000u);
   CHECK(rig.gpu.errors == 0);
+}
+
+// The MES never runs: everything is stopped and the MEC's KIQ brought up instead (the path that ran on the Framework Desktop before the MES).
+static void test_mec_fallback(const Files& f) {
+  Rig rig;
+  rig.gpu.mes_dead = true;
+  AmdGfx11Device device(rig.gpu, 0x20000, rig.table, rig.carve, &rig.clock);
+  const AmdGfx11Device::Report r = device.start(f.views(), view(f.toc), kVram);
+  // Everything else passed, so the MES's failure is what is reported.
+  CHECK(r.step == AmdGfx11Device::Step::Mes && r.ring_error == Rings::Error::Timeout && r.mes_tried && !r.mes_used);
+  CHECK(r.mes.step == Rings::MesStep::KiqTest && r.mes_kiq.kick == Rings::Status::Kick::None && r.mes_kiq.value == Rings::kTestSeed);
+  CHECK(r.dispatch_tested && r.dispatch.mismatches == 0 && rig.gpu.threads_run == 256 && r.gfx.value == Rings::kTestValue && r.sdma.value == Rings::kTestValue);
+  // The KIQ: MEC 1 pipe 3 queue 0, known to the RLC, its HQD from its MQD; SET_RESOURCES, then its ring test, then both gfx queues mapped from their
+  // MQDs (doorbells 0x8B * 2 and 0x8C * 2) and a second ring test. Without a doorbell page the MEC polls the KIQ's write pointer, and the gfx
+  // queues take theirs through their HQD registers.
+  CHECK(r.kiq.value == Rings::kTestValue && r.kiq.kick == Rings::Status::Kick::Poll && r.kiq.hqd_active == 1 && r.gfx.kick == Rings::Status::Kick::Register);
+  CHECK(rig.gpu.set_resources == 1 && rig.gpu.maps == 2 && rig.gpu.kiq_writes == 2 && rig.gpu.queues[0].doorbell == Rings::kGfxDoorbellIndex);
+  CHECK(rig.gpu.queues[1].doorbell == Rings::kGfx1DoorbellIndex && rig.gpu.queues[0].cntl == (0x00A00000u | 13 | 11 << 8 | 1u << 29));
+  CHECK((rig.gpu.regs[gc(Rings::kRlcCpSchedulers)] & 0xFF) == 0xB8 && rig.gpu.regs[gc(Rings::kCpHqdPqControl)] == (0x0030890Au | 1u << 28 | 1u << 30 | 1u << 31));
+  CHECK(rig.gpu.regs[gc(Rings::kCpHqdPqDoorbellControl)] == 1u << 30 && rig.gpu.regs[gc(Rings::kCpHqdEopControl)] == 8 && (rig.gpu.regs[gc(Rings::kCpPqStatus)] & 2));
+  CHECK(rig.gpu.regs[gc(Rings::kCpMecDoorbellRangeUpper)] == 0x450 && rig.gpu.regs[gc(Rings::kCpRbDoorbellRangeLower)] == 0x458 && rig.gpu.regs[gc(Rings::kCpRbDoorbellRangeUpper)] == 0x7F8);
+  // SET_RESOURCES, the test, then the two MAP_QUEUES with the second test: each round padded to 256 dwords.
+  CHECK(rig.gpu.kiq_rptr == 768 && r.kiq.written_back == 512);
+  CHECK(rig.gpu.direct_loads == 1 && rig.gpu.sched_maps == 0 && rig.gpu.hw_resources == 0);
+  device.stop();
+  CHECK(rig.gpu.unmaps == 2 && !rig.gpu.queues[0].mapped && !rig.gpu.queues[1].mapped && !rig.gpu.compute.mapped);
+  CHECK((rig.gpu.regs[gc(Rings::kCpMesCntl)] & Rings::kMesHalt) && rig.gpu.errors == 0);
+  {  // The scheduler queue is mapped but never answers its API frames: it is dequeued, the MES halted, and the MEC's KIQ used.
+    Rig rig2;
+    rig2.gpu.mes_api_dead = true;
+    AmdGfx11Device device2(rig2.gpu, 0x20000, rig2.table, rig2.carve, &rig2.clock);
+    const AmdGfx11Device::Report r2 = device2.start(f.views(), view(f.toc), kVram);
+    CHECK(r2.step == AmdGfx11Device::Step::Mes && r2.mes.step == Rings::MesStep::HwResources && r2.mes.api_status == 0 && !r2.mes_used);
+    CHECK(rig2.gpu.sched_maps == 1 && !rig2.gpu.sched.mapped && rig2.gpu.maps == 2 && rig2.gpu.direct_loads == 1 && rig2.gpu.threads_run == 256);
+    CHECK((rig2.gpu.regs[gc(Rings::kRlcCpSchedulers)] & 0xFF) == 0xB8 && rig2.gpu.errors == 0);
+  }
+  {  // Firmware older than 0x47 cannot map kernel queues: not tried past reading its version.
+    Rig rig2;
+    rig2.gpu.mes_version = 0x46;
+    AmdGfx11Device device2(rig2.gpu, 0x20000, rig2.table, rig2.carve, &rig2.clock);
+    const AmdGfx11Device::Report r2 = device2.start(f.views(), view(f.toc), kVram);
+    CHECK(r2.step == AmdGfx11Device::Step::Mes && r2.mes.step == Rings::MesStep::NoFirmware && r2.mes.sched_version == 0x46 && !r2.mes_used);
+    CHECK(rig2.gpu.sched_maps == 0 && rig2.gpu.maps == 2 && rig2.gpu.threads_run == 256 && rig2.gpu.errors == 0);
+  }
+  {  // Firmware 0x50: no SET_HW_RESOURCES_1 (0x52), and REMOVE_QUEUE without remove_queue_after_reset (0x60).
+    Rig rig2;
+    rig2.gpu.mes_version = 0x50;
+    AmdGfx11Device device2(rig2.gpu, 0x20000, rig2.table, rig2.carve, &rig2.clock);
+    const AmdGfx11Device::Report r2 = device2.start(f.views(), view(f.toc), kVram);
+    CHECK(r2.step == AmdGfx11Device::Step::Done && r2.mes_used && rig2.gpu.hw_resources == 1 && rig2.gpu.hw_resources1 == 0 && rig2.gpu.threads_run == 256);
+    device2.stop();
+    CHECK(rig2.gpu.mes_removes == 3 && rig2.gpu.errors == 0);
+  }
 }
 
 static void test_failures(const Files& f) {
@@ -759,9 +1003,18 @@ static void test_failures(const Files& f) {
     const AmdGfx11Device::Report r = device.start(f.views(), view(f.toc), kVram);
     CHECK(r.step == AmdGfx11Device::Step::GfxTest && r.dispatch_tested && r.dispatch.mismatches == 0 && rig.gpu.threads_run == 256);
   }
-  {  // The MEC never fetches: the KIQ's test fails, no gfx queue is mapped, and SDMA is still tried.
+  {  // The MEC never fetches, with the MES running: the gfx queues pass, the compute queue on the MEC does not.
     Rig rig;
     rig.gpu.mec_dead = true;
+    AmdGfx11Device device(rig.gpu, 0x20000, rig.table, rig.carve, &rig.clock);
+    const AmdGfx11Device::Report r = device.start(f.views(), view(f.toc), kVram);
+    CHECK(r.step == AmdGfx11Device::Step::ComputeTest && r.mes_used && r.gfx.value == Rings::kTestValue && r.compute.kick == Rings::Status::Kick::None);
+    CHECK(rig.gpu.threads_run == 0 && r.sdma.value == Rings::kTestValue);
+  }
+  {  // Neither the MES nor the MEC runs: the KIQ's test fails both ways, no gfx queue is mapped, and SDMA is still tried.
+    Rig rig;
+    rig.gpu.mec_dead = true;
+    rig.gpu.mes_dead = true;
     AmdGfx11Device device(rig.gpu, 0x20000, rig.table, rig.carve, &rig.clock);
     const AmdGfx11Device::Report r = device.start(f.views(), view(f.toc), kVram);
     CHECK(r.step == AmdGfx11Device::Step::KiqTest && r.error == AmdPspError::Timeout && r.kiq.kick == Rings::Status::Kick::None);
@@ -779,11 +1032,13 @@ static void test_failures(const Files& f) {
     const AmdGfx11Device::Report r = device.start(f.views(), view(f.toc), kVram);
     CHECK(r.step == AmdGfx11Device::Step::Done && r.doorbells && rig.gpu.errors == 0);
     CHECK(r.gfx.kick == Rings::Status::Kick::Doorbell && r.sdma.kick == Rings::Status::Kick::Doorbell && r.sdma.value == Rings::kTestValue);
-    CHECK(r.kiq.kick == Rings::Status::Kick::Doorbell && rig.gpu.kiq_doorbell_seen == 768 && rig.gpu.maps == 2);
+    CHECK(r.kiq.kick == Rings::Status::Kick::Doorbell && rig.gpu.kiq_doorbell_seen == 768 && rig.gpu.maps == 2 && r.mes_used);
+    // The scheduler through its doorbell: three API frames, then three ADD_QUEUEs, each with its status query (128 dwords a frame pair).
+    CHECK(r.mes.kick == Rings::Status::Kick::Doorbell && rig.gpu.sched_doorbell_seen == 768 && rig.gpu.mes_adds == 3);
     CHECK(r.compute.kick == Rings::Status::Kick::Doorbell && r.dispatch.mismatches == 0 && rig.gpu.threads_run == 256 && rig.gpu.compute_doorbell_seen == 768);
     CHECK(rig.gpu.gfx_doorbell_seen == 1280 && rig.gpu.gfx1_doorbell_seen == 256 && rig.gpu.sdma_doorbell_seen == 64 && rig.gpu.clear_states1 == 1);
     device.stop();
-    CHECK(rig.gpu.unmaps == 2 && !rig.gpu.compute.mapped && rig.gpu.errors == 0);
+    CHECK(rig.gpu.mes_removes == 3 && rig.gpu.unmaps == 0 && !rig.gpu.compute.mapped && rig.gpu.errors == 0);
   }
   {  // Without a doorbell page, polling and the registers are all there is: a doorbell-only engine fails the KIQ's test and SDMA's.
     Rig rig;
@@ -851,6 +1106,7 @@ int main() {
   test_damage(f);
   test_carve_out();
   test_bring_up(f);
+  test_mec_fallback(f);
   test_failures(f);
   if (g_failed) { printf("AmdSoc21Test: %d failure(s)\n", g_failed); return 1; }
   printf("AmdSoc21Test passed\n");

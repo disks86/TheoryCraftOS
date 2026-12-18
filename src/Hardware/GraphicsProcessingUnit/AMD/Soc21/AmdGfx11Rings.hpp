@@ -55,6 +55,9 @@ class AmdGfx11Rings {
  public:
   struct Bases {
     uint64_t gc0 = 0, gc1 = 0;   // graphics' first two register bases (dwords)
+    // The first five bases of graphics, the MMHUB and OSSSYS as the discovery table lists them (0 past the last): the MES is told them
+    // (SET_HW_RESOURCES' gc_base, mmhub_base and osssys_base: amdgpu's reg_offset).
+    uint64_t gc[5] = {}, mmhub[5] = {}, osssys[5] = {};
   };
   enum class Error : uint8_t { None, NoMemory, BadState, Timeout };
 
@@ -79,6 +82,19 @@ class AmdGfx11Rings {
     uint32_t q_active = 0, q_base = 0, q_control = 0, q_mqd = 0, q_dequeue = 0, q_rptr = 0, q_wptr = 0;
   };
 
+  // The MES's bring-up (start_mes): how far it got and what the MES said.
+  enum class MesStep : uint8_t { None, NoFirmware, KiqTest, SchedulerMap, HwResources, HwResources1, QueryStatus, SetResources, Done };
+  struct MesReport {
+    MesStep step = MesStep::None;   // the step that failed, or Done
+    uint32_t sched_version = 0, kiq_version = 0;   // CP_MES_GP3_LO on each pipe once started (amdgpu's sched_version and kiq_version)
+    uint32_t mes_cntl = 0;                         // CP_MES_CNTL once started
+    uint32_t sched_ip = 0, kiq_ip = 0;             // CP_MES_INSTR_PNTR on each pipe when the bring-up ended
+    uint32_t sched_active = 0, sched_rptr = 0, sched_wptr = 0;   // the scheduler queue's HQD (pipe 0) when it ended
+    uint32_t api_status = 0, fence = 0;            // the last API frame's completion status, and the scheduler ring's fence
+    uint64_t microseconds = 0;                     // the whole bring-up
+    Status::Kick kick = Status::Kick::None;        // what moved the scheduler ring
+  };
+
   AmdGfx11Rings(IVcnRegisters& registers, uint64_t bar_dwords, Bases bases, AmdCarveOut& memory, const IClock* clock)
       : regs_(registers), bar_dwords_(bar_dwords), b_(bases), memory_(memory), clock_(clock) {}
   ~AmdGfx11Rings() { stop(); }
@@ -92,13 +108,27 @@ class AmdGfx11Rings {
   // from 0xa000), and every register inside the BAR.
   bool bases_valid() const;
 
+  // Where each MES pipe's program starts (mes_firmware_header_v1_0's mes_uc_start_addr: scheduler, then KIQ), before start_kiq(true).
+  void set_mes_start(uint64_t scheduler, uint64_t kiq) {
+    mes_start_[0] = scheduler;
+    mes_start_[1] = kiq;
+  }
+
   [[nodiscard]] Error init_clear_state();
-  [[nodiscard]] Error start_kiq();
+  // `mes`: the KIQ is the MES's KIQ pipe (ME 3, pipe 1: mes_v11_0_kiq_hw_init, as amdgpu runs graphics 11), which needs set_mes_start; otherwise
+  // the MEC's (ME 1, pipe 3: gfx_v11_0_kiq_resume).
+  [[nodiscard]] Error start_kiq(bool mes = false);
   [[nodiscard]] Error test_kiq(Status* status);
+  // After a MES KIQ passed its test: mes_v11_0_hw_init and amdgpu_gfx_mes_enable_kcq's SET_RESOURCES. The scheduler queue (ME 3, pipe 0) mapped
+  // through the KIQ, SET_HW_RESOURCES (and SET_HW_RESOURCES_1 for firmware 0x52 and newer), QUERY_SCHEDULER_STATUS. Once it passes, the gfx
+  // and compute queues are mapped by the MES (ADD_QUEUE with map_legacy_kq) and unmapped by it (REMOVE_QUEUE). If it fails, stop() then
+  // start_kiq(false) is the way back to the MEC's KIQ.
+  [[nodiscard]] Error start_mes(MesReport* report);
   // Needs a KIQ that passed its test.
   [[nodiscard]] Error start_gfx();
   [[nodiscard]] Error test_gfx(Status* status);
-  // Needs the MEC running (a KIQ that started). `loaded` gets the queue's HQD once it is loaded.
+  // Needs the MEC running (a KIQ that started). With the MES running, the MES maps it; otherwise it is loaded through its HQD registers (the
+  // MEC's KIQ hangs at a compute MAP_QUEUES on graphics 11.5.1). `loaded` gets the queue's HQD once it is up.
   [[nodiscard]] Error start_compute(Status* loaded);
   [[nodiscard]] Error test_compute(Status* status);
   [[nodiscard]] Error test_ib(Status* status);
@@ -110,6 +140,7 @@ class AmdGfx11Rings {
   void stop();
 
   bool kiq_running() const { return kiq_on_; }
+  bool mes_running() const { return mes_on_; }
   bool gfx_running() const { return gfx_on_; }
   bool compute_running() const { return compute_on_; }
   bool sdma_running() const { return sdma_on_; }
@@ -121,6 +152,9 @@ class AmdGfx11Rings {
     uint8_t segment;
     uint32_t offset;
   };
+  // The MES (gc_11_0_0_offset.h).
+  static constexpr Reg kCpMesCntl{1, 0x2807}, kCpMesPrgrmCntrStart{1, 0x2800}, kCpMesPrgrmCntrStartHi{1, 0x289d}, kCpMesGp3Lo{1, 0x2849},
+      kCpMesInstrPntr{1, 0x2813};
   static constexpr Reg kCpStat{0, 0x0f40}, kCpMeCntl{1, 0x0803}, kCpRbWptrDelay{0, 0x0f61}, kCpRbVmid{0, 0x1df1}, kGrbmGfxCntl{1, 0x0900},
       kCpRb0Cntl{0, 0x1de1}, kCpRb0Wptr{0, 0x1df4}, kCpRb0WptrHi{0, 0x1df5}, kCpRb0Rptr{0, 0x0f60}, kCpRb0RptrAddr{0, 0x1de3}, kCpRb0RptrAddrHi{0, 0x1de4},
       kCpRbWptrPollAddrLo{0, 0x1e8b}, kCpRbWptrPollAddrHi{0, 0x1e8c}, kCpRb0Base{0, 0x1de0}, kCpRb0BaseHi{0, 0x1e51}, kCpRbActive{0, 0x1f40},
@@ -185,6 +219,45 @@ class AmdGfx11Rings {
   // COMPUTE_PGM_RSRC1: 4 VGPRs (one granule of 8 in wave32), FLOAT_MODE 0xC0, DX10_CLAMP, MEM_ORDERED (as radeonsi sets them on graphics 11);
   // RSRC2: 3 user SGPRs, TGID_X_EN. DISPATCH_INITIATOR: COMPUTE_SHADER_EN, FORCE_START_AT_000, CS_W32_EN.
   static constexpr uint32_t kDispatchRsrc1 = 0xC0u << 12 | 1u << 21 | 1u << 30, kDispatchRsrc2 = 3u << 1 | 1u << 7, kDispatchInitiator = 1u | 1u << 2 | 1u << 15;
+  // The MES (mes_v11_0.c): ME 3; the scheduler on pipe 0 and its KIQ on pipe 1, doorbells AMDGPU_NAVI10_DOORBELL_MES_RING0 and _RING1 (doubled);
+  // 1024 dwords for each of 2 submissions; MES_EOP_SIZE. CP_MES_CNTL's bits.
+  static constexpr uint32_t kMesMe = 3, kMesSchedPipe = 0, kMesKiqPipe = 1, kMesSchedDoorbellIndex = 0xB << 1, kMesKiqDoorbellIndex = 0xC << 1;
+  static constexpr uint32_t kMesRingBytes = 8 * 1024, kMesEopBytes = 2048;
+  static constexpr uint32_t kMesPipe0Reset = 1u << 16, kMesPipe1Reset = 1u << 17, kMesPipe0Active = 1u << 26, kMesPipe1Active = 1u << 27,
+                            kMesHalt = 1u << 30, kMesInvalidateIcache = 1u << 4;
+  // MAP_QUEUES for the scheduler queue (gfx11_kiq_map_queues, AMDGPU_RING_TYPE_MES): ME 2, engine 5.
+  static constexpr uint32_t kMesMapMe = 2, kMesEngineSel = 5;
+  // The MES API (mes_v11_api_def.h): 64-dword frames; the opcodes; the dword offsets of the fields amdgpu fills (pack 4, checked with gcc).
+  static constexpr uint32_t kMesFrameDwords = 64, kMesApiScheduler = 1;
+  static constexpr uint32_t kMesOpSetHwResources = 0, kMesOpAddQueue = 2, kMesOpRemoveQueue = 3, kMesOpQueryStatus = 11, kMesOpSetHwResources1 = 19;
+  static constexpr uint32_t mes_header(uint32_t opcode) { return kMesApiScheduler | opcode << 4 | kMesFrameDwords << 12; }
+  struct MesHwResources {
+    static constexpr uint32_t kVmidMaskMmhub = 1, kVmidMaskGfxhub = 2, kGdsSize = 3, kPagingVmid = 4, kComputeHqdMask = 5, kGfxHqdMask = 13,
+                              kSdmaHqdMask = 15, kAggregatedDoorbells = 17, kSchedContext = 22, kQueryStatusFence = 24, kGcBase = 26,
+                              kMmhubBase = 34, kOsssysBase = 42, kApiStatus = 50, kFlags = 54, kOversubscriptionTimer = 55;
+    // disable_reset, use_different_vmid_compute, disable_mes_log, enable_level_process_quantum_check, enable_reg_active_poll.
+    static constexpr uint32_t kFlagsValue = 0x447;
+  };
+  struct MesHwResources1 {
+    static constexpr uint32_t kApiStatus = 1, kFlags = 7, kCleanerShaderFence = 13;
+  };
+  struct MesAddQueue {
+    static constexpr uint32_t kDoorbellOffset = 18, kMqdAddr = 19, kWptrAddr = 21, kQueueType = 27, kFlags = 36, kApiStatus = 37, kPipeId = 48,
+                              kQueueId = 49;
+    static constexpr uint32_t kMapLegacyKq = 1u << 13;
+  };
+  struct MesRemoveQueue {
+    static constexpr uint32_t kDoorbellOffset = 1, kFlags = 4, kApiStatus = 5, kPipeId = 9, kQueueId = 10, kQueueType = 14;
+    static constexpr uint32_t kUnmapLegacyQueue = 1u << 3;
+  };
+  static constexpr uint32_t kMesQueryApiStatus = 2;
+  static constexpr uint32_t kMesQueueTypeGfx = 0, kMesQueueTypeCompute = 1;
+  // amdgpu_mes_init's masks for graphics 11.5 (2 gfx pipes of 2 queues, 4 compute pipes of 4): the queues the MES may hand out, without the
+  // kernel queues amdgpu keeps (queue 0 of each gfx pipe; 8 compute rings, so queues 0 and 1 of each compute pipe); SDMA 0xfc. VMIDs 8 to 15.
+  static constexpr uint32_t kMesGfxHqdMask = 0x2, kMesComputeHqdMask = 0xC, kMesSdmaHqdMask = 0xFC, kMesVmidMask = 0xFF00, kMesGdsSize = 0x1000;
+  // The firmware versions (CP_MES_GP3_LO & 0xfff) from which amdgpu lets the MES map kernel queues, and sends SET_HW_RESOURCES_1.
+  static constexpr uint32_t kMesLegacyQueueMapVersion = 0x47, kMesHwResources1Version = 0x52, kMesVersionMask = 0xFFF;
+
   // Field offsets (dwords) in v11_compute_mqd and v11_gfx_mqd that amdgpu fills.
   struct ComputeMqd {
     static constexpr uint32_t kHeader = 0, kPipelinestatEnable = 11, kStaticThreadMgmtSe0 = 23, kStaticThreadMgmtSe1 = 24, kStaticThreadMgmtSe2 = 26,
@@ -192,7 +265,7 @@ class AmdGfx11Rings {
                               kPersistentState = 132, kPipePriority = 133, kQueuePriority = 134, kQuantum = 135, kPqBaseLo = 136, kPqBaseHi = 137,
                               kPqRptr = 138, kRptrReportLo = 139, kRptrReportHi = 140, kWptrPollLo = 141, kWptrPollHi = 142, kDoorbellControl = 143,
                               kPqControl = 145, kIbControl = 149, kDequeueRequest = 152, kMqdControl = 162, kEopBaseLo = 165, kEopBaseHi = 166,
-                              kEopControl = 167, kPqWptrLo = 182, kPqWptrHi = 183;
+                              kEopControl = 167, kPqWptrLo = 182, kPqWptrHi = 183, kIqTimer = 150;
   };
   struct GfxMqd {
     static constexpr uint32_t kMqdBase = 128, kMqdBaseHi = 129, kActive = 130, kVmid = 131, kQueuePriority = 134, kQuantum = 135, kBase = 136,
@@ -218,6 +291,8 @@ class AmdGfx11Rings {
     uint64_t rptr_slot = 0, wptr_slot = 0;   // offsets in the write-back block
     uint32_t me = 0, pipe = 0, doorbell = 0;
     Status::Kick way = Status::Kick::None;
+    // The fetch alignment and the padding (gfx and the KIQ: 256 dwords of type-3 NOPs; the MES scheduler: 2 dwords of zeros).
+    uint32_t align_mask = 0xFF, nop = 0xFFFF1000u;   // (PACKET3(PACKET3_NOP, 0x3FFF))
   };
   void emit(Ring& ring, uint32_t dword);
   // Pads to the CP's fetch size with its NOP (amdgpu_ring_pad_to_align), updates the memory copy of the write pointer, and hands it over the
@@ -248,14 +323,28 @@ class AmdGfx11Rings {
   void dump_cp(Status* status);
   void dump_mec(Status* status);
   bool allocate_writeback();
+  // The MES (AmdGfx11Mes.cpp).
+  void mes_enable(bool enable);
+  void init_mes_mqd(Ring& ring, const AmdCarveOut::Block& eop);
+  void init_mes_hqd_registers(const Ring& ring);
+  // One API frame on the scheduler ring and a QUERY_SCHEDULER_STATUS after it whose fence says the MES got through it
+  // (mes_v11_0_submit_pkt_and_poll_completion); `status_dword` is where the frame's MES_API_STATUS goes.
+  Error mes_submit(uint32_t (&frame)[kMesFrameDwords], uint32_t status_dword, MesReport* report);
+  Error mes_add_queue(const Ring& ring, uint32_t queue_type, MesReport* report);
+  Error mes_remove_queue(const Ring& ring, uint32_t queue_type, MesReport* report);
+  void mes_dump(MesReport* report);
+  void mes_stop();
 
   IVcnRegisters& regs_;
   uint64_t bar_dwords_;
   Bases b_;
   AmdCarveOut& memory_;
   const IClock* clock_;
-  AmdCarveOut::Block writeback_, clear_state_, kiq_eop_, compute_eop_, ib_, shader_, output_;
-  Ring gfx_, gfx1_, sdma_, kiq_, compute_;
+  AmdCarveOut::Block writeback_, clear_state_, kiq_eop_, compute_eop_, ib_, shader_, output_, mes_eop_, mes_resource1_;
+  Ring gfx_, gfx1_, sdma_, kiq_, compute_, mes_;
+  uint64_t mes_start_[2] = {};
+  uint32_t mes_sequence_ = 0, mes_version_ = 0;
+  bool mes_pipes_on_ = false, mes_on_ = false, mes_kiq_ = false, compute_by_mes_ = false;
   uint32_t fence_sequence_ = 0;
   uint32_t cp_stat_before_ = 0, me_cntl_before_ = 0;
   MmioRegion doorbells_;
