@@ -236,7 +236,17 @@ bool parse_tgsi(allocators::IAllocator& allocator, StringView text, TgsiShader* 
       continue;
     }
     if (!have_stage) { err = "the first line must be VERT or FRAG"; break; }
-    if (line.starts_with(StringView("PROPERTY"))) continue;
+    if (line.starts_with(StringView("PROPERTY "))) {
+      // (the one property of a vertex or fragment shader that the programs here write; any other changes what the shader means, so it
+      // is refused rather than passed over)
+      sc.pos = 9;
+      StringView name;
+      uint32_t value = 0;
+      if (!sc.word(&name) || !sc.uint_value(&value)) { err = "malformed PROPERTY"; break; }
+      if (!out->fragment || !name.equals(StringView("FS_COLOR0_WRITES_ALL_CBUFS"))) { err = "unsupported PROPERTY"; break; }
+      out->color0_writes_all_cbufs = value != 0;
+      continue;
+    }
     if (line.starts_with(StringView("DCL "))) {
       sc.pos = 4;
       StringView kind;

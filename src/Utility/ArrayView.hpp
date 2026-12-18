@@ -168,6 +168,11 @@ inline ConstByteView words_as_bytes(ArrayView<const uint32_t> words) {
   return ConstByteView(reinterpret_cast<const uint8_t*>(words.data()), words.size() * 4);
 }
 
+// 32-bit floats as their bytes (in memory order). Safe for the same reasons.
+inline ConstByteView floats_as_bytes(ArrayView<const float> floats) {
+  return ConstByteView(reinterpret_cast<const uint8_t*>(floats.data()), floats.size() * 4);
+}
+
 // 16-bit samples as their bytes (in memory order: little-endian PCM on the machines this runs on). Safe for the same reasons.
 inline ConstByteView samples_as_bytes(ArrayView<const int16_t> samples) {
   return ConstByteView(reinterpret_cast<const uint8_t*>(samples.data()), samples.size() * 2);

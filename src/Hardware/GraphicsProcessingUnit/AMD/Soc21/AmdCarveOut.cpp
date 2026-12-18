@@ -61,6 +61,11 @@ void AmdCarveOut::write_bytes(const Block& b, uint64_t offset, ConstByteView dat
   mmio_write_bytes(window_, b.offset + offset, data);
 }
 
+void AmdCarveOut::read_bytes(const Block& b, uint64_t offset, ByteView out) const {
+  check(b, offset, out.size());
+  mmio_read_bytes(window_, b.offset + offset, out);
+}
+
 void AmdCarveOut::fill(const Block& b, uint64_t offset, uint64_t bytes, uint8_t value) const {
   check(b, offset, bytes);
   mmio_fill(window_, b.offset + offset, bytes, value);
