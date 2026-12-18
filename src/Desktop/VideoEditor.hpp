@@ -17,7 +17,8 @@
  */
 
 // Video Editor: cuts video, sound, pictures, colours and titles together on a timeline and exports the result as an MP4 video (or a WAV
-// sound). The project (VideoEditor/Project.hpp) is a .tcvideo file; see docs/VideoEditor.md.
+// sound). The project (VideoEditor/Project.hpp) is a .tcvideo file; Kdenlive projects (.kdenlive, and MLT's .mlt) are opened and saved
+// too (VideoEditor/Kdenlive.hpp). See docs/VideoEditor.md.
 //
 // The window has the media bin on the left (the files and titles the project uses: drag one onto a track, or press Enter on it to put it
 // at the playhead), the monitor in the middle (the frame at the playhead, and the project playing with its sound), the properties of the
@@ -79,7 +80,7 @@ class VideoEditor : public DocumentFrame {
   // clock nothing plays). They must outlive the editor.
   void set_media_services(audio::AudioMixer* mixer, hardware::SystemVideoCodecs* codecs, const hardware::IClock* clock);
 
-  // True for the names of the files this application opens (.tcvideo).
+  // True for the names of the files this application opens (.tcvideo, .kdenlive, .mlt).
   static bool is_project_name(StringView path);
   // True for media files a project can use (the bin takes them when they are dropped or opened).
   static bool is_media_name(StringView path);
@@ -301,6 +302,7 @@ class VideoEditor : public DocumentFrame {
   bool can_save() const { return fs_ && (!path().empty() || dialog_); }
 
   videoedit::Project project_;
+  String last_report_;   // what was last said of a Kdenlive project's differences (not said again at every save)
   Files files_;
   videoedit::MediaServices services_;
   audio::AudioMixer* mixer_ = nullptr;

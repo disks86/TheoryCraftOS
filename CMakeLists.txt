@@ -696,6 +696,7 @@ add_executable(BOOTX64
   src/VideoEditor/Media.cpp
   src/VideoEditor/Render.cpp
   src/VideoEditor/Export.cpp
+  src/VideoEditor/Kdenlive.cpp
   src/Document/Xps/XpsColor.cpp
   src/Document/Xps/XpsImage.cpp
   src/Document/Xps/XpsPackage.cpp

@@ -101,6 +101,7 @@
 #include "Database/Local/SystemSettings.hpp"
 #include "Hardware/Keyboard/KeyCodes.hpp"
 #include "Utility/AllocatedView.hpp"
+#include "Utility/ByteText.hpp"
 
 using namespace gui;
 namespace key = hardware::key;
@@ -5877,6 +5878,28 @@ static void test_video_editor() {
       CHECK(saved == "cut.tcvideo - Video Editor");
       CHECK(app.new_project() && project.media_count() == 0);
       CHECK(app.open_file("/Desktop/Video/cut.tcvideo") && project.media_count() == 3 && project.duration() == 60 && project.guide_count() == 1 && !app.modified());
+
+      // Save as a Kdenlive project and open that: the same project comes back. (What Kdenlive shows differently is said in a notice.)
+      CHECK(app.save_file("/Desktop/Video/cut.kdenlive") && !app.modified());
+      const std::string as_kdenlive(app.title().data(), app.title().size());
+      CHECK(as_kdenlive == "cut.kdenlive - Video Editor");
+      if (notices.showing()) {
+        CHECK(notices.kind() == NoticeKind::Information);
+        notices.ok_button().click();
+      }
+      ByteBuffer kdenlive_file(a);
+      CHECK(read_all(fs, "/Desktop/Video/cut.kdenlive", &kdenlive_file));
+      const StringView kdenlive_text = bytes_as_text(kdenlive_file.view());
+      CHECK(kdenlive_text.starts_with("<?xml") && kdenlive_text.contains("kdenlive:docproperties.version"));
+      CHECK(app.new_project() && project.media_count() == 0);
+      CHECK(app.open_file("/Desktop/Video/cut.kdenlive") && project.media_count() == 3 && project.duration() == 60 && project.guide_count() == 1 &&
+            !app.modified() && !project.can_undo());
+      if (notices.showing()) notices.ok_button().click();
+      // A damaged one is refused and the open project stays.
+      ve_put_bytes(fs, "/Desktop/Video/broken.kdenlive", ConstByteView(reinterpret_cast<const uint8_t*>("<mlt><tractor/>"), 15));
+      CHECK(!app.open_file("/Desktop/Video/broken.kdenlive") && project.media_count() == 3 && notices.showing() && notices.kind() == NoticeKind::Error);
+      notices.ok_button().click();
+      CHECK(app.open_file("/Desktop/Video/cut.tcvideo") && project.media_count() == 3);
 
       // Export: the zone only, as MP4. Without threads it runs to the end at once.
       ve::ExportSettings settings;

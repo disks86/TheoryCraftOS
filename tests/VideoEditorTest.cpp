@@ -18,7 +18,8 @@
 
 // Host tests for the video editor's engine (src/VideoEditor, docs/VideoEditor.md): the project model and its undo, the project file
 // (round trips, truncation and bit flips), finding out what media files are, drawing frames (effects, transitions, titles), mixing the
-// sound, the MP4 writer, and exporting MP4 and WAV files that the system's own readers then play back.
+// sound, the MP4 writer, exporting MP4 and WAV files that the system's own readers then play back, and Kdenlive projects (written and
+// read back, Kdenlive's own layouts, damage).
 #include <initializer_list>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +33,7 @@
 #include "Media/VideoFiles.hpp"
 #include "Video/VideoPlayer.hpp"
 #include "VideoEditor/Export.hpp"
+#include "VideoEditor/Kdenlive.hpp"
 #include "VideoEditor/Media.hpp"
 #include "VideoEditor/Project.hpp"
 #include "VideoEditor/Render.hpp"
@@ -871,6 +873,517 @@ static void test_export() {
   CHECK(a.live == 0);
 }
 
+// --- Kdenlive projects (VideoEditor/Kdenlive.hpp)
+
+static MediaItem file_item(allocators::IAllocator& a, MediaKind kind, const char* path, int64_t us, bool video, bool audio) {
+  MediaItem m(a);
+  m.kind = kind;
+  static_cast<void>(m.path.assign(path));
+  const char* slash = strrchr(path, '/');
+  static_cast<void>(m.name.assign(slash ? slash + 1 : path));
+  m.duration_us = us;
+  m.has_video = video;
+  m.has_audio = audio;
+  m.width = video ? 1920 : 0;
+  m.height = video ? 1080 : 0;
+  return m;
+}
+
+static bool same_media(const MediaItem& x, const MediaItem& y) {
+  return x.kind == y.kind && x.name.equals(y.name.view()) && x.path.equals(y.path.view()) && x.text.equals(y.text.view()) &&
+         x.duration_us == y.duration_us && x.has_video == y.has_video && x.has_audio == y.has_audio && (x.kind != MediaKind::Color || x.color == y.color) &&
+         (x.kind != MediaKind::Title || x.title == y.title);
+}
+
+static bool same_clip(const Project& p, const Clip& x, const Project& q, const Clip& y) {
+  const MediaItem* mx = p.find_media(x.media);
+  const MediaItem* my = q.find_media(y.media);
+  return mx && my && mx->name.equals(my->name.view()) && x.position == y.position && x.in == y.in && x.length == y.length && x.speed == y.speed &&
+         x.muted == y.muted && x.fx == y.fx && x.transition_frames == y.transition_frames && (x.transition_frames == 0 || x.transition == y.transition);
+}
+
+// A project with something of everything the editor holds, its video clips' sound off (that goes to tracks of its own: see below).
+static void build_kdenlive_project(TestAllocator& a, Project& p) {
+  ProjectSettings s;
+  s.fps_num = 25;
+  CHECK(p.reset(s) == Status::Ok);
+  uint32_t video = 0, sound = 0, picture = 0, color = 0, title = 0;
+  CHECK(p.add_media(file_item(a, MediaKind::Video, "/Desktop/Video/clip one.mp4", 4000000, true, true), &video) == Status::Ok);
+  CHECK(p.add_media(file_item(a, MediaKind::Audio, "/Desktop/Audio/music.wav", 4000000, false, true), &sound) == Status::Ok);
+  MediaItem pic = file_item(a, MediaKind::Picture, "/Desktop/Pictures/still.png", 0, true, false);
+  CHECK(p.add_media(static_cast<MediaItem&&>(pic), &picture) == Status::Ok);
+  MediaItem c = color_item(a, 0xFF336699);
+  static_cast<void>(c.name.assign("Blue"));
+  CHECK(p.add_media(static_cast<MediaItem&&>(c), &color) == Status::Ok);
+  MediaItem t(a);
+  t.kind = MediaKind::Title;
+  static_cast<void>(t.name.assign("Opening & <title>"));
+  static_cast<void>(t.text.assign("First line & <more>\n\"Second\" line"));
+  t.title.color = 0xFFFFCC00;
+  t.title.box = 0x80102030;
+  t.title.size = 120;
+  t.title.bold = false;
+  t.title.align = TextAlign::Right;
+  t.title.place = TextPlace::Top;
+  CHECK(p.add_media(static_cast<MediaItem&&>(t), &title) == Status::Ok);
+
+  // Tracks: V2, V1, A1, A2.
+  CHECK(p.rename_track(1, "Main & <video>") == Status::Ok);
+  uint32_t a1 = 0, b1 = 0, c1 = 0, t1 = 0, k1 = 0, s1 = 0, s2 = 0, p1 = 0;
+  CHECK(p.add_clip(1, video, 0, 0, 40, &a1) == Status::Ok);
+  CHECK(p.add_clip(1, video, 40, 20, 30, &b1) == Status::Ok);
+  CHECK(p.add_clip(1, video, 70, 5, 20, &c1) == Status::Ok);
+  CHECK(p.add_clip(1, picture, 100, 0, 30, &p1) == Status::Ok);
+  for (uint32_t id : {a1, b1, c1}) CHECK(p.set_muted(id, true) == Status::Ok);
+  CHECK(p.set_transition(b1, TransitionKind::WipeLeft, 10) == Status::Ok);
+  CHECK(p.set_transition(c1, TransitionKind::WipeRight, 5) == Status::Ok);
+  Effects fx;
+  fx.opacity = 80;
+  fx.scale = 50;
+  fx.offset_x = 10;
+  fx.offset_y = -20;
+  fx.brightness = 30;
+  fx.contrast = 40;
+  fx.saturation = 150;
+  fx.fade_in = 6;
+  fx.fade_out = 8;
+  CHECK(p.set_effects(a1, fx) == Status::Ok);
+  fx = Effects();
+  fx.contrast = -30;
+  fx.saturation = 0;
+  CHECK(p.set_effects(c1, fx) == Status::Ok);
+  CHECK(p.add_clip(0, title, 10, 0, 50, &t1) == Status::Ok);
+  CHECK(p.add_clip(0, color, 62, 0, 25, &k1) == Status::Ok);
+  CHECK(p.set_transition(k1, TransitionKind::Dissolve, 5) == Status::Ok);
+  CHECK(p.add_clip(2, sound, 5, 10, 1, &s1) == Status::Ok);
+  CHECK(p.set_speed(s1, 200) == Status::Ok);
+  CHECK(p.trim_end(s1, 45) == Status::Ok);
+  fx = Effects();
+  fx.volume = 150;
+  fx.fade_in = 10;
+  fx.fade_out = 4;
+  CHECK(p.set_effects(s1, fx) == Status::Ok);
+  CHECK(p.add_clip(3, sound, 0, 0, 20, &s2) == Status::Ok);
+  CHECK(p.set_muted(s2, true) == Status::Ok);
+  fx = Effects();
+  fx.volume = 0;
+  CHECK(p.set_effects(s2, fx) == Status::Ok);
+  CHECK(p.set_track_flags(0, false, true, false) == Status::Ok);
+  CHECK(p.set_track_flags(2, false, false, true) == Status::Ok);
+  CHECK(p.set_track_flags(3, true, false, false) == Status::Ok);
+  CHECK(p.add_guide(12, "Start \"here\" & <now>\\") == Status::Ok);
+  CHECK(p.add_guide(80, "Ünïcødé ✓") == Status::Ok);
+}
+
+static void test_kdenlive_round_trip() {
+  TestAllocator a;
+  {
+    Project p(a);
+    build_kdenlive_project(a, p);
+    String doc(a);
+    kdenlive::Report wrote(a);
+    CHECK(kdenlive::write(p, "/Desktop/Video", &doc, &wrote) == Status::Ok);
+    // What Kdenlive needs to find in it.
+    const StringView d = doc.view();
+    CHECK(d.starts_with("<?xml") && d.contains("<mlt LC_NUMERIC=\"C\" producer=\"main_bin\""));
+    CHECK(d.contains("frame_rate_num=\"25\"") && d.contains("width=\"1920\""));
+    CHECK(d.contains("kdenlive:docproperties.version\">1.1<") && d.contains("kdenlive:projectTractor"));
+    CHECK(d.contains("<property name=\"resource\">clip one.mp4</property>"));          // inside the document's folder: relative
+    CHECK(d.contains("<property name=\"resource\">/Desktop/Audio/music.wav</property>"));
+    CHECK(d.contains("<property name=\"resource\">0x336699ff</property>"));
+    CHECK(d.contains("mlt_service\">timewarp<") && d.contains("<property name=\"resource\">2:/Desktop/Audio/music.wav</property>"));
+    CHECK(d.contains("linear_x.pgm") && d.contains("kdenlive_id\">fade_from_black<") && d.contains("avfilter.eq"));
+    CHECK(d.contains("{\"comment\":\"Start \\\"here\\\" &amp; &lt;now&gt;\\\\\",\"pos\":12,\"type\":0}"));
+    // (KDENLIVE_DUMP=<file> keeps the document, to open it in Kdenlive or check it with MLT's melt)
+    if (const char* dump = getenv("KDENLIVE_DUMP")) {
+      if (FILE* f = fopen(dump, "wb")) {
+        fwrite(d.data(), 1, d.size(), f);
+        fclose(f);
+      }
+    }
+    String report(a);
+    CHECK(wrote.text(&report) && report.view().contains("Video Equalizer") && report.view().contains("show as dissolves") == false);
+
+    Project q(a);
+    kdenlive::Report read(a);
+    CHECK(kdenlive::read(doc.view(), "/Desktop/Video", nullptr, &q, &read) == Status::Ok);
+    for (uint32_t i = 0; i < read.count(); ++i) {
+      String l(a);
+      CHECK(read.line(i, &l));
+      printf("  import note: %.*s\n", static_cast<int>(l.size()), l.view().data());
+    }
+    CHECK(read.count() == 0);
+    CHECK(q.settings() == p.settings());
+    CHECK(q.media_count() == p.media_count());
+    for (uint32_t i = 0; i < p.media_count() && i < q.media_count(); ++i) {
+      const bool same = same_media(p.media_at(i), q.media_at(i));
+      CHECK(same);
+      if (!same) printf("  media %u differs: %.*s\n", i, static_cast<int>(q.media_at(i).name.size()), q.media_at(i).name.view().data());
+    }
+    CHECK(q.track_count() == p.track_count());
+    for (uint32_t t = 0; t < p.track_count() && t < q.track_count(); ++t) {
+      const Track& x = p.track(t);
+      const Track& y = q.track(t);
+      CHECK(x.kind == y.kind && x.name.equals(y.name.view()) && x.muted == y.muted && x.hidden == y.hidden && x.locked == y.locked);
+      CHECK(x.clips.count() == y.clips.count());
+      for (uint64_t k = 0; k < x.clips.count() && k < y.clips.count(); ++k) {
+        const bool same = same_clip(p, x.clips[k], q, y.clips[k]);
+        CHECK(same);
+        if (!same)
+          printf("  track %u clip %u: pos %lld/%lld in %lld/%lld len %lld/%lld speed %u/%u muted %d/%d tr %lld/%lld kind %d/%d\n", t, static_cast<unsigned>(k),
+                 (long long)x.clips[k].position, (long long)y.clips[k].position, (long long)x.clips[k].in, (long long)y.clips[k].in,
+                 (long long)x.clips[k].length, (long long)y.clips[k].length, x.clips[k].speed, y.clips[k].speed, x.clips[k].muted, y.clips[k].muted,
+                 (long long)x.clips[k].transition_frames, (long long)y.clips[k].transition_frames, (int)x.clips[k].transition, (int)y.clips[k].transition);
+      }
+    }
+    CHECK(q.guide_count() == 2 && q.guide(0).frame == 12 && q.guide(0).text.equals("Start \"here\" & <now>\\") && q.guide(1).text.equals("Ünïcødé ✓"));
+    CHECK(!q.modified() && !q.can_undo());
+    // And again: what was read is written the same way.
+    String again(a);
+    kdenlive::Report r2(a);
+    CHECK(kdenlive::write(q, "/Desktop/Video", &again, &r2) == Status::Ok && again.equals(doc.view()));
+  }
+  CHECK(a.live == 0);
+}
+
+// The sound of a video track's clip goes on an audio track of its own, as Kdenlive keeps it, and comes back as a clip there.
+static void test_kdenlive_sound_tracks() {
+  TestAllocator a;
+  {
+    Project p(a);
+    ProjectSettings s;
+    s.fps_num = 25;
+    CHECK(p.reset(s) == Status::Ok);
+    uint32_t video = 0, a1 = 0, b1 = 0;
+    CHECK(p.add_media(file_item(a, MediaKind::Video, "/v.mp4", 4000000, true, true), &video) == Status::Ok);
+    CHECK(p.add_clip(1, video, 0, 0, 40, &a1) == Status::Ok);
+    CHECK(p.add_clip(1, video, 40, 50, 30, &b1) == Status::Ok);
+    CHECK(p.set_transition(b1, TransitionKind::Dissolve, 10) == Status::Ok);
+    Effects fx;
+    fx.volume = 50;
+    fx.fade_in = 5;
+    CHECK(p.set_effects(a1, fx) == Status::Ok);
+    String doc(a);
+    kdenlive::Report wrote(a);
+    CHECK(kdenlive::write(p, "", &doc, &wrote) == Status::Ok);
+    CHECK(wrote.count() == 1);
+    CHECK(doc.view().contains("mlt_service\">mix<") && doc.view().contains("<property name=\"kdenlive:track_name\">V1 sound</property>"));
+    Project q(a);
+    kdenlive::Report read(a);
+    CHECK(kdenlive::read(doc.view(), "", nullptr, &q, &read) == Status::Ok);
+    CHECK(q.track_count() == 5);
+    // V2, V1, V1 sound, A1, A2
+    CHECK(q.track(1).clips.count() == 2 && q.track(1).clips[0].muted && q.track(1).clips[1].transition_frames == 10);
+    CHECK(q.track(2).kind == TrackKind::Audio && q.track(2).name.equals("V1 sound") && q.track(2).clips.count() == 2);
+    if (q.track(2).clips.count() == 2) {
+      const Clip& x = q.track(2).clips[0];
+      const Clip& y = q.track(2).clips[1];
+      CHECK(x.position == 0 && x.length == 40 && x.fx.volume == 50 && x.fx.fade_in == 5 && !x.muted);
+      CHECK(y.position == 40 && y.in == 50 && y.length == 30 && y.transition_frames == 10);
+    }
+    CHECK(q.track(1).clips.count() == 2 && q.track(1).clips[0].fx.fade_in == 5 && q.track(1).clips[0].fx.volume == 100);
+  }
+  CHECK(a.live == 0);
+}
+
+// A project written the way Kdenlive 22 writes them (the timeline's tracks straight in the last tractor, clock times, chains, a mix
+// with its cut in the middle, effects the editor has and some it has not).
+static const char kKdenlive22[] = R"(<?xml version='1.0' encoding='utf-8'?>
+<mlt LC_NUMERIC="C" producer="main_bin" version="7.8.0" root="/home/someone/Videos">
+ <profile frame_rate_num="30000" sample_aspect_num="1" display_aspect_den="9" colorspace="709" progressive="1" description="HD 1080p 29.97 fps" display_aspect_num="16" frame_rate_den="1001" width="1920" height="1080" sample_aspect_den="1"/>
+ <chain id="chain0" out="00:00:09.977">
+  <property name="length">300</property>
+  <property name="eof">pause</property>
+  <property name="resource">footage/beach.mov</property>
+  <property name="mlt_service">avformat-novalidate</property>
+  <property name="audio_index">1</property>
+  <property name="video_index">0</property>
+  <property name="meta.media.width">1920</property>
+  <property name="meta.media.height">1080</property>
+  <property name="kdenlive:clipname">Beach</property>
+  <property name="kdenlive:clip_type">0</property>
+  <property name="kdenlive:id">3</property>
+  <property name="set.test_audio">1</property>
+ </chain>
+ <producer id="producer0" in="00:00:00.000" out="00:00:04.972">
+  <property name="length">150</property>
+  <property name="resource">0xff0000ff</property>
+  <property name="mlt_service">color</property>
+  <property name="kdenlive:clipname">Red</property>
+  <property name="kdenlive:id">4</property>
+ </producer>
+ <playlist id="main_bin">
+  <property name="kdenlive:docproperties.version">1.04</property>
+  <property name="kdenlive:docproperties.guides">[{"comment":"Cut here","pos":45,"type":0},{"comment":"x","pos":"bad","type":0}]</property>
+  <property name="xml_retain">1</property>
+  <entry producer="chain0" in="00:00:00.000" out="00:00:09.977"/>
+  <entry producer="producer0" in="00:00:00.000" out="00:00:04.972"/>
+ </playlist>
+ <producer id="black_track" in="00:00:00.000" out="00:00:20.000">
+  <property name="length">2147483647</property>
+  <property name="resource">black</property>
+  <property name="mlt_service">color</property>
+ </producer>
+ <playlist id="playlist0">
+  <property name="kdenlive:audio_track">1</property>
+ </playlist>
+ <playlist id="playlist1">
+  <property name="kdenlive:audio_track">1</property>
+ </playlist>
+ <tractor id="tractor0" in="00:00:00.000">
+  <property name="kdenlive:audio_track">1</property>
+  <property name="kdenlive:track_name">Music</property>
+  <track hide="video" producer="playlist0"/>
+  <track hide="video" producer="playlist1"/>
+ </tractor>
+ <playlist id="playlist2">
+  <blank length="00:00:01.001"/>
+  <entry producer="chain0" in="00:00:02.002" out="00:00:03.970">
+   <property name="kdenlive:id">3</property>
+   <filter id="filter0">
+    <property name="mlt_service">qtblend</property>
+    <property name="kdenlive_id">qtblend</property>
+    <property name="rect">480 270 960 540 0.5</property>
+    <property name="rotation">15</property>
+   </filter>
+   <filter id="filter1">
+    <property name="mlt_service">frei0r.cartoon</property>
+    <property name="kdenlive_id">frei0r.cartoon</property>
+   </filter>
+   <filter id="filter2" in="00:00:02.002" out="00:00:02.135">
+    <property name="mlt_service">brightness</property>
+    <property name="kdenlive_id">fade_from_black</property>
+    <property name="alpha">00:00:00.000=0;00:00:00.133=1</property>
+   </filter>
+  </entry>
+  <blank length="58"/>
+  <entry producer="producer0" in="0" out="29">
+   <property name="kdenlive:id">4</property>
+  </entry>
+ </playlist>
+ <playlist id="playlist3">
+  <blank length="88"/>
+  <entry producer="chain0" in="100" out="159">
+   <property name="kdenlive:id">3</property>
+   <filter>
+    <property name="mlt_service">avfilter.eq</property>
+    <property name="av.brightness">-0.2</property>
+    <property name="av.contrast">1</property>
+    <property name="av.saturation">0.5</property>
+   </filter>
+  </entry>
+ </playlist>
+ <tractor id="tractor1" in="00:00:00.000">
+  <property name="kdenlive:track_name">Shots</property>
+  <property name="kdenlive:locked_track">1</property>
+  <track hide="audio" producer="playlist2"/>
+  <track hide="audio" producer="playlist3"/>
+  <transition id="transition0" in="88" out="97">
+   <property name="a_track">0</property>
+   <property name="b_track">1</property>
+   <property name="mlt_service">luma</property>
+   <property name="kdenlive_id">luma</property>
+   <property name="kdenlive:mixcut">5</property>
+   <property name="resource"/>
+   <property name="reverse">0</property>
+  </transition>
+ </tractor>
+ <tractor id="tractor2" global_feed="1" in="00:00:00.000" out="00:00:20.000">
+  <track producer="black_track"/>
+  <track hide="video" producer="tractor0"/>
+  <track hide="audio" producer="tractor1"/>
+  <transition id="transition1">
+   <property name="a_track">0</property>
+   <property name="b_track">1</property>
+   <property name="mlt_service">mix</property>
+   <property name="internal_added">237</property>
+  </transition>
+  <transition id="transition2" in="10" out="40">
+   <property name="a_track">0</property>
+   <property name="b_track">2</property>
+   <property name="mlt_service">composite</property>
+   <property name="kdenlive_id">wipe</property>
+  </transition>
+ </tractor>
+</mlt>
+)";
+
+static void test_kdenlive_reading() {
+  TestAllocator a;
+  {
+    Project q(a);
+    kdenlive::Report report(a);
+    CHECK(kdenlive::read(kKdenlive22, "/Desktop/Video/Holiday", nullptr, &q, &report) == Status::Ok);
+    CHECK(q.settings().width == 1920 && q.settings().height == 1080 && q.settings().fps_num == 30000 && q.settings().fps_den == 1001);
+    CHECK(q.media_count() == 2);
+    if (q.media_count() == 2) {
+      const MediaItem& beach = q.media_at(0);
+      CHECK(beach.kind == MediaKind::Video && beach.name.equals("Beach") && beach.path.equals("/Desktop/Video/Holiday/footage/beach.mov"));
+      CHECK(beach.has_video && beach.has_audio && q.media_frames(beach) == 300 && beach.width == 1920);
+      CHECK(q.media_at(1).kind == MediaKind::Color && q.media_at(1).color == 0xFFFF0000 && q.media_at(1).name.equals("Red"));
+    }
+    CHECK(q.track_count() == 2);
+    if (q.track_count() == 2) {
+      const Track& v = q.track(0);
+      const Track& m = q.track(1);
+      CHECK(v.kind == TrackKind::Video && v.name.equals("Shots") && v.locked && m.kind == TrackKind::Audio && m.name.equals("Music") && m.clips.count() == 0);
+      CHECK(v.clips.count() == 3);
+      if (v.clips.count() == 3) {
+        // 1.001 s at 29.97 = 30 frames; in 2.002 s = 60, out 3.970 s = 119: 60 frames from 30 -> 90; the mix at 88 makes it end there.
+        const Clip& x = v.clips[0];
+        CHECK(x.position == 30 && x.in == 60 && x.length == 58 && x.muted);
+        CHECK(x.fx.scale == 50 && x.fx.offset_x == 0 && x.fx.offset_y == 0 && x.fx.opacity == 50 && x.fx.fade_in == 5);
+        const Clip& y = v.clips[1];
+        CHECK(y.position == 88 && y.in == 100 && y.length == 60 && y.transition_frames == 2 && y.transition == TransitionKind::Dissolve);
+        CHECK(y.fx.brightness == -20 && y.fx.contrast == 0 && y.fx.saturation == 50);
+        const Clip& z = v.clips[2];
+        CHECK(z.position == 148 && z.length == 30 && q.media_at(1).id == z.media);
+      }
+    }
+    // (the mix in the file says 88..97, but the clip before ends at 89: the overlap is what counts)
+    CHECK(q.guide_count() == 1 && q.guide(0).frame == 45 && q.guide(0).text.equals("Cut here"));
+    String text(a);
+    CHECK(report.text(&text));
+    printf("  notes for the Kdenlive 22 project:\n%.*s", static_cast<int>(text.size()), text.view().data());
+    CHECK(text.view().contains("Rotation") && text.view().contains("frei0r.cartoon") && text.view().contains("Composition \"wipe\""));
+  }
+  CHECK(a.live == 0);
+}
+
+// Times as MLT reads them, media found on disk, and files that are not projects.
+static void test_kdenlive_details() {
+  TestAllocator a;
+  {
+    ByteBuffer y4m(a);
+    CHECK(make_y4m(a, &y4m));
+    Rig rig(a);
+    rig.files.add("/Work/v.y4m", y4m.view());
+    const char* doc =
+        "<mlt><profile width='64' height='48' frame_rate_num='25' frame_rate_den='1'/>"
+        "<producer id='p'><property name='resource'>v.y4m</property><property name='mlt_service'>avformat</property>"
+        "<property name='length'>999</property></producer>"
+        "<playlist id='pl'><entry producer='p' in='00:00:00:05' out='00:00:01.000'/><blank length='0:0:1.0'/><entry producer='p' in='3' out='4'/></playlist>"
+        "<tractor id='t'><track producer='pl'/></tractor></mlt>";
+    Project q(a);
+    kdenlive::Report report(a);
+    CHECK(kdenlive::read(doc, "/Work", &rig.services, &q, &report) == Status::Ok);
+    CHECK(q.track_count() == 1 && q.media_count() == 1);
+    if (q.track_count() == 1 && q.media_count() == 1) {
+      // Probed: 30 frames (not the 999 the file says), 64 x 48, no sound.
+      CHECK(q.media_at(0).duration_us == 1200000 && !q.media_at(0).has_audio && q.media_at(0).width == 64);
+      CHECK(q.track(0).clips.count() == 2);
+      if (q.track(0).clips.count() == 2) {
+        CHECK(q.track(0).clips[0].in == 5 && q.track(0).clips[0].length == 21 && !q.track(0).clips[0].muted);
+        CHECK(q.track(0).clips[1].position == 46 && q.track(0).clips[1].in == 3 && q.track(0).clips[1].length == 2);
+      }
+    }
+    // A file named where it was on another machine is found next to the project.
+    {
+      const char* moved =
+          "<mlt><profile width='64' height='48' frame_rate_num='25' frame_rate_den='1'/>"
+          "<producer id='p'><property name='resource'>/home/someone/Videos/v.y4m</property><property name='mlt_service'>avformat</property></producer>"
+          "<playlist id='pl'><entry producer='p' in='0' out='9'/></playlist><tractor id='t'><track producer='pl'/></tractor></mlt>";
+      Project r(a);
+      kdenlive::Report n(a);
+      CHECK(kdenlive::read(moved, "/Work", &rig.services, &r, &n) == Status::Ok);
+      CHECK(r.media_count() == 1 && r.media_at(0).path.equals("/Work/v.y4m") && n.count() == 1);
+      CHECK(r.track_count() == 1 && r.track(0).clips.count() == 1);
+    }
+    CHECK(!kdenlive::is_project_name("a.tcvideo") && kdenlive::is_project_name("A.KDENLIVE") && kdenlive::is_project_name("x.mlt"));
+    for (const char* bad : {"", "<html/>", "<mlt/>", "<mlt><tractor id='t'/></mlt>", "not xml at all", "<mlt><tractor id='t'><track producer='x'/></tractor></mlt>"}) {
+      Project r(a);
+      kdenlive::Report n(a);
+      CHECK(kdenlive::read(bad, "", nullptr, &r, &n) == Status::BadFile);
+    }
+    // The report counts what happens again.
+    kdenlive::Report n(a);
+    n.note("one");
+    n.note("two");
+    n.note("one");
+    String l(a);
+    CHECK(n.count() == 2 && n.line(0, &l) && l.equals("one (2 times)") && n.line(1, &l) && l.equals("two"));
+  }
+  CHECK(a.live == 0);
+}
+
+// A document cut short anywhere, or with any bit flipped, is read or refused, never more; and running out of memory anywhere fails
+// cleanly.
+static void test_kdenlive_damage() {
+  TestAllocator a;
+  {
+    Project p(a);
+    build_kdenlive_project(a, p);
+    String doc(a);
+    kdenlive::Report wrote(a);
+    CHECK(kdenlive::write(p, "/Desktop/Video", &doc, &wrote) == Status::Ok);
+    const StringView d = doc.view();
+    uint32_t ok = 0, bad = 0;
+    String copy(a), xml(a);
+    for (uint64_t cut = 0; cut < d.size(); cut += 61) {
+      Project q(a);
+      kdenlive::Report r(a);
+      const Status s = kdenlive::read(d.first(cut), "/x", nullptr, &q, &r);
+      CHECK(s == Status::Ok || s == Status::BadFile);
+      (s == Status::Ok ? ok : bad)++;
+      // Whatever was read is a project the editor's own file takes.
+      Project z(a);
+      CHECK(q.to_xml(&xml) && z.from_xml(xml.view()) == Status::Ok);
+    }
+    for (uint64_t at = 0; at < d.size(); at += 37) {
+      const uint8_t bit = static_cast<uint8_t>(1u << (at % 8));
+      copy.clear();
+      CHECK(copy.append(d.first(at)) && copy.push_back(static_cast<char>(static_cast<uint8_t>(d[at]) ^ bit)) && copy.append(d.substr(at + 1)));
+      Project q(a);
+      kdenlive::Report r(a);
+      const Status s = kdenlive::read(copy.view(), "/x", nullptr, &q, &r);
+      CHECK(s == Status::Ok || s == Status::BadFile);
+      Project z(a);
+      CHECK(q.to_xml(&xml) && z.from_xml(xml.view()) == Status::Ok);
+    }
+    CHECK(ok > 0 && bad > 0);
+    // Out of memory at every allocation of a read and of a write.
+    for (uint64_t fail = 0; fail < 4000; fail += 7) {
+      Project q(a);
+      kdenlive::Report r(a);
+      a.fail_after = fail;
+      const Status s = kdenlive::read(d, "/x", nullptr, &q, &r);
+      String out(a);
+      kdenlive::Report w(a);
+      const Status t = kdenlive::write(p, "/x", &out, &w);
+      a.fail_after = UINT64_MAX;
+      CHECK(s == Status::Ok || s == Status::OutOfMemory || s == Status::BadFile);
+      CHECK(t == Status::Ok || t == Status::OutOfMemory);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
+// A large document is read in reasonable time (lookups are indexed) and within the editor's limits, which are said.
+static void test_kdenlive_large() {
+  TestAllocator a;
+  {
+    String doc(a);
+    bool ok = doc.append("<mlt><profile width='64' height='48' frame_rate_num='25' frame_rate_den='1'/>");
+    constexpr uint32_t kProducers = 30000;
+    for (uint32_t i = 0; ok && i < kProducers; ++i)
+      ok = doc.append("<producer id='p") && doc.append_uint(i) && doc.append("'><property name='resource'>0xff0000ff</property><property name='mlt_service'>color</property>") &&
+           doc.append("<property name='kdenlive:id'>") && doc.append_uint(i + 2) && doc.append("</property></producer>");
+    ok = ok && doc.append("<playlist id='pl'>");
+    for (uint32_t i = 0; ok && i < kProducers; ++i) ok = doc.append("<entry producer='p") && doc.append_uint(kProducers - 1 - i) && doc.append("' in='0' out='0'/>");
+    ok = ok && doc.append("</playlist><tractor id='t'><track producer='pl'/></tractor></mlt>");
+    CHECK(ok);
+    Project q(a);
+    kdenlive::Report report(a);
+    CHECK(kdenlive::read(doc.view(), "", nullptr, &q, &report) == Status::Ok);
+    CHECK(q.media_count() == Project::kMaxMedia && q.track_count() == 1);
+    // (clips of the producers past the bin's 4096 are left out, as is what is past 20000)
+    CHECK(q.track_count() == 1 && q.track(0).clips.count() == Project::kMaxMedia);
+    String text(a);
+    CHECK(report.text(&text) && text.view().contains("4096"));
+  }
+  CHECK(a.live == 0);
+}
+
 int main() {
   test_model();
   test_file();
@@ -880,6 +1393,12 @@ int main() {
   test_sound();
   test_mp4_helpers();
   test_export();
+  test_kdenlive_round_trip();
+  test_kdenlive_sound_tracks();
+  test_kdenlive_reading();
+  test_kdenlive_details();
+  test_kdenlive_damage();
+  test_kdenlive_large();
   if (g_failed) {
     printf("VideoEditorTest: %d FAILED\n", g_failed);
     return 1;

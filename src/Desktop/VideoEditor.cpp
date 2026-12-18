@@ -24,6 +24,7 @@
 #include "Hardware/Keyboard/KeyCodes.hpp"
 #include "Utility/ByteText.hpp"
 #include "Utility/Move.hpp"
+#include "VideoEditor/Kdenlive.hpp"
 
 namespace desktop {
 
@@ -71,7 +72,19 @@ constexpr StringView kMediaExtensions[] = {".mp4", ".m4v", ".mov", ".mkv", ".web
                                            ".wav", ".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".aif", ".aiff",
                                            ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".qoi", ".tga", ".tif", ".tiff", ".webp", ".ppm", ".pnm"};
 
-const FileDialog::Filter kFilters[] = {{"Video Projects", "tcvideo"}, {"All Files", "*"}};
+// (Saving picks the format by the name: a .kdenlive or .mlt name is written as a Kdenlive project, any other as the editor's own.)
+const FileDialog::Filter kFilters[] = {{"Video Projects", "tcvideo;kdenlive;mlt"},
+                                       {"Video Editor Projects", "tcvideo"},
+                                       {"Kdenlive Projects", "kdenlive"},
+                                       {"MLT Projects", "mlt"},
+                                       {"All Files", "*"}};
+constexpr uint32_t kFilterCount = sizeof(kFilters) / sizeof(kFilters[0]);
+
+// The folder a document is in (relative media paths of a Kdenlive project go from there).
+StringView folder_of(StringView path) {
+  const uint64_t slash = path.rfind('/');
+  return slash == StringView::npos ? StringView() : slash == 0 ? path.first(1) : path.first(slash);
+}
 const FileDialog::Filter kMediaFilters[] = {{"Videos, Sounds and Pictures",
                                              "mp4;m4v;mov;mkv;webm;avi;y4m;ivf;mpg;mpeg;ts;ogv;wav;mp3;flac;ogg;opus;m4a;aac;aif;aiff;png;jpg;jpeg;bmp;gif;qoi;tga;tif;tiff;webp;ppm;pnm"},
                                             {"Videos", "mp4;m4v;mov;mkv;webm;avi;y4m;ivf;mpg;mpeg;ts;ogv"},
@@ -204,7 +217,7 @@ bool VideoEditor::FileSink::write(uint64_t offset, ConstByteView data) {
 
 // --- Setting up -------------------------------------------------------------------------------------------------------------------------
 
-bool VideoEditor::is_project_name(StringView path) { return has_extension(path, ".tcvideo"); }
+bool VideoEditor::is_project_name(StringView path) { return has_extension(path, ".tcvideo") || videoedit::kdenlive::is_project_name(path); }
 
 bool VideoEditor::is_media_name(StringView path) {
   for (const StringView& e : kMediaExtensions)
@@ -215,6 +228,7 @@ bool VideoEditor::is_media_name(StringView path) {
 VideoEditor::VideoEditor(allocators::IAllocator& allocator)
     : DocumentFrame(allocator, "Video Editor", "Project", &g_projects),
       project_(allocator),
+      last_report_(allocator),
       files_(allocator),
       menu_(allocator),
       tool_bar_(allocator),
@@ -1507,7 +1521,9 @@ void VideoEditor::ask_export() {
   // The video is named after the project and goes to the user's videos.
   String path(allocator());
   StringView name = document_name();
-  if (has_extension(name, ".tcvideo")) name = name.first(name.size() - 8);
+  static constexpr StringView kProjectExtensions[] = {".tcvideo", ".kdenlive", ".mlt"};
+  for (const StringView& ext : kProjectExtensions)
+    if (has_extension(name, ext)) name = name.first(name.size() - ext.size());
   bool ok = path.assign(filesystem::layout::kVideo) && path.push_back('/') && path.append(name) && path.append(".mp4");
   if (!this->path().empty()) {
     const uint64_t slash = this->path().rfind('/');
@@ -1693,6 +1709,7 @@ void VideoEditor::start_new() {
   if (project_.reset() != Status::Ok) say("There is not enough memory for a new project.");
   else say("New project.");
   copied_ = CopiedClip();
+  last_report_.clear();
   name_new_document();
   timeline_.clear_zone();
   timeline_.set_playhead(0);
@@ -1715,7 +1732,7 @@ void VideoEditor::ask_open() {
 void VideoEditor::show_open_dialog() {
   String start(allocator());
   dialog_start(fs_, filesystem::layout::kVideo, ".tcvideo", false, &start);
-  if (!dialog_->show(*manager(), FileDialog::Mode::Open, "Open", kFilters, 2, start.view(), {&VideoEditor::on_open_picked, this}))
+  if (!dialog_->show(*manager(), FileDialog::Mode::Open, "Open", kFilters, kFilterCount, start.view(), {&VideoEditor::on_open_picked, this}))
     say("The Open dialog is already open for another window.");
 }
 
@@ -1726,7 +1743,7 @@ void VideoEditor::ask_save_as() {
   }
   String start(allocator());
   dialog_start(fs_, filesystem::layout::kVideo, ".tcvideo", true, &start);
-  if (!dialog_->show(*manager(), FileDialog::Mode::Save, "Save As", kFilters, 2, start.view(), {&VideoEditor::on_save_picked, this})) {
+  if (!dialog_->show(*manager(), FileDialog::Mode::Save, "Save As", kFilters, kFilterCount, start.view(), {&VideoEditor::on_save_picked, this})) {
     save_abandoned();
     say("The Save As dialog is already open for another window.");
   }
@@ -1789,9 +1806,22 @@ bool VideoEditor::read_document(StringView path) {
   }
   stop_player();
   const ConstByteView data = bytes.view();
-  const Status read = project_.from_xml(bytes_as_text(data));
+  const bool kdenlive = videoedit::kdenlive::is_project_name(path);
+  videoedit::kdenlive::Report report(allocator());
+  Status read = Status::Ok;
+  if (kdenlive) {
+    // A Kdenlive project is read into a project of its own first: the one open now stays as it was if the file cannot be read.
+    Project imported(allocator());
+    String xml(allocator());
+    read = videoedit::kdenlive::read(bytes_as_text(data), folder_of(path), &services_, &imported, &report);
+    if (read == Status::Ok) read = imported.to_xml(&xml) ? project_.from_xml(xml.view()) : Status::OutOfMemory;
+  } else {
+    read = project_.from_xml(bytes_as_text(data));
+  }
   if (read != Status::Ok) {
-    if (read == Status::BadFile) notify(NoticeKind::Error, "\"%1\" is not a video project, or it is damaged. Video Editor cannot open it.", name);
+    if (read == Status::BadFile && kdenlive)
+      notify(NoticeKind::Error, "\"%1\" is not a Kdenlive project, or it is damaged or holds nothing Video Editor can use. Video Editor cannot open it.", name);
+    else if (read == Status::BadFile) notify(NoticeKind::Error, "\"%1\" is not a video project, or it is damaged. Video Editor cannot open it.", name);
     else notify(NoticeKind::Error, "\"%1\" could not be opened. %2", name, file_advice(FileStatus::OutOfMemory, false));
     return false;
   }
@@ -1812,6 +1842,15 @@ bool VideoEditor::read_document(StringView path) {
     if (!m.path.empty() && fs_->stat(m.path.view(), &entry) != FileStatus::Ok) ++gone;
   }
   String message(allocator());
+  if (report.count()) {
+    // What could not be carried over from Kdenlive is said, not dropped in silence.
+    String lines(allocator());
+    static_cast<void>(report.text(&lines));
+    notify(NoticeKind::Warning, "\"%1\" was opened. Some of it is different in Video Editor:\n%2", name, lines.view());
+    static_cast<void>(last_report_.assign(lines.view()));
+  } else {
+    last_report_.clear();
+  }
   if (gone) {
     String count(allocator());
     count.append_uint(gone);
@@ -1840,7 +1879,10 @@ bool VideoEditor::write_document(StringView path) {
     return false;
   }
   String xml(allocator());
-  if (!project_.to_xml(&xml)) {
+  const bool kdenlive = videoedit::kdenlive::is_project_name(path);
+  videoedit::kdenlive::Report report(allocator());
+  const bool made = kdenlive ? videoedit::kdenlive::write(project_, folder_of(path), &xml, &report) == Status::Ok : project_.to_xml(&xml);
+  if (!made) {
     save_abandoned();
     notify(NoticeKind::Error, "\"%1\" could not be saved. %2", name_of(path), file_advice(FileStatus::OutOfMemory, true));
     return false;
@@ -1862,8 +1904,17 @@ bool VideoEditor::write_document(StringView path) {
   name_document(saved.view());
   project_.mark_saved();
   String message(allocator());
-  format_message(&message, "Saved \"%1\".", document_name());
+  format_message(&message, kdenlive ? StringView("Saved \"%1\" as a Kdenlive project.") : StringView("Saved \"%1\"."), document_name());
   say(message.view());
+  if (kdenlive && report.count()) {
+    // What Kdenlive shows differently is said - once for the same list, not at every save.
+    String lines(allocator());
+    static_cast<void>(report.text(&lines));
+    if (!lines.equals(last_report_.view())) {
+      notify(NoticeKind::Information, "\"%1\" is saved. Kdenlive will show some of it differently:\n%2", document_name(), lines.view());
+      static_cast<void>(last_report_.assign(lines.view()));
+    }
+  }
   document_saved();
   return true;
 }
