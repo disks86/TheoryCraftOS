@@ -111,6 +111,9 @@ class Adapter {
   void interrupt_clock() { device_.interrupt_clock(); }
   hardware::IGraphicsProcessingUnit* display() { return display_; }
   allocators::IAllocator& allocator() { return allocator_; }
+  // (Kernel::make_default_adapter: where the adapter now stands in the machine's list, and the screen it drives, when no process has the kernel open)
+  void set_index(uint32_t index) { index_ = index; }
+  void set_display(hardware::IGraphicsProcessingUnit* display) { display_ = display; }
 
   // --- Shaders and pipelines. kNotSupported when the device has no way to run the shader; kInvalidParameter for bad input.
   NtStatus create_shader(const ShaderDesc& desc, SharedPointer<ShaderObject>* out);

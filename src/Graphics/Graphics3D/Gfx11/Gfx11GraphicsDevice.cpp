@@ -619,4 +619,14 @@ bool Gfx11GraphicsDevice::submit(ICommandBuffer* commands) {
   return !in_pass;
 }
 
+bool Gfx11GraphicsDevice::present(IImage* image) {
+  auto* img = static_cast<Gfx11Image*>(image);
+  if (!img || !display_ || !(img->usage() & kImagePresent) || img->format() != Format::B8G8R8A8Unorm) [[unlikely]] return false;
+  const Extent2D e = img->extent();
+  // (the image's rows are `width` pixels of 0xAARRGGBB: the screen's own order)
+  display_->blit(0, 0, e.width, e.height, img->color().data(), e.width);
+  display_->present();
+  return true;
+}
+
 }  // namespace graphics

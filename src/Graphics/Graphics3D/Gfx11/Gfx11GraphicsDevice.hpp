@@ -27,11 +27,15 @@
 //
 // What it does not take (an image, pipeline or submit that needs it is refused): depth and stencil images (graphics 10 and later have no
 // linear depth surfaces; see AmdGfx11Draw.hpp), float formats, mip chains and texture kinds other than 2D, independent blending, lines and
-// points, instancing, queries. present() is refused: the card shows nothing through this device.
+// points, instancing, queries.
+//
+// present() shows a B8G8R8A8 image on the screen given with set_display (the firmware's framebuffer: the APU's own display engine is what
+// shows it), copied there by the CPU as the CPU renderer does; without a screen it is refused.
 #pragma once
 #include "Allocators/IAllocator.hpp"
 #include "Graphics/Graphics3D/CommandRecorder.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11Rings.hpp"
+#include "Hardware/GraphicsProcessingUnit/IGraphicsProcessingUnit.hpp"
 
 namespace graphics {
 
@@ -69,7 +73,9 @@ class Gfx11GraphicsDevice final : public IGraphicsDevice {
   void destroy_command_buffer(ICommandBuffer* commands) override;
 
   bool submit(ICommandBuffer* commands) override;
-  bool present(IImage*) override { return false; }
+  bool present(IImage* image) override;
+  // The screen present() shows images on (nullptr: none). Set before the device is shared, and it must outlive the device.
+  void set_display(hardware::IGraphicsProcessingUnit* display) { display_ = display; }
 
  private:
   struct Scratch;
@@ -84,6 +90,7 @@ class Gfx11GraphicsDevice final : public IGraphicsDevice {
   uint64_t draws_ = 0;
   const char* error_ = "";
   Scratch* scratch_ = nullptr;   // (buffers kept between draws; defined in the .cpp)
+  hardware::IGraphicsProcessingUnit* display_ = nullptr;
 };
 
 }  // namespace graphics

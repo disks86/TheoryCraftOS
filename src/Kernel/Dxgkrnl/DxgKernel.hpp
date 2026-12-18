@@ -188,6 +188,14 @@ class Kernel {
   uint32_t add_adapter(graphics::IGraphicsDevice& device, const AdapterConfig& config);
   uint32_t adapter_count();
   Adapter* adapter(uint32_t index);   // (diagnostics and tests)
+  // Puts adapter `index` first: the one every enumeration lists first, which is the one a program gets when it asks for none (D3D9's
+  // D3DADAPTER_DEFAULT, D3D11CreateDevice and D3D12CreateDevice with no adapter, EnumAdapters(0), Vulkan's first physical device). The others
+  // keep their order behind it and are numbered again; LUIDs and handles do not change. With `take_display`, an adapter without a screen of
+  // its own takes the screen of the one that was first (that one then has none), for a GPU whose outputs the firmware's framebuffer was
+  // showing: the screen is listed once, on the adapter that draws for it, as Windows does when the GPU's driver replaces the basic display
+  // driver. Only while no process has the kernel open, since a program that enumerated already holds its numbers: false then, or for an
+  // index past the last.
+  [[nodiscard]] bool make_default_adapter(uint32_t index, bool take_display);
   // Who sees what every adapter presents to the display (nullptr: no one). It must outlive the kernel, or be taken away first.
   void set_present_tap(IPresentTap* tap);
 
