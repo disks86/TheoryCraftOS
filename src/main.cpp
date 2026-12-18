@@ -3186,13 +3186,30 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
           using Step = hardware::AmdGfx11Device::Step;
           Entry bases(Level::Info, "GPU");
           bases.text("graphics register bases ").hex(r.gc_base0).text(", ").hex(r.gc_base1).text("; clear state ").dec(hardware::AmdGfx11Rings::clear_state_dwords()).text(" dwords");
-          ring("KIQ", r.kiq, r.step >= Step::KiqTest, r.step > Step::KiqTest);
+          // The MES: which KIQ ran (the MES's pipe 1, or the MEC's when the MES did not come up), and how far the scheduler got.
+          if (r.mes_tried) {
+            using MesStep = hardware::AmdGfx11Rings::MesStep;
+            using Kick = hardware::AmdGfx11Rings::Status::Kick;
+            static constexpr const char* kMesSteps[] = {"not started", "firmware too old", "its KIQ's ring test", "mapping the scheduler queue",
+                                                        "SET_HW_RESOURCES", "SET_HW_RESOURCES_1", "QUERY_SCHEDULER_STATUS", "SET_RESOURCES", "done"};
+            const auto& m = r.mes;
+            const uint32_t at = static_cast<uint32_t>(m.step);
+            Entry me(r.mes_used ? Level::Ok : Level::Warning, "GPU");
+            me.text(r.mes_used ? "MES: scheduling the kernel's queues, up in " : "MES: not used (failed at ").text(r.mes_used ? "" : at < 9 ? kMesSteps[at] : "?");
+            if (!r.mes_used) me.text("; the MEC's KIQ instead), after ");
+            me.dec(m.microseconds).text(" us; firmware ").hex(m.sched_version).text("/").hex(m.kiq_version).text(", CP_MES_CNTL ").hex(m.mes_cntl);
+            me.text(", ip ").hex(m.sched_ip).text("/").hex(m.kiq_ip).text("; scheduler active ").hex(m.sched_active).text(" pointers ").dec(m.sched_rptr);
+            me.text("/").dec(m.sched_wptr).text(", status ").dec(m.api_status).text(", fence ").dec(m.fence).text("; moved by ");
+            me.text(m.kick == Kick::Register ? "the register" : m.kick == Kick::Doorbell ? "the doorbell" : m.kick == Kick::Poll ? "write-pointer polling" : "nothing");
+            if (!r.mes_used) ring("MES KIQ", r.mes_kiq, true, r.mes.step != MesStep::KiqTest);
+          }
+          ring(r.mes_used ? "KIQ (MES pipe 1)" : "KIQ", r.kiq, r.step >= Step::KiqTest, r.step > Step::KiqTest);
           if (r.step >= Step::KiqTest) mec(r.kiq);
           ring("gfx ring 0", r.gfx, r.gfx_tested, r.gfx_tested && r.step != Step::GfxTest);
           if (r.step == Step::ComputeRing || r.compute_tested) {
             const auto& q = r.compute_load;
             Entry cm(q.q_active & 1 ? Level::Info : Level::Warning, "GPU");
-            cm.text("compute queue (MEC 1 pipe 0, loaded through its registers): active ").hex(q.q_active).text(" base ").hex(q.q_base);
+            cm.text(r.mes_used ? "compute queue (MEC 1 pipe 0, mapped by the MES): active " : "compute queue (MEC 1 pipe 0, loaded through its registers): active ").hex(q.q_active).text(" base ").hex(q.q_base);
             cm.text(" control ").hex(q.q_control).text(" MQD ").hex(q.q_mqd).text(" pointers ").dec(q.q_rptr).text("/").dec(q.q_wptr);
           }
           ring("compute ring", r.compute, r.compute_tested, r.compute_tested && r.compute.value == hardware::AmdGfx11Rings::kTestValue);

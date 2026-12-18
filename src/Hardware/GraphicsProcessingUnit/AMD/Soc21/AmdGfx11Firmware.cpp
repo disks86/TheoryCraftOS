@@ -164,4 +164,12 @@ uint32_t amd_gfx11_images(const AmdGfx11Files& f, ArrayView<AmdFirmwareImage> ou
   return c.result();
 }
 
+uint64_t amd_gfx11_mes_start(ConstByteView file) {
+  bool ok = true;
+  const uint16_t major = le16(file, kHeaderVersionMajor, &ok);
+  const uint32_t start_lo = le32(file, kCommonHeaderBytes + 24, &ok), start_hi = le32(file, kCommonHeaderBytes + 28, &ok);
+  if (!ok || major != 1) [[unlikely]] return 0;
+  return uint64_t{start_hi} << 32 | start_lo;
+}
+
 }  // namespace hardware

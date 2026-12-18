@@ -48,6 +48,10 @@ struct AmdFirmwareImage {
 constexpr uint32_t kAmdGfx11MostImages = 20;
 uint32_t amd_gfx11_images(const AmdGfx11Files& files, ArrayView<AmdFirmwareImage> out, const char** problem);
 
+// Where a MES file's program starts (mes_firmware_header_v1_0's mes_uc_start_addr, a byte address in the MES's own space), or 0 if the file
+// is too short or has another header version.
+uint64_t amd_gfx11_mes_start(ConstByteView file);
+
 // The table of contents in psp_14_0_1_toc.bin (psp header 1.0): the bytes LOAD_TOC is given. Empty if the file is damaged.
 ConstByteView amd_psp_toc_image(ConstByteView file);
 

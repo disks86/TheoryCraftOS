@@ -32,11 +32,12 @@ namespace hardware {
 // The graphics engine of a graphics 11.5 APU (Strix Point, Strix Halo, Krackan) brought up the way amdgpu does with PSP loading: the PSP's ring,
 // the table of contents, the trusted memory region, every SDMA, CP, MES, IMU and RLC image, RLC autoload, and the wait until the RLC says the
 // engine has booted (RLC_RLCS_BOOTLOAD_STATUS) with the command processor idle (CP_STAT). Then gfx_v11_0_hw_init's next steps for the kernel's own
-// rings: the graphics hub, the RLC's clear state, the gfx ring with its ring test and SDMA 0's ring with its test (AmdGfx11Rings). Compute queues
-// (KIQ, MES) and interrupts are not set up yet.
+// rings (AmdGfx11Rings): the graphics hub, the RLC's clear state, then the MES as amdgpu runs graphics 11 (its KIQ on pipe 1 maps the scheduler
+// on pipe 0, which maps the kernel's gfx and compute queues), or the MEC's KIQ when the MES does not come up; the gfx rings, a compute queue with
+// an IB and a shader dispatch, and SDMA 0, each with its test. Interrupts are not set up yet.
 class AmdGfx11Device {
  public:
-  enum class Step : uint8_t { None, Blocks, Memory, Psp, Toc, Tmr, Firmware, Autoload, Smu, Bootload, GraphicsHub, ClearState, KiqRing, KiqTest, GfxRing, GfxTest, ComputeRing, ComputeTest, ComputeIb, Dispatch, SdmaRing, SdmaTest, Done };
+  enum class Step : uint8_t { None, Blocks, Memory, Psp, Toc, Tmr, Firmware, Autoload, Smu, Bootload, GraphicsHub, ClearState, KiqRing, KiqTest, GfxRing, GfxTest, ComputeRing, ComputeTest, ComputeIb, Dispatch, SdmaRing, SdmaTest, Mes, Done };
   static const char* step_name(Step step);
 
   struct Report {
@@ -61,6 +62,11 @@ class AmdGfx11Device {
     AmdGfx11Rings::Status compute_load, compute, ib, dispatch;   // compute_load: the queue's HQD once loaded
     bool gfx_tested = false, compute_tested = false, ib_tested = false, dispatch_tested = false;
     bool sdma_tested = false;              // (SDMA is tried even when the gfx ring failed)
+    // The MES (tried first, as amdgpu runs graphics 11): how far it got, and its KIQ's test. If it failed, the MEC's KIQ was used instead and
+    // `kiq` is that one's test; the MES's failure is then reported only if nothing else failed.
+    AmdGfx11Rings::MesReport mes;
+    AmdGfx11Rings::Status mes_kiq;
+    bool mes_tried = false, mes_used = false;
     bool doorbells = false;                // the doorbell page was mapped
     uint32_t nbio_doorbell_before = 0, nbio_doorbell_after = 0;   // RCC_DEV0_EPF0_0_RCC_DOORBELL_APER_EN
   };

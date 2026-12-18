@@ -17,39 +17,13 @@
  */
 
 #include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11Rings.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11RingsDetail.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11ClearState.hpp"
 
 namespace hardware {
 
 namespace {
-// PM4 type-3 packets (nvd.h).
-constexpr uint32_t packet3(uint32_t op, uint32_t count) { return 3u << 30 | (op & 0xFF) << 8 | (count & 0x3FFF) << 16; }
-constexpr uint32_t kNop = 0x10, kClearState = 0x12, kContextControl = 0x28, kPreambleCntl = 0x4A, kSetContextReg = 0x69, kSetUconfigReg = 0x79;
-constexpr uint32_t kPreambleBeginClearState = 2u << 28, kPreambleEndClearState = 3u << 28;
-constexpr uint32_t kSetContextRegStart = 0xa000, kSetUconfigRegStart = 0xc000;
-constexpr uint32_t kGfxNop = packet3(kNop, 0x3FFF);   // the one-dword NOP the gfx ring pads with
-constexpr uint32_t kGfxAlignMask = 0xff, kSdmaAlignMask = 0xf;
-constexpr uint32_t kMaxHwContexts = 8;
-// SDMA 6 packets (sdma_v6_0_0_pkt_open.h).
-constexpr uint32_t kSdmaOpNop = 0, kSdmaOpWrite = 2, kSdmaSubopWriteLinear = 0;
-// SDMA_UTCL1_PAGE policies (sdma_common.h): reads CACHE_READ_POLICY_L2__NOA, writes CACHE_WRITE_POLICY_L2__BYPASS, and LLC_NOALLOC.
-constexpr uint32_t kSdmaReadPolicy = 2, kSdmaWritePolicy = 3, kSdmaLlcNoalloc = 1u << 24;
-// amdgpu's usec_timeout (AMDGPU_MAX_USEC_TIMEOUT): the ring tests and the CP_STAT wait.
-constexpr uint64_t kTimeoutUs = 100000;
-// The write-back block's slots (bytes): 64-bit pointers, then the SDMA test's target.
-constexpr uint64_t kGfxRptrSlot = 0, kGfxWptrSlot = 8, kSdmaRptrSlot = 16, kSdmaWptrSlot = 24, kSdmaTestSlot = 32, kGfx1RptrSlot = 40, kGfx1WptrSlot = 48,
-                   kKiqRptrSlot = 56, kKiqWptrSlot = 64, kComputeRptrSlot = 72, kComputeWptrSlot = 80, kIbTestSlot = 88, kFenceSlot = 96;
-// WRITE_DATA's control word for the KIQ (gfx_v11_0_ring_emit_wreg): a register, no address increment.
-constexpr uint32_t kKiqWriteDataControl = 1u << 16;
-// MAP_QUEUES' engine selection for gfx (gfx11_kiq_map_queues: ME 0, engine 4).
-constexpr uint32_t kGfxEngineSel = 4;
-constexpr uint32_t kMecMe1Halt = 1u << 30, kMecMe2Halt = 1u << 28;   // CP_MEC_CNTL
-
-constexpr uint32_t set_field(uint32_t value, uint32_t mask, uint32_t shift, uint32_t field) { return (value & ~mask) | ((field << shift) & mask); }
-constexpr uint32_t lo(uint64_t v) { return static_cast<uint32_t>(v); }
-constexpr uint32_t hi(uint64_t v) { return static_cast<uint32_t>(v >> 32); }
-constexpr uint32_t log2_of(uint32_t power_of_two) { return static_cast<uint32_t>(__builtin_ctz(power_of_two)); }
-
+using namespace gfx11;
 // The clear state as amdgpu writes it into the RLC's buffer and the gfx ring (amdgpu_gfx_csb_preamble_start, amdgpu_gfx_csb_data_parser,
 // PA_SC_TILE_STEERING_OVERRIDE, amdgpu_gfx_csb_preamble_end). `out(dword)` is called once per dword.
 template <typename Out>
@@ -88,16 +62,6 @@ bool AmdGfx11Rings::bases_valid() const {
          address(kComputeNumThreadX) >= kSetShRegStart;
 }
 
-template <typename F>
-bool AmdGfx11Rings::poll(uint64_t us, F done) {
-  const uint64_t start = now();
-  for (uint64_t polls = 0;; ++polls) {
-    if (done()) return true;
-    const uint64_t spent = clock_ ? now() - start : polls;
-    if (spent >= us) return false;
-  }
-}
-
 bool AmdGfx11Rings::allocate_writeback() {
   if (writeback_.valid()) return true;
   writeback_ = memory_.allocate(4096, 4096);
@@ -112,8 +76,8 @@ void AmdGfx11Rings::emit(Ring& ring, uint32_t dword) {
 }
 
 void AmdGfx11Rings::commit(Ring& ring) {
-  const uint32_t pad = (kGfxAlignMask + 1 - (ring.wptr & kGfxAlignMask)) & kGfxAlignMask;
-  for (uint32_t i = 0; i < pad; ++i) emit(ring, kGfxNop);
+  const uint32_t pad = (ring.align_mask + 1 - (ring.wptr & ring.align_mask)) & ring.align_mask;
+  for (uint32_t i = 0; i < pad; ++i) emit(ring, ring.nop);
   memory_.write32(writeback_, ring.wptr_slot, lo(ring.wptr));
   memory_.write32(writeback_, ring.wptr_slot + 4, hi(ring.wptr));
   __atomic_thread_fence(__ATOMIC_SEQ_CST);   // the ring's dwords before the pointer that publishes them (amdgpu's mb())
@@ -138,31 +102,6 @@ void AmdGfx11Rings::kick(Ring& ring, Status::Kick how) {
     case Status::Kick::None:
       break;
   }
-}
-
-template <typename F>
-AmdGfx11Rings::Status::Kick AmdGfx11Rings::settle(Ring& ring, F done) {
-  // The way that worked before was used by commit; when it does not work this time (on the Framework Desktop the KIQ once missed a doorbell
-  // after taking two), the others are tried too, and the one that works becomes the ring's way.
-  const Status::Kick used = ring.way != Status::Kick::None ? ring.way
-                            : doorbells_.valid()           ? Status::Kick::Doorbell
-                            : ring.me                      ? Status::Kick::Poll
-                                                           : Status::Kick::Register;
-  if (poll(kTimeoutUs, done)) {
-    ring.way = used;
-    return used;
-  }
-  // The ways in amdgpu's order of preference: the doorbell, then (the MEC only) write-pointer polling, then the register.
-  constexpr Status::Kick kWays[] = {Status::Kick::Doorbell, Status::Kick::Poll, Status::Kick::Register};
-  for (Status::Kick way : kWays) {
-    if (way == used || (way == Status::Kick::Doorbell && !doorbells_.valid()) || (way == Status::Kick::Poll && ring.me == 0)) continue;
-    kick(ring, way);
-    if (poll(kTimeoutUs, done)) {
-      ring.way = way;
-      return way;
-    }
-  }
-  return Status::Kick::None;
 }
 
 void AmdGfx11Rings::commit_sdma() {
@@ -223,7 +162,7 @@ void AmdGfx11Rings::dump_mec(Status* s) {
   s->cpc_stalled1 = read(kCpCpcStalledStat1);
   s->mec_cntl = read(kCpMecCntl);
   s->poll_cntl = read(kCpPqWptrPollCntl);
-  select(kKiqMe, kKiqPipe, kKiqQueue, 0);
+  select(kiq_.me, kiq_.pipe, 0, 0);
   s->hqd_active = read(kCpHqdActive);
   s->rptr = read(kCpHqdPqRptr);
   s->wptr = read(kCpHqdPqWptrLo);
@@ -279,7 +218,8 @@ void AmdGfx11Rings::init_constants() {
 }
 
 bool AmdGfx11Rings::allocate_ring(Ring& ring, uint32_t bytes, uint64_t rptr_slot, uint64_t wptr_slot) {
-  ring.buffer = memory_.allocate(bytes, 4096);
+  // (A ring set up again, after a bring-up that was given up, keeps its memory.)
+  if (!ring.buffer.valid() || ring.buffer.bytes < bytes) ring.buffer = memory_.allocate(bytes, 4096);
   if (!ring.buffer.valid()) [[unlikely]] return false;
   memory_.fill(ring.buffer, 0, ring.buffer.bytes, 0);
   ring.mask = bytes / 4 - 1;
@@ -291,7 +231,7 @@ bool AmdGfx11Rings::allocate_ring(Ring& ring, uint32_t bytes, uint64_t rptr_slot
 }
 
 bool AmdGfx11Rings::allocate_page(AmdCarveOut::Block& block, uint32_t bytes) {
-  block = memory_.allocate(bytes, 4096);
+  if (!block.valid() || block.bytes < bytes) block = memory_.allocate(bytes, 4096);
   if (!block.valid()) [[unlikely]] return false;
   memory_.fill(block, 0, block.bytes, 0);
   return true;
@@ -380,15 +320,16 @@ void AmdGfx11Rings::init_hqd_registers(const Ring& ring, bool first) {
   write(kCpPqStatus, read(kCpPqStatus) | 0x2);   // DOORBELL_ENABLE
 }
 
-AmdGfx11Rings::Error AmdGfx11Rings::start_kiq() {
-  if (kiq_on_ || cp_on_ || !bases_valid()) [[unlikely]] return Error::BadState;
+AmdGfx11Rings::Error AmdGfx11Rings::start_kiq(bool mes) {
+  if (kiq_on_ || cp_on_ || !bases_valid() || (mes && (mes_start_[0] == 0 || mes_start_[1] == 0))) [[unlikely]] return Error::BadState;
   if (!allocate_writeback()) [[unlikely]] return Error::NoMemory;
   if (!allocate_ring(kiq_, kKiqRingBytes, kKiqRptrSlot, kKiqWptrSlot) || !allocate_page(kiq_.mqd, kMqdBytes) || !allocate_page(kiq_eop_, kEopBytes))
       [[unlikely]]
     return Error::NoMemory;
-  kiq_.me = kKiqMe;
-  kiq_.pipe = kKiqPipe;
-  kiq_.doorbell = kKiqDoorbellIndex;
+  kiq_.me = mes ? kMesMe : kKiqMe;
+  kiq_.pipe = mes ? kMesKiqPipe : kKiqPipe;
+  kiq_.doorbell = mes ? kMesKiqDoorbellIndex : kKiqDoorbellIndex;
+  mes_kiq_ = mes;
   init_constants();
   me_cntl_before_ = read(kCpMeCntl);
   cp_stat_before_ = read(kCpStat);
@@ -405,6 +346,18 @@ AmdGfx11Rings::Error AmdGfx11Rings::start_kiq() {
   cp_on_ = true;
   (void)poll(kTimeoutUs, [&] { return read(kCpStat) == 0; });
   cp_stat_started_ = read(kCpStat);
+
+  if (mes) {
+    // mes_v11_0_kiq_hw_init: the MES's pipes started at their programs, the RLC told that the KIQ is the MES's pipe 1 (mes_v11_0_kiq_setting),
+    // and the KIQ's queue loaded through its registers (mes_v11_0_queue_init for AMDGPU_MES_KIQ_PIPE). SET_RESOURCES waits for the scheduler.
+    if (!allocate_page(mes_eop_, kMesEopBytes)) [[unlikely]] return Error::NoMemory;
+    mes_enable(true);
+    write(kRlcCpSchedulers, ((read(kRlcCpSchedulers) & 0xFFFFFF00u) | kMesMe << 5 | kMesKiqPipe << 3) | 0x80);
+    init_mes_mqd(kiq_, kiq_eop_);
+    init_mes_hqd_registers(kiq_);
+    kiq_on_ = true;
+    return Error::None;
+  }
 
   // gfx_v11_0_kiq_setting: tell the RLC which queue is the KIQ; then gfx_v11_0_kiq_init_queue.
   write(kRlcCpSchedulers, ((read(kRlcCpSchedulers) & 0xFFFFFF00u) | kKiqMe << 5 | kKiqPipe << 3 | kKiqQueue) | 0x80);
@@ -479,10 +432,11 @@ void AmdGfx11Rings::init_gfx_mqd(Ring& ring) {
 }
 
 void AmdGfx11Rings::map_queue(const Ring& ring) {
-  // gfx11_kiq_map_queues for a gfx ring: queue 0 of its pipe on ME 0, engine 4, one queue.
+  // gfx11_kiq_map_queues: queue 0 of the ring's pipe, one queue; a gfx ring on ME 0, engine 4; the MES's scheduler queue on ME 2, engine 5.
   const uint64_t mqd = ring.mqd.mc, wptr = writeback_.mc + ring.wptr_slot;
+  const bool mes = ring.me == kMesMe;
   emit(kiq_, packet3(kOpMapQueues, 5));
-  emit(kiq_, 0u << 13 | ring.pipe << 16 | ring.me << 18 | kGfxEngineSel << 26 | 1u << 29);
+  emit(kiq_, 0u << 13 | ring.pipe << 16 | (mes ? kMesMapMe : ring.me) << 18 | (mes ? kMesEngineSel : kGfxEngineSel) << 26 | 1u << 29);
   emit(kiq_, ring.doorbell << 2);
   emit(kiq_, lo(mqd));
   emit(kiq_, hi(mqd));
@@ -513,11 +467,19 @@ AmdGfx11Rings::Error AmdGfx11Rings::start_gfx() {
   // gfx_v11_0_cp_async_gfx_ring_resume: the MQDs, then amdgpu_gfx_enable_kgq: MAP_QUEUES for both and a KIQ ring test so they are mapped.
   init_gfx_mqd(gfx_);
   init_gfx_mqd(gfx1_);
-  map_queue(gfx_);
-  map_queue(gfx1_);
-  Status mapped;
-  const Error e = kiq_round(&mapped);
-  if (e != Error::None) [[unlikely]] return e;
+  if (mes_on_) {
+    // amdgpu_gfx_enable_kgq with the MES mapping kernel queues: ADD_QUEUE (map_legacy_kq) for each.
+    MesReport added;
+    Error e = mes_add_queue(gfx_, kMesQueueTypeGfx, &added);
+    if (e == Error::None) e = mes_add_queue(gfx1_, kMesQueueTypeGfx, &added);
+    if (e != Error::None) [[unlikely]] return e;
+  } else {
+    map_queue(gfx_);
+    map_queue(gfx1_);
+    Status mapped;
+    const Error e = kiq_round(&mapped);
+    if (e != Error::None) [[unlikely]] return e;
+  }
   gfx_on_ = true;
 
   // gfx_v11_0_cp_gfx_start: the contexts, the clear state through ring 0, and CLEAR_STATE alone through ring 1.
@@ -573,8 +535,20 @@ AmdGfx11Rings::Error AmdGfx11Rings::start_compute(Status* loaded) {
   compute_.me = kComputeMe;
   compute_.pipe = kComputePipe;
   compute_.doorbell = kComputeDoorbellIndex;
-  // The queue is loaded through its HQD registers, as the KIQ is (gfx_v11_0_compute_mqd_init, active, then gfx_v11_0_kiq_init_register with
-  // its queue selected), not with the KIQ's MAP_QUEUES. On graphics 11.5.1 the MEC's KIQ stops for good at a compute MAP_QUEUES, before or
+  if (mes_on_) {
+    // amdgpu_gfx_mes_enable_kcq: the MQD as gfx_v11_0_kcq_init_queue writes it (not active: ADD_QUEUE loads it), then ADD_QUEUE with
+    // map_legacy_kq.
+    init_compute_mqd(compute_, compute_eop_, false);
+    MesReport added;
+    const Error e = mes_add_queue(compute_, kMesQueueTypeCompute, &added);
+    dump_compute_hqd(loaded);
+    if (e != Error::None) [[unlikely]] return e;
+    compute_on_ = true;
+    compute_by_mes_ = true;
+    return (loaded->q_active & 1) ? Error::None : Error::Timeout;
+  }
+  // Without the MES the queue is loaded through its HQD registers, as the KIQ is (gfx_v11_0_compute_mqd_init, active, then
+  // gfx_v11_0_kiq_init_register with its queue selected), not with the KIQ's MAP_QUEUES. On graphics 11.5.1 the MEC's KIQ stops for good at a compute MAP_QUEUES, before or
   // after mapping the gfx queues (the Framework Desktop, four runs), though the packet and the MQD are amdgpu's; amdgpu never sends it on
   // graphics 11, where amdgpu_gfx_enable_kcq has the MES map compute queues.
   init_compute_mqd(compute_, compute_eop_, true);
@@ -836,7 +810,18 @@ void AmdGfx11Rings::stop() {
     write(kSdmaF32Cntl, set_field(read(kSdmaF32Cntl), 0x1, 0, 1));
     sdma_on_ = false;
   }
-  if (compute_on_) {
+  if (mes_on_) {
+    // amdgpu_gfx_disable_kcq and _kgq with the MES: REMOVE_QUEUE (unmap_legacy_queue) for each kernel queue it mapped.
+    MesReport removed;
+    if (compute_on_ && compute_by_mes_) (void)mes_remove_queue(compute_, kMesQueueTypeCompute, &removed);
+    if (gfx_on_) {
+      (void)mes_remove_queue(gfx_, kMesQueueTypeGfx, &removed);
+      (void)mes_remove_queue(gfx1_, kMesQueueTypeGfx, &removed);
+    }
+    gfx_on_ = false;
+    compute_on_ = false;
+  }
+  if (compute_on_ && !compute_by_mes_) {
     // The compute queue was loaded through its registers, so it is dequeued through them (gfx_v11_0_kiq_init_register's dequeue).
     select(kComputeMe, kComputePipe, kComputeQueue, 0);
     write(kCpHqdDequeueRequest, 1);
@@ -853,7 +838,9 @@ void AmdGfx11Rings::stop() {
   }
   gfx_on_ = false;
   compute_on_ = false;
+  compute_by_mes_ = false;
   kiq_on_ = false;
+  mes_stop();
   if (cp_on_) {
     // gfx_v11_0_cp_enable(false): the ME and PFP halted (waiting for CP_STAT to clear), then the MEC's two micro-engines.
     write(kCpMeCntl, read(kCpMeCntl) | 1u << 26 | 1u << 28);
