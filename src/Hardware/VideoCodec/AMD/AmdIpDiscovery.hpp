@@ -40,6 +40,14 @@ struct AmdIpInstance {
 
 constexpr uint32_t kAmdMaxVcnInstances = 4;
 
+// One block of the table, whatever kind it is: its hardware ID (kAmdHwId*), version and register bases.
+struct AmdIpBlock {
+  uint16_t hw_id = 0;
+  AmdIpVersion version;
+  AmdIpInstance instance;
+};
+constexpr uint32_t kAmdMaxIpBlocks = 96;   // (Strix Halo lists about 50; a table with more keeps the first ones here, the counts above still cover all)
+
 struct AmdIpDiscoveryInfo {
   bool valid = false;            // a table with the right signatures and a layout that holds together was found
   bool checksum_ok = false;      // the table's own checksum matches (a mismatch is reported, not fatal: the layout checks above still apply)
@@ -52,9 +60,27 @@ struct AmdIpDiscoveryInfo {
   AmdIpVersion vcn;              // version of the first instance
   AmdIpInstance vcn_engine[kAmdMaxVcnInstances];   // the first kAmdMaxVcnInstances of them, in table order: where each one's registers are
   uint32_t sdma_instances = 0;   // DMA engines
+  uint32_t block_count = 0;      // blocks stored in `blocks`, in table order
+  AmdIpBlock blocks[kAmdMaxIpBlocks];
+
+  // The block with that hardware ID and instance number, or nullptr.
+  const AmdIpBlock* find(uint16_t hw_id, uint8_t instance = 0) const {
+    for (uint32_t i = 0; i < block_count; ++i)
+      if (blocks[i].hw_id == hw_id && blocks[i].instance.instance == instance) return &blocks[i];
+    return nullptr;
+  }
 };
 
 // The hardware IDs of the blocks the probe counts (as the amdgpu driver names them).
+constexpr uint16_t kAmdHwIdMp1 = 1;      // the SMU
+constexpr uint16_t kAmdHwIdSmuio = 4;
+constexpr uint16_t kAmdHwIdMmhub = 34;
+constexpr uint16_t kAmdHwIdAthub = 35;
+constexpr uint16_t kAmdHwIdOsssys = 40;  // the interrupt handler (IH)
+constexpr uint16_t kAmdHwIdHdp = 41;
+constexpr uint16_t kAmdHwIdNbif = 108;   // the PCI Express interface (NBIO)
+constexpr uint16_t kAmdHwIdMp0 = 255;    // the PSP
+constexpr uint16_t kAmdHwIdDmu = 271;    // the display engine (DCN)
 constexpr uint16_t kAmdHwIdGc = 11;
 constexpr uint16_t kAmdHwIdVcn = 12;   // UVD and VCN share the ID
 constexpr uint16_t kAmdHwIdSdma0 = 42;

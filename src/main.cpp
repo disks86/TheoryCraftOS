@@ -287,11 +287,11 @@
 #include "KernelDemo.hpp"
 #include "NetworkDemo.hpp"
 #include "NetworkStackDemo.hpp"
-#include "NpuDemo.hpp"
 #include "StorageDemo.hpp"
 #include "ThreadSafetyDemo.hpp"
 #include "UtilityDemo.hpp"
 #endif
+#include "NpuDemo.hpp"   // (also outside the demos: the NPU benchmark of a hardware test)
 #if defined(TCOS_USERMODE_DEMO) || defined(TCOS_WINE_TEST_PROGRAM)
 #include "UserModeDemo.hpp"
 #endif
@@ -1104,6 +1104,11 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     const kernel::PageTables& tables;
     MmioRegisterMapper(hardware::MmioMapper& m, const kernel::PageTables& t) : mapper(m), tables(t) {}
     bool map_registers(uint64_t physical, uint64_t length, hardware::MmioRegion* region) override { return mapper.ensure_mapped(physical, length, region); }
+    bool map_uncached(uint64_t physical, uint64_t length, hardware::MmioRegion* region) override {
+      kernel::PageMapping after;
+      return mapper.map(physical, length, hardware::MmioKind::Registers, region) && tables.query(physical, &after) && after.attributes.cache == kernel::CacheMode::Uncached &&
+             tables.query(physical + length - 1, &after) && after.attributes.cache == kernel::CacheMode::Uncached;
+    }
     bool combine_writes(uint64_t physical, uint64_t length) override {
       kernel::PageMapping before, after;
       hardware::MmioRegion region;
@@ -1213,15 +1218,27 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   hardware::SystemGpu system_gpu(st, pci, shared_allocator, paging_ok ? &register_mapper : nullptr);
   hardware::IGraphicsProcessingUnit* gpu = system_gpu.gpu();
   if (gpu) {
-    // Switch to 1024x768 if the GPU offers it - or, for a virtual display (a virtual machine's window, QEMU's xres/yres), to the size the host gave
-    // it, as a Linux guest does. The screen is cleared by a mode change, so do it before anything is printed.
+    // Switch to the monitor's own best mode (its EDID's native timing) if the GPU offers it, as Windows does; for a virtual display (a virtual machine's
+    // window, QEMU's xres/yres) to the size the host gave it, as a Linux guest does; else to 1024x768. The screen is cleared by a mode change, so do it
+    // before anything is printed.
     uint32_t want_width = 1024, want_height = 768;
     if (hardware::IMonitorSource* source = gpu->monitor_source()) {
       hardware::ConnectorInfo first;
-      if (source->connector_count() && source->connector_info(0, &first) && first.connected && first.type == hardware::ConnectorType::Virtual &&
-          first.preferred_width && first.preferred_height) {
-        want_width = first.preferred_width;
-        want_height = first.preferred_height;
+      if (source->connector_count() && source->connector_info(0, &first) && first.connected) {
+        if (first.type == hardware::ConnectorType::Virtual && first.preferred_width && first.preferred_height) {
+          want_width = first.preferred_width;
+          want_height = first.preferred_height;
+        } else {
+          uint8_t edid_bytes[512];
+          const uint32_t edid_size = source->read_edid(0, ByteView(edid_bytes));
+          hardware::EdidInfo edid;
+          hardware::EdidTiming native;
+          if (edid_size && hardware::parse_edid(ConstByteView(edid_bytes).first(edid_size), &edid) && edid.best_timing(&native) &&
+              native.width <= hardware::SystemMonitors::kMaxMonitorWidth && native.height <= hardware::SystemMonitors::kMaxMonitorHeight) {
+            want_width = native.width;
+            want_height = native.height;
+          }
+        }
       }
     }
     // (a host size the GPU has no mode for, or a mode it refuses: 1024x768 as for a real monitor)
@@ -1237,7 +1254,11 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     show_boot_logo(shared_allocator);
     console::puts("TheoryCraftOS: initializing hardware\n");
     bootlog::replay();  // the mode change cleared what was logged so far
-    Entry(Level::Ok, "GPU").text(gpu->name()).text(", ").dec(gpu->width()).text("x").dec(gpu->height()).text(", ").dec(gpu->mode_count()).text(" modes");
+    {
+      Entry e(Level::Ok, "GPU");
+      e.text(gpu->name()).text(", ").dec(gpu->width()).text("x").dec(gpu->height()).text(", ").dec(gpu->mode_count()).text(" modes");
+      if (gpu->width() != want_width || gpu->height() != want_height) e.text(" (the monitor's ").dec(want_width).text("x").dec(want_height).text(" is not one of them)");
+    }
     if (hardware::AmdGpu* amd = system_gpu.amd_gpu())
       Entry(amd->native_available() ? Level::Ok : Level::Info, "GPU").text(amd->native_available() ? "display engine: own framebuffer in video memory (AMD DCN 1.0), the firmware sets the modes" : "firmware framebuffer (own framebuffer needs a Raven-family APU)");
     if (hardware::IntelGpu* intel = system_gpu.intel_gpu())
@@ -1825,6 +1846,38 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   video_codecs.set_bar_sizer(paging_ok ? &bar_sizer : nullptr);  // AMD GPUs: read the IP discovery table at the end of video memory
   video_codecs.set_mmio(paging_ok ? &register_mapper : nullptr);  // Intel GPUs: look at the video boxes (sessions still run on the CPU)
   video_codecs.initialize();
+  // A SOC21 Radeon (RDNA 3, 3.5): what its firmware left running, for the graphics bring-up (read only).
+  if (const hardware::AmdSoc21State soc = video_codecs.probe_amd_soc21(); soc.valid) {
+    auto version = [](Entry& e, const char* name, const hardware::AmdIpVersion& v) { e.text(name).dec(v.major).text(".").dec(v.minor).text(".").dec(v.revision); };
+    auto reg = [](Entry& e, const char* name, const hardware::AmdSoc21Register& r) {
+      e.text(" ").text(name).text("=");
+      if (r.read) e.hex(r.value);
+      else e.text("-");
+    };
+    {
+      Entry e(Level::Info, "GPU");
+      version(e, "blocks: GC ", soc.gc), version(e, ", PSP ", soc.psp), version(e, ", SMU ", soc.smu), version(e, ", SDMA ", soc.sdma);
+      version(e, ", IH ", soc.ih), version(e, ", MMHUB ", soc.mmhub), version(e, ", DCN ", soc.dcn), version(e, ", NBIO ", soc.nbio);
+    }
+    {
+      Entry e(Level::Info, "GPU");
+      e.text("firmware:");
+      reg(e, "PSP64", soc.psp_c2pmsg_64), reg(e, "PSP81", soc.psp_c2pmsg_81), reg(e, "PSP35", soc.psp_c2pmsg_35), reg(e, "SMU90", soc.smu_c2pmsg_90);
+      reg(e, "FB", soc.fb_location_base), reg(e, "-", soc.fb_location_top), reg(e, "FBOFF", soc.fb_offset);
+      reg(e, "AGP", soc.agp_base), reg(e, "BOT", soc.agp_bottom), reg(e, "TOP", soc.agp_top);
+    }
+    {
+      Entry e(Level::Info, "GPU");
+      e.text("engines:");
+      reg(e, "GRBM", soc.grbm_status), reg(e, "GRBM2", soc.grbm_status2), reg(e, "CP", soc.cp_stat), reg(e, "ME", soc.cp_me_cntl);
+      reg(e, "MEC", soc.cp_mec_rs64_cntl), reg(e, "MES", soc.cp_mes_cntl), reg(e, "RLC", soc.rlc_cntl), reg(e, "RLCST", soc.rlc_stat);
+    }
+    {
+      Entry e(Level::Info, "GPU");
+      e.text("engines:");
+      reg(e, "IMU", soc.imu_core_ctrl), reg(e, "SDMA", soc.sdma0_f32_cntl), reg(e, "SDMARB", soc.sdma0_queue0_rb_cntl), reg(e, "IH", soc.ih_rb_cntl);
+    }
+  }
   for (uint32_t i = 0; i < video_codecs.count(); ++i) {
     hardware::IVideoCodecDevice& codec_device = *video_codecs.at(i);
     const hardware::VideoCodecInfo& info = codec_device.info();
@@ -2549,6 +2602,13 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
             system_npu.start_amd_device(pci, &register_mapper, shared_allocator, amd_npu_firmware.view(), amd_npu_certificate.view(), &clock);
         Entry(amd_npu_error == hardware::AmdXdnaError::None && system_npu.npu().computes_in_hardware() ? Level::Ok : Level::Warning, "NPU")
             .text("firmware ").text(amd_npu_firmware_name.c_str()).text(": ").text(system_npu.description());
+        // On a test machine (scripts/hil-run.py): how fast it multiplies, against the CPU, at the size of a large language model's layer.
+        if (hardware_test.active() && system_npu.npu().computes_in_hardware()) {
+          const NpuBenchmark bench = run_npu_benchmark(system_npu.npu(), system_npu.cpu_npu(), shared_allocator, clock, 4096, 4096, 64);
+          Entry(bench.ran && bench.correct ? Level::Info : Level::Warning, "NPU")
+              .text("4096x4096 by 64 vectors: NPU ").dec(bench.npu_us).text(" us (").dec(bench.npu_mops()).text(" MOPS), CPU ").dec(bench.cpu_us)
+              .text(" us (").dec(bench.cpu_mops()).text(" MOPS)").text(bench.ran ? (bench.correct ? ", same sums" : ", SUMS DIFFER") : ", did not run");
+        }
       }
     }
 #endif
@@ -3044,6 +3104,45 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       hardware::IVideoCodecDevice& planned_device = *video_codecs.at(i);
       const bool planned = planned_device.plan_engine(engine_environment);
       if (planned_device.plan_status()[0]) Entry(planned ? Level::Ok : Level::Warning, "Firmware").text(planned_device.name()).text(": ").text(planned_device.plan_status());
+    }
+    // The graphics engine of a graphics 11.5 APU (Strix Halo): its firmware loaded through the PSP and the RLC started, as amdgpu does. The firmware's
+    // framebuffer is kept out of the memory the PSP is given. Set false to leave the engine to the firmware (off).
+    constexpr bool kStartAmdGraphics = true;
+    if (kStartAmdGraphics && clock_ok && paging_ok) {
+      uint64_t fb_base = 0, fb_bytes = 0;
+      if (gpu) gpu->framebuffer_range(&fb_base, &fb_bytes);
+      const hardware::SystemVideoCodecs::AmdGfx11Start gfx = video_codecs.start_amd_gfx11(explorer_files.file_system(), fb_base, fb_bytes, &clock);
+      if (gfx.tried) {
+        const hardware::AmdGfx11Device::Report& r = gfx.report;
+        const bool up = r.step == hardware::AmdGfx11Device::Step::Done;
+        Entry e(up ? Level::Ok : Level::Warning, "GPU");
+        e.text("graphics engine: ");
+        if (gfx.skipped[0] && r.step == hardware::AmdGfx11Device::Step::None) {
+          e.text("not started: ").text(gfx.skipped);
+          if (r.image[0]) e.text(" (").text(r.image).text(")");
+        } else {
+          e.text(up ? "running" : "stopped at ").text(up ? "" : hardware::AmdGfx11Device::step_name(r.step));
+          if (!up) e.text(" (").text(hardware::amd_psp_error_name(r.error)).text(", PSP status ").hex(r.psp_status).text(r.image[0] ? ", " : "").text(r.image).text(")");
+          e.text("; trusted OS sign of life ").hex(r.sos_version).text(", TMR ").dec(r.tmr_bytes >> 10).text(" KiB at ").hex(r.tmr_mc);
+          e.text(", ").dec(r.images).text(" images, SMU ").hex(r.smu_response).text(", RLC ").hex(r.bootload_status).text(", CP ").hex(r.cp_stat).text(", ").dec(r.microseconds / 1000).text(" ms");
+          e.text("; window ").dec(gfx.window_offset >> 20).text("+").dec(gfx.window_bytes >> 20).text(" of ").dec(gfx.carve_out_bytes >> 20).text(" MiB");
+        }
+        // The memory hub, as the firmware left it and afterwards (a fault the PSP's reads caused shows here).
+        auto hub = [](Entry& h, const char* when, const hardware::AmdMmhubState& m) {
+          h.text(when).text(": L1 ").hex(m.l1_tlb_cntl).text(" L2 ").hex(m.l2_cntl).text(" ctx0 ").hex(m.context0_cntl).text(" aperture ").hex(m.aperture_low);
+          h.text("-").hex(m.aperture_high).text(" fault ").hex(m.fault_status).text(" at ").hex(m.fault_addr_hi).text(":").hex(m.fault_addr_lo);
+        };
+        if (r.step != hardware::AmdGfx11Device::Step::None && r.step != hardware::AmdGfx11Device::Step::Blocks) {
+          Entry m(Level::Info, "GPU");
+          m.text("PSP mailbox ").hex(r.psp_mailbox).text(", write pointer ").hex(r.psp_wptr);
+          if (gfx.alias_checked) m.text("; window through BAR 0: ").dec(gfx.alias_cpu_to_bar).text("/1024 written, ").dec(gfx.alias_bar_to_cpu).text("/1024 read back");
+          else m.text("; window not compared with BAR 0");
+          Entry h(Level::Info, "GPU");
+          hub(h, "memory hub before", r.hub_before);
+          Entry h2(Level::Info, "GPU");
+          hub(h2, "memory hub after", r.hub_after);
+        }
+      }
     }
     // Bring up the video engines that were planned and confirmed (AMD VCN 1.0: Ryzen 2000/3000 APUs). An engine that comes up is tested at once: it decodes a short
     // H.264 stream this OS encodes, and must give the CPU's pictures byte for byte, or it is stopped again and H.264 stays on the CPU; H.265 and AV1 have their own tests and stay on the

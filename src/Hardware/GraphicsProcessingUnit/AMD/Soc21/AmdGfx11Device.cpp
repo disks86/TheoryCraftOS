@@ -1,0 +1,200 @@
+/*
+ * TheoryCraftOS - a minimal UEFI x86_64 operating system.
+ * Copyright (C) 2026 Christopher Schaefer
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License as published
+ * by the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <https://www.gnu.org/licenses/>.
+ */
+
+#include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11Device.hpp"
+
+namespace hardware {
+
+namespace {
+// gc_11_5_0_offset.h; RLC_RLCS_BOOTLOAD_STATUS at its graphics 11.0.1 place, as gfx_v11_0.c reads it on 11.5.x.
+constexpr uint8_t kGcSegment0 = 0, kGcSegment1 = 1;
+constexpr uint32_t kCpStat = 0x0f40, kRlcBootloadStatus = 0x4e7e;
+constexpr uint32_t kBootloadComplete = 0x80000000u;
+constexpr uint64_t kBootloadWaitUs = 2000000;
+// SMU 14.0.0 (smu_v14_0_0_ppt.c): the mailbox in MP1's first segment, the message that has the IMU power graphics up, and its argument.
+constexpr uint32_t kSmuMessage = 0x0282, kSmuArgument = 0x0292, kSmuResponse = 0x029a;
+constexpr uint16_t kSmuEnableGfxImu = 0x16;
+constexpr uint32_t kSmuGfxoffEnable = 1;   // ENABLE_IMU_ARG_GFXOFF_ENABLE
+constexpr uint32_t kSmuResponseOk = 1;
+constexpr uint64_t kSmuWaitUs = 2000000;   // usec_timeout * 20   // gfx_v11_0_wait_for_rlc_autoload_complete: usec_timeout polls of 1 us in amdgpu; slower here is only time
+}  // namespace
+
+const char* AmdGfx11Device::step_name(Step step) {
+  switch (step) {
+    case Step::None: return "start";
+    case Step::Blocks: return "blocks";
+    case Step::Memory: return "memory hub";
+    case Step::Psp: return "PSP ring";
+    case Step::Toc: return "table of contents";
+    case Step::Tmr: return "trusted memory";
+    case Step::Firmware: return "firmware";
+    case Step::Autoload: return "RLC autoload";
+    case Step::Smu: return "SMU (graphics power-up)";
+    case Step::Bootload: return "graphics boot";
+    case Step::Done: return "done";
+  }
+  return "?";
+}
+
+bool AmdGfx11Device::supported(const AmdIpDiscoveryInfo& d) {
+  const AmdIpBlock* gc = d.find(kAmdHwIdGc);
+  const AmdIpBlock* mp0 = d.find(kAmdHwIdMp0);
+  const AmdIpBlock* mmhub = d.find(kAmdHwIdMmhub);
+  const AmdIpBlock* mp1 = d.find(kAmdHwIdMp1);
+  if (!mp1 || mp1->instance.base_count < 1 || mp1->version.major != 14) return false;   // (SMU 14.0: the mailbox smu_v14_0_0 uses)
+  if (!d.valid || !gc || !mp0 || !mmhub || gc->instance.base_count < 2 || mp0->instance.base_count < 1 || mmhub->instance.base_count < 2) return false;
+  if (mmhub->version.major != 3 || mmhub->version.minor != 3) return false;   // (MMHUB 3.3: the registers AmdMmhub33 knows)
+  const bool gc_11_5 = gc->version.major == 11 && gc->version.minor == 5;
+  // MP0 versions amdgpu drives with psp_v13_0 and LOAD_TOC (psp_init_toc_microcode): 13.0.1/3/5/8/11, 14.0.0/1/4.
+  const AmdIpVersion v = mp0->version;
+  const bool psp13 = (v.major == 13 && v.minor == 0 && (v.revision == 1 || v.revision == 3 || v.revision == 5 || v.revision == 8 || v.revision == 11)) ||
+                     (v.major == 14 && v.minor == 0 && (v.revision == 0 || v.revision == 1 || v.revision == 4));
+  return gc_11_5 && psp13;
+}
+
+uint64_t AmdGfx11Device::mp0_base(const AmdIpDiscoveryInfo& d) {
+  const AmdIpBlock* mp0 = d.find(kAmdHwIdMp0);
+  return mp0 && mp0->instance.base_count ? mp0->instance.base[0] : 0;
+}
+
+bool AmdGfx11Device::register_address(uint16_t hw_id, uint8_t segment, uint32_t offset, uint32_t* dword) const {
+  const AmdIpBlock* block = discovery_.find(hw_id);
+  if (!block || segment >= block->instance.base_count) [[unlikely]] return false;
+  const uint64_t address = block->instance.base[segment] + offset;
+  if (address >= bar_dwords_) [[unlikely]] return false;
+  *dword = static_cast<uint32_t>(address);
+  return true;
+}
+
+AmdGfx11Device::Report AmdGfx11Device::start(const AmdGfx11Files& files, ConstByteView toc_file, const VideoMemory& vram) {
+  Report r;
+  const uint64_t began = now();
+  auto finish = [&](Step step, AmdPspError e) {
+    if (hub_on_) r.hub_after = AmdMmhub33(regs_, mmhub_base_).state();
+    if (step != Step::Blocks) {
+      const uint64_t mp0 = mp0_base(discovery_);
+      r.psp_mailbox = regs_.read(static_cast<uint32_t>(mp0 + AmdPsp13::kC2pmsg64));
+      r.psp_wptr = regs_.read(static_cast<uint32_t>(mp0 + AmdPsp13::kC2pmsg67));
+    }
+    r.step = step;
+    r.error = e;
+    r.psp_status = psp_.last_status();
+    r.microseconds = now() - began;
+    return r;
+  };
+  uint32_t cp_stat = 0, bootload = 0;
+  const uint32_t mp0_end = static_cast<uint32_t>(mp0_base(discovery_) + AmdPsp13::kC2pmsg81);
+  if (running_ || !supported(discovery_) || !register_address(kAmdHwIdGc, kGcSegment0, kCpStat, &cp_stat) ||
+      !register_address(kAmdHwIdGc, kGcSegment1, kRlcBootloadStatus, &bootload) || mp0_end >= bar_dwords_) [[unlikely]]
+    return finish(Step::Blocks, AmdPspError::BadState);
+  AmdFirmwareImage images[kAmdGfx11MostImages];
+  const uint32_t count = amd_gfx11_images(files, ArrayView<AmdFirmwareImage>(images), &r.image);
+  const ConstByteView toc = amd_psp_toc_image(toc_file);
+  if (count == 0 || toc.empty()) [[unlikely]] {
+    if (toc.empty()) r.image = "table of contents";
+    return finish(Step::Firmware, AmdPspError::BadFirmware);
+  }
+  // The memory hub first, as gmc_v11_0_hw_init does before the PSP starts: the GART table (empty: every page faults to the dummy page), the scratch page
+  // of the system aperture, and the dummy page, all in the video memory.
+  {
+    const AmdIpBlock* mmhub = discovery_.find(kAmdHwIdMmhub);
+    mmhub_base_ = mmhub->instance.base[1];
+    if (mmhub_base_ + AmdMmhub33::kL1TlbCntl >= bar_dwords_ || vram.fb_end <= vram.fb_start) [[unlikely]] return finish(Step::Blocks, AmdPspError::BadState);
+    AmdMmhub33 hub(regs_, mmhub_base_);
+    r.hub_before = hub.state();
+    const AmdCarveOut::Block table = memory_.allocate(AmdMmhub33::gart_table_bytes(), 4096);
+    const AmdCarveOut::Block scratch = memory_.allocate(4096, 4096), dummy = memory_.allocate(4096, 4096);
+    if (!table.valid() || !scratch.valid() || !dummy.valid()) [[unlikely]] return finish(Step::Memory, AmdPspError::NoMemory);
+    memory_.fill(table, 0, table.bytes, 0);
+    memory_.fill(scratch, 0, scratch.bytes, 0);
+    memory_.fill(dummy, 0, dummy.bytes, 0);
+    AmdMmhubLayout layout;
+    layout.fb_start = vram.fb_start;
+    layout.fb_end = vram.fb_end;
+    layout.vram_base_offset = vram.system_base;
+    layout.gart_start = AmdMmhub33::gart_start();
+    layout.gart_end = layout.gart_start + AmdMmhub33::kGartBytes - 1;
+    layout.gart_table_physical = table.physical;
+    layout.scratch_physical = scratch.physical;
+    layout.dummy_physical = dummy.physical;
+    hub_on_ = true;
+    if (!hub.enable(layout)) [[unlikely]] return finish(Step::Memory, AmdPspError::Timeout);
+  }
+  r.sos_version = psp_.trusted_os_version();
+  AmdPspError e = psp_.start();
+  if (e != AmdPspError::None) [[unlikely]] return finish(Step::Psp, e);
+  running_ = true;
+  e = psp_.load_toc(toc, &r.tmr_bytes);
+  if (e != AmdPspError::None) [[unlikely]] return finish(Step::Toc, e);
+  e = psp_.setup_tmr(r.tmr_bytes);
+  r.tmr_mc = psp_.tmr().mc;
+  if (e != AmdPspError::None) [[unlikely]] return finish(Step::Tmr, e);
+  for (uint32_t i = 0; i < count; ++i) {
+    e = psp_.load_firmware(images[i].type, images[i].bytes);
+    if (e != AmdPspError::None) [[unlikely]] {
+      r.image = images[i].name;
+      return finish(Step::Firmware, e);
+    }
+    ++r.images;
+  }
+  e = psp_.autoload_rlc();
+  if (e != AmdPspError::None) [[unlikely]] return finish(Step::Autoload, e);
+  // smu_hw_init on an APU: smu_set_gfx_imu_enable has the SMU power graphics up through the IMU, which the RLC needs before it can boot. (amdgpu's first
+  // message skips the check that a previous one is done: the SMU state is "init".)
+  r.smu_response = smu_message(kSmuEnableGfxImu, kSmuGfxoffEnable, false);
+  if (r.smu_response != kSmuResponseOk) [[unlikely]] return finish(Step::Smu, r.smu_response == 0 ? AmdPspError::Timeout : AmdPspError::Status);
+  // gfx_v11_0_wait_for_rlc_autoload_complete: the command processor idle and the RLC's "boot load complete".
+  const uint64_t start = now();
+  for (uint64_t polls = 0;; ++polls) {
+    r.cp_stat = regs_.read(cp_stat);
+    r.bootload_status = regs_.read(bootload);
+    if (r.cp_stat == 0 && (r.bootload_status & kBootloadComplete)) break;
+    const uint64_t spent = clock_ ? now() - start : polls;
+    if (spent >= kBootloadWaitUs) [[unlikely]] return finish(Step::Bootload, AmdPspError::Timeout);
+  }
+  return finish(Step::Done, AmdPspError::None);
+}
+
+uint32_t AmdGfx11Device::smu_message(uint16_t message, uint32_t argument, bool wait_previous) {
+  const AmdIpBlock* mp1 = discovery_.find(kAmdHwIdMp1);
+  const uint64_t base = mp1->instance.base[0];
+  if (base + kSmuResponse >= bar_dwords_) [[unlikely]] return 0;
+  const uint32_t msg = static_cast<uint32_t>(base + kSmuMessage), arg = static_cast<uint32_t>(base + kSmuArgument), resp = static_cast<uint32_t>(base + kSmuResponse);
+  auto poll = [&]() -> uint32_t {
+    const uint64_t start = now();
+    for (uint64_t polls = 0;; ++polls) {
+      const uint32_t value = regs_.read(resp);
+      if (value != 0) return value;
+      const uint64_t spent = clock_ ? now() - start : polls;
+      if (spent >= kSmuWaitUs) [[unlikely]] return 0;
+    }
+  };
+  if (wait_previous && poll() == 0) [[unlikely]] return 0;
+  regs_.write(resp, 0);
+  regs_.write(arg, argument);
+  regs_.write(msg, message);
+  return poll();
+}
+
+void AmdGfx11Device::stop() {
+  if (running_) psp_.stop();
+  running_ = false;
+  // The memory hub is left on: the PSP and whatever firmware it started may still be reading through it.
+}
+
+}  // namespace hardware

@@ -19,6 +19,8 @@
 #pragma once
 #include "Allocators/IAllocator.hpp"
 #include "Hardware/Bus/Pci/IPciBus.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11Device.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdSoc21Probe.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/IntelRegisterBank.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/IntelVcsDriver.hpp"
 #include "Hardware/Mmio.hpp"
@@ -27,7 +29,12 @@
 #include "ObjectContainer/List.hpp"
 #include "Utility/UniquePointer.hpp"
 
+namespace filesystem {
+class IFileSystem;
+}
+
 namespace hardware {
+class AmdVcnVideoEngine;
 
 // Tells how big a memory BAR is (the GPU's video memory aperture, for the AMD probe). Sizing a BAR briefly switches the device's decoding off;
 // the OS has a routine for it (pci_read_bar), and a test hands out a number.
@@ -77,6 +84,24 @@ class SystemVideoCodecs {
   // Does a device decode `codec` on a video engine (not the CPU), at that size (0: any)?
   bool accelerated_decode(VideoCodec codec, uint32_t width, uint32_t height) const;
   uint32_t encode_codecs() const;
+  // A SOC21 Radeon (RDNA 3, 3.5) whose IP discovery table the video engine read: what its firmware left running, read without writing (AmdSoc21Probe).
+  // valid == false if there is none or its registers cannot be reached.
+  AmdSoc21State probe_amd_soc21() const;
+
+  // Brings the graphics engine of a graphics 11.5 APU (Strix Halo and its relatives) up through its PSP (AmdGfx11Device): the firmware files are read from
+  // `files`, the PSP works in a 192 MiB window of the video-memory carve-out that stays clear of the firmware's framebuffer (`framebuffer_base`, a CPU address,
+  // either in BAR 0 or in the carve-out) and of the carve-out's last 64 MiB (where the firmware keeps its own data). The device stays up until shutdown().
+  struct AmdGfx11Start {
+    bool tried = false;               // a supported GPU was there
+    const char* skipped = "";         // why it was not started, when not tried or before the device ran
+    AmdGfx11Device::Report report;
+    uint64_t window_offset = 0, window_bytes = 0, carve_out_bytes = 0;
+    // The window's last page written from the CPU and read back through BAR 0 (the GPU's own view of its memory), and the other way round: words
+    // that matched, of 1024 each way. 1024/1024 says the CPU's system address and the GPU's video-memory address are the same memory.
+    uint32_t alias_cpu_to_bar = 0, alias_bar_to_cpu = 0;
+    bool alias_checked = false;
+  };
+  AmdGfx11Start start_amd_gfx11(filesystem::IFileSystem& files, uint64_t framebuffer_base, uint64_t framebuffer_bytes, const IClock* clock);
 
   UniquePointer<IVideoDecoder> create_decoder(const DecoderConfig& config);
   UniquePointer<IVideoEncoder> create_encoder(const EncoderConfig& config);
@@ -95,6 +120,16 @@ class SystemVideoCodecs {
   allocators::IAllocator& allocator_;
   IRegisterMapper* mmio_ = nullptr;
   IBarSizer* bar_sizer_ = nullptr;
+  const AmdVcnVideoEngine* amd_vcn_ = nullptr;   // the first VCN engine added, and its GPU's PCI function (for probe_amd_soc21)
+  PciDeviceInfo amd_vcn_device_{};
+  struct AmdGfx11Parts {
+    AmdGfx11Parts(const MmioRegion& bar, const MmioRegion& window, uint64_t mc, uint64_t physical, uint64_t bar_dwords, const AmdIpDiscoveryInfo& discovery, const IClock* clock)
+        : registers(bar), memory(window, mc, physical), device(registers, bar_dwords, discovery, memory, clock) {}
+    MmioVcnRegisters registers;
+    AmdCarveOut memory;
+    AmdGfx11Device device;
+  };
+  UniquePointer<AmdGfx11Parts> amd_gfx11_;   // the registers, the carve-out window and the device, kept while the engine runs
   bool intel_hardware_ = true;
   bool amd_uvd6_ = false;
   bool amd_vce3_ = false;

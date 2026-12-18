@@ -80,14 +80,34 @@ others say "no start sequence for this VCN generation yet" and their sessions ru
 | Block | State |
 | --- | --- |
 | CPU | Zen ... Zen 6 classes from the Linux family/model table (CPU identity only; no per-generation tuning). |
-| Integrated graphics | Identified; boot display through UEFI GOP. Native display surface swap only on Raven (DCN 1.0, `AmdDcn1`). No GFX/compute submission on any Ryzen APU. |
+| Integrated graphics | Identified; boot display through UEFI GOP. Native display surface swap only on Raven (DCN 1.0, `AmdDcn1`). On graphics 11.5.1 (Strix Halo) the graphics engine is brought up through the PSP and boots on the real machine (see below); no GFX/compute submission on any Ryzen APU yet. |
 | Video engine | Identified with codec lists for every Ryzen APU. VCN 1.0 (Raven, Picasso, Dali) runs decode sessions once its self-test passes on the machine (tested in simulation only); VCN 2-4: firmware read and checked only, decode and encode run on the CPU. |
-| NPU | See `src/Hardware/NeuralProcessingUnit/AMD/` and the section below. On XDNA 2, 8-bit matrix products run on it with `TCOS_AMD_NPU` ([AmdNpu.md](AmdNpu.md); simulation only so far); otherwise the CPU computes. |
+| NPU | See `src/Hardware/NeuralProcessingUnit/AMD/` and the section below. On XDNA 2, 8-bit matrix products run on it with `TCOS_AMD_NPU` ([AmdNpu.md](AmdNpu.md)); this runs on the real Strix Halo (2026-12-17). Otherwise the CPU computes. |
+
+## Graphics 11.5 bring-up (Strix Halo)
+
+`src/Hardware/GraphicsProcessingUnit/AMD/Soc21/` brings up the graphics engine of graphics 11.5.1 the way amdgpu does with PSP loading, and
+`SystemVideoCodecs::start_amd_gfx11` runs it at boot (`kStartAmdGraphics` in `main.cpp`). On the Framework Desktop (Ryzen AI Max+ 395) every
+step completes in about 0.6 s, and the RLC reports boot complete with the command processor idle.
+
+| Step | File | Notes |
+| --- | --- | --- |
+| Video memory window | `AmdCarveOut` | 192 MiB of the 512 MiB carve-out (FB_LOCATION, FB_OFFSET), clear of the GOP framebuffer and of the last 64 MiB. **Mapped uncached and flushed from the caches**: UEFI maps the carve-out write-back, and with that mapping the PSP never saw the ring. At boot, the window's last page is compared with BAR 0. |
+| Memory hub | `AmdMmhub33` | `mmhub_v3_3_gart_enable`: a 512 MiB GART at the top of the 48-bit space, the system aperture, the TLBs, the L2 cache, context 0 and contexts 1-15, the stand-alone walker, then a TLB flush. The firmware had already set the aperture itself. |
+| PSP | `AmdPsp13` | KM ring (C2PMSG_64/69/70/71/67), LOAD_TOC from `psp_14_0_1_toc.bin`, SETUP_TMR (the PSP asks for 140 MiB, 1 MiB aligned), LOAD_IP_FW, AUTOLOAD_RLC. The command header's `buf_size`/`buf_version` stay zero, as in amdgpu. C2PMSG_81 is a sign of life (a moving counter), not a version. |
+| Firmware | `AmdGfx11Firmware` | 17 images cut from the linux-firmware files in `firmware/`: SDMA, PFP, ME, MEC (without its jump table), MES and MES KIQ, IMU, the RLC lists, IRAM/DRAM, RLC_P and RLC_G. On 11.5.1 the CP firmware is F32, not RS64. |
+| SMU | `AmdGfx11Device` | EnableGfxImu (0x16, argument 1) on the SMU 14.0.0 mailbox (MP1 C2PMSG_66/82/90). The RLC does not boot without it. |
+| RLC boot | `AmdGfx11Device` | Waits for RLC_RLCS_BOOTLOAD_STATUS bit 31 and CP_STAT 0. |
+
+`tests/AmdSoc21Test.cpp` runs this against a model of the PSP, SMU and hub. The test checks the image cuts against the real files, with truncations
+and bit flips. Not done yet: the gfxhub, the KIQ/MES and gfx/compute rings, SDMA rings, interrupts, power gating, DCN, and any 3D or compute
+submission. Only graphics 11.5.1's microcode is shipped; 11.5.0 (Strix Point) and 11.5.2 (Krackan) are refused.
 
 ## NPU
 
-Written from the Linux `drivers/accel/amdxdna` driver (register offsets, message layouts, sequences); tested only against a simulated NPU
-(`tests/AmdXdnaHwTest.cpp`), never on hardware. The linux-firmware NPU images are in `firmware/amdnpu/<id>_<rev>/` (`npu.sbin`, `npu_7.sbin`) and
+Written from the Linux `drivers/accel/amdxdna` driver (register offsets, message layouts, sequences); tested against a simulated NPU
+(`tests/AmdXdnaHwTest.cpp`) and on the real Strix Halo NPU (npu5) through `scripts/hil-run.py`. There, a 4096x4096 by 64-vector 8-bit product
+takes 1.5 ms (1.4 TOPS), against 87 ms on the CPU, with the same sums. The firmware leaves PCI memory decoding off, and the driver turns it on. The linux-firmware NPU images are in `firmware/amdnpu/<id>_<rev>/` (`npu.sbin`, `npu_7.sbin`) and
 pass the PSP load path in the test. The boot loads them from the boot volume, or from `/Linux/lib/firmware/amdnpu` if there are any. linux-firmware has none for the AIE4 parts.
 
 | File | What it does |
