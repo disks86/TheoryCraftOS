@@ -1098,6 +1098,11 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     const kernel::PageTables& tables;
     MmioRegisterMapper(hardware::MmioMapper& m, const kernel::PageTables& t) : mapper(m), tables(t) {}
     bool map_registers(uint64_t physical, uint64_t length, hardware::MmioRegion* region) override { return mapper.ensure_mapped(physical, length, region); }
+    bool map_uncached(uint64_t physical, uint64_t length, hardware::MmioRegion* region) override {
+      kernel::PageMapping after;
+      return mapper.map(physical, length, hardware::MmioKind::Registers, region) && tables.query(physical, &after) && after.attributes.cache == kernel::CacheMode::Uncached &&
+             tables.query(physical + length - 1, &after) && after.attributes.cache == kernel::CacheMode::Uncached;
+    }
     bool combine_writes(uint64_t physical, uint64_t length) override {
       kernel::PageMapping before, after;
       hardware::MmioRegion region;
@@ -3093,6 +3098,45 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       hardware::IVideoCodecDevice& planned_device = *video_codecs.at(i);
       const bool planned = planned_device.plan_engine(engine_environment);
       if (planned_device.plan_status()[0]) Entry(planned ? Level::Ok : Level::Warning, "Firmware").text(planned_device.name()).text(": ").text(planned_device.plan_status());
+    }
+    // The graphics engine of a graphics 11.5 APU (Strix Halo): its firmware loaded through the PSP and the RLC started, as amdgpu does. The firmware's
+    // framebuffer is kept out of the memory the PSP is given. Set false to leave the engine to the firmware (off).
+    constexpr bool kStartAmdGraphics = true;
+    if (kStartAmdGraphics && clock_ok && paging_ok) {
+      uint64_t fb_base = 0, fb_bytes = 0;
+      if (gpu) gpu->framebuffer_range(&fb_base, &fb_bytes);
+      const hardware::SystemVideoCodecs::AmdGfx11Start gfx = video_codecs.start_amd_gfx11(explorer_files.file_system(), fb_base, fb_bytes, &clock);
+      if (gfx.tried) {
+        const hardware::AmdGfx11Device::Report& r = gfx.report;
+        const bool up = r.step == hardware::AmdGfx11Device::Step::Done;
+        Entry e(up ? Level::Ok : Level::Warning, "GPU");
+        e.text("graphics engine: ");
+        if (gfx.skipped[0] && r.step == hardware::AmdGfx11Device::Step::None) {
+          e.text("not started: ").text(gfx.skipped);
+          if (r.image[0]) e.text(" (").text(r.image).text(")");
+        } else {
+          e.text(up ? "running" : "stopped at ").text(up ? "" : hardware::AmdGfx11Device::step_name(r.step));
+          if (!up) e.text(" (").text(hardware::amd_psp_error_name(r.error)).text(", PSP status ").hex(r.psp_status).text(r.image[0] ? ", " : "").text(r.image).text(")");
+          e.text("; trusted OS sign of life ").hex(r.sos_version).text(", TMR ").dec(r.tmr_bytes >> 10).text(" KiB at ").hex(r.tmr_mc);
+          e.text(", ").dec(r.images).text(" images, SMU ").hex(r.smu_response).text(", RLC ").hex(r.bootload_status).text(", CP ").hex(r.cp_stat).text(", ").dec(r.microseconds / 1000).text(" ms");
+          e.text("; window ").dec(gfx.window_offset >> 20).text("+").dec(gfx.window_bytes >> 20).text(" of ").dec(gfx.carve_out_bytes >> 20).text(" MiB");
+        }
+        // The memory hub, as the firmware left it and afterwards (a fault the PSP's reads caused shows here).
+        auto hub = [](Entry& h, const char* when, const hardware::AmdMmhubState& m) {
+          h.text(when).text(": L1 ").hex(m.l1_tlb_cntl).text(" L2 ").hex(m.l2_cntl).text(" ctx0 ").hex(m.context0_cntl).text(" aperture ").hex(m.aperture_low);
+          h.text("-").hex(m.aperture_high).text(" fault ").hex(m.fault_status).text(" at ").hex(m.fault_addr_hi).text(":").hex(m.fault_addr_lo);
+        };
+        if (r.step != hardware::AmdGfx11Device::Step::None && r.step != hardware::AmdGfx11Device::Step::Blocks) {
+          Entry m(Level::Info, "GPU");
+          m.text("PSP mailbox ").hex(r.psp_mailbox).text(", write pointer ").hex(r.psp_wptr);
+          if (gfx.alias_checked) m.text("; window through BAR 0: ").dec(gfx.alias_cpu_to_bar).text("/1024 written, ").dec(gfx.alias_bar_to_cpu).text("/1024 read back");
+          else m.text("; window not compared with BAR 0");
+          Entry h(Level::Info, "GPU");
+          hub(h, "memory hub before", r.hub_before);
+          Entry h2(Level::Info, "GPU");
+          hub(h2, "memory hub after", r.hub_after);
+        }
+      }
     }
     // Bring up the video engines that were planned and confirmed (AMD VCN 1.0: Ryzen 2000/3000 APUs). An engine that comes up is tested at once: it decodes a short
     // H.264 stream this OS encodes, and must give the CPU's pictures byte for byte, or it is stopped again and H.264 stays on the CPU; H.265 and AV1 have their own tests and stay on the

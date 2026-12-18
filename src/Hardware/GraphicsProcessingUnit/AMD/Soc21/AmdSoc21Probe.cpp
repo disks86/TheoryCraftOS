@@ -29,8 +29,8 @@ struct Reg {
 // gc_11_5_0_offset.h (SDMA 6 included)
 constexpr Reg kGrbmStatus{0, 0x0da4}, kGrbmStatus2{0, 0x0da2}, kCpStat{0, 0x0f40}, kCpMeCntl{1, 0x0803}, kCpMecRs64Cntl{1, 0x2904},
     kCpMesCntl{1, 0x2807}, kRlcCntl{1, 0x4c00}, kRlcStat{1, 0x4c04}, kImuCoreCtrl{1, 0x40b6}, kSdma0F32Cntl{1, 0x589a}, kSdma0Queue0RbCntl{0, 0x0080};
-// mp_14_0_2_offset.h (the PSP's registers are MP0's, the SMU's MP1's)
-constexpr Reg kPspC2pmsg35{0, 0x0063}, kPspC2pmsg64{0, 0x0080}, kPspC2pmsg81{0, 0x0091}, kSmuC2pmsg90{1, 0x009a};
+// mp_14_0_2_offset.h for the PSP (MP0); the SMU (MP1) mailbox of the APUs as smu_v14_0_0_ppt.c defines it (C2PMSG_90 at 0x29a of segment 0)
+constexpr Reg kPspC2pmsg35{0, 0x0063}, kPspC2pmsg64{0, 0x0080}, kPspC2pmsg81{0, 0x0091}, kSmuC2pmsg90{0, 0x029a};
 // mmhub_3_3_0_offset.h
 constexpr Reg kFbOffset{1, 0x09d7}, kFbLocationBase{1, 0x09ec}, kFbLocationTop{1, 0x09ed}, kAgpTop{1, 0x09ee}, kAgpBottom{1, 0x09ef}, kAgpBase{1, 0x09f0};
 // osssys_6_1_0_offset.h
