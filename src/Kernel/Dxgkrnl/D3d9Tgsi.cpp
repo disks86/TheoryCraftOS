@@ -80,7 +80,8 @@ class TgsiEmitter {
   const uint32_t kCoverageMask = kLayer + 4;                        // a pixel shader's SV_Coverage output (oMask: the integer in x)
   const uint32_t kMs = kLayer + 5, kMs2 = kLayer + 6;               // the multisampled reads' own (sample positions, the host's numbering of samples)
   const uint32_t kShadingRate = kLayer + 7;                         // ... and a vertex or geometry shader's SV_ShadingRate (the integer in x; kFeature2ShadingRate)
-  const uint32_t kTempCount = kLayer + 8;
+  const uint32_t kPointSize = kLayer + 8;                           // ... and a vertex, geometry or domain shader's point size (x; kFeature3PointSize)
+  const uint32_t kTempCount = kLayer + 9;
   static constexpr uint32_t kViewIdSv = 7;                          // SV[7]: VIEWINDEX in every stage (kFeature2ViewInstancing)
   uint32_t color_register(uint32_t target) const { return target == 0 ? kColor : kColorExtra + target - 1; }
   // The first output after the position and the varyings: the position as the shader wrote it (one a stream), or a hull shader's tessellation factors. (With the device's four
@@ -89,6 +90,21 @@ class TgsiEmitter {
   // A vertex or geometry shader's SV_ShadingRate output (kFeature2ShadingRate): after the position as written, and a geometry shader's layer and viewport.
   uint32_t rate_output() const { return geometry_ ? extra() + p_.geometry_streams() + (p_.writes_layer_ ? 1 : 0) + (p_.writes_viewport_ ? 1 : 0) : extra() + 1; }
   bool writes_rate_ = false;
+  // The point size output (kFeature3PointSize): PSIZE after the shading rate's place. Its value is clamped to the pipeline's range, which the device puts in CONST[kRasterizerRegister].zw
+  // (graphics::ShaderModuleDesc::sampler_constants).
+  uint32_t psize_output() const { return rate_output() + (writes_rate_ ? 1 : 0); }
+  bool writes_psize_ = false;
+  void write_point_size() {
+    const String size = temp(kPointSize, ".x"), size_x = temp(kPointSize, ".xxxx");
+    String low = str(), high = str(), out = str();
+    raster_used_ = true;
+    add(low, "CONST["), add_uint(low, graphics::kRasterizerRegister), add(low, "].zzzz");
+    add(high, "CONST["), add_uint(high, graphics::kRasterizerRegister), add(high, "].wwww");
+    line("MAX", &size, &size_x, &low);
+    line("MIN", &size, &size_x, &high);
+    add(out, "OUT["), add_uint(out, psize_output()), add(out, "].x");
+    line("MOV", &out, &size_x);
+  }
   static constexpr uint32_t kMaxOutput = 8u << 20;   // (virgl takes the text in pieces: VirglShaderModule)
 
   struct Imm {
@@ -646,6 +662,12 @@ String TgsiEmitter::operand(const Instr::Src& s, uint32_t offset, uint32_t slot,
         add(base, "]");
         break;
       }
+      if (s.number == kSysPointCoord && !vertex_ && !geometry_ && !hull_ && !domain_ && !compute_) {
+        add(base, "TEMP[");   // (the place in the point: the prologue's copy of the PCOORD input)
+        add_uint(base, kSys + s.number);
+        add(base, "]");
+        break;
+      }
       if ((s.number == kSysSampleIndex || s.number == kSysCoverage) && !vertex_ && !geometry_ && !hull_ && !domain_ && !compute_) {
         add(base, "TEMP[");
         add_uint(base, kSys + s.number);
@@ -790,10 +812,15 @@ String TgsiEmitter::destination(const Instr::Dst& d) {
       if ((d.slot == kSlotLayer || d.slot == kSlotViewport) && !geometry_) unsupported_ = true;
       // (SV_ShadingRate: a vertex or geometry shader's, on a device with coarse shading - virgl has none)   // (virglrenderer takes a vertex or evaluation shader's layer and viewport from no TGSI it is given)
       if (d.slot == kSlotShadingRate && (!shading_rates() || !(vertex_ || geometry_))) unsupported_ = true;
+      if (d.slot == kSlotPointSize) {
+        if (!(vertex_ || geometry_ || domain_)) unsupported_ = true;
+        return temp(kPointSize, "");
+      }
       return temp(d.slot == kSlotLayer ? kLayer : d.slot == kSlotViewport ? kViewportIndex : d.slot == kSlotShadingRate ? kShadingRate : kPosition, "");
     case kAttrOut:
     case kTexCrdOut:
       if (d.slot == kSlotPosition) return temp(kPosition, "");
+      if (d.slot == kSlotPointSize && vertex_) return temp(kPointSize, "");   // (a Shader Model 3 output of usage PSIZE)
       if (d.slot >= 0 && d.slot < static_cast<int8_t>(graphics::kMaxVaryings)) return temp(kVarying + static_cast<uint32_t>(d.slot), "");
       break;
     case kColorOut: return temp(color_register(d.slot >= 0 ? static_cast<uint32_t>(d.slot) : 0), "");
@@ -1314,6 +1341,7 @@ bool TgsiEmitter::instruction_body(const Instr& ins) {
         const String value = temp(kShadingRate, ".xxxx");
         line("MOV", &rate, &value);
       }
+      if (writes_psize_) write_point_size();   // (the point size: the output after those)
       line("EMIT", &stream);
       return true;
     }
@@ -2310,6 +2338,11 @@ void TgsiEmitter::assemble(String* out) {
       add_uint(*out, rate_output());
       add(*out, "], SHADINGRATE\n");
     }
+    if (writes_psize_) {
+      add(*out, "DCL OUT[");
+      add_uint(*out, psize_output());
+      add(*out, "], PSIZE\n");
+    }
   }
   if (hull_ || domain_) {
     if (hull_) {
@@ -2356,6 +2389,11 @@ void TgsiEmitter::assemble(String* out) {
       add(*out, "], GENERIC[");
       add_uint(*out, varyings_);
       add(*out, "]\n");
+      if (writes_psize_) {
+        add(*out, "DCL OUT[");
+        add_uint(*out, psize_output());
+        add(*out, "], PSIZE\n");
+      }
     }
   }
   if (!geometry_ && !hull_ && !domain_) add(*out, compute_ ? "COMP\n" : vertex_ ? "VERT\n" : p_.color_outputs_ > 1 ? "FRAG\n" : "FRAG\nPROPERTY FS_COLOR0_WRITES_ALL_CBUFS 1\n");
@@ -2396,6 +2434,11 @@ void TgsiEmitter::assemble(String* out) {
       add(*out, "DCL OUT[");
       add_uint(*out, rate_output());
       add(*out, "], SHADINGRATE\n");
+    }
+    if (writes_psize_) {
+      add(*out, "DCL OUT[");
+      add_uint(*out, psize_output());
+      add(*out, "], PSIZE\n");
     }
   } else {
     // (each input interpolated as the shader declared it - graphics::ShaderModuleDesc::interpolation -: perspective-correct, noperspective or flat, at the centre, the centroid or
@@ -2447,6 +2490,11 @@ void TgsiEmitter::assemble(String* out) {
       add(*out, "DCL IN[");
       add_uint(*out, 16 + kSysShadingRate);
       add(*out, "], SHADINGRATE, CONSTANT\n");
+    }
+    if (sys_used_[kSysPointCoord]) {   // (the place in the point: the host's gl_PointCoord)
+      add(*out, "DCL IN[");
+      add_uint(*out, 16 + kSysPointCoord);
+      add(*out, "], PCOORD, LINEAR\n");
     }
     add(*out, "DCL OUT[0], COLOR\n");
     for (uint32_t i = 1; i < p_.color_outputs_; ++i) {
@@ -2585,6 +2633,7 @@ if (vertex_ || domain_) {
       const String value = temp(kShadingRate, ".xxxx");
       line("MOV", &rate, &value);
     }
+    if (writes_psize_) write_point_size();
 } else if (!compute_) {
     for (uint32_t i = 0; i < p_.color_outputs_; ++i) {
       String o = str();
@@ -2643,6 +2692,7 @@ NtStatus TgsiEmitter::run(String* out) {
   for (const Instr& ins : p_.code_.view()) {
     if (ins.dst.type == kAddrTex) addr_used_ = true;
     if (ins.dst.type == kRastOut && ins.dst.slot == kSlotShadingRate) writes_rate_ = true;
+    if ((ins.dst.type == kRastOut || ins.dst.type == kTexCrdOut) && ins.dst.slot == kSlotPointSize) writes_psize_ = true;
     for (uint32_t k = 0; k < ins.src_count; ++k) {
       if (ins.src[k].relative) addr_used_ = true;
       if (ins.src[k].type == kSysValue && ins.src[k].number < kSysValueCount) sys_used_[ins.src[k].number] = true;
@@ -2650,6 +2700,7 @@ NtStatus TgsiEmitter::run(String* out) {
     }
   }
   if (writes_rate_ && (!shading_rates() || !(vertex_ || geometry_))) [[unlikely]] return status::kNotSupported;
+  if (writes_psize_ && !(vertex_ || geometry_ || domain_)) [[unlikely]] return status::kNotSupported;
 
   // A geometry shader's input positions, turned back to Direct3D's clip space (the vertex shader's text flips Y for the host).
   if (geometry_) {
@@ -2768,6 +2819,16 @@ NtStatus TgsiEmitter::run(String* out) {
       }
       continue;
     }
+    if (k == kSysPointCoord) {   // (the place in the point: PCOORD's x and y, z and w 0)
+      line("MOV", &reg, &z);
+      const String xy = temp(kSys + k, ".xy");
+      String source = str();
+      add(source, "IN[");
+      add_uint(source, 16 + k);
+      add(source, "].xyxy");
+      line("MOV", &xy, &source);
+      continue;
+    }
     if (k == kSysSampleIndex || k == kSysCoverage) {
       // (SV_SampleIndex and SV_Coverage of a pixel shader: the host's SAMPLEID and SAMPLEMASK, in Direct3D's numbering of the samples)
       line("MOV", &reg, &z);
@@ -2807,6 +2868,10 @@ NtStatus TgsiEmitter::run(String* out) {
   if (writes_rate_) {
     const String rate = temp(kShadingRate);
     line("MOV", &rate, &z);
+  }
+  if (writes_psize_) {   // (a point size not written is 0: the pipeline's least, at least 1)
+    const String size = temp(kPointSize);
+    line("MOV", &size, &z);
   }
   if (vertex_ || geometry_ || hull_ || domain_) {
     const String pos = temp(kPosition);

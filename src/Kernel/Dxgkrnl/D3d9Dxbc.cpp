@@ -127,6 +127,7 @@ struct SigElement {
   uint32_t reg = 0;
   uint32_t stream = 0;   // (OSG5: the output stream the element belongs to)
   uint8_t mask = 0;      // (the components of the register it is in)
+  uint32_t system_value = 0;   // (D3D_NAME; the private ones of DxgTypes.hpp, kDxbcNamePointSize ...)
 };
 
 bool names_equal(const char* a, const char* b) {
@@ -151,7 +152,7 @@ bool read_signature(ConstByteView chunk, uint32_t element_size, SigElement* out,
     ByteReader e(entry);
     const uint32_t stream = has_stream ? e.le32() : 0;
     const uint32_t name_at = e.le32(), index = e.le32();
-    e.le32();
+    const uint32_t system_value = e.le32();
     e.le32();
     const uint32_t reg = e.le32(), masks = e.le32();
     if (!e.ok() || name_at >= chunk.size()) [[unlikely]] return false;
@@ -168,6 +169,7 @@ bool read_signature(ConstByteView chunk, uint32_t element_size, SigElement* out,
     s.reg = reg;
     s.stream = stream;
     s.mask = static_cast<uint8_t>(masks & 0xF);
+    s.system_value = system_value;
   }
   *count = n;
   return true;
@@ -865,7 +867,9 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       const bool layer = names_equal(elements[i].name, "SV_RENDERTARGETARRAYINDEX") && elements[i].index == 0;
       const bool viewport = names_equal(elements[i].name, "SV_VIEWPORTARRAYINDEX") && elements[i].index == 0;
       const bool rate = names_equal(elements[i].name, "SV_SHADINGRATE") && elements[i].index == 0;   // (SV_ShadingRate: the primitive's shading rate, of a vertex or geometry shader)
-      merge_slot(&stream_slot[elements[i].stream][elements[i].reg], layer ? kSlotLayer : viewport ? kSlotViewport : rate ? kSlotShadingRate : signature_slot(elements[i], true));
+      const bool point_size = elements[i].system_value == kDxbcNamePointSize;   // (the point's size: the private system value of DxgTypes.hpp)
+      merge_slot(&stream_slot[elements[i].stream][elements[i].reg],
+                 layer ? kSlotLayer : viewport ? kSlotViewport : rate ? kSlotShadingRate : point_size ? kSlotPointSize : signature_slot(elements[i], true));
       // (the component each is in: the compiler packs the two integers into one register, o3.x and o3.y, when it can - that register is then the layer's, and the viewport is read
       // from its component of it)
       const uint8_t component = elements[i].mask & 1 ? 0 : elements[i].mask & 2 ? 1 : elements[i].mask & 4 ? 2 : elements[i].mask & 8 ? 3 : 0;
@@ -1170,6 +1174,14 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
           (slot == kSlotLayer ? program->writes_layer_ : program->writes_viewport_) = true;
           if (slot == kSlotLayer && program->viewport_shares_layer_) program->writes_viewport_ = true;
           if (!geometry) program->layer_before_geometry_ = true;
+          return status::kSuccess;
+        }
+        if (slot == kSlotPointSize) {
+          if (!geometry && !vertex && !domain) [[unlikely]] return dxbc_refused(__LINE__);   // (a hull shader's outputs do not reach the rasterizer)
+          d->type = kRastOut, d->slot = slot;
+          d->number = static_cast<uint16_t>(o.index[0]);
+          program->writes_point_size_ = true;
+          program->extra_features3_ |= graphics::kFeature3PointSize;
           return status::kSuccess;
         }
         if (slot == kSlotShadingRate) {
@@ -1794,6 +1806,17 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
           program->extra_features3_ |= graphics::kFeature3Coverage;
           continue;
         }
+        if (opcode == kDclOutputSiv4 && o.type == kOpOutput && (vertex || geometry || domain)) {
+          // (an output that is a system value: the private point size - DxgTypes.hpp kDxbcNamePointSize -, which a driver may name here as well as in the output signature; the
+          // others take their meaning from the signature)
+          const uint32_t name = p.le32() & 0xFFFF;
+          if (!p.ok() || o.dims != 1 || o.index[0] >= kRegisters) [[unlikely]] return status::kInvalidParameter;
+          if (name == kDxbcNamePointSize) {
+            out_slot[o.index[0]] = kSlotPointSize;
+            for (auto& slots : stream_slot) slots[o.index[0]] = kSlotPointSize;
+          }
+          continue;
+        }
         if ((o.type != kOpInput && o.type != kOpOutput) || o.dims != 1 || o.index[0] >= kRegisters) [[unlikely]] return dxbc_refused(__LINE__);   // (depth and the like)
         // How a pixel shader's input is interpolated (D3D10_SB_INTERPOLATION_MODE in the declaration: 1 constant, 2 linear, 3 linear centroid, 4 linear noperspective, 5 linear
         // noperspective centroid, 6 linear sample, 7 linear noperspective sample; 0 is the _sgv / _siv forms' undefined): the varying's, or the position's location.
@@ -1827,6 +1850,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
           } else if (!vertex && name == 9) sys = kSysFrontFacing;    // SV_IsFrontFace
           else if (!vertex && name == 7) sys = kSysPrimitiveId;    // SV_PrimitiveID
           else if (!vertex && name == 24) sys = kSysShadingRate, program->extra_features2_ |= graphics::kFeature2ShadingRate;   // SV_ShadingRate
+          else if (pixel && name == kDxbcNamePointCoord) sys = kSysPointCoord, program->extra_features3_ |= graphics::kFeature3PointSize;   // (the place in the point)
           else if (vertex && name == 6) sys = kSysVertexId;        // SV_VertexID
           else if (vertex && name == 8) sys = kSysInstanceId;      // SV_InstanceID
           if (sys < 0) [[unlikely]] return dxbc_refused(__LINE__);
@@ -2626,7 +2650,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
           const int8_t slot = stream_slot[stream_after][ins.dst.number];
           if (slot == kSlotNone) continue;   // (a register the stream has no element for: left as the first meaning had it)
           ins.dst.slot = slot;
-          ins.dst.type = slot == kSlotPosition || slot == kSlotLayer || slot == kSlotViewport || slot == kSlotShadingRate ? kRastOut : kAttrOut;
+          ins.dst.type = slot == kSlotPosition || slot == kSlotLayer || slot == kSlotViewport || slot == kSlotShadingRate || slot == kSlotPointSize ? kRastOut : kAttrOut;
         }
       }
     }

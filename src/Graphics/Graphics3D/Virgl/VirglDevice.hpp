@@ -60,7 +60,11 @@ class VirglDevice final : public IGraphicsDevice {
                                            : kFeature3InterpolationModes) |
             // (a slot with no buffer reads a buffer of zeros of the device's at stride 0, and strides of 0 are the host's glBindVertexBuffer(s) ones: GL 4.3's vertex attribute
             // bindings, which virglrenderer uses where the host has them - as it has compute -; its older glVertexAttribPointer path takes 0 as "tightly packed")
-            (gpu_.virgl_has_compute() ? kFeature3NullVertexBuffers | kFeature3ZeroStride : 0u)};
+            (gpu_.virgl_has_compute() ? kFeature3NullVertexBuffers | kFeature3ZeroStride : 0u) |
+            // (OpenGL's own rasterizer state, GL 3.2 core: the last vertex provoking - flatshade_first off -, sized square points with gl_PointSize / glPointSize, gl_PointCoord and
+            // GL_POINT_SPRITE_COORD_ORIGIN, and glPolygonMode's GL_POINT. Not the front and back faces filled apart: the host's core profile has GL_FRONT_AND_BACK only, and
+            // virglrenderer fills both as the front - kFeature3SeparateFillModes is not offered)
+            kFeature3ProvokingVertexLast | kFeature3PointSize | kFeature3PolygonModes};
   }
   // What the host's GL has (GL 3.3, which the TGSI it is given needs, at least): 16 texture units in each stage (GL_MAX_TEXTURE_IMAGE_UNITS, GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS), 16
   // vertex attributes (GL_MAX_VERTEX_ATTRIBS); varyings: the vertex shader's outputs are 16 vectors in GL 4 (GL_MAX_VERTEX_OUTPUT_COMPONENTS 64), 15 in GL 3.3 (GL_MAX_VARYING_COMPONENTS

@@ -388,6 +388,15 @@ enum class SyncType : uint32_t { Fence, Semaphore };
 // (D3d9Shader.hpp) for the devices that run native functions (the software rasterizer).
 enum class ShaderKind : uint32_t { ColoredVertex, ColoredFragment, TexturedVertex, TexturedFragment, Tgsi, D3d9Tokens, D3d9Bytecode, Dxbc };
 
+// The private system values of the DXBC this kernel takes (D3D_NAME numbers far past Direct3D's own, which end below 100): what a user-mode driver that writes DXBC for OpenGL or
+// Direct3D 9 (which have them, and Direct3D 10+ has not) puts in a signature element's system value field or a dcl_*_siv declaration. Both need the adapter's kFeature3PointSize.
+//  - kDxbcNamePointSize: an output (x) of a vertex, geometry or domain shader - in the output signature (OSGN / OSG5) or a dcl_output_siv - is the point's size in pixels
+//    (graphics::ShaderIo::point_size: gl_PointSize, Direct3D 9's PSIZE).
+//  - kDxbcNamePointCoord: a pixel shader's input declared with dcl_input_ps_siv is the fragment's place in the point (gl_PointCoord: x and y in 0 .. 1, z 0, w 0;
+//    graphics::FragmentContext::point_x / point_y).
+constexpr uint32_t kDxbcNamePointSize = 0x7C01;
+constexpr uint32_t kDxbcNamePointCoord = 0x7C02;
+
 struct ShaderDesc {
   ShaderKind kind = ShaderKind::ColoredVertex;
   graphics::ShaderStage stage = graphics::ShaderStage::Vertex;   // for Tgsi and D3d9Tokens
@@ -407,6 +416,13 @@ constexpr uint32_t kPipelineLineWords = 1;
 // ... and the forced sample count (graphics::GraphicsPipelineDesc::forced_samples: 0, 1, 2, 4, 8 or 16; kFeature3ForcedSampleCount), one word.
 constexpr uint32_t kPipelineForcedSamplesTag = 0x31435346;   // 'FSC1'
 constexpr uint32_t kPipelineForcedSamplesWords = 1;
+// ... and OpenGL's rasterizer state (PipelineDesc::provoking_last, points, separate_back_fill / back_fill_mode), 8 words: the provoking vertex (0 first, 1 last;
+// kFeature3ProvokingVertexLast), sized points (0 off, 1 on), the point size, the least and the greatest point size (floats' bits: numbers, 0 <= least <= greatest <=
+// graphics::kMaxPointSize, 0 <= size <= kMaxPointSize; kFeature3PointSize when sized points are on), the point sprite coordinates' origin (0 upper left, 1 lower left), the back faces'
+// own fill mode (0 off, 1 on) and that fill mode (graphics::FillMode: 0 solid, 1 wireframe, 2 point; kFeature3SeparateFillModes when on, and kFeature3PolygonModes for a point fill). The front faces' fill mode is the 'RST1'
+// part's, which takes 2 (FillMode::Point, kFeature3PolygonModes) as well.
+constexpr uint32_t kPipelineGlRasterTag = 0x31524C47;   // 'GLR1'
+constexpr uint32_t kPipelineGlRasterWords = 8;
 // The escape CreatePipeline's flags word: 1 depth test, 2 depth write, 4 alpha blend, 8 the fragment shader stands in for none (PipelineDesc::stand_in_fragment).
 constexpr uint32_t kPipelineFlagStandInFragment = 8;
 
@@ -454,6 +470,12 @@ struct PipelineDesc {
   graphics::LogicOp logic_op = graphics::LogicOp::Noop;
   graphics::LineMode line_mode = graphics::LineMode::Aliased;   // kFeature2LineModes for the others (the tagged part kPipelineLineTag)
   uint32_t forced_samples = 0;   // kFeature3ForcedSampleCount when not 0 (the tagged part kPipelineForcedSamplesTag; see graphics::GraphicsPipelineDesc::forced_samples)
+  // OpenGL's rasterizer state (the tagged part kPipelineGlRasterTag; see graphics::GraphicsPipelineDesc): flat varyings from the last vertex (kFeature3ProvokingVertexLast), sized points
+  // (kFeature3PointSize) and the back faces' own fill mode (kFeature3SeparateFillModes; a point fill, kFeature3PolygonModes, with kFeature2RasterizerState).
+  bool provoking_last = false;
+  graphics::PointState points;
+  bool separate_back_fill = false;
+  graphics::FillMode back_fill_mode = graphics::FillMode::Solid;
 };
 
 // --- Presenting -----------------------------------------------------------------------

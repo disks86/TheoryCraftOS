@@ -76,8 +76,13 @@ struct CompileOptions {
   ValueType color_type[8] = {};
   // Image formats when the declaration has none (the ImageFormat of what is bound; None: the format-less access).
   ImageFormat image_format[kMaxImages] = {};
-  // The last stage before the rasterizer writes PointSize = 1.0 (for point primitives, as Vulkan needs a size; TGSI producers never write one).
+  // The last stage before the rasterizer writes PointSize = point_size (for point primitives, as Vulkan needs a size) when the text writes none; with ignore_text_point_size the text's
+  // PSIZE output is replaced by point_size as well (a pipeline without sized points: graphics::PointState, whose points are one pixel whatever the shader writes).
   bool write_point_size = false;
+  bool ignore_text_point_size = false;
+  float point_size = 1.0f;
+  // A fragment shader's PCOORD input (gl_PointCoord: Vulkan's origin is the upper left) is turned to the lower left origin (y = 1 - y).
+  bool point_coord_lower_left = false;
   // The clip distances of the gl_PerVertex block (0 or 8, the same in every stage of the pipeline); clip_mask: those that clip (the others are written 1.0).
   uint32_t clip_distances = 0;
   uint8_t clip_mask = 0xFF;

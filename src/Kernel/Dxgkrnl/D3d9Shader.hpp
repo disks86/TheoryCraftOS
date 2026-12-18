@@ -32,7 +32,8 @@
 //  - Supported: the arithmetic, dot-product, matrix, comparison and sincos / pow / exp / log / lit / dst / lrp / cmp / dp2add instructions, texld (with the project flag) and
 //    texkill, if / else / endif (on a def'd boolean or with ifc), relative addressing of constants with a0 in vertex shaders, write masks, swizzles, source modifiers
 //    (negate, bias, sign, complement, x2, abs), result saturate and shift. Not supported (refused when the shader is made): loops, calls, rep, predication, integer and
-//    boolean registers other than defb, ps_1_x, depth output, point size / fog outputs, cube and volume samplers.
+//    boolean registers other than defb, ps_1_x, depth output, fog outputs, cube and volume samplers. The point size output (oPts, a Shader Model 3 output of usage PSIZE) is
+//    graphics::ShaderIo::point_size (the adapter's kFeature3PointSize).
 #pragma once
 #include "Kernel/Dxgkrnl/DxgTypes.hpp"
 #include "ObjectContainer/List.hpp"
@@ -125,6 +126,8 @@ class D3d9Program {
   bool writes_images() const { return writes_images_; }         // (a u# image is declared: the shader may write it)
   // A geometry shader that writes SV_RenderTargetArrayIndex (ShaderIo::layer) or SV_ViewportArrayIndex (ShaderIo::viewport) - or a vertex or domain shader that does (layer_before_geometry).
   bool writes_layer() const { return writes_layer_; }
+  // Whether it writes the point size (graphics::ShaderIo::point_size, kFeature3PointSize): Direct3D 9's oPts / a PSIZE output, a DXBC output of kDxbcNamePointSize.
+  bool writes_point_size() const { return writes_point_size_; }
   bool writes_viewport() const { return writes_viewport_; }
   // The graphics::DeviceFeature2 bits the program needs (storage images; the layer output).
   uint32_t required_features2() const;
@@ -248,6 +251,7 @@ class D3d9Program {
   ImageMask image_mask_;
   bool writes_images_ = false;
   bool writes_layer_ = false, writes_viewport_ = false, layer_before_geometry_ = false;
+  bool writes_point_size_ = false;
   // The graphics::DeviceFeature2 bits of what the front end met besides (SV_Barycentrics and GetAttributeAtVertex: kFeature2Barycentrics; SV_ShadingRate read or written:
   // kFeature2ShadingRate; SV_ViewID needs none: without view instancing it is 0).
   uint32_t extra_features2_ = 0;
