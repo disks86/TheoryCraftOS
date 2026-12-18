@@ -50,6 +50,10 @@ const char* AmdGfx11Device::step_name(Step step) {
     case Step::ClearState: return "clear state";
     case Step::KiqRing: return "KIQ";
     case Step::KiqTest: return "KIQ ring test";
+    case Step::ComputeRing: return "compute ring";
+    case Step::ComputeTest: return "compute ring test";
+    case Step::ComputeIb: return "compute IB test";
+    case Step::Dispatch: return "compute dispatch";
     case Step::GfxRing: return "gfx ring";
     case Step::GfxTest: return "gfx ring test";
     case Step::SdmaRing: return "SDMA ring";
@@ -217,8 +221,8 @@ AmdGfx11Device::Report AmdGfx11Device::start(const AmdGfx11Files& files, ConstBy
   }
   AmdGfx11Rings::Error re = rings_.init_clear_state();
   if (re != AmdGfx11Rings::Error::None) [[unlikely]] return ring_step(Step::ClearState, re);
-  // The KIQ, then the gfx queues it maps; the first failure among them is reported, after SDMA has been tried anyway: the engines are
-  // independent, and both results say more than one.
+  // The KIQ, then the gfx queues it maps, then the compute queue (which needs only the MEC running); the first failure is reported, after
+  // the rest and SDMA have been tried anyway: the engines are independent, and every result says more than one.
   Step cp_step = Step::None;
   AmdGfx11Rings::Error cp_error = rings_.start_kiq();
   if (cp_error != AmdGfx11Rings::Error::None) [[unlikely]] {
@@ -227,8 +231,25 @@ AmdGfx11Device::Report AmdGfx11Device::start(const AmdGfx11Files& files, ConstBy
     cp_step = Step::KiqTest;
   } else if ((cp_error = rings_.start_gfx()) != AmdGfx11Rings::Error::None) [[unlikely]] {
     cp_step = Step::GfxRing;
-  } else if ((cp_error = rings_.test_gfx(&r.gfx)) != AmdGfx11Rings::Error::None) [[unlikely]] {
+  } else if (r.gfx_tested = true; (cp_error = rings_.test_gfx(&r.gfx)) != AmdGfx11Rings::Error::None) [[unlikely]] {
     cp_step = Step::GfxTest;
+  }
+  if (rings_.kiq_running()) {
+    Step failed = Step::None;
+    AmdGfx11Rings::Error e = rings_.start_compute(&r.compute_load);
+    if (e != AmdGfx11Rings::Error::None) [[unlikely]] {
+      failed = Step::ComputeRing;
+    } else if (r.compute_tested = true; (e = rings_.test_compute(&r.compute)) != AmdGfx11Rings::Error::None) [[unlikely]] {
+      failed = Step::ComputeTest;
+    } else if (r.ib_tested = true; (e = rings_.test_ib(&r.ib)) != AmdGfx11Rings::Error::None) [[unlikely]] {
+      failed = Step::ComputeIb;
+    } else if (r.dispatch_tested = true; (e = rings_.test_dispatch(&r.dispatch)) != AmdGfx11Rings::Error::None) [[unlikely]] {
+      failed = Step::Dispatch;
+    }
+    if (cp_step == Step::None && failed != Step::None) [[unlikely]] {
+      cp_step = failed;
+      cp_error = e;
+    }
   }
   re = rings_.start_sdma();
   if (re == AmdGfx11Rings::Error::None) {
