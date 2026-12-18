@@ -2113,6 +2113,15 @@ void PageObjects::taint_canvas(uint32_t serial) {
   s->origin_clean = false;
 }
 
+void PageObjects::set_bitmap_renderer_origin_clean(uint32_t serial, bool clean) {
+  if (!clean) {
+    taint_canvas(serial);
+    return;
+  }
+  Lock lock(*this);
+  if (CanvasSlot* s = find_canvas(serial)) s->origin_clean = true;   // (no slot: never tainted)
+}
+
 CanvasBitmap* PageObjects::existing_canvas(uint32_t serial) {
   Lock lock(*this);
   CanvasSlot* s = find_canvas(serial);

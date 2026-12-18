@@ -49,6 +49,7 @@ class Page::FrameEnv final : public IPageEnvironment {
   bool fetch_bytes(StringView address, uint64_t limit, ByteBuffer* out) override { return owner_.env_.fetch_bytes(address, limit, out); }
   // (the request names the frame's page: its origin decides, not that of the page around it)
   bool fetch_element(const ElementFetch& request, ByteBuffer* out, bool* cors_same_origin) override { return owner_.env_.fetch_element(request, out, cors_same_origin); }
+  bool fetch_script(const ElementFetch& request, String* text, bool* cors_same_origin) override { return owner_.env_.fetch_script(request, text, cors_same_origin); }
   UniquePointer<IVideoClip> open_video(UniquePointer<ByteBuffer> data) override { return owner_.env_.open_video(util::move(data)); }
   UniquePointer<IVideoClip> open_audio(UniquePointer<ByteBuffer> data) override { return owner_.env_.open_audio(util::move(data)); }
   UniquePointer<media::IByteSource> open_source(StringView address) override { return owner_.env_.open_source(address); }
@@ -415,6 +416,13 @@ bool IPageEnvironment::fetch_element(const ElementFetch& request, ByteBuffer* ou
   return out->append(response.body.view());
 }
 
+bool IPageEnvironment::fetch_script(const ElementFetch& request, String* text, bool* cors_same_origin) {
+  *cors_same_origin = false;
+  if (!fetch_text(request.address, request.limit, text)) [[unlikely]] return false;
+  *cors_same_origin = same_origin_address(text->allocator(), request.page_address, request.address);
+  return true;
+}
+
 bool Page::same_origin_as_page(StringView address) { return same_origin_address(allocator_, address_.view(), address); }
 
 bool Page::fetch_element(const ElementFetch& request, ByteBuffer* out, bool* cors_same_origin) {
@@ -455,6 +463,53 @@ bool Page::fetch_text_via_sw(StringView address, const char* destination, uint64
   } else {
     ok = env_.fetch_text(address, limit, text);
   }
+  const uint64_t took = env_.monotonic_us() - started;
+  phase_.fetch += took;
+  ++phase_.fetch_count;
+  phase_.fetch_bytes += text->size();
+  if (took > phase_.slowest_fetch) {
+    phase_.slowest_fetch = took;
+    slowest_fetch_url_.assign(address);
+  }
+  return ok;
+}
+
+bool Page::fetch_script_text(StringView address, String* text, bool* cors_same_origin) {
+  *cors_same_origin = false;
+  if (address.starts_with("data:")) {   // (a data: script is the page's own, whatever is in it)
+    *cors_same_origin = true;
+    return fetch_text_via_sw(address, "script", kMaxScriptBytes, text);
+  }
+  const uint64_t started = env_.monotonic_us();
+  bool ok = false, answered = false;
+  if (sw_client_ != 0 && (address.starts_with("http://") || address.starts_with("https://"))) {
+    if (ServiceWorkerHub* hub = env_.service_workers()) {   // (the worker answers the no-cors request the element makes: an opaque answer mutes the script)
+      FetchOptions options;
+      options.url = address;
+      options.mode = FetchOptions::Mode::NoCors;
+      options.page_address = address_.view();
+      options.now_ms = env_.now_ms();
+      NetResponse response(allocator_);
+      switch (hub->intercept(sw_client_, options, "script", false, &response)) {
+        case ServiceWorkerHub::Intercept::Responded:
+          answered = true;
+          ok = response.status < 400 && response.body.size() <= kMaxScriptBytes && text->assign(StringView(response.body.view()));
+          *cors_same_origin = ok && element_answer_clean(response);
+          break;
+        case ServiceWorkerHub::Intercept::Failed: answered = true; break;
+        case ServiceWorkerHub::Intercept::Pass: break;
+      }
+    }
+  }
+  if (!answered) {
+    ElementFetch request;
+    request.address = address;
+    request.page_address = address_.view();
+    request.destination = "script";
+    request.limit = kMaxScriptBytes;
+    ok = env_.fetch_script(request, text, cors_same_origin);
+  }
+  if (!ok) *cors_same_origin = false;
   const uint64_t took = env_.monotonic_us() - started;
   phase_.fetch += took;
   ++phase_.fetch_count;
@@ -690,7 +745,11 @@ StringView Page::external(uint32_t index, StringView src) {
     if (scripts_[i].serial == index + 1) return scripts_[i].text.view();
   Fetched f(allocator_);
   f.serial = index + 1;
-  if (resolve(src, &f.address)) f.ok = fetch_text_via_sw(f.address.view(), "script", kMaxScriptBytes, &f.text);
+  if (resolve(src, &f.address)) {
+    bool clean = false;
+    f.ok = fetch_script_text(f.address.view(), &f.text, &clean);
+    f.muted = f.ok && !clean;
+  }
   if (!scripts_.push_back(util::move(f))) return StringView();
   return scripts_[scripts_.count() - 1].text.view();
 }
@@ -757,7 +816,16 @@ void Page::run(dom::Node* script, StringView source, String* written) {
   written_.clear();
   String error(allocator_);
   const uint64_t started = env_.monotonic_us();
-  if (!engine_->run(source, &error, nullptr)) script_error(error.view());   // (a syntax error too: HTML reports it at the window)
+  // the script's address (an inline one is the page's), and whether its errors are muted: a script of another origin that was not CORS-same-origin
+  StringView url = address_.view();
+  bool muted = false;
+  for (const Fetched& f : scripts_.view()) {
+    if (f.text.view().data() != source.data() || source.empty()) continue;
+    url = f.address.view();
+    muted = f.muted;
+    break;
+  }
+  if (!engine_->run(source, &error, nullptr, engine_->vm().add_script(url, muted))) script_error(error.view());   // (a syntax error too: HTML reports it at the window)
   const uint64_t took = env_.monotonic_us() - started;
   phase_.script += took;
   ++phase_.script_count;
@@ -1194,10 +1262,23 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
     if (!ok || !load_wanted_fonts(out->list, fonts)) break;
     objects_.sync(doc_, object_environment(), base_address(), media_, this);   // (the text in drawings takes up the fonts too)
   }
-  // what the <foreignObject>s hold, as pictures that their drawings draw in their places (they are drawn again when those change)
+  // what the <foreignObject>s hold, as pictures that their drawings draw in their places (they are drawn again when those change). A <foreignObject> in a
+  // drawing in another's is in the outer picture only once its drawing has been drawn with its picture: painted again, a level deeper each time, until no
+  // picture changes. At most once per level of nesting in the document, which is finite, so a drawing that keeps changing what it shows (one that shows
+  // itself through <use>) cannot keep it going.
   if (ok && (part_pictures_.count() != 0 || !out->list.parts().empty())) {
-    if (!part_pictures_.paint(out->list, fonts, &objects_, doc_)) [[unlikely]] note_error("Out of memory painting what is in the drawings' <foreignObject>s");
-    objects_.sync(doc_, object_environment(), base_address(), media_, this);
+    const uint32_t rounds = PartPictures::nesting(out->list, doc_) + 1;
+    uint64_t before = part_pictures_.fingerprint();
+    for (uint32_t round = 0; round < rounds; ++round) {
+      if (!part_pictures_.paint(out->list, fonts, &objects_, doc_)) [[unlikely]] {
+        note_error("Out of memory painting what is in the drawings' <foreignObject>s");
+        break;
+      }
+      objects_.sync(doc_, object_environment(), base_address(), media_, this);
+      const uint64_t after = part_pictures_.fingerprint();
+      if (after == before) break;
+      before = after;
+    }
   }
   out->scroll_areas.clear();
   if (ok && laid_out) {
@@ -5106,6 +5187,7 @@ class Page::WorkerEnv final : public IPageEnvironment {
   bool fetch_bytes(StringView address, uint64_t limit, ByteBuffer* out) override { return owner_.env_.fetch_bytes(address, limit, out); }
   // (the request names the worker's address: its origin decides)
   bool fetch_element(const ElementFetch& request, ByteBuffer* out, bool* cors_same_origin) override { return owner_.env_.fetch_element(request, out, cors_same_origin); }
+  bool fetch_script(const ElementFetch& request, String* text, bool* cors_same_origin) override { return owner_.env_.fetch_script(request, text, cors_same_origin); }
   UniquePointer<IVideoClip> open_video(UniquePointer<ByteBuffer> data) override { return owner_.env_.open_video(util::move(data)); }
   UniquePointer<IVideoClip> open_audio(UniquePointer<ByteBuffer> data) override { return owner_.env_.open_audio(util::move(data)); }
   UniquePointer<media::IByteSource> open_source(StringView address) override { return owner_.env_.open_source(address); }

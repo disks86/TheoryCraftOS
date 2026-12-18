@@ -729,6 +729,12 @@ void flush_gl(DomBindings::Impl& c, uint32_t serial) {
   }
 }
 
+void reset_gl_drawing_buffer(DomBindings::Impl& c, uint32_t serial) {
+  if (!c.gl) return;
+  for (const UniquePointer<GlEntry>& e : c.gl->items.view())
+    if (e->serial == serial) e->ctx->reset_drawing_buffer();
+}
+
 bool install_gl(DomBindings::Impl& c) {
   Vm& vm = c.vm;
   JsObject* g = vm.global();

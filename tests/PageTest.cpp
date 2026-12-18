@@ -694,6 +694,12 @@ struct FakeEnvironment : IPageEnvironment {
     *cors_same_origin = same;
     return true;
   }
+  // A classic script without crossorigin: from `net` as an element's no-cors load (its redirects count), else as fetch_text() and by its address.
+  bool fetch_script(const ElementFetch& request, String* text, bool* cors_same_origin) override {
+    if (!net.answers.count("GET " + std::string(request.address.data(), request.address.size()))) return IPageEnvironment::fetch_script(request, text, cors_same_origin);
+    ByteBuffer body(*allocator_for_clips);
+    return fetch_element(request, &body, cors_same_origin) && text->assign(StringView(body.view()));
+  }
   std::vector<std::string> element_requests;   // (what went to `net` for elements)
   int opened_video = 0, opened_audio = 0;
   std::string last_video_data, last_audio_data;   // what the last clip was opened on
@@ -2935,6 +2941,31 @@ static void test_canvas_taint() {
                    "  var o2 = new OffscreenCanvas(4, 4); o2.getContext('2d').fillRect(0, 0, 4, 4); var b2 = o2.transferToImageBitmap(); out('clean transfer', clean(canvasOf(b2)), o2.getContext('2d').getImageData(0, 0, 1, 1).data[3]);"
                    "  try { new OffscreenCanvas(2, 2).transferToImageBitmap(); } catch (e) { out('no context', e.name); } }); });") ==
           "interface true false 8 true | offscreen SecurityError | convert SecurityError | transfer 8 8 SecurityError | clean transfer clean 0 | no context InvalidStateError");
+    // WebGL transferToImageBitmap: the bitmap takes the drawing buffer, and the canvas gets a fresh one (cleared, whatever preserveDrawingBuffer says); the
+    // rest of the context's state stays
+    CHECK(site.run("[false, true].forEach(function (keep) {"
+                   " var o = new OffscreenCanvas(4, 4), g = o.getContext('webgl', { preserveDrawingBuffer: keep }); g.clearColor(1, 0, 0, 1); g.clear(g.COLOR_BUFFER_BIT); g.viewport(1, 1, 2, 2);"
+                   " var b = o.transferToImageBitmap(), px = new Uint8Array(4); g.readPixels(0, 0, 1, 1, g.RGBA, g.UNSIGNED_BYTE, px);"
+                   " out('gl', keep, b.width, b.height, Array.prototype.join.call(canvasOf(b).getContext('2d').getImageData(0, 0, 1, 1).data), Array.prototype.join.call(px),"
+                   "     Array.prototype.join.call(g.getParameter(g.COLOR_CLEAR_VALUE)), Array.prototype.join.call(g.getParameter(g.VIEWPORT)), g.getError()); });") ==
+          "gl false 4 4 255,0,0,255 0,0,0,0 1,0,0,1 1,1,2,2 0 | gl true 4 4 255,0,0,255 0,0,0,0 1,0,0,1 1,1,2,2 0");
+    // ImageBitmapRenderingContext: the canvas shows the bitmap it is given (detached then), null shows transparent black, and the canvas takes the bitmap's
+    // origin-clean flag (the one way a canvas becomes clean again)
+    CHECK(site.run("var c = document.createElement('canvas'); c.width = 4; c.height = 4; var r = c.getContext('bitmaprenderer');"
+                   " out('context', r instanceof ImageBitmapRenderingContext, r.canvas === c, c.getContext('bitmaprenderer') === r, String(c.getContext('2d')));"
+                   " function pixel(x, y) { var t = document.createElement('canvas'); t.width = 4; t.height = 4; t.getContext('2d').drawImage(c, 0, 0); return Array.prototype.join.call(t.getContext('2d').getImageData(x, y, 1, 1).data); }"
+                   " function readable() { try { c.toDataURL(); return 'clean'; } catch (e) { return e.name; } }"
+                   " var s = document.createElement('canvas'); s.width = 2; s.height = 2; var sx = s.getContext('2d'); sx.fillStyle = '#00ff00'; sx.fillRect(0, 0, 2, 2);"
+                   " createImageBitmap(s).then(function (b) { r.transferFromImageBitmap(b); out('shown', pixel(0, 0), pixel(3, 3), b.width, b.height, readable());"
+                   "  try { r.transferFromImageBitmap(b); } catch (e) { out('again', e.name); }"
+                   "  try { r.transferFromImageBitmap({}); } catch (e) { out('not a bitmap', e.name); } try { r.transferFromImageBitmap(); } catch (e) { out('none', e.name); }"
+                   "  r.transferFromImageBitmap(null); out('null', pixel(0, 0), readable());"
+                   "  picture('https://cdn.other/plain.png', undefined, function (i) { createImageBitmap(i).then(function (t) { r.transferFromImageBitmap(t); out('tainted', readable());"
+                   "   r.transferFromImageBitmap(null); out('cleared', readable());"
+                   "   var o = new OffscreenCanvas(4, 4), w = o.getContext('2d'); w.fillStyle = '#0000ff'; w.fillRect(0, 0, 4, 4); r.transferFromImageBitmap(o.transferToImageBitmap()); out('offscreen', pixel(1, 1));"
+                   "  }); }); });") ==
+          "context true true true null | shown 0,255,0,255 0,255,0,255 0 0 clean | again InvalidStateError | not a bitmap TypeError | none TypeError | null 0,0,0,0 clean | "
+          "tainted SecurityError | cleared clean | offscreen 0,0,255,255");
     // captureStream on a tainted canvas
     CHECK(site.run("picture('https://cdn.other/plain.png', undefined, function (i) { try { canvasOf(i).captureStream(); } catch (e) { out(e.name); } });") == "SecurityError");
     // WebGL and WebGPU take no pixels of another site
@@ -3014,6 +3045,85 @@ static void test_crossorigin_scripts_and_styles() {
       }
     CHECK(in_order(log, {"s1 error", "open.js ran", "s2 load", "s3 error", "cred.js ran", "s4 load", "plain.js ran", "s5 load"}));
     CHECK(log.find("s1 load") == std::string::npos && log.find("open.js ran | open.js ran") == std::string::npos);
+  }
+  CHECK(a.live == 0);
+}
+
+// Errors of a classic script of another origin that was not fetched with CORS are muted (HTML "muted errors"): window.onerror, the error event and
+// reportError() say "Script error." with no address, line 0, column 0 and a null error, so the page learns nothing of another site's script. A script that
+// passed CORS (crossorigin), or one of the page's own origin, keeps its message, address, line, column and error.
+static void test_script_error_muting() {
+  TestAllocator a;
+  {
+    TaintSite site(a);
+    const char* plain = "Content-Type: text/javascript\r\n";
+    const char* open = "Content-Type: text/javascript\r\nAccess-Control-Allow-Origin: *\r\n";
+    site.env.net.answers["GET https://cdn.other/throw.js"] = {200, plain, "var x = 1;\n  throw new TypeError('secret one');"};
+    site.env.net.answers["GET https://cdn.other/throw-open.js"] = {200, open, "var x = 1;\n  throw new RangeError('open detail');"};
+    site.env.net.answers["GET https://cdn.other/syntax.js"] = {200, plain, "var = secret;"};
+    site.env.net.answers["GET https://cdn.other/syntax-open.js"] = {200, open, "var ok = 1;\nvar = 2;"};
+    site.env.net.answers["GET https://cdn.other/lib.js"] = {200, plain,
+                                                            "function libFail() { throw new Error('secret lib'); }\n"
+                                                            "function libReport() { reportError(new Error('secret report')); }\n"
+                                                            "function libEval() { eval('null.secretEval'); }"};
+    site.env.net.answers["GET https://cdn.other/open-lib.js"] = {200, open, "function openFail() {\n  throw new Error('open lib');\n}"};
+    site.env.net.answers["GET https://app.example/dir/to-throw.js"] = {302, "Location: https://cdn.other/throw.js\r\n", ""};
+    site.env.net.answers["GET https://cdn.other/back.js"] = {302, "Location: https://app.example/dir/own-back.js\r\n", ""};   // (left the origin: opaque)
+    site.env.net.answers["GET https://app.example/dir/own-back.js"] = {200, plain, "throw new Error('secret back');"};
+    site.env.net.answers["GET https://app.example/dir/own.js"] = {200, plain, "\n\nthrow new Error('own detail');"};
+    site.env.net.answers["GET https://cdn.other/inserted.js"] = {200, plain, "tag = 'inserted'; throw new Error('secret inserted');"};
+    site.env.net.answers["GET https://cdn.other/inserted-open.js"] = {200, open, "tag = 'insertedOpen';\n  throw new Error('inserted open');"};
+    site.env.net.answers["GET https://cdn.other/inserted-syntax.js"] = {200, plain, "var = secret inserted;"};
+    const std::string log = site.run(
+        "setTimeout(function () { tag = 'timer'; libFail(); }, 0); setTimeout(function () { tag = 'timerOpen'; openFail(); }, 0);"
+        "tag = 'libReport'; libReport(); tag = 'ownReport'; reportError(new Error('own report'));"
+        "tag = 'libEval'; try { libEval(); } catch (e) { reportError(e); }"
+        "['https://cdn.other/inserted.js', 'https://cdn.other/inserted-syntax.js'].forEach(function (u) { var s = document.createElement('script'); s.src = u; document.body.appendChild(s); });"
+        "var o = document.createElement('script'); o.crossOrigin = 'anonymous'; o.src = 'https://cdn.other/inserted-open.js'; document.body.appendChild(o);"
+        "tag = 'direct'; libFail();",
+        "<script>var tag = 'start';"
+        "function err(e) { return e === null ? 'null' : e === undefined ? 'undefined' : e.name || typeof e; }"
+        "window.onerror = function (m, s, l, c, e) { console.log('onerror|' + tag + '|' + m + '|' + s + '|' + l + '|' + c + '|' + err(e)); };"
+        "window.addEventListener('error', function (e) { console.log('event|' + tag + '|' + e.message + '|' + e.filename + '|' + e.lineno + '|' + e.colno + '|' + err(e.error)); });</script>"
+        "<script>tag = 'throw';</script><script src='https://cdn.other/throw.js'></script>"
+        "<script>tag = 'throwOpen';</script><script crossorigin src='https://cdn.other/throw-open.js'></script>"
+        "<script>tag = 'syntax';</script><script src='https://cdn.other/syntax.js'></script>"
+        "<script>tag = 'syntaxOpen';</script><script crossorigin src='https://cdn.other/syntax-open.js'></script>"
+        "<script>tag = 'redirect';</script><script src='to-throw.js'></script>"
+        "<script>tag = 'back';</script><script src='https://cdn.other/back.js'></script>"
+        "<script>tag = 'own';</script><script src='own.js'></script>"
+        "<script src='https://cdn.other/lib.js'></script><script crossorigin src='https://cdn.other/open-lib.js'></script>");
+    // what the page was told (console.error lines tell the browser's own console everything: those are not what the page can read)
+    std::string told;
+    for (size_t at = 0; at < log.size();) {   // (page_log() joins the lines with " | ")
+      size_t end = log.find(" | ", at);
+      if (end == std::string::npos) end = log.size();
+      const std::string line = log.substr(at, end - at);
+      if (line.rfind("onerror|", 0) == 0 || line.rfind("event|", 0) == 0) told += line + "\n";
+      at = end + 3;
+    }
+    if (getenv("SHOWLOG")) printf("%s", told.c_str());
+    const auto has = [&](const std::string& want) {
+      if (told.find(want + "\n") != std::string::npos) return true;
+      printf("   muting: lacks '%s' in\n%s", want.c_str(), told.c_str());
+      return false;
+    };
+    CHECK(told.find("secret") == std::string::npos);
+    for (const char* tag : {"throw", "syntax", "redirect", "back", "libReport", "libEval", "direct", "timer", "inserted"}) {
+      CHECK(has(std::string("onerror|") + tag + "|Script error.||0|0|null"));
+      CHECK(has(std::string("event|") + tag + "|Script error.||0|0|null"));
+    }
+    CHECK(has("onerror|throwOpen|RangeError: open detail|https://cdn.other/throw-open.js|2|3|RangeError"));
+    CHECK(has("event|throwOpen|RangeError: open detail|https://cdn.other/throw-open.js|2|3|RangeError"));
+    CHECK(told.find("|syntaxOpen|SyntaxError: ") != std::string::npos && has("event|syntaxOpen|SyntaxError: Unexpected token (line 2)|https://cdn.other/syntax-open.js|2|5|SyntaxError"));
+    CHECK(has("onerror|own|Error: own detail|https://app.example/dir/own.js|3|1|Error"));
+    CHECK(has("onerror|timerOpen|Error: open lib|https://cdn.other/open-lib.js|2|3|Error"));
+    CHECK(told.find("onerror|ownReport|Uncaught Error: own report|https://app.example/dir/page.html|1|") != std::string::npos);
+    CHECK(has("onerror|insertedOpen|Uncaught Error: inserted open|https://cdn.other/inserted-open.js|2|3|Error"));
+    // every muted error once at onerror: the nine above and the inserted script that does not compile (whatever tag was set then)
+    size_t muted = 0;
+    for (size_t at = told.find("|Script error.||0|0|null\n"); at != std::string::npos; at = told.find("|Script error.||0|0|null\n", at + 1)) ++muted;
+    CHECK(muted == 20);   // (onerror and the listener)
   }
   CHECK(a.live == 0);
 }
@@ -5814,7 +5924,8 @@ static void test_navigation() {
       double due;
       CHECK(!page.next_timer(&due));
       const std::string log(page.log().data(), page.log().size());
-      CHECK(log == "true true true number\nTypeError\nTypeError\na,b,d,a2 3 true number true\nscript error: Error: boom\n");
+      // (the error is reported as the task that threw it ends, before the next frame: HTML reports an exception when its task ends)
+      CHECK(log == "true true true number\nTypeError\nTypeError\nscript error: Error: boom\na,b,d,a2 3 true number true\n");
       CHECK(page.errors() >= 1);
     }
     CHECK(a.live == 0);
@@ -8001,6 +8112,25 @@ static void test_foreign_object_painting() {
     WindowPixels w2(a, big.picture, big.fonts, &big.page.object_painter(), 500, 120, 0);
     CHECK(w2.at(10, 10) == 0xFF0000 && w2.at(240, 10) == 0xFF0000 && w2.at(260, 10) == 0x0000FF && w2.at(490, 10) == 0x0000FF);   // (not cut off at 4096)
     CHECK(w2.at(50, 45) == 0x000000 && w2.at(50, 95) == 0x00FF00);   // (the middle of a 20000 x 20000 box)
+  }
+  {   // more than 64 million pixels that the drawing shows: all painted, a tile at a time (nothing left out at the bottom)
+    TypingPage huge(a, "<style>body{margin:0}</style><svg width=90 height=90 viewBox='0 0 9000 9000' style='display:block'><foreignObject width=9000 height=9000>"
+                       "<div style='width:9000px;height:9000px;background:linear-gradient(#000 50%, #0f0 50%), #fff'></div></foreignObject></svg>");
+    huge.draw();
+    WindowPixels w3(a, huge.picture, huge.fonts, &huge.page.object_painter(), 100, 100, 0);
+    CHECK(w3.at(45, 10) == 0x000000 && w3.at(45, 80) == 0x00FF00 && w3.at(5, 88) == 0x00FF00 && w3.at(85, 88) == 0x00FF00);
+  }
+  {   // <foreignObject>s in drawings in <foreignObject>s, as deep as the page has them; and a drawing that shows itself (<use> of what holds it) ends
+    std::string deep = "<div style='width:20px;height:20px;background:#f00'></div>";
+    for (int level = 0; level < 6; ++level)
+      deep = "<svg width=20 height=20 style='display:block'><foreignObject width=20 height=20>" + deep + "</foreignObject></svg>";
+    TypingPage nest(a, ("<style>body{margin:0}</style>" + deep +
+                       "<svg width=20 height=20 style='display:block'><g id=outer><foreignObject width=20 height=20><svg width=20 height=20 style='display:block'>"
+                       "<rect width=10 height=20 fill='#00f'/><use href='#outer' x=10 /></svg></foreignObject></g></svg>").c_str());
+    nest.draw();
+    WindowPixels w4(a, nest.picture, nest.fonts, &nest.page.object_painter(), 40, 40, 0);
+    CHECK(w4.at(10, 10) == 0xFF0000);   // (six levels down)
+    CHECK(w4.at(5, 30) == 0x0000FF);
   }
   {   // the HTML in an .svg picture shows the pictures the file holds (data: addresses, its drawings), and nothing from elsewhere
     const std::string file =
@@ -10310,6 +10440,9 @@ static void test_service_worker_pictures() {
       "  if (u.pathname === '/made.png') e.respondWith(fetch('/same.png').then(function (r) { return r.arrayBuffer(); }).then(function (b) { return new Response(b, { headers: { 'Content-Type': 'image/png' } }); }));\n"
       "  else if (u.pathname === '/opaque.png') e.respondWith(fetch('https://cdn.other/plain.png', { mode: 'no-cors' }));\n"
       "  else if (u.pathname === '/cors.png') e.respondWith(fetch('https://cdn.other/open.png', { mode: 'cors' }));\n"
+      "  else if (u.pathname === '/plain-opaque.png') e.respondWith(fetch('https://cdn.other/plain.png', { mode: 'no-cors' }));\n"
+      "  else if (u.pathname === '/cached.png') e.respondWith(caches.open('pics').then(function (c) { return fetch('https://cdn.other/plain.png', { mode: 'no-cors' })\n"
+      "    .then(function (r) { return c.put('https://cdn.other/plain.png', r); }).then(function () { return c.match('https://cdn.other/plain.png'); }); }));\n"
       "});\n";
   // (kSwPrelude's helpers without its timer for a stuck page: the pictures are fetched only when the page is drawn, and the clock must not run ahead to it)
   const std::string page = std::string("var out = []; function log(x) { out.push(String(x)); } function done() { console.log(out.join(' ')); } "
@@ -10318,7 +10451,11 @@ static void test_service_worker_pictures() {
       "function picture(src, cors) { return new Promise(function (r) { var i = new Image(); if (cors) i.crossOrigin = cors; i.onload = function () { r(src + ' ' + clean(i)); }; i.onerror = function () { r(src + ' error'); }; i.src = src; document.body.appendChild(i); }); }\n"
       "navigator.serviceWorker.register('/sw.js').then(function () { return navigator.serviceWorker.ready; }).then(function () { return wait(20); })\n"
       ".then(function () { return picture('/made.png'); }).then(function (t) { log(t); return picture('/opaque.png', 'anonymous'); })\n"
-      ".then(function (t) { log(t); return picture('/cors.png', 'anonymous'); }).then(function (t) { log(t); done(); }).catch(fail);";
+      ".then(function (t) { log(t); return picture('/cors.png', 'anonymous'); }).then(function (t) { log(t); return picture('/plain-opaque.png'); })\n"
+      ".then(function (t) { log(t); return picture('/cached.png'); }).then(function (t) { log(t); return fetch('https://cdn.other/plain.png', { mode: 'no-cors' }); })\n"
+      // (the bytes of an opaque response stay out of the page's reach, from the network and from the cache)
+      ".then(function (r) { return r.arrayBuffer().then(function (b) { log('read ' + b.byteLength + ' ' + r.type + ' ' + r.status); return caches.open('pics'); }); })\n"
+      ".then(function (c) { return c.match('https://cdn.other/plain.png'); }).then(function (r) { return r.arrayBuffer().then(function (b) { log('cached ' + b.byteLength + ' ' + r.type); done(); }); }).catch(fail);";
   TestAllocator a;
   {
     FakeEnvironment env(a);
@@ -10338,12 +10475,13 @@ static void test_service_worker_pictures() {
       settle_page(p, env, 1);
     }
     const std::string got = page_log(p);
-    if (got != "/made.png clean /opaque.png error /cors.png clean") {
+    const char* want = "/made.png clean /opaque.png error /cors.png clean /plain-opaque.png SecurityError /cached.png SecurityError read 0 opaque 0 cached 0 opaque";
+    if (got != want) {
       printf("   service worker pictures logged: %s\n", got.c_str());
       for (const std::string& sent : env.net.sent) printf("     sent %s\n", sent.substr(0, sent.find('\n')).c_str());
       for (const std::string& f : env.fetched) printf("     fetched %s\n", f.c_str());
     }
-    CHECK(got == "/made.png clean /opaque.png error /cors.png clean");
+    CHECK(got == want);
   }
   CHECK(a.live == 0);
 }
@@ -11788,6 +11926,7 @@ int main(int argc, char** argv) {
   RUN(test_inserted_classic_scripts);
   RUN(test_canvas_taint);
   RUN(test_crossorigin_scripts_and_styles);
+  RUN(test_script_error_muting);
   RUN(test_images);
   RUN(test_page_fonts);
   RUN(test_script_fonts);

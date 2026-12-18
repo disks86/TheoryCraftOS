@@ -1924,6 +1924,17 @@ bool WebBrowser::Env::fetch_element(const browser::ElementFetch& request, ByteBu
   return true;
 }
 
+// A classic script without crossorigin: the browser's own load, as for an element (fetch_element()); not CORS-same-origin when it is of another origin or a
+// redirect took it there, and then its errors are muted.
+bool WebBrowser::Env::fetch_script(const browser::ElementFetch& request, String* text, bool* cors_same_origin) {
+  *cors_same_origin = false;
+  ByteBuffer body(owner_.allocator());
+  bool left_origin = true;
+  if (!owner_.fetch_subresource(request.address, request.limit, &body, &left_origin)) return false;
+  *cors_same_origin = !left_origin && browser::same_origin_address(owner_.allocator(), request.page_address, request.address);
+  return text->assign(StringView(body.view()));
+}
+
 // The answer for a subresource: a download that was started ahead of time is used (and waited for, up to the time limit); anything else is fetched here.
 bool WebBrowser::fetch_subresource(StringView address, uint64_t limit, ByteBuffer* body, bool* left_origin) {
   ByteBuffer got(allocator());

@@ -750,6 +750,9 @@ class GlContext final : public shader::ITextureHost {
   uint32_t height() const { return height_; }
   const Attributes& attributes() const { return attrs_; }
   void resize(uint32_t w, uint32_t h);
+  // The drawing buffer starts over at its size, as a freshly made one (transparent black, or opaque black without alpha; depth 1, stencil 0); the rest of
+  // the state (viewport, scissor, clear values, objects) stays. What transferToImageBitmap() leaves behind (WebGL, HTML OffscreenCanvas).
+  void reset_drawing_buffer();
   // Desktop GL: the default framebuffer lives in a window surface shared by the contexts drawing to it (src/OpenGl/GlSurface.hpp). `read` is the colour buffer reads take; null
   // `color` = there is no default framebuffer (an incomplete one).
   // (`swapped`: the colour image is the other buffer of a window after a swap - its contents are undefined, so the picture the 3D hardware has, the frame
@@ -1231,6 +1234,8 @@ class GlContext final : public shader::ITextureHost {
   bool hw_texture_unkept_ = false;         // (hw_texture's answer is a texture of hw_textures_, which another lookup there may replace: not kept)
   void hw_forget_texture(uint32_t name);
   void hw_drop();
+  // (a new drawing buffer of this size: the buffers made again, cleared as a fresh one is)
+  void fresh_drawing_buffer(uint32_t w, uint32_t h);
   void hw_retarget(uint32_t w, uint32_t h, bool swapped);
   void hw_sync();
   // The default framebuffer's picture as the device has it, copied there for showing (IAccelerator::show_target; `into`: the picture of the frame before).

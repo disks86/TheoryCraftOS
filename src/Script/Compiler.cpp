@@ -218,6 +218,7 @@ class Compiler {
     return ok;
   }
 
+  uint32_t fail_line() const { return fail_line_; }
   bool program(Node* block, FunctionCode** out) {
     whole_source_ = block->source;
     FuncState fs(vm_.allocator());
@@ -292,6 +293,7 @@ class Compiler {
   bool fail(const char* message, uint32_t line) {
     if (!failed_) {
       failed_ = true;
+      fail_line_ = line;
       error_->assign(message);
       if (line) {
         error_->append(" (line ");
@@ -311,7 +313,7 @@ class Compiler {
   uint32_t pos() const { return static_cast<uint32_t>(cur_->code->code.count()); }
   uint32_t emit(Opc op, int32_t a, uint8_t b, uint32_t line) {
     Instr in{op, b, 0, a};
-    if (!cur_->code->code.push_back(in) || !cur_->code->lines.add(pos() - 1, line ? line : line_)) fail("Out of memory", 0);
+    if (!cur_->code->code.push_back(in) || !cur_->code->lines.add(pos() - 1, line ? line : line_, column_)) fail("Out of memory", 0);
     return pos() - 1;
   }
   uint32_t emit(Opc op, int32_t a = 0) { return emit(op, a, 0, line_); }
@@ -941,6 +943,7 @@ class Compiler {
   void statement(Node* n) {
     if (!n || failed_) return;
     line_ = n->line;
+    column_ = n->column ? n->column : column_;
     switch (n->kind) {
       case NodeKind::Empty: return;
       case NodeKind::Import: return;   // (bound at the start of the module function)
@@ -1329,9 +1332,18 @@ class Compiler {
   }
 
   // --- Expressions
+  // The instructions of an expression are at its place in the source; those its parent emits after it are at the parent's again (a call is where the
+  // call is, not where its last argument was), which is what an error that one of them throws reports.
   void expression(Node* n) {
     if (!n || failed_) return;
+    const uint32_t line = line_, column = column_;
     line_ = n->line;
+    column_ = n->column ? n->column : column_;
+    expression_here(n);
+    line_ = line;
+    column_ = column;
+  }
+  void expression_here(Node* n) {
     switch (n->kind) {
       case NodeKind::Number: {
         if ((n->flags & kFlagLegacyOctal) && cur_->code->strict && !library_) { fail("Octal literals are not allowed in strict mode", n->line); return; }
@@ -1902,6 +1914,8 @@ class Compiler {
   bool resolved_lexical_ = false, resolved_const_ = false;   // set by resolve(): the binding is let / const / class, or const
   StringView resolved_import_;   // set by resolve(): the export an import binding reads (empty for any other)
   uint32_t line_ = 0;
+  uint32_t fail_line_ = 0;   // (where the error is: 0 when not known)
+  uint32_t column_ = 0;   // (of the statement or expression being compiled: see LineTable)
   uint32_t function_level_count_ = 0;   // how many of the current function's bindings are function-level (parameters, var, functions)
   StringView pending_label_;
   StringView infer_name_;   // the name an anonymous function expression takes from where it is stored (var f = function () {}), taken by the next compile_function
@@ -1922,9 +1936,11 @@ bool compile_eval_program(Vm& vm, Node* program, const EvalScope& scope, Functio
   return compiler.eval_program(program, scope, out);
 }
 
-bool compile_program(Vm& vm, Node* program, FunctionCode** out, String* error, bool library, bool local_scope) {
+bool compile_program(Vm& vm, Node* program, FunctionCode** out, String* error, bool library, bool local_scope, uint32_t* error_line) {
   Compiler compiler(vm, error, library, local_scope);
-  return compiler.program(program, out);
+  const bool ok = compiler.program(program, out);
+  if (!ok && error_line) *error_line = compiler.fail_line();
+  return ok;
 }
 
 }  // namespace script

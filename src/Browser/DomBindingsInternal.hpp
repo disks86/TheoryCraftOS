@@ -52,8 +52,32 @@ struct NetJob {
   State state = State::Queued;   // (guarded by Impl::net_mutex)
 };
 
+// The bodies of the opaque responses of a scope (a no-cors fetch() of another origin, an opaque response read from the Cache API). Script never gets them:
+// it holds a number, and an opaque response can only be passed on, whole, to where it stays opaque (a service worker's answer to an element, the Cache API).
+// The oldest are forgotten past kMaxBodies or kMaxBytes (a response whose body was forgotten has none).
+class OpaqueBodies {
+ public:
+  static constexpr uint32_t kMaxBodies = 256;
+  static constexpr uint64_t kMaxBytes = 64ull << 20;
+  explicit OpaqueBodies(allocators::IAllocator& a) : allocator_(a), kept_(a) {}
+  // Keeps a copy of `body`: the number script holds for it (0 if memory ran out or it is larger than kMaxBytes).
+  [[nodiscard]] uint32_t keep(ConstByteView body);
+  // The body kept for `id`; null if there is none (any more).
+  const ByteBuffer* find(uint32_t id) const;
+
+ private:
+  struct Kept {
+    uint32_t id = 0;
+    UniquePointer<ByteBuffer> body;
+  };
+  allocators::IAllocator& allocator_;
+  List<Kept> kept_;   // (oldest first)
+  uint64_t bytes_ = 0;
+  uint32_t next_id_ = 1;
+};
+
 struct DomBindings::Impl {
-  Impl(script::Vm& v, dom::Document& d, IDomHost& h, DomBindings& o) : vm(v), doc(d), live(v.allocator()), live_documents(v.allocator()), host(h), owner(o), first_error(v.allocator()), custom_validity(v.allocator()), net_jobs(v.allocator()), pending_scripts(v.allocator()), named_names(v.allocator()), named_nodes(v.allocator()) {}
+  Impl(script::Vm& v, dom::Document& d, IDomHost& h, DomBindings& o) : vm(v), doc(d), live(v.allocator()), live_documents(v.allocator()), host(h), owner(o), first_error(v.allocator()), custom_validity(v.allocator()), net_jobs(v.allocator()), pending_scripts(v.allocator()), named_names(v.allocator()), named_nodes(v.allocator()), opaque_bodies(v.allocator()) {}
   ~Impl();   // waits for the request threads
   dom::Document* inert_document = nullptr;   // the document the contents of templates belong to as far as ownerDocument tells (made when first asked for)
   struct CustomValidity {
@@ -113,6 +137,7 @@ struct DomBindings::Impl {
   UniquePointer<bind::WasmState> wasm;   // the WebAssembly store of the page (made by install_wasm)
   UniquePointer<bind::GlState> gl;       // the WebGL contexts of the page (made by the first getContext('webgl'))
   UniquePointer<bind::GpuState> gpu;     // the WebGPU devices of the page (made by the first requestDevice())
+  OpaqueBodies opaque_bodies;
 };
 
 namespace bind {
@@ -212,6 +237,7 @@ bool install_crypto(DomBindings::Impl& c);   // the natives under crypto.getRand
 bool install_gpu(DomBindings::Impl& c);              // WebGPU's natives (DomBindingsGpu.cpp)
 bool install_gl(DomBindings::Impl& c);               // WebGL's natives (DomBindingsGl.cpp)
 void flush_gl(DomBindings::Impl& c, uint32_t serial);   // copies what a WebGL canvas has drawn into its bitmap
+void reset_gl_drawing_buffer(DomBindings::Impl& c, uint32_t serial);   // a WebGL canvas's drawing buffer starts over (transferToImageBitmap)
 // An ImageSource for an <img>, <canvas> or <video> element value (DomBindingsMedia.cpp).
 // The pixels of an <img>, <video> or <canvas> value; `origin_clean` says whether they are CORS-same-origin (WebGL and WebGPU refuse to upload those that are not).
 bool media_source_pixels(Vm& vm, const Value& v, ImageSource* src, bool* origin_clean);

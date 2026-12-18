@@ -117,7 +117,12 @@ NATIVE(cache_entry) {
   vm.define_named(o, "status", num_value(e.status));
   vm.define_named(o, "statusText", str_value(vm, e.status_text.view()));
   vm.define_named(o, "headers", str_value(vm, e.headers.view()));
-  vm.define_named(o, "body", str_value(vm, e.body.view()));
+  if (e.response_type.view().equals("opaque")) {   // (another origin's bytes: script gets the number of the body the bindings keep for it, never the body)
+    vm.define_named(o, "body", str_value(vm, StringView()));
+    vm.define_named(o, "opaqueBody", num_value(Vm::to_boolean(arg_at(args, argc, 2)) ? impl(vm).opaque_bodies.keep(e.body.view().bytes()) : 0));
+  } else {
+    vm.define_named(o, "body", str_value(vm, e.body.view()));
+  }
   vm.define_named(o, "responseUrl", str_value(vm, e.response_url.view()));
   vm.define_named(o, "responseType", str_value(vm, e.response_type.view()));
   vm.define_named(o, "redirected", bool_value(e.redirected));
@@ -141,6 +146,12 @@ NATIVE(cache_write) {
     return false;
   e.status = static_cast<uint32_t>(status);
   e.redirected = vm.get_named(entry, "redirected", &redirected) && Vm::to_boolean(redirected);
+  if (e.response_type.view().equals("opaque")) {   // (the body of an opaque response is the one the bindings keep; script could not have given it)
+    double kept = 0;
+    if (!prop_number(vm, entry, "opaqueBody", &kept)) return false;
+    const ByteBuffer* body = kept >= 1 && kept <= UINT32_MAX ? impl(vm).opaque_bodies.find(static_cast<uint32_t>(kept)) : nullptr;
+    if (!e.body.assign(body ? StringView(body->view()) : StringView())) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+  }
   const String origin = origin_of(vm);
   bool over = false;
   CacheStore& store = impl(vm).host.cache_store();
@@ -490,7 +501,8 @@ NATIVE(sws_done) {
   hub->worker_done(worker, static_cast<uint32_t>(token), Vm::to_boolean(arg_at(args, argc, 1)), message.view());
   return true;
 }
-// __sws_answer(token, kind, status, statusText, headers, body, url, type, redirected): the answer to a fetch event
+// __sws_answer(token, kind, status, statusText, headers, body, url, type, redirected, opaqueBody): the answer to a fetch event (an opaque one's body is the one
+// the bindings keep under the number opaqueBody)
 NATIVE(sws_answer) {
   (void)self; (void)result;
   ServiceWorkerHub* hub;
@@ -505,6 +517,12 @@ NATIVE(sws_answer) {
   answer.kind = static_cast<uint32_t>(kind);
   answer.status = static_cast<uint32_t>(status);
   answer.redirected = Vm::to_boolean(arg_at(args, argc, 8));
+  if (answer.type.view().equals("opaque")) {
+    double kept = 0;
+    if (!vm.to_number(arg_at(args, argc, 9), &kept)) return false;
+    const ByteBuffer* body = kept >= 1 && kept <= UINT32_MAX ? impl(vm).opaque_bodies.find(static_cast<uint32_t>(kept)) : nullptr;
+    if (!answer.body.assign(body ? StringView(body->view()) : StringView())) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+  }
   hub->worker_answer(worker, static_cast<uint32_t>(token), util::move(answer));
   return true;
 }
@@ -621,7 +639,7 @@ bool install_service_worker(DomBindings::Impl& c) {
   vm.define_native(g, "__sws_client_navigate", sws_client_navigate, 2);
   vm.define_native(g, "__sws_open_window", sws_open_window, 1);
   vm.define_native(g, "__sws_done", sws_done, 3);
-  vm.define_native(g, "__sws_answer", sws_answer, 9);
+  vm.define_native(g, "__sws_answer", sws_answer, 10);
   vm.define_native(g, "__sws_import", sws_import, 1);
   vm.define_native(g, "__sws_registration", sws_registration, 0);
   vm.define_native(g, "__sws_update", sws_update, 0);

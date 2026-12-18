@@ -48,15 +48,20 @@ class PartPictures final : public ISvgParts {
   uint64_t count() const { return pictures_.count(); }
   // A number that changes whenever one of the pictures of the parts in this drawing does (0: it has none).
   uint64_t fingerprint(const dom::Node* svg) const;
+  // The same for all the pictures.
+  uint64_t fingerprint() const;
+  // How many levels of <foreignObject>s in <foreignObject>s the parts of `list` are in `doc` (1: none in another). A part in another is in the outer one's
+  // picture only after the drawing around it has been drawn with its picture: the page paints the parts again that many times at most (Page::render).
+  static uint32_t nesting(const paint::DisplayList& list, const dom::Document& doc);
 
   bool svg_part(const dom::Node* foreign_object, SvgPartPicture* out) override;
 
-  // The largest picture of one part. A part whose HTML is larger (where its drawing can show it) is painted in tiles of kTile pixels, which are made smaller
-  // into a picture of this size: it is drawn over the whole of the part, less sharp. At most kMaxWork pixels of it are painted (from the top).
+  // The largest picture of one part. A part whose HTML is larger (where its drawing can show it) is painted in tiles of kTile pixels, one at a time, each made
+  // smaller into a picture of this size: it is drawn over the whole of the part, less sharp. Nothing of it is left out, and the memory it takes is one tile
+  // and the picture, however large the part.
   static constexpr int32_t kMaxSide = 4096;
   static constexpr uint64_t kMaxPixels = uint64_t{4} << 20;
   static constexpr int32_t kTile = 1024;
-  static constexpr uint64_t kMaxWork = uint64_t{64} << 20;
 
  private:
   struct Picture {
@@ -65,9 +70,8 @@ class PartPictures final : public ISvgParts {
     double x = 0, y = 0, width = 0, height = 0;   // in the element's box
     uint64_t hash = 0;
   };
-  // Paints the group of the list at `push` over `area` (page units) into `out`: at its own size, or made smaller (area may be cut to kMaxWork). False if
-  // memory ran out.
-  [[nodiscard]] bool paint_area(paint::DisplayPainter& painter, const paint::DisplayList& list, uint64_t push, paint::IRect& area, paint::Pixmap& out);
+  // Paints the group of the list at `push` over `area` (page units) into `out`: at its own size, or made smaller. False if memory ran out.
+  [[nodiscard]] bool paint_area(paint::DisplayPainter& painter, const paint::DisplayList& list, uint64_t push, const paint::IRect& area, paint::Pixmap& out);
 
   allocators::IAllocator& allocator_;
   List<Picture> pictures_;

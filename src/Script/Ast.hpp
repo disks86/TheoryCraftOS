@@ -80,6 +80,7 @@ struct Node {
   Op op = Op::None;
   uint8_t flags = 0;
   uint32_t line = 0;
+  uint32_t column = 0;    // (where on the line it starts, from 1, in UTF-16 code units as error events count them; 0: not known)
   double number = 0;
   StringView text;
   StringView source;      // Function: the text it was written as (what Function.prototype.toString gives; empty for a function the parser made up); the program's Block: the whole text
@@ -102,11 +103,12 @@ class Arena {
 
   allocators::IAllocator& allocator() const { return allocator_; }
 
-  Node* make(NodeKind kind, uint32_t line) {
+  Node* make(NodeKind kind, uint32_t line, uint32_t column = 0) {
     void* mem = allocate(sizeof(Node));
     if (!mem) [[unlikely]] return nullptr;
     Node* n = new (mem) Node(kind);
     n->line = line;
+    n->column = column;
     return n;
   }
   // A copy of `text` (NUL-terminated); empty view for nothing or when memory ran out.
@@ -164,7 +166,8 @@ struct ModuleRequests {
 // nullptr (with *error set) for a syntax error.
 Node* parse_module(StringView source, Arena& arena, String* error, ModuleRequests* requests);
 
-// Parses a whole program: a Block node whose list holds its statements. nullptr (with *error set to "message (line N)") for a syntax error.
-Node* parse_program(StringView source, Arena& arena, String* error);
+// Parses a whole program: a Block node whose list holds its statements. nullptr (with *error set to "message (line N)") for a syntax error; then
+// *error_line and *error_column (when not null) say where it is.
+Node* parse_program(StringView source, Arena& arena, String* error, uint32_t* error_line = nullptr, uint32_t* error_column = nullptr);
 
 }  // namespace script

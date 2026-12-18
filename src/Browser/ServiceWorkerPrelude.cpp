@@ -91,7 +91,7 @@ const char kCachePrelude[] = R"JSPRELUDE((function (g) {
   function responseOf(name, index) {
     var e = __cache_entry(name, index, true);
     if (!e) return undefined;
-    return g.__new_response(e.responseType || 'default', e.status, e.statusText, e.headers, e.body, e.responseUrl, e.redirected);
+    return g.__new_response(e.responseType || 'default', e.status, e.statusText, e.headers, e.body, e.responseUrl, e.redirected, e.opaqueBody || 0);
   }
   function requestOf(name, index) {
     var e = __cache_entry(name, index, false);
@@ -113,7 +113,8 @@ const char kCachePrelude[] = R"JSPRELUDE((function (g) {
   }
   function entryOf(request, response, bytes) {
     return { method: request.method, url: urlKey(request.url, false), requestHeaders: request.headers.__block(), status: response.status, statusText: response.statusText,
-             headers: response.headers.__block(), body: bytes, responseUrl: response.url, responseType: response.type, redirected: response.redirected };
+             headers: response.headers.__block(), body: bytes, responseUrl: response.url, responseType: response.type, redirected: response.redirected,
+             opaqueBody: response.type === 'opaque' ? response.__r.opaqueBody || 0 : 0 };   // (an opaque body goes into the cache from where the bindings keep it)
   }
   function checkResponse(response, what) {
     if (response.status === 206) throw fail('Cache', what, 'Partial response (status code 206) is unsupported');
@@ -797,7 +798,7 @@ const char kScopePrelude[] = R"JSPRELUDE((function (g) {
     if (!event.__responded) { __sws_answer(token, 0, 0, '', '', '', '', '', false); return; }
     event.__answer.then(function (r) {
       if (!(r instanceof g.Response) || r.type === 'error' || r.type === 'opaqueredirect' || r.bodyUsed || (request.mode === 'cors' && r.type === 'opaque') || (request.mode === 'same-origin' && (r.type === 'cors' || r.type === 'opaque'))) { NETWORK_ERROR(token); return; }
-      if (r.type === 'opaque') { __sws_answer(token, 1, 0, '', '', '', r.url, 'opaque', false); return; }
+      if (r.type === 'opaque') { __sws_answer(token, 1, 0, '', '', '', r.url, 'opaque', false, r.__r.opaqueBody || 0); return; }   // (its body from where the bindings keep it)
       r.arrayBuffer().then(function (buffer) {
         __sws_answer(token, 1, r.status, r.statusText, r.headers.__block(), __bytes_to_string(new Uint8Array(buffer)), r.url, r.type, r.redirected);
       }, function () { NETWORK_ERROR(token); });

@@ -27,7 +27,11 @@ namespace script {
 
 // Compiles `program` (a Block node from parse_program). The code returns the value of the last expression statement. False with *error set when
 // the program cannot be compiled (too many nested functions, ...).
-bool compile_program(Vm& vm, Node* program, FunctionCode** out, String* error, bool library = false, bool local_scope = false);   // local_scope: strict code keeps its variables to itself (eval)
+bool compile_program(Vm& vm, Node* program, FunctionCode** out, String* error, bool library = false, bool local_scope = false, uint32_t* error_line = nullptr);
+
+// Runs `source` as a classic script of its own in the global scope (an element's script that a script put into the document): its functions belong to
+// `script` (Vm::add_script), and a syntax error in it is thrown as a SyntaxError placed in it. False if it threw.
+[[nodiscard]] bool run_script_text(Vm& vm, StringView source, uint32_t script, Value* result);   // local_scope: strict code keeps its variables to itself (eval)
 
 // Compiles the program of a direct eval to run inside the variables described by `scope` (see Opc::EvalScope): the code is meant to be made into a closure
 // in the Env where the eval was called.

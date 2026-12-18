@@ -22,6 +22,7 @@
 #include "Browser/DomBindingsInternal.hpp"
 #include "Browser/Url.hpp"
 #include "Browser/WebUrl.hpp"
+#include "Script/Compiler.hpp"
 #include "Script/TypedArray.hpp"
 #include "Utility/Move.hpp"
 
@@ -494,16 +495,50 @@ NATIVE(node_clips_native) {   // (IntersectionObserver: does an ancestor's box c
   return true;
 }
 
-// __classic_script_source(address): the text of a classic script element's src, fetched without CORS like the parser's scripts; null if it failed.
+// __classic_script_source(address): [text, CORS-same-origin] of a classic script element's src, fetched without CORS like the parser's scripts; null if it
+// failed.
 NATIVE(classic_script_source) {
   (void)self;
   String address(vm.allocator()), text(vm.allocator());
   if (!arg_text(vm, arg_at(args, argc, 0), &address)) return false;
-  if (!impl(vm).host.fetch_classic_script(address.view(), &text)) {
+  bool clean = false;
+  if (!impl(vm).host.fetch_classic_script(address.view(), &text, &clean)) {
     *result = Value::make_null();
     return true;
   }
-  *result = str_value(vm, text.view());
+  JsObject* pair = vm.new_array(2);
+  *result = Value::make_object(pair);
+  vm.array_push(pair, str_value(vm, text.view()));
+  vm.array_push(pair, bool_value(clean));
+  return true;
+}
+
+// __run_classic_script(text, address, muted): runs a classic script element's text as a script of its own: an error in it (a syntax error too) is placed at
+// `address` and a line and column of it, and is muted when `muted` (a script of another origin that was not CORS-same-origin). Throws what it threw.
+NATIVE(run_classic_script) {
+  (void)self;
+  String text(vm.allocator()), address(vm.allocator());
+  if (!arg_text(vm, arg_at(args, argc, 0), &text) || !arg_text(vm, arg_at(args, argc, 1), &address)) return false;
+  const uint32_t script = vm.add_script(address.view(), Vm::to_boolean(arg_at(args, argc, 2)));
+  return script::run_script_text(vm, text.view(), script, result);
+}
+
+// __error_site(thrown): [address, line, column, muted] of the place `thrown` was thrown from, when it is what was thrown last; otherwise (and without an
+// argument) of the place the script that is running now is at. Null when neither is in a script (the host's own code alone).
+NATIVE(error_site) {
+  (void)self;
+  Vm::ThrowSite site;
+  if (argc == 0 || !vm.site_of(args[0], &site) || site.script == 0) site = vm.current_site();
+  if (site.script == 0) {
+    *result = Value::make_null();
+    return true;
+  }
+  JsObject* place = vm.new_array(4);
+  *result = Value::make_object(place);
+  vm.array_push(place, str_value(vm, vm.script_url(site.script)));
+  vm.array_push(place, num_value(site.line));
+  vm.array_push(place, num_value(site.column));
+  vm.array_push(place, bool_value(vm.script_muted(site.script)));
   return true;
 }
 
@@ -1390,6 +1425,8 @@ bool install_window(DomBindings::Impl& c) {
   vm.define_native(g, "__bounds", node_page_bounds, 1);
   vm.define_native(g, "__clips", node_clips_native, 1);
   vm.define_native(g, "__classic_script_source", classic_script_source, 1);
+  vm.define_native(g, "__run_classic_script", run_classic_script, 3);
+  vm.define_native(g, "__error_site", error_site, 1);
   vm.define_native(g, "__layout_ready", layout_ready_native, 0);
   vm.define_native(g, "__font_set", font_set, 4);
   vm.define_native(g, "__font_remove", font_remove, 1);

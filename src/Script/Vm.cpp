@@ -74,7 +74,8 @@ bool function_prototype_call(Vm& vm, const Value& self, const Value* args, uint3
 }  // namespace
 
 Vm::Vm(allocators::IAllocator& allocator, IHost* host)
-    : allocator_(allocator), host_(host), remembered_(allocator), young_interned_(allocator), gray_(allocator), codes_(allocator), halt_reason_(allocator), frames_(allocator), handlers_(allocator) {
+    : allocator_(allocator), host_(host), remembered_(allocator), young_interned_(allocator), gray_(allocator), codes_(allocator), halt_reason_(allocator), frames_(allocator), handlers_(allocator),
+      script_urls_(allocator), script_muted_(allocator) {
   frames_.reserve(kMaxFrames + 8);   // (the interpreter keeps pointers to frames: the list must never move them)
   stack_ = static_cast<Value*>(allocator_.allocate(sizeof(Value) * kStackValues));
   interned_cap_ = 1024;
@@ -150,6 +151,7 @@ FunctionCode* Vm::new_code() {
   void* mem = allocator_.allocate(sizeof(FunctionCode));
   if (!mem) [[unlikely]] return nullptr;
   FunctionCode* code = new (mem) FunctionCode(allocator_);
+  code->script_id = compile_script_;   // (the script being compiled: see set_compile_script())
   if (!codes_.push_back(code)) [[unlikely]] {
     code->~FunctionCode();
     allocator_.deallocate(mem);
@@ -1446,7 +1448,51 @@ bool Vm::throw_error(ErrorKind kind, StringView message) {
 bool Vm::throw_value(const Value& value) {
   exception_ = value;
   has_exception_ = true;
+  // where it comes from: the innermost function of a script (the host's own code, the preludes, has no script and is passed over)
+  const ThrowSite site = current_site();
+  const ThrowKey key = throw_key(value);
+  if (site.script != 0 || !(key == thrown_key_)) thrown_site_ = site;   // (the host's code throwing again what a script threw keeps its place)
+  thrown_key_ = key;
   return false;
+}
+
+Vm::ThrowKey Vm::throw_key(const Value& v) {
+  ThrowKey key;
+  key.tag = static_cast<uint8_t>(v.tag);
+  if (v.is_object() || v.is_string()) key.bits = reinterpret_cast<uintptr_t>(v.u.cell);   // (the address is compared, never followed)
+  else if (v.tag == Tag::Boolean) key.bits = v.u.boolean ? 1 : 0;
+  else if (v.tag == Tag::Number) key.bits = __builtin_bit_cast(uint64_t, v.u.number);
+  return key;
+}
+
+bool Vm::site_of(const Value& thrown, ThrowSite* site) const {
+  if (!(throw_key(thrown) == thrown_key_)) return false;
+  *site = thrown_site_;
+  return true;
+}
+
+Vm::ThrowSite Vm::current_site() const {
+  ThrowSite site;
+  for (uint64_t i = frames_.count(); i > 0; --i) {
+    const Frame& f = frames_[i - 1];
+    if (!f.code || f.code->script_id == 0) continue;
+    site.script = f.code->script_id;
+    f.code->lines.place_of(f.pc > 0 ? f.pc - 1 : 0, &site.line, &site.column);
+    break;
+  }
+  return site;
+}
+
+uint32_t Vm::add_script(StringView url, bool muted) {
+  for (uint64_t i = 0; i < script_urls_.count(); ++i)
+    if ((script_muted_[i] != 0) == muted && script_urls_[i].view().equals(url)) return static_cast<uint32_t>(i + 1);
+  String copy(allocator_);
+  if (!copy.assign(url) || !script_muted_.push_back(muted ? 1 : 0)) [[unlikely]] return 0;
+  if (!script_urls_.push_back(util::move(copy))) [[unlikely]] {
+    script_muted_.remove_at(script_muted_.count() - 1);
+    return 0;
+  }
+  return static_cast<uint32_t>(script_urls_.count());
 }
 
 // --- Collector ---------------------------------------------------------------------------------------------------
@@ -2840,6 +2886,7 @@ static constexpr bool js_stacks_enabled() {
 void Vm::take_exception(String* text) {
   text->clear();
   taken_exception_ = halted_ ? Value() : exception_;
+  taken_site_ = halted_ ? ThrowSite() : thrown_site_;
   if (halted_ && !halt_reason_.empty()) {
     text->append("Error: ");
     text->append(halt_reason_.view());

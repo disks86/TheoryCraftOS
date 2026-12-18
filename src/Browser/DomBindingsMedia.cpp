@@ -1850,7 +1850,8 @@ NATIVE(canvas_get_context) {
   const bool is_2d = kind.view().equals("2d");
   const bool is_gl = kind.view().equals("webgl") || kind.view().equals("experimental-webgl") || kind.view().equals("webgl2");
   const bool is_gpu = kind.view().equals("webgpu");
-  if (!is_2d && !is_gl && !is_gpu) {   // (no bitmap renderer)
+  const bool is_bitmap = kind.view().equals("bitmaprenderer");
+  if (!is_2d && !is_gl && !is_gpu && !is_bitmap) {
     *result = Value::make_null();
     return true;
   }
@@ -1887,6 +1888,18 @@ NATIVE(canvas_get_context) {
   CanvasBitmap* bm = objects.canvas(n->serial, attribute_size(n, "width", 300), attribute_size(n, "height", 150));
   if (!bm) {
     *result = Value::make_null();
+    return true;
+  }
+  if (is_bitmap) {   // an ImageBitmapRenderingContext: the canvas shows the bitmaps it is given (transferFromImageBitmap), transparent black until then
+    Value ctor, proto;
+    JsObject* ctx = vm.new_plain();
+    if (vm.get_named(Value::make_object(vm.global()), "ImageBitmapRenderingContext", &ctor) && ctor.is_object() && vm.get_plain(ctor.as_object(), vm.prototype_name(), &proto) &&
+        proto.is_object())
+      ctx->proto = proto.as_object();
+    vm.define_named(ctx, "canvas", self, 0);
+    vm.define(self.as_object(), key_of(vm, "__ctx"), Value::make_object(ctx), 0);
+    vm.define(self.as_object(), key_of(vm, "__ctxkind"), str_value(vm, "bitmaprenderer"), 0);
+    *result = Value::make_object(ctx);
     return true;
   }
   // attributes: { willReadFrequently, alpha, desynchronized } change nothing here
@@ -2004,7 +2017,8 @@ NATIVE(canvas_to_blob) {
 }
 
 // OffscreenCanvas.transferToImageBitmap() (HTML): a new ImageBitmap gets the pixels, and the canvas a transparent black bitmap of the same size. The bitmap is
-// origin-clean only if the canvas was (so a tainted canvas cannot be laundered through it). Scripts' ImageBitmaps are canvases that draw off the page.
+// origin-clean only if the canvas was (so a tainted canvas cannot be laundered through it). Scripts' ImageBitmaps are canvases that draw off the page. A WebGL
+// canvas hands over its drawing buffer and gets a fresh one (whatever preserveDrawingBuffer says), as a resized one is: transparent black, depth 1, stencil 0.
 NATIVE(offscreen_transfer) {
   (void)self;
   DomBindings::Impl& c = impl(vm);
@@ -2033,11 +2047,48 @@ NATIVE(offscreen_transfer) {
     const ImageSource pixels = from->snapshot();
     if (!pixels.valid()) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
     to->put_image_data(pixels, 0, 0, 0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h));
-    if (kind.as_string()->view().equals("2d")) from->clear_pixels();   // (a WebGL drawing buffer is kept: see docs/WebBrowser.md, preserveDrawingBuffer)
+    const StringView k = kind.as_string()->view();
+    const bool gl = k.equals("webgl") || k.equals("experimental-webgl") || k.equals("webgl2");
+    if (gl) reset_gl_drawing_buffer(c, n->serial);
+    if (gl || k.equals("2d") || k.equals("bitmaprenderer")) from->clear_pixels();
   }
   if (!objects.canvas_origin_clean(n->serial)) objects.taint_canvas(copy->serial);
   objects.mark_dirty();
   *result = node_value(c, copy);
+  return true;
+}
+
+// ImageBitmapRenderingContext.transferFromImageBitmap(bitmap) (HTML), after the prelude's checks: the canvas shows the bitmap's pixels (made to fit its size)
+// and takes its origin-clean flag; with null, transparent black and clean. (The prelude then detaches the bitmap.)
+NATIVE(bitmap_renderer_transfer) {
+  (void)self;
+  dom::Node* n = node_of(arg_at(args, argc, 0));
+  if (!n || !n->is_tag("canvas")) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  const Value given = arg_at(args, argc, 1);
+  dom::Node* from_node = given.is_nullish() ? nullptr : node_of(given);
+  if (!given.is_nullish() && (!from_node || !from_node->is_tag("canvas"))) [[unlikely]]
+    return vm.throw_error(ErrorKind::TypeError, "Failed to execute 'transferFromImageBitmap' on 'ImageBitmapRenderingContext': parameter 1 is not of type 'ImageBitmap'.");
+  const uint32_t w = attribute_size(n, "width", 300), h = attribute_size(n, "height", 150);
+  PageObjects& objects = objs(vm);
+  PageObjects::Lock lock(objects);
+  bool clean = true;
+  if (w != 0 && h != 0) {
+    CanvasBitmap* to = objects.canvas(n->serial, w, h);
+    if (!to) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+    to->clear_pixels();
+    if (from_node) {
+      const uint32_t bw = attribute_size(from_node, "width", 300), bh = attribute_size(from_node, "height", 150);
+      CanvasBitmap* from = bw != 0 && bh != 0 ? objects.canvas(from_node->serial, bw, bh) : nullptr;
+      const ImageSource pixels = from ? from->snapshot() : ImageSource();
+      if (from && !pixels.valid()) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+      if (from && bw == w && bh == h) to->put_image_data(pixels, 0, 0, 0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h));
+      else if (from) (void)to->draw_image(pixels, 0, 0, bw, bh, 0, 0, w, h);   // (the canvas's own state: nothing was ever drawn with it, so a plain copy, scaled)
+    }
+  }
+  if (from_node) clean = objects.canvas_origin_clean(from_node->serial);
+  objects.set_bitmap_renderer_origin_clean(n->serial, clean);
+  objects.mark_dirty();
+  *result = Value();
   return true;
 }
 
@@ -2068,6 +2119,7 @@ bool install_media(DomBindings::Impl& c) {
   JsObject* ep = c.element_proto;
   vm.define_native(g, "__video_quality", video_quality_native, 1);
   vm.define_native(g, "__offscreen_transfer", offscreen_transfer, 1);
+  vm.define_native(g, "__bitmap_renderer_transfer", bitmap_renderer_transfer, 2);
   vm.define_native(ep, "play", el_play, 0);
   vm.define_native(ep, "pause", el_pause, 0);
   vm.define_native(ep, "load", el_load, 0);

@@ -319,8 +319,14 @@ void build_answer(Vm& vm, NetJob& job, Value* result) {
   vm.define_named(r, "redirected", bool_value(response.redirected));
   vm.define_named(r, "opaque", bool_value(response.opaque));
   vm.define_named(r, "headers", str_value(vm, response.headers.view()));
+  if (response.opaque) {   // (another origin's bytes without CORS: kept out of the script's reach, which gets the number of the kept body)
+    vm.define_named(r, "opaqueBody", num_value(c.opaque_bodies.keep(response.body.view())));
+    vm.define_named(r, "body", Value::make_object(make_byte_array(c, StringView())));
+    return;
+  }
   vm.define_named(r, "body", Value::make_object(make_byte_array(c, StringView(response.body.view()))));
 }
+
 
 // Makes the request an options object describes, waiting for the answer.
 bool perform(Vm& vm, const Value& opts, Value* result) {
@@ -862,6 +868,27 @@ NATIVE(url_resolve) {
 }  // namespace
 
 }  // namespace
+
+uint32_t OpaqueBodies::keep(ConstByteView body) {
+  if (body.size() > kMaxBytes) [[unlikely]] return 0;
+  UniquePointer<ByteBuffer> copy = UniquePointer<ByteBuffer>::make(allocator_, allocator_);
+  if (!copy || !copy->append(body)) [[unlikely]] return 0;
+  while (kept_.count() > 0 && (kept_.count() >= kMaxBodies || bytes_ > kMaxBytes - body.size())) {   // (the oldest go first)
+    bytes_ -= kept_[0].body->size();
+    kept_.remove_at(0);
+  }
+  const uint32_t id = next_id_;
+  next_id_ = next_id_ == UINT32_MAX ? 1 : next_id_ + 1;
+  if (!kept_.push_back(Kept{id, util::move(copy)})) [[unlikely]] return 0;
+  bytes_ += body.size();
+  return id;
+}
+
+const ByteBuffer* OpaqueBodies::find(uint32_t id) const {
+  for (const Kept& k : kept_.view())
+    if (k.id == id && id != 0) return k.body.get();
+  return nullptr;
+}
 
 DomBindings::Impl::~Impl() {
   for (dom::Document* d : live_documents.view()) d->set_live(nullptr);   // (the documents outlive the script engine)

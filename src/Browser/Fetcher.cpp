@@ -550,9 +550,12 @@ bool fetch_resource(allocators::IAllocator& allocator, IPageLoader& loader, Cook
       });
       answer.headers = static_cast<String&&>(shown);
     } else if (tainting == NetResponse::Tainting::Opaque && opt.mode == FetchOptions::Mode::NoCors) {
+      // an opaque response: nothing of it shows, but its body is kept (the bindings hold it out of the script's reach; a service worker may hand it,
+      // still opaque, to an element, or keep it in a cache)
       response->opaque = true;
       response->status = 0;
       response->url.clear();
+      if (!response->body.append(answer.body.view())) [[unlikely]] return fail("out of memory");
       return true;
     }
     // (a page never sees Set-Cookie)

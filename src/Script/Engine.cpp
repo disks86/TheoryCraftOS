@@ -817,9 +817,9 @@ void Engine::sync_document() {
   if (!title.as_string()->view().equals(host_->title())) host_->set_title(title.as_string()->view());
 }
 
-bool Engine::run(StringView source, String* error, String* result) {
+bool Engine::run(StringView source, String* error, String* result, uint32_t script) {
   bool ok = false;
-  on_big_stack([&] { ok = run_here(source, error, result); });
+  on_big_stack([&] { ok = run_here(source, error, result, nullptr, true, false, script); });
   return ok;
 }
 
@@ -835,7 +835,7 @@ bool Engine::evaluate(StringView source, String* error, Value* value) {
   return ok;
 }
 
-bool Engine::run_here(StringView source, String* error, String* result, Value* out_value, bool sync, bool library) {
+bool Engine::run_here(StringView source, String* error, String* result, Value* out_value, bool sync, bool library, uint32_t script) {
   if (!vm_.ok()) [[unlikely]] {
     error->assign("Error: the script engine could not start");
     return false;
@@ -844,16 +844,24 @@ bool Engine::run_here(StringView source, String* error, String* result, Value* o
   compile_failed_ = true;
   Arena arena(allocator_);
   String message(allocator_);
-  Node* program = parse_program(source, arena, &message);
+  uint32_t line = 0, column = 0;
+  Node* program = parse_program(source, arena, &message, &line, &column);
+  // a script that does not compile: a SyntaxError placed in it, taken as an exception the script threw (the error event is given it, and where it is)
+  const auto syntax_error = [&](uint32_t at_line, uint32_t at_column) {
+    vm_.throw_error(ErrorKind::SyntaxError, message.view());
+    vm_.set_thrown_site(Vm::ThrowSite{script, at_line, at_column});
+    vm_.take_exception(error);
+  };
   if (!program) {
-    error->assign("SyntaxError: ");
-    error->append(message.view());
+    syntax_error(line, column);
     return false;
   }
   FunctionCode* code = nullptr;
-  if (!compile_program(vm_, program, &code, &message, library)) {
-    error->assign("SyntaxError: ");
-    error->append(message.view());
+  vm_.set_compile_script(script);
+  const bool compiled = compile_program(vm_, program, &code, &message, library, false, &line);
+  vm_.set_compile_script(0);
+  if (!compiled) {
+    syntax_error(line, 0);
     return false;
   }
   compile_failed_ = false;
@@ -890,6 +898,7 @@ uint32_t Engine::call_guarded(const Value& fn, const Value* args, uint32_t argc,
   if (ok) return 0;
   String text(allocator_);
   vm_.take_exception(&text);
+  if (host_ && host_->report_uncaught(text.view())) return 1;   // (told at once, as the task ends)
   if (error && error->empty()) error->assign(text.view());
   return 1;
 }

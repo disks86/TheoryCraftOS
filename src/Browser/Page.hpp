@@ -72,6 +72,10 @@ class IPageEnvironment : public IObjectEnvironment {
   // http_request(), which checks the answer; without crossorigin it asks fetch_bytes(), which cannot say where the answer came from, so it is not
   // CORS-same-origin. A browser that can tell (WebBrowser: the downloads remember their redirects) overrides it.
   bool fetch_element(const ElementFetch& request, ByteBuffer* out, bool* cors_same_origin) override;
+  // A classic script without crossorigin (request.cors is None): its text, and whether it is CORS-same-origin for the page at request.page_address. A script
+  // that is not runs with its errors muted (window.onerror is told "Script error." and nothing of where). The default reads fetch_text() and goes by the
+  // address: an environment without a network of its own (local files, tests) does not redirect to another origin. A browser that can tell overrides it.
+  virtual bool fetch_script(const ElementFetch& request, String* text, bool* cors_same_origin);
   // The page is going to ask for `address` (a script, style sheet or picture) soon: start getting it, without waiting. Optional; what it does not do the later
   // fetch_text() / fetch_bytes() does.
   virtual void prefetch(StringView address) { (void)address; }
@@ -343,6 +347,11 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   StringView title() override { return page_title(); }
   void set_title(StringView title) override;
   StringView user_agent() override { return "Mozilla/5.0 (compatible; TheoryCraftOS-Browser/1.0)"; }
+  // (an error of a timer or a listener the engine called: the window hears of it as that task ends)
+  bool report_uncaught(StringView text) override {
+    script_error(text);
+    return true;
+  }
 
   // --- IDomHost
   const MediaEnvironment& media() override { return media_; }
@@ -373,7 +382,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool text_boxes(dom::Node* text, uint32_t from, uint32_t to, List<NodeBox>* out) override;
   bool text_at_point(double x, double y, dom::Node** text, uint32_t* at) override;
   bool control_at_point(double x, double y, ControlPlace* out) override;
-  bool fetch_classic_script(StringView address, String* text) override { return fetch_text_via_sw(address, "script", kMaxScriptBytes, text); }
+  bool fetch_classic_script(StringView address, String* text, bool* cors_same_origin) override { return fetch_script_text(address, text, cors_same_origin); }
   bool layout_ready() override { return pictured_; }
   bool confirm(StringView text) override { return env_.confirm(text); }
   void scroll_to(int32_t x, int32_t y) override;
@@ -502,6 +511,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
     uint32_t serial = 0;   // the link element (style sheets) or the position (scripts)
     String address, text;
     bool ok = false;       // it was had (an empty file too); false: the fetch failed, or a CORS request was refused
+    bool muted = false;    // a script of another origin that was not CORS-same-origin: its errors are muted
   };
 
   bool start_engine();
@@ -901,6 +911,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   void deliver_sw_events();
   bool load_document(StringView html);
   bool fetch_text_via_sw(StringView address, const char* destination, uint64_t limit, String* text);
+  // A classic script fetched without CORS (through the service worker if one is in charge): its text and whether it is CORS-same-origin for the page.
+  [[nodiscard]] bool fetch_script_text(StringView address, String* text, bool* cors_same_origin);
   String storage_origin_;
   String state_json_;           // history.state: the state of the entry this page is on, as JSON
   bool has_state_ = false;

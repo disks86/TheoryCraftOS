@@ -46,6 +46,7 @@ struct Token {
   double number = 0;
   bool newline_before = false;
   uint32_t line = 1;
+  uint32_t column = 1;    // (of its first character)
   bool bigint = false;    // a number written 123n (text holds its digits)
   bool legacy_octal = false;   // a number written 017 or 08, a string with \07 or \8 in it
 };
@@ -94,6 +95,9 @@ class Parser {
   };
 
   Parser(StringView source, Arena& arena, String* error) : src_(source), arena_(arena), error_(error), scratch_(arena.allocator()) {}
+  // Where the syntax error is (after program() failed).
+  uint32_t fail_line() const { return fail_line_; }
+  uint32_t fail_column() const { return fail_column_; }
 
   // A module: see parse_module() in Ast.hpp.
   Node* module_program(ModuleRequests* requests) {
@@ -198,6 +202,8 @@ class Parser {
   void fail(const char* message) {
     if (failed_) return;
     failed_ = true;
+    fail_line_ = cur_.line;
+    fail_column_ = cur_.column;
     error_->assign(message);
     error_->append(" (line ");
     error_->append_uint(cur_.line);
@@ -311,6 +317,24 @@ class Parser {
     }
   }
 
+  // The column of a place in the source, from 1, in UTF-16 code units (a character of four UTF-8 bytes is two). Counted on from the place asked about
+  // before, so a pass over the source costs its length; going back (a rewind) counts again from the start of that line.
+  uint32_t column_at(uint64_t at) {
+    if (at > src_.size()) at = src_.size();
+    if (at < column_pos_) {
+      uint64_t start = at;
+      while (start > 0 && src_[start - 1] != '\n') --start;
+      column_pos_ = start;
+      column_ = 0;
+    }
+    for (; column_pos_ < at; ++column_pos_) {
+      const uint8_t c = static_cast<uint8_t>(src_[column_pos_]);
+      const uint32_t width = (c & 0xC0u) == 0x80u ? 0u : c >= 0xF0u ? 2u : 1u;   // (continuation bytes add nothing; outside the BMP a pair of units)
+      column_ = c == '\n' ? 0u : column_ + width;
+    }
+    return column_ + 1;
+  }
+
   void next() {
     Token t;
     bool newline = false;
@@ -318,6 +342,7 @@ class Parser {
     skip_space(&newline);
     t.newline_before = newline;
     t.line = line_;
+    t.column = column_at(pos_);
     prev_end_ = pos_;
     if (at_end()) {
       t.kind = T::Eof;
@@ -541,7 +566,7 @@ class Parser {
     fail("Unexpected token");
   }
   Node* make(NodeKind kind) {
-    Node* n = arena_.make(kind, cur_.line);
+    Node* n = arena_.make(kind, cur_.line, cur_.column);
     if (!n) fail("Out of memory");
     else if (kind == NodeKind::Function && strict_parse_) n->flags |= kFlagStrict;
     return n;
@@ -2981,11 +3006,14 @@ class Parser {
   uint64_t pos_ = 0, prev_end_ = 0;   // (prev_end_: where the current token starts)
   uint64_t last_end_ = 0;             // where the token before it ended
   uint32_t line_ = 1;
+  uint64_t column_pos_ = 0;           // (column_at: the place last asked about, and its column counted from 0)
+  uint32_t column_ = 0;
   Token cur_;
   bool lenient_escapes_ = false;   // inside a tagged template an invalid escape is allowed: the cooked string is undefined
   StringView object_super_;   // while an object literal is parsed: the variable that will hold it (for super.name in its methods), empty outside
   bool object_super_used_ = false;
   bool check_this_ = false, arrow_next_ = false, derived_ctor_next_ = false;   // `this` in the body of a derived constructor is checked (see __this_check)
+  uint32_t fail_line_ = 0, fail_column_ = 0;
   bool failed_ = false, in_function_ = false, in_async_ = false, in_generator_ = false, in_async_generator_ = false;
   Node* pending_prologue_ = nullptr;   // the statements that unpack the parameters of the function whose body comes next
   uint32_t temp_counter_ = 0;
@@ -3008,9 +3036,14 @@ Node* parse_module(StringView source, Arena& arena, String* error, ModuleRequest
   return parser.module_program(requests);
 }
 
-Node* parse_program(StringView source, Arena& arena, String* error) {
+Node* parse_program(StringView source, Arena& arena, String* error, uint32_t* error_line, uint32_t* error_column) {
   Parser parser(source, arena, error);
-  return parser.program();
+  Node* program = parser.program();
+  if (!program) {
+    if (error_line) *error_line = parser.fail_line();
+    if (error_column) *error_column = parser.fail_column();
+  }
+  return program;
 }
 
 }  // namespace script

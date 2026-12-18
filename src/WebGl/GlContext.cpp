@@ -71,10 +71,22 @@ void GlContext::resize(uint32_t w, uint32_t h) {
   if (h == 0) h = 1;
   if (w > 8192) w = 8192;
   if (h > 8192) h = 8192;
-  hw_drop();   // a resized drawing buffer starts over
+  const bool had_vp = vp_[2] != 0;
+  fresh_drawing_buffer(w, h);
+  if (had_vp) {   // the viewport and scissor of a resized buffer follow it, as the specification says only for the initial values
+    vp_[2] = static_cast<int32_t>(w);
+    vp_[3] = static_cast<int32_t>(h);
+    sc_[2] = static_cast<int32_t>(w);
+    sc_[3] = static_cast<int32_t>(h);
+  }
+}
+
+void GlContext::reset_drawing_buffer() { fresh_drawing_buffer(width_, height_); }
+
+void GlContext::fresh_drawing_buffer(uint32_t w, uint32_t h) {
+  hw_drop();   // a new drawing buffer starts over
   width_ = w;
   height_ = h;
-  const bool had_vp = vp_[2] != 0;
   // an antialiased drawing buffer keeps 2 x 2 samples per pixel (not for very large ones)
   const uint32_t ss = attrs_.antialias && uint64_t{w} * h <= 2048ull * 2048 ? 2 : 1;
   dcolor_->allocate(find_format(0x8058), w * ss, h * ss, 1);
@@ -89,12 +101,6 @@ void GlContext::resize(uint32_t w, uint32_t h) {
     uint32_t v[4] = {__builtin_bit_cast(uint32_t, 1.0f), 0, 0, 0};
     for (uint32_t y = 0; y < ddepth_->h; ++y)
       for (uint32_t x = 0; x < ddepth_->w; ++x) write_texel(*ddepth_, x, y, 0, v);
-  }
-  if (had_vp) {   // the viewport and scissor of a resized buffer follow it, as the specification says only for the initial values
-    vp_[2] = static_cast<int32_t>(w);
-    vp_[3] = static_cast<int32_t>(h);
-    sc_[2] = static_cast<int32_t>(w);
-    sc_[3] = static_cast<int32_t>(h);
   }
   all_dirty_ = true;
   ++version_;

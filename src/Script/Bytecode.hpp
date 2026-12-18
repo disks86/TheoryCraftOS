@@ -97,17 +97,33 @@ struct EvalScope {
   String text;
 };
 
-// The source line of each instruction, kept as the places where it changes: most instructions are on the line of the one before.
+// The source place (line and column) of each instruction, kept as the places where it changes: most instructions are at the place of the one before.
 class LineTable {
  public:
   explicit LineTable(allocators::IAllocator& a) : runs_(a) {}
-  // The instructions from number `at` on (after all that were added) are on this line. False if memory ran out.
-  [[nodiscard]] bool add(uint32_t at, uint32_t line) {
-    if (runs_.count() > 0 && runs_[runs_.count() - 1].line == line) return true;
-    return runs_.push_back(Run{at, line});
+  // The instructions from number `at` on (after all that were added) are at this line and column. False if memory ran out.
+  [[nodiscard]] bool add(uint32_t at, uint32_t line, uint32_t column = 0) {
+    if (runs_.count() > 0 && runs_[runs_.count() - 1].line == line && runs_[runs_.count() - 1].column == column) return true;
+    return runs_.push_back(Run{at, line, column});
   }
   // The line of an instruction; 0 when there is none.
   uint32_t line_of(uint64_t at) const {
+    const Run* r = run_of(at);
+    return r ? r->line : 0;
+  }
+  // The line and column of an instruction (0 and 0 when there are none).
+  void place_of(uint64_t at, uint32_t* line, uint32_t* column) const {
+    const Run* r = run_of(at);
+    *line = r ? r->line : 0;
+    *column = r ? r->column : 0;
+  }
+  void shrink_to_fit() { runs_.shrink_to_fit(); }
+
+ private:
+  struct Run {
+    uint32_t first, line, column;
+  };
+  const Run* run_of(uint64_t at) const {
     uint64_t low = 0, high = runs_.count();   // (the runs below `low` begin at or before `at`, those from `high` on after it)
     while (low < high) {
       const uint64_t middle = low + (high - low) / 2;
@@ -115,14 +131,8 @@ class LineTable {
       low = before ? middle + 1 : low;
       high = before ? high : middle;
     }
-    return low > 0 ? runs_[low - 1].line : 0;
+    return low > 0 ? &runs_[low - 1] : nullptr;
   }
-  void shrink_to_fit() { runs_.shrink_to_fit(); }
-
- private:
-  struct Run {
-    uint32_t first, line;
-  };
   List<Run> runs_;
 };
 
@@ -163,6 +173,7 @@ struct FunctionCode {
   JsString* name = nullptr;
   SharedPointer<String> source;         // the script this function was written in (shared by all its functions; null: the host's own code, or a function the parser made up)
   uint32_t source_start = 0, source_length = 0;   // where the function is in it: what Function.prototype.toString gives
+  uint32_t script_id = 0;               // the script it was written in (Vm::add_script; 0: the host's own code, or not known)
   uint32_t jit_id = 0;                  // what the JIT calls this function (0: not looked at yet)
   uint8_t jit_state = 0;                // 0 not looked at, 1 can be compiled, 2 cannot (see VmJit.hpp)
 };

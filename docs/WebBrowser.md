@@ -76,8 +76,13 @@ drawing into a bitmap elsewhere (an `<image>` of another drawing), does the same
 - **Animations.** `PageObjects::drawing_parts` gives the places at the drawing's current moment (`SvgMoment`). When an animation moves a part, `animate` notices that the
   places changed (`take_parts_moved`) and the page is laid out again, so hit testing and `getBoundingClientRect()` follow it.
 - **Large parts.** Only what the drawing can show is painted: the drawing's rectangle, taken back through the part's matrix (`seen_in_drawing`). What is still larger than
-  one picture (4096 pixels a side, 4 million pixels) is painted 1024 pixels at a time and made smaller into a picture of the largest size, which is drawn over the whole part:
-  nothing is cut off, it is only less sharp. At most 64 million pixels of one part are painted (`PartPictures::kMaxWork`); past that, the lower rest is left out.
+  one picture (4096 pixels a side, 4 million pixels) is painted 1024 pixels at a time, and each tile is made smaller into a picture of the largest size, which is drawn
+  over the whole part. Nothing is cut off; it is only less sharp. Only one tile and the picture are held at a time, so memory stays the same whatever the size. The time
+  grows with the area, because the painter draws at full size.
+- **Parts in parts.** A drawing in a `<foreignObject>` can have `<foreignObject>`s of its own, to any depth. The outer part's picture shows an inner one only after the
+  drawing around the inner one has been drawn with its picture. So `Page::render` paints the parts and draws the drawings again, one level deeper each round, until no
+  picture changes. There are at most as many rounds as the levels of nesting in the document (`PartPictures::nesting`), plus one. The document is finite, so a drawing
+  that shows itself through `<use>` cannot keep the rounds going.
 - **Pictures in a `.svg` picture.** A drawing used as an image loads nothing from elsewhere, as SVG asks. Its HTML shows what the file holds (`FileObjects`): `<img>` and CSS
   `url()` pictures at `data:` addresses (up to 16 million pixels for the file), and `<svg>` drawings, with `<foreignObject>`s of their own (painted a second time, with the
   pictures of the first). Other addresses show the alternative text. Pictures inside pictures stop at 8 levels (`kMaxSvgNesting`), so a file that holds itself over and over
@@ -254,6 +259,10 @@ undo it). Its pixels then do not leave it: `getImageData()`, `toDataURL()`, `toB
   (`CachedImage::cors_same_origin`, `VideoSlot::cors_same_origin`, and every segment of a DASH stream).
 - Workers have the same offscreen canvases. Their `createImageBitmap` of a `Blob` decodes it as a page does. An opaque `fetch()` answer reads as empty, so it gives no
   pixels.
+- The body of an opaque answer never reaches script. The fetcher keeps it, and the bindings hold it in `OpaqueBodies` (`DomBindingsInternal.hpp`): script holds only
+  a number, and a `Response` passes it on whole. A service worker that answers a picture with an opaque `fetch()` answer, or with one it put into the Cache API
+  and read back, gives the picture its bytes: the picture loads, and a canvas it is drawn on is tainted. The Cache API stores the body natively and gives out a
+  new number when it is read. The bindings keep the newest 256 bodies (64 MiB); a response whose body was forgotten passes on an empty one.
 
 ### `crossorigin`
 
@@ -274,9 +283,37 @@ Redirects follow the Fetch standard (`fetch_resource`):
 A service worker's answer counts as what it is: one it makes is the page's own, a CORS answer is clean, and an opaque answer taints. An opaque answer to a CORS
 request is a network error (the element fires `error`).
 
-Open gaps: a cross-origin classic script that is not CORS-same-origin still reports its errors in full to `window.onerror` (no "muted errors"). An opaque answer a
-service worker passes on to a picture has an empty body, so the picture fails instead of loading tainted. `transferToImageBitmap` of a WebGL canvas keeps its drawing
-buffer (`preserveDrawingBuffer: false` is not done anywhere). `ImageBitmapRenderingContext.transferFromImageBitmap` is not there.
+### Muted script errors
+
+A classic script that is not CORS-same-origin has its errors muted, as HTML says: of another origin and fetched without `crossorigin`, or fetched from the page's
+origin but redirected through another. `window.onerror` is then called with `"Script error."`, an empty source, line 0, column 0 and a null error, and the
+`error` event carries the same. This covers an uncaught exception or a syntax error in the script itself; an exception thrown in a function it defined, whoever
+calls it (a timer, a listener, another script); an exception in code it compiles (`eval`, `new Function`); and `reportError()` called from it, or given an
+exception it threw. A `crossorigin` script that passed the CORS check, and a script of the page's own origin, keep the message, the script's address, the line
+and column of the throw (columns count UTF-16 units), and the error object. A syntax error gets a `SyntaxError` object. The browser's own console still shows
+everything.
+
+- The engine places every function in a script (`FunctionCode::script_id`, `Vm::add_script`, which records the address and the muted flag). An exception
+  records the innermost script frame and the line and column from `LineTable` (`Vm::ThrowSite`). The bindings hand that to `__window_error`, and `__error_site`
+  hands it to `reportError` and to the module loader's reports.
+- The parser's scripts get their flag from `IPageEnvironment::fetch_script`. `WebBrowser` overrides it, because its downloads remember their redirects. The
+  default goes by the address, since an environment without its own network does not redirect. A service worker's answer counts as it is: an opaque one mutes.
+  Scripts that a script inserts run through `__run_classic_script`, with the flag from `__classic_script_source`.
+- An exception in a timer or a listener that the engine calls is reported as that task ends (`IHost::report_uncaught`), each one, not only the first of a batch.
+
+### Handing bitmaps over
+
+- `transferToImageBitmap()` of a WebGL `OffscreenCanvas` gives the bitmap the drawing buffer and leaves a fresh one
+  (`GlContext::reset_drawing_buffer`): transparent black (opaque black without alpha), depth 1, stencil 0, whatever `preserveDrawingBuffer` says. The rest of the
+  context's state (viewport, clear values, objects) stays. A 2d or `bitmaprenderer` canvas is left transparent black.
+- `getContext('bitmaprenderer')` gives an `ImageBitmapRenderingContext`. Its `transferFromImageBitmap(bitmap)` shows the bitmap on the canvas, stretched to the
+  canvas's size, and detaches the bitmap (its size becomes 0; it cannot be given again: `InvalidStateError`). With `null`, the canvas is transparent black. The canvas
+  takes the bitmap's origin-clean flag, which is the one way a tainted canvas becomes clean again (HTML). Anything that is not an `ImageBitmap` is a `TypeError`.
+
+Open gaps: a WebGL canvas on the page keeps its drawing buffer after it is shown, even with `preserveDrawingBuffer: false`. The line of an error in an inline
+script counts from the start of that script, not of the document. Classic worker scripts (`importScripts` of another origin) are not muted. A WebGPU
+`OffscreenCanvas` keeps its texture on `transferToImageBitmap`. `.svg` files used as pictures still paint the `<foreignObject>`s in their drawings twice at
+most (`SvgFileParts`).
 
 ## The self-test in the kernel
 

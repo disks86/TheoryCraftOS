@@ -36,10 +36,15 @@ bool fire_error_event(DomBindings::Impl& c, StringView text) {
   Value hook;
   if (!vm.get_named(Value::make_object(vm.global()), "__window_error", &hook) || !Vm::is_callable(hook)) return false;
   c.in_error_event = true;
-  // (the hook is given the text and what was thrown, which the engine keeps alive until the call has it)
-  const Value hook_args[2] = {Value::make_string(vm.new_string(text)), vm.taken_exception()};
+  // (the hook is given the text and what was thrown, which the engine keeps alive until the call has it, and where it was thrown: the script's address,
+  // line and column, and whether the script's errors are muted; an error of the host's own code alone has no place, and the page's address is used)
+  const Vm::ThrowSite site = vm.taken_site();
+  const Value filename = site.script != 0 ? Value::make_string(vm.new_string(vm.script_url(site.script))) : Value();
+  const Value hook_args[6] = {Value::make_string(vm.new_string(text)), vm.taken_exception(), filename, Value::make_number(site.line),
+                              Value::make_number(site.column), Value::make_bool(vm.script_muted(site.script))};
+  vm.set_taken_site(Vm::ThrowSite());   // (told once: an error the host reports later without a place of its own does not take this one)
   Value cancelled;   // (the hook answers whether the event was cancelled)
-  const bool called = vm.call(hook, Value(), hook_args, 2, &cancelled);
+  const bool called = vm.call(hook, Value(), hook_args, 6, &cancelled);
   if (!called) {
     String dropped(vm.allocator());
     vm.take_exception(&dropped);

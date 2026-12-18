@@ -297,6 +297,8 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   // lives, whatever its size becomes. Its pixels may only be read back (toDataURL, toBlob, getImageData, convertToBlob, WebGL and WebGPU uploads) while it is set.
   bool canvas_origin_clean(uint32_t serial);
   void taint_canvas(uint32_t serial);
+  // The one place the flag is set back: an ImageBitmapRenderingContext's canvas takes the flag of the bitmap it is given (true for none).
+  void set_bitmap_renderer_origin_clean(uint32_t serial, bool clean);
   // Queues an event for an element that is not an object (a <link> whose style sheet loaded or failed): it is fired with the objects' events.
   void queue_event(uint32_t serial, const char* type) {
     Lock lock(*this);

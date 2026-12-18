@@ -3046,6 +3046,20 @@ NATIVE(add_event_listener) {
   return true;
 }
 
+// While one is alive, the code compiled is that of the script that is running (eval, the Function constructor): its errors are placed and muted as the
+// script's are.
+class RunningScriptCode {
+ public:
+  explicit RunningScriptCode(Vm& vm) : vm_(vm), saved_(vm.compile_script()) { vm.set_compile_script(vm.current_site().script); }
+  ~RunningScriptCode() { vm_.set_compile_script(saved_); }
+  RunningScriptCode(const RunningScriptCode&) = delete;
+  RunningScriptCode& operator=(const RunningScriptCode&) = delete;
+
+ private:
+  Vm& vm_;
+  uint32_t saved_;
+};
+
 // Source text compiled and run as a program of its own (in the global scope): what eval() and the Function constructor do.
 bool run_source(Vm& vm, StringView source, Value* result) {
   Arena arena(vm.allocator());
@@ -3053,7 +3067,12 @@ bool run_source(Vm& vm, StringView source, Value* result) {
   Node* program = parse_program(source, arena, &message);
   if (!program) [[unlikely]] return vm.throw_error(ErrorKind::SyntaxError, message.view());
   FunctionCode* code = nullptr;
-  if (!compile_program(vm, program, &code, &message, false, true)) [[unlikely]] return vm.throw_error(ErrorKind::SyntaxError, message.view());
+  bool compiled;
+  {
+    RunningScriptCode scope(vm);
+    compiled = compile_program(vm, program, &code, &message, false, true);
+  }
+  if (!compiled) [[unlikely]] return vm.throw_error(ErrorKind::SyntaxError, message.view());
   JsObject* fn = vm.new_function(code, nullptr, Value());
   return vm.call(Value::make_object(fn), Value::make_object(vm.global()), nullptr, 0, result);
 }
@@ -3109,7 +3128,12 @@ NATIVE(global_eval) {
     Node* program = parse_program(code.as_string()->view(), arena, &message);
     if (!program) [[unlikely]] return vm.throw_error(ErrorKind::SyntaxError, message.view());
     FunctionCode* compiled = nullptr;
-    if (!compile_eval_program(vm, program, *direct.code->eval_scopes[direct.index], &compiled, &message)) [[unlikely]] return vm.throw_error(ErrorKind::SyntaxError, message.view());
+    bool ok;
+    {
+      RunningScriptCode scope(vm);
+      ok = compile_eval_program(vm, program, *direct.code->eval_scopes[direct.index], &compiled, &message);
+    }
+    if (!ok) [[unlikely]] return vm.throw_error(ErrorKind::SyntaxError, message.view());
     JsObject* fn = vm.new_function(compiled, direct.env, direct.this_value);
     return vm.call(Value::make_object(fn), direct.this_value, nullptr, 0, result);
   }
@@ -3273,6 +3297,29 @@ NATIVE(date_to_iso) {
 }
 
 }  // namespace
+
+bool run_script_text(Vm& vm, StringView source, uint32_t script, Value* result) {
+  Arena arena(vm.allocator());
+  String message(vm.allocator());
+  uint32_t line = 0, column = 0;
+  Node* program = parse_program(source, arena, &message, &line, &column);
+  FunctionCode* code = nullptr;
+  bool compiled = false;
+  if (program) {
+    const uint32_t saved = vm.compile_script();
+    vm.set_compile_script(script);
+    compiled = compile_program(vm, program, &code, &message, false, false, &line);
+    column = 0;
+    vm.set_compile_script(saved);
+  }
+  if (!compiled) [[unlikely]] {
+    vm.throw_error(ErrorKind::SyntaxError, message.view());
+    vm.set_thrown_site(Vm::ThrowSite{script, line, column});   // (where the script's text is wrong, not where the host asked for it to run)
+    return false;
+  }
+  JsObject* fn = vm.new_function(code, nullptr, Value());
+  return vm.call(Value::make_object(fn), Value::make_object(vm.global()), nullptr, 0, result);
+}
 
 // --- Installing ----------------------------------------------------------------------------------------------------
 

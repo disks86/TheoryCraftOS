@@ -270,8 +270,9 @@ static void test_cors() {
   CHECK(!r.ok && loader.sent.size() == 1 && loader.sent[0].method == "OPTIONS");
   // same-origin mode refuses, no-cors gives an opaque answer
   CHECK(!run(loader, jar, "GET", "https://api.other/data", page, "", "", FetchOptions::Mode::SameOrigin).ok);
+  // (nothing of it shows, but the body is kept: the bindings hold it out of the script's reach, and a service worker may hand it on, still opaque)
   r = run(loader, jar, "GET", "https://api.other/data", page, "", "", FetchOptions::Mode::NoCors);
-  CHECK(r.ok && r.opaque && r.status == 0 && r.body.empty() && r.headers.empty());
+  CHECK(r.ok && r.opaque && r.status == 0 && r.body == "public" && r.headers.empty());
   CHECK(!run(loader, jar, "PUT", "https://api.other/data", page, "", "", FetchOptions::Mode::NoCors).ok);
   // a page that is a local file has an opaque origin
   loader.answers["GET https://api.other/local"] = {200, "Access-Control-Allow-Origin: null\r\n", "ok"};
@@ -479,7 +480,7 @@ static void test_element_redirects() {
   CHECK(!r.ok && has(r.error, "credentials"));
   // fetch() follows the same rules (a no-cors request through another origin is opaque even when it comes back)
   Result f = run(loader, jar, "GET", "https://page.example/round", "https://page.example/dir/", "", "", FetchOptions::Mode::NoCors);
-  CHECK(f.ok && f.opaque && f.body.empty());
+  CHECK(f.ok && f.opaque && f.body == "own picture");
 }
 
 int main() {

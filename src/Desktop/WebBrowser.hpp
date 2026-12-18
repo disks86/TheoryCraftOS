@@ -294,6 +294,7 @@ class WebBrowser : public gui::Frame {
     bool fetch_text(StringView address, uint64_t limit, String* text) override;
     bool fetch_bytes(StringView address, uint64_t limit, ByteBuffer* out) override;
     bool fetch_element(const browser::ElementFetch& request, ByteBuffer* out, bool* cors_same_origin) override;
+    bool fetch_script(const browser::ElementFetch& request, String* text, bool* cors_same_origin) override;
     void prefetch(StringView address) override;
     UniquePointer<browser::IVideoClip> open_video(UniquePointer<ByteBuffer> data) override;
     UniquePointer<browser::IVideoClip> open_audio(UniquePointer<ByteBuffer> data) override;

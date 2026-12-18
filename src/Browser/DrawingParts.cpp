@@ -149,7 +149,7 @@ bool PartPictures::paint(const paint::DisplayList& list, font::FontSet& fonts, I
   return true;
 }
 
-bool PartPictures::paint_area(paint::DisplayPainter& painter, const paint::DisplayList& list, uint64_t push, paint::IRect& area, paint::Pixmap& out) {
+bool PartPictures::paint_area(paint::DisplayPainter& painter, const paint::DisplayList& list, uint64_t push, const paint::IRect& area, paint::Pixmap& out) {
   const uint32_t w = static_cast<uint32_t>(area.width), h = static_cast<uint32_t>(area.height);
   if (w <= kMaxSide && h <= kMaxSide && uint64_t{w} * h <= kMaxPixels) {   // (at its own size)
     if (!out.create(area.width, area.height)) [[unlikely]] return false;
@@ -158,8 +158,7 @@ bool PartPictures::paint_area(paint::DisplayPainter& painter, const paint::Displ
     return true;
   }
   // Too large for one picture: painted a tile at a time, each made smaller into a picture of the largest size allowed (it is drawn stretched over the whole
-  // area, so nothing is cut off; it is only less sharp). Past kMaxWork pixels painted, the area is taken from the top down to that much.
-  if (uint64_t{w} * h > kMaxWork) area.height = static_cast<int32_t>(kMaxWork / w > 0 ? kMaxWork / w : 1);
+  // area, so nothing is cut off; it is only less sharp). One tile is held at a time, whatever the size of the area.
   const double aw = area.width, ah = area.height;
   double scale = kMaxSide / aw;
   scale = kMaxSide / ah < scale ? kMaxSide / ah : scale;
@@ -185,6 +184,22 @@ bool PartPictures::paint_area(paint::DisplayPainter& painter, const paint::Displ
     }
   }
   return true;
+}
+
+uint64_t PartPictures::fingerprint() const {
+  uint64_t h = 0;
+  for (const Picture& p : pictures_) h = (h ^ p.hash) * 1099511628211ull + p.element;
+  return h;
+}
+
+uint32_t PartPictures::nesting(const paint::DisplayList& list, const dom::Document& doc) {
+  uint32_t most = 0;
+  for (const paint::DrawingPartPlace& place : list.parts()) {
+    uint32_t levels = 0;
+    for (const dom::Node* n = doc.by_serial(place.node); n; n = n->parent) levels += n->is_tag("foreignobject");
+    most = levels > most ? levels : most;
+  }
+  return most;
 }
 
 uint64_t PartPictures::fingerprint(const dom::Node* svg) const {

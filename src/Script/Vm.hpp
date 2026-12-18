@@ -45,6 +45,10 @@ class IHost {
   virtual StringView title() = 0;
   virtual void set_title(StringView title) = 0;
   virtual StringView user_agent() = 0;
+  // A function the engine called for the host (a timer, an event listener) threw `text` (Vm::taken_exception() and taken_site() say what and where):
+  // true if the host has told the script of it now (HTML: the error is reported when its task ends, before the next task runs), false to have it in the
+  // error text of the call.
+  virtual bool report_uncaught(StringView text) { (void)text; return false; }
 
  protected:
   IHost() = default;
@@ -122,6 +126,33 @@ class Vm {
 
   // --- Code the compiler made is kept here (its constants are roots of the collector).
   FunctionCode* new_code();
+
+  // --- Scripts, and where an exception came from
+  // A script the host runs: its address and whether its errors are muted (HTML: a classic script of another origin that was not CORS-same-origin). The id
+  // goes into every function compiled while set_compile_script() names it, which is only while its text is compiled (never while code runs: a module that a
+  // script imports is not that script's); text that a script compiles (eval, new Function) is that script's. 0 if memory ran out. The same address and
+  // flag give back the same id.
+  [[nodiscard]] uint32_t add_script(StringView url, bool muted);
+  void set_compile_script(uint32_t id) { compile_script_ = id; }
+  uint32_t compile_script() const { return compile_script_; }
+  StringView script_url(uint32_t id) const { return id - 1 < script_urls_.count() ? script_urls_[id - 1].view() : StringView(); }
+  bool script_muted(uint32_t id) const { return id - 1 < script_muted_.count() && script_muted_[id - 1] != 0; }
+  // Where an exception was thrown: the script, line and column (from 1) of the innermost function of a script that was running. All 0 when it came from
+  // the host's own code alone.
+  struct ThrowSite {
+    uint32_t script = 0, line = 0, column = 0;
+  };
+  // The place of the exception take_exception() last took (see taken_exception()).
+  const ThrowSite& taken_site() const { return taken_site_; }
+  // Says where the next exception the host reports came from, when it is not one the code threw (a syntax error of a script).
+  void set_taken_site(const ThrowSite& site) { taken_site_ = site; }
+  // Says where the pending exception came from, when that is not where the code was (a syntax error in a script the host runs).
+  void set_thrown_site(const ThrowSite& site) { thrown_site_ = site; }
+  // Where the innermost function of a script that is running is now (all 0: none is).
+  [[nodiscard]] ThrowSite current_site() const;
+  // Where `thrown` was thrown from, if it is what was thrown last (a script that caught it and hands it to the host: reportError, a prelude's catch). False
+  // for anything else.
+  [[nodiscard]] bool site_of(const Value& thrown, ThrowSite* site) const;
 
   // --- Strings and objects
   JsString* new_string(StringView text);
@@ -574,6 +605,18 @@ class Vm {
   List<Handler> handlers_;
   Value exception_, taken_exception_;
   bool has_exception_ = false;
+  ThrowSite thrown_site_, taken_site_;
+  // (what was thrown last, compared only and never read: a cell's address, or a primitive's bits; a rethrow from the host's code keeps the place)
+  struct ThrowKey {
+    uint64_t bits = 0;
+    uint8_t tag = 0xFF;
+    bool operator==(const ThrowKey&) const = default;
+  };
+  static ThrowKey throw_key(const Value& v);
+  ThrowKey thrown_key_;
+  uint32_t compile_script_ = 0;
+  List<String> script_urls_;            // (by id - 1)
+  List<uint8_t> script_muted_;
   uint32_t throw_line_ = 0;   // the source line an exception was thrown from (kept for debugging builds: TCOS_ERROR_LINES prints it)
   Value last_result_;
   void (*sweep_hook_)(void*) = nullptr;

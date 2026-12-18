@@ -2803,15 +2803,16 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
   method(Response.prototype, 'clone', function () {
     if (bodyUsedOf(this)) throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used");
     var copy = Object.create(Response.prototype), r = this.__r;
-    hide(copy, '__r', { type: r.type, url: r.url, redirected: r.redirected, status: r.status, statusText: r.statusText });
+    hide(copy, '__r', { type: r.type, url: r.url, redirected: r.redirected, status: r.status, statusText: r.statusText, opaqueBody: r.opaqueBody });
     hide(copy, '__h', new Headers(this.__h, this.__h.__guard));
     copy.__h.__immutable = this.__h.__immutable;
     hide(copy, '__b', cloneBody(this));
     return copy;
   });
-  function newResponse(type, status, statusText, headers, bytes, url, redirected) {
+  // (opaqueBody: an opaque response's body, which the bindings keep out of the script's reach: its number there, 0 for none)
+  function newResponse(type, status, statusText, headers, bytes, url, redirected, opaqueBody) {
     var r = Object.create(Response.prototype);
-    hide(r, '__r', { type: type, url: url || '', redirected: !!redirected, status: status, statusText: statusText });
+    hide(r, '__r', { type: type, url: url || '', redirected: !!redirected, status: status, statusText: statusText, opaqueBody: type === 'opaque' && opaqueBody ? opaqueBody : 0 });
     hide(r, '__h', headers);
     hide(r, '__b', { bytes: bytes, stream: null, used: false });
     return r;
@@ -2839,7 +2840,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
   function makeResponse(res, request, signal) {
     if (res.opaque) {
       var oh = new Headers(); oh.__immutable = true;
-      return newResponse('opaque', 0, '', oh, null);
+      return newResponse('opaque', 0, '', oh, null, '', false, res.opaqueBody);
     }
     var bytes = __bytes_to_string(res.body);
     var h = Headers.__fromBlock(res.headers); h.__guard = 'response'; h.__immutable = true;
@@ -2853,9 +2854,9 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
   }
   hide(g, 'Response', Response);
   // for the Cache API: a response made from what was stored (the headers as a "Name: value" block, the body as bytes)
-  hide(g, '__new_response', function (type, status, statusText, headerBlock, bytes, url, redirected) {
+  hide(g, '__new_response', function (type, status, statusText, headerBlock, bytes, url, redirected, opaqueBody) {
     var h = Headers.__fromBlock(headerBlock); h.__guard = 'response'; h.__immutable = true;
-    return newResponse(type, status, statusText, h, type === 'opaque' || type === 'opaqueredirect' || NULL_BODY.indexOf(status) >= 0 ? null : bytes, url, redirected);
+    return newResponse(type, status, statusText, h, type === 'opaque' || type === 'opaqueredirect' || NULL_BODY.indexOf(status) >= 0 ? null : bytes, url, redirected, opaqueBody);
   });
 
   // --------------------------------------------------------------------------------------------------------------------------------- Request
@@ -4055,8 +4056,12 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     g.dispatchEvent(e);
     return e.defaultPrevented === true;
   });
-  hide(g, '__window_error', function (text, thrown) {
-    var e = new ErrorEvent('error', { cancelable: true, message: String(text), filename: String(g.location && g.location.href || ''), lineno: 0, colno: 0, error: thrown === undefined ? null : thrown });
+  // An error a script did not catch: the text, what was thrown, and where (the script's address, line and column; muted: a script of another origin that
+  // was not CORS-same-origin, whose error is told as "Script error." and nothing else, so that the page learns nothing of another site's script).
+  hide(g, '__window_error', function (text, thrown, filename, lineno, colno, muted) {
+    var e = muted ? new ErrorEvent('error', { cancelable: true, message: 'Script error.', filename: '', lineno: 0, colno: 0, error: null })
+      : new ErrorEvent('error', { cancelable: true, message: String(text), filename: filename !== undefined ? String(filename) : String(g.location && g.location.href || ''),
+                                  lineno: lineno || 0, colno: colno || 0, error: thrown === undefined ? null : thrown });
     return !g.dispatchEvent(e);   // (cancelled: window.onerror returned true, and the error is not reported)
   });
   var idleHandles = {}, idleNext = 1;
@@ -7143,8 +7148,12 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
   if (!('reportError' in g)) hide(g, 'reportError', function (error) {
     if (arguments.length < 1) throw typeErr("execute 'reportError' on 'Window'", '1 argument required, but only 0 present.');
     var message = error && error.message !== undefined ? String(error.message) : String(error);
-    var e = new ErrorEvent('error', { message: 'Uncaught ' + (error && error.name ? error.name + ': ' : '') + message, error: error, cancelable: true });
-    if (g.dispatchEvent(e)) console.error(e.message);
+    var text = 'Uncaught ' + (error && error.name ? error.name + ': ' : '') + message;
+    // where: where it was thrown, if it was; else where the script that reports it is (a script of another origin without CORS: muted)
+    var site = typeof __error_site === 'function' ? __error_site(error) : null;
+    var e = site && site[3] ? new ErrorEvent('error', { message: 'Script error.', filename: '', lineno: 0, colno: 0, error: null, cancelable: true })
+      : new ErrorEvent('error', { message: text, filename: site ? site[0] : String(g.location && g.location.href || ''), lineno: site ? site[1] : 0, colno: site ? site[2] : 0, error: error, cancelable: true });
+    if (g.dispatchEvent(e)) console.error(text);
   });
   // window.open: a browser window of this kind has one page; "_self" and its kin navigate it, anything else is a popup that is not allowed (null).
   var nativeOpen = g.open;
@@ -10398,7 +10407,9 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
             if (cropped) ctx.translate(-Math.min(sx, sx + sw), -Math.min(sy, sy + sh));
             draw(ctx);
             ctx.restore();
-            Object.defineProperty(oc, 'close', { value: function () { Object.defineProperty(oc, 'width', { value: 0, configurable: true }); Object.defineProperty(oc, 'height', { value: 0, configurable: true }); }, configurable: true });
+            // (an ImageBitmap: closed, or handed to an ImageBitmapRenderingContext, it is detached: no size, and it cannot be given again)
+            Object.defineProperty(oc, '__bitmap', { value: true });
+            Object.defineProperty(oc, 'close', { value: function () { Object.defineProperty(oc, 'width', { value: 0, configurable: true }); Object.defineProperty(oc, 'height', { value: 0, configurable: true }); Object.defineProperty(oc, '__detached', { value: true, configurable: true }); }, configurable: true });
             resolve(oc);
           };
           if (source instanceof g.Blob) {
@@ -12190,9 +12201,13 @@ const char kModulePrelude[] = R"JSPRELUDE((function (g) {
     return null;
   }
   function report(e) {
-    var ev;
-    try { ev = new ErrorEvent('error', { message: 'Uncaught ' + (e && e.name ? e.name + ': ' + e.message : String(e)), error: e, cancelable: true }); } catch (x) { ev = null; }
-    if (ev) { if (g.dispatchEvent(ev)) { if (typeof g.__worker_unhandled === 'function') g.__worker_unhandled(ev.message); else console.error(ev.message); } } else console.error(String(e));
+    var ev, text = 'Uncaught ' + (e && e.name ? e.name + ': ' + e.message : String(e));
+    var site = typeof __error_site === 'function' ? __error_site(e) : null;   // (where it was thrown; a script of another origin without CORS: muted)
+    try {
+      ev = site && site[3] ? new ErrorEvent('error', { message: 'Script error.', filename: '', lineno: 0, colno: 0, error: null, cancelable: true })
+        : new ErrorEvent('error', { message: text, filename: site ? site[0] : String(g.location && g.location.href || ''), lineno: site ? site[1] : 0, colno: site ? site[2] : 0, error: e, cancelable: true });
+    } catch (x) { ev = null; }
+    if (ev) { if (g.dispatchEvent(ev)) { if (typeof g.__worker_unhandled === 'function') g.__worker_unhandled(ev.message); else console.error(text); } } else console.error(String(e));
   }
   // The script of a module worker: `text` is the module at `address` (already read by the page that made the worker).
   Object.defineProperty(g, '__worker_module', { value: function (address, text) {
@@ -12203,8 +12218,14 @@ const char kModulePrelude[] = R"JSPRELUDE((function (g) {
   function fire(el, type) { try { el.dispatchEvent(new Event(type)); } catch (e) { report(e); } }
   function later(fn) { setTimeout(fn, 0); }
 
-  function runClassic(el, text) {
-    try { (0, eval)(text); } catch (e) { report(e); }
+  // A classic script: its text runs as a script of its own at `address` (an inline one at the document's); `muted`: of another origin and not
+  // CORS-same-origin, so that an error in it is told as "Script error." only.
+  function runClassic(el, text, address, muted) {
+    if (address === undefined) address = String(document.URL);
+    try {
+      if (typeof __run_classic_script === 'function') __run_classic_script(text, address, !!muted);
+      else (0, eval)(text);
+    } catch (e) { report(e); }
   }
   function runModule(el, rec, withEvents, done) {
     var failed = false;
@@ -12240,14 +12261,17 @@ const char kModulePrelude[] = R"JSPRELUDE((function (g) {
       var address = parse(src, baseAddress());
       var cors = el.hasAttribute('crossorigin');   // (without the attribute a classic script is fetched in no-cors mode: another site's script runs without Access-Control-Allow-Origin)
       later(function () {
-        var body;
+        var body, muted = false;
         try {
           if (!address) body = null;
-          else if (!cors && /^https?:$/.test(address.protocol) && typeof __classic_script_source === 'function') body = __classic_script_source(address.href);
-          else body = sourceOf(address.href, credentialsOf(el));
+          else if (!cors && /^https?:$/.test(address.protocol) && typeof __classic_script_source === 'function') {
+            var got = __classic_script_source(address.href);   // ([text, CORS-same-origin]: a script of another site without CORS runs with its errors muted)
+            body = got === null ? null : got[0];
+            muted = got !== null && !got[1];
+          } else body = sourceOf(address.href, credentialsOf(el));   // (crossorigin: a CORS request that the server allowed, or a script of the page's own)
         } catch (e) { body = null; }
         if (body === null) { fire(el, 'error'); return; }
-        runClassic(el, body);
+        runClassic(el, body, address.href, muted);
         fire(el, 'load');
       });
       return;
@@ -12995,7 +13019,8 @@ const char kFinishPrelude[] = R"JSPRELUDE((function (g) {
       // (the bitmap is an offscreen canvas of its own, as createImageBitmap's are; it carries the canvas's origin-clean flag)
       M(OC, 'transferToImageBitmap', function () {
         var bm = __offscreen_transfer(this);
-        Object.defineProperty(bm, 'close', { value: function () { Object.defineProperty(bm, 'width', { value: 0, configurable: true }); Object.defineProperty(bm, 'height', { value: 0, configurable: true }); }, configurable: true });
+        Object.defineProperty(bm, '__bitmap', { value: true });
+        Object.defineProperty(bm, 'close', { value: function () { Object.defineProperty(bm, 'width', { value: 0, configurable: true }); Object.defineProperty(bm, 'height', { value: 0, configurable: true }); Object.defineProperty(bm, '__detached', { value: true, configurable: true }); }, configurable: true });
         return bm;
       });
     }
@@ -13013,7 +13038,17 @@ const char kFinishPrelude[] = R"JSPRELUDE((function (g) {
       else if (typeof d.value === 'function') def(OCtx.prototype, n, function () { return d.value.apply(this, arguments); });
     });
     var IBRC = ctx('ImageBitmapRenderingContext');
-    M(IBRC, 'transferFromImageBitmap', illegalCall);
+    // (HTML: the canvas shows the bitmap, which is detached; null shows transparent black. The canvas takes the bitmap's origin-clean flag)
+    M(IBRC, 'transferFromImageBitmap', function (bitmap) {
+      var what = "Failed to execute 'transferFromImageBitmap' on 'ImageBitmapRenderingContext': ";
+      if (!this || !Object.prototype.hasOwnProperty.call(this, 'canvas') || typeof __bitmap_renderer_transfer !== 'function') throw new TypeError('Illegal invocation');
+      if (arguments.length < 1) throw new TypeError(what + '1 argument required, but only 0 present.');
+      if (bitmap === undefined) bitmap = null;
+      if (bitmap !== null && (typeof bitmap !== 'object' || bitmap.__bitmap !== true)) throw new TypeError(what + "parameter 1 is not of type 'ImageBitmap'.");
+      if (bitmap !== null && bitmap.__detached === true) throw domErr(what + 'The input ImageBitmap has been detached', 'InvalidStateError');
+      __bitmap_renderer_transfer(this.canvas, bitmap);
+      if (bitmap !== null) bitmap.close();
+    });
     M(g.CanvasPattern, 'setTransform', function (m) { });
     M(g.ImageBitmap, 'close', function () { });
   }());
