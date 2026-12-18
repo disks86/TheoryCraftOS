@@ -176,6 +176,13 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   [[nodiscard]] bool shown_images(List<uint32_t>* out);
   void set_image_far(uint32_t serial, bool far);
   uint64_t image_pixels_held();   // (for tests)
+  // The encoded copies of the pictures kept, so that one that gave its pixels back is decoded again from them, not fetched again (which a revoked blob:
+  // address could not be): at most kMaxEncodedBytes for the page. When a new copy does not fit, those of pictures on show give theirs up first (they only
+  // need it once they are far), then those of pictures that gave their pixels back, the oldest first; such a picture is fetched again when it comes near
+  // (from the browser's cache, usually), and one that cannot be any more (a revoked blob:, a failed fetch) stays blank at its size. data: addresses hold
+  // their bytes themselves: they keep no copy.
+  static constexpr uint64_t kMaxEncodedBytes = 32u << 20;
+  uint64_t encoded_bytes_held();   // (for tests)
   struct Event {
     uint32_t serial = 0;
     const char* type = "";
@@ -353,6 +360,8 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
     uint32_t width = 0, height = 0, frames = 0;   // its natural size and the frames kept, whether or not the pixels are here
     uint64_t held = 0;               // the pixels it counts in image_pixels_
     uint64_t started_ms = 0;
+    UniquePointer<ByteBuffer> encoded;   // the file it was decoded from (kMaxEncodedBytes), or none
+    uint64_t encoded_order = 0;          // (when it was kept: the oldest go first)
   };
   struct ImageSlot {
     explicit ImageSlot(allocators::IAllocator& a) : url(a), source(a), next(a) {}
@@ -457,6 +466,8 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   // Gives back the pixels of an entry that is kept (it is decoded again when wanted).
   void release_entry(CachedImage& entry);
   void drop_pixels(CachedImage& entry);   // (the same for one whose pixels are not counted in image_pixels_)
+  // Keeps `bytes` as the encoded copy of the entry, making room under kMaxEncodedBytes (see there); does nothing if they cannot fit.
+  void keep_encoded(CachedImage& entry, UniquePointer<ByteBuffer> bytes);
   bool entry_releasable(int32_t index) const;   // only pictures far from the window that nothing else draws
   // Releases far pictures until `pixels` more fit under kMaxTotalImagePixels. False if they do not.
   bool make_room(uint64_t pixels, int32_t keep);

@@ -737,23 +737,28 @@ int32_t PageObjects::load_image_url(IObjectEnvironment& env, StringView url, boo
 
 bool PageObjects::decode_entry(CachedImage& entry, IObjectEnvironment& env) {
   const StringView url = entry.url.view();
-  ByteBuffer bytes(allocator_);
-  bool got;
-  if (url.starts_with("data:")) {
-    String type(allocator_);
-    got = decode_data_url(allocator_, url, &bytes, &type);
-  } else if (url.starts_with("blob:")) {
-    got = fetch_blob(url, &bytes);
-  } else {
-    got = env.fetch_bytes(url, kMaxImageBytes, &bytes);
+  UniquePointer<ByteBuffer> fetched;
+  if (!entry.encoded) {   // (else it is decoded from the copy kept: nothing is fetched)
+    fetched = UniquePointer<ByteBuffer>::make(allocator_, allocator_);
+    if (!fetched) [[unlikely]] return false;
+    bool got;
+    if (url.starts_with("data:")) {
+      String type(allocator_);
+      got = decode_data_url(allocator_, url, fetched.get(), &type);
+    } else if (url.starts_with("blob:")) {
+      got = fetch_blob(url, fetched.get());
+    } else {
+      got = env.fetch_bytes(url, kMaxImageBytes, fetched.get());
+    }
+    if (!got) [[unlikely]] return false;
   }
-  if (!got) [[unlikely]] return false;
+  const ConstByteView bytes = entry.encoded ? entry.encoded->view() : fetched->view();
   entry.image.clear();
-  bool decoded = media::decode_image(bytes.view(), &entry.image);
-  if (!decoded && looks_like_svg(StringView(bytes.view()))) {   // (an SVG file is drawn at its own size: once, or as its animations go on)
+  bool decoded = media::decode_image(bytes, &entry.image);
+  if (!decoded && looks_like_svg(StringView(bytes))) {   // (an SVG file is drawn at its own size: once, or as its animations go on)
     auto file = UniquePointer<SvgFile>::make(allocator_, allocator_);
     font::FontSet* const set = fonts_ ? fonts_->canvas_fonts() : nullptr;
-    decoded = file && file->open(StringView(bytes.view()), set);
+    decoded = file && file->open(StringView(bytes), set);
     UniquePointer<SvgFileParts> parts;
     if (decoded && (parts = UniquePointer<SvgFileParts>::make(allocator_, allocator_, *file, set))) file->set_parts(parts.get());   // (the HTML in its <foreignObject>s)
     decoded = decoded && file->draw(0, &entry.image);
@@ -774,7 +779,28 @@ bool PageObjects::decode_entry(CachedImage& entry, IObjectEnvironment& env) {
   entry.frames = entry.image.frame_count();
   entry.held = pixels * entry.frames;
   entry.released = false;
+  if (fetched && !entry.moving && !url.starts_with("data:")) keep_encoded(entry, util::move(fetched));   // (a moving drawing is never given back)
   return true;
+}
+
+void PageObjects::keep_encoded(CachedImage& entry, UniquePointer<ByteBuffer> bytes) {
+  const uint64_t size = bytes->size();
+  if (size > kMaxEncodedBytes) return;
+  while (size > kMaxEncodedBytes - encoded_bytes_) {
+    // (the copy of a picture on show goes first: it is not needed until that is far; then that of one far away; the oldest of either)
+    CachedImage* victim = nullptr;
+    for (const UniquePointer<CachedImage>& c : cache_) {
+      if (!c->encoded || c.get() == &entry) continue;
+      const bool better = !victim || (victim->released && !c->released) || (victim->released == c->released && c->encoded_order < victim->encoded_order);
+      victim = better ? c.get() : victim;
+    }
+    if (!victim) return;
+    encoded_bytes_ -= victim->encoded->size();
+    victim->encoded.reset();
+  }
+  entry.encoded = util::move(bytes);
+  entry.encoded_order = ++encoded_order_;
+  encoded_bytes_ += size;
 }
 
 void PageObjects::release_entry(CachedImage& entry) {
@@ -876,6 +902,11 @@ void PageObjects::set_image_far(uint32_t serial, bool far) {
 uint64_t PageObjects::image_pixels_held() {
   Lock lock(*this);
   return image_pixels_;
+}
+
+uint64_t PageObjects::encoded_bytes_held() {
+  Lock lock(*this);
+  return encoded_bytes_;
 }
 
 bool PageObjects::canvas_font(const CanvasState& state, StringView text, CanvasFont* out) {

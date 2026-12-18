@@ -218,8 +218,12 @@ The decoded pictures of a page may take 24 million pixels together (`PageObjects
   (`PageObjects::set_image_far`).
 - When a picture needs room, those that are far and that nothing else draws (a CSS background, a poster, a picture in a drawing) give their pixels back (`make_room`). A
   picture that finds no room even then still loads: `load` is fired, and its size is kept, so the page does not move; only its pixels wait.
-- When a picture whose pixels were given back comes near (or a script draws it on a canvas), the next `sync()` fetches it again, from the browser's cache for most addresses,
-  and decodes it (`restore_pictures`). A `blob:` address that was revoked meanwhile stays blank. Drawings that move are kept.
+- Each picture keeps the file it was decoded from (`CachedImage::encoded`), up to 32 MB for the page (`kMaxEncodedBytes`). When a picture whose pixels were given back
+  comes near (or a script draws it on a canvas), the next `sync()` decodes it again from that copy, with nothing fetched, which also brings back one whose `blob:` address
+  was revoked meanwhile (`restore_pictures`). `data:` addresses hold their bytes themselves and keep no copy. Drawings that move are kept.
+- When a new copy does not fit, the copies of pictures on show give theirs up first (they need it only once they are far), then those of pictures far away, the oldest first.
+  A picture without its copy is fetched again when it comes near, from the browser's cache for most addresses; one that cannot be any more (a revoked `blob:`, a failed
+  fetch) stays blank, at its size.
 - A page is not held in place when pictures without a given size load above what the window shows (there is no scroll anchoring).
 
 A window has at most 1000 frames, those in frames included (as in Chromium), nested at most 16 deep: loading and drawing a frame runs inside of that of the page around

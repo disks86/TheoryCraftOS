@@ -8390,15 +8390,41 @@ static void test_lazy_pictures_with(TestAllocator& a) {
                 "return t.indexOf(':error') > 0 }).length, told.indexOf('p11:load') > 0, p11.offsetTop)") == "true 0 true 20900\n");
     CHECK(c.page.objects().image_pixels_held() <= PageObjects::kMaxTotalImagePixels);
     CHECK(WindowPixels(a, c.picture, fonts, &c.page.object_painter(), 400, 300, 0).at(150, 150) == color(0));
-    CHECK(c.to(0, 20900) && c.asked("p11") == 2 && c.page.objects().image_pixels_held() <= PageObjects::kMaxTotalImagePixels);
+    CHECK(c.page.objects().encoded_bytes_held() > 0 && c.page.objects().encoded_bytes_held() <= PageObjects::kMaxEncodedBytes);
+    // (they come back from the encoded copies kept: nothing is fetched again)
+    CHECK(c.to(0, 20900) && c.asked("p11") == 1 && c.page.objects().image_pixels_held() <= PageObjects::kMaxTotalImagePixels);
     CHECK(WindowPixels(a, c.picture, fonts, &c.page.object_painter(), 400, 300, 20900).at(150, 150) == color(11));
-    CHECK(c.to(0, 0) && c.asked("p0") == 2 && c.asked("p5") == 1);   // (the first given back to make room is decoded again; one in between was not wanted)
+    CHECK(c.to(0, 0) && c.asked("p0") == 1 && c.asked("p5") == 1);   // (the first given back to make room is decoded again; one in between was not wanted)
     CHECK(WindowPixels(a, c.picture, fonts, &c.page.object_painter(), 400, 300, 0).at(150, 150) == color(0));
     CHECK(c.run("console.log(p0.naturalWidth, p11.naturalWidth, p11.complete, document.body.scrollHeight)") == "1600 1600 true 22800\n");   // (the page did not move)
     // a script that draws a picture whose pixels were given back (p1 made room for p0) draws nothing; it is decoded again by the next sync
     (void)c.run("window.cv = document.createElement('canvas'); cv.width = cv.height = 4; window.cx = cv.getContext('2d')");
     CHECK(c.run("cx.drawImage(p1, 0, 0); console.log(Array.from(cx.getImageData(0, 0, 1, 1).data).join())") == "0,0,0,0\n");
-    CHECK(c.draw() && c.asked("p1") == 2 && c.run("cx.drawImage(p1, 0, 0); console.log(Array.from(cx.getImageData(0, 0, 1, 1).data).join())") == "26,0,128,255\n");
+    CHECK(c.draw() && c.asked("p1") == 1 && c.run("cx.drawImage(p1, 0, 0); console.log(Array.from(cx.getImageData(0, 0, 1, 1).data).join())") == "26,0,128,255\n");
+  }
+  {   // ... also one whose blob: address was revoked meanwhile (it cannot be fetched again)
+    std::string photos = "<img id=bl width=300 height=300>";
+    for (int i = 0; i < 12; ++i) photos += "<img id=p" + std::to_string(i) + " src='p" + std::to_string(i) + "' width=300 height=300><div style='height:1600px'></div>";
+    photos += "<script>function bmp(w, h, r, g, b) { const row = (w * 3 + 3) & ~3, size = 54 + row * h, u = new Uint8Array(size), d = new DataView(u.buffer); u[0] = 66; u[1] = 77;"
+              "d.setUint32(2, size, true); d.setUint32(10, 54, true); d.setUint32(14, 40, true); d.setInt32(18, w, true); d.setInt32(22, h, true); d.setUint16(26, 1, true); d.setUint16(28, 24, true);"
+              "for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) { const o = 54 + y * row + x * 3; u[o] = b; u[o + 1] = g; u[o + 2] = r } return u }"
+              "bl.src = URL.createObjectURL(new Blob([bmp(64, 64, 0, 200, 0)], {type: 'image/bmp'}))</script>";
+    Case c(a, media, fonts, photos);
+    for (int i = 0; i < 12; ++i) c.env.blobs["http://example.com/p" + std::to_string(i)] = make_picture(a, 1600, 1600, 0xFF000080u);
+    CHECK(c.draw() && c.run("console.log(bl.complete, bl.naturalWidth); URL.revokeObjectURL(bl.src)") == "true 64\n");
+    CHECK(c.to(0, 20900) && c.to(0, 0));
+    CHECK(WindowPixels(a, c.picture, fonts, &c.page.object_painter(), 400, 300, 0).at(150, 150) == 0x00C800);
+  }
+  {   // when the copies do not all fit (kMaxEncodedBytes), the oldest go: a picture without one is fetched again when it comes near
+    std::string photos;
+    for (int i = 0; i < 12; ++i) photos += "<img id=p" + std::to_string(i) + " src='p" + std::to_string(i) + "' width=300 height=300><div style='height:1600px'></div>";
+    Case c(a, media, fonts, photos);
+    for (int i = 0; i < 12; ++i) c.env.blobs["http://example.com/p" + std::to_string(i)] = make_picture(a, 1600, 1600, 0xFF000080u | (static_cast<uint32_t>(i * 19 + 7) << 16), media::ImageFormat::Bmp);
+    static_assert(uint64_t{12} * 1600 * 1600 * 3 > PageObjects::kMaxEncodedBytes);
+    CHECK(c.draw() && c.env.fetched.size() == 12 && c.page.objects().encoded_bytes_held() <= PageObjects::kMaxEncodedBytes);
+    CHECK(c.to(0, 20900) && c.to(0, 0) && c.asked("p0") == 2);
+    CHECK(WindowPixels(a, c.picture, fonts, &c.page.object_painter(), 400, 300, 0).at(150, 150) == (0x000080u | 7u << 16));
+    CHECK(c.page.objects().encoded_bytes_held() <= PageObjects::kMaxEncodedBytes);
   }
   {   // without scripts, and where pages are not laid out, they load at once
     Case c(a, media, fonts, below + "<img src=one loading=lazy>", false);
