@@ -21,8 +21,9 @@
 #include "Hardware/Clock/IClock.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdCarveOut.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11Firmware.hpp"
-#include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdMmhub33.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11Rings.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdPsp13.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdVmHub.hpp"
 #include "Hardware/VideoCodec/AMD/AmdIpDiscovery.hpp"
 #include "Hardware/VideoCodec/AMD/AmdVcn1.hpp"
 
@@ -30,10 +31,12 @@ namespace hardware {
 
 // The graphics engine of a graphics 11.5 APU (Strix Point, Strix Halo, Krackan) brought up the way amdgpu does with PSP loading: the PSP's ring,
 // the table of contents, the trusted memory region, every SDMA, CP, MES, IMU and RLC image, RLC autoload, and the wait until the RLC says the
-// engine has booted (RLC_RLCS_BOOTLOAD_STATUS) with the command processor idle (CP_STAT). Nothing further yet: no rings of the engines themselves.
+// engine has booted (RLC_RLCS_BOOTLOAD_STATUS) with the command processor idle (CP_STAT). Then gfx_v11_0_hw_init's next steps for the kernel's own
+// rings: the graphics hub, the RLC's clear state, the gfx ring with its ring test and SDMA 0's ring with its test (AmdGfx11Rings). Compute queues
+// (KIQ, MES) and interrupts are not set up yet.
 class AmdGfx11Device {
  public:
-  enum class Step : uint8_t { None, Blocks, Memory, Psp, Toc, Tmr, Firmware, Autoload, Smu, Bootload, Done };
+  enum class Step : uint8_t { None, Blocks, Memory, Psp, Toc, Tmr, Firmware, Autoload, Smu, Bootload, GraphicsHub, ClearState, GfxRing, GfxTest, SdmaRing, SdmaTest, Done };
   static const char* step_name(Step step);
 
   struct Report {
@@ -49,7 +52,14 @@ class AmdGfx11Device {
     uint64_t microseconds = 0;        // the whole bring-up
     uint32_t smu_response = 0;        // the SMU's answer to EnableGfxImu (1: done)
     uint32_t psp_mailbox = 0, psp_wptr = 0;   // C2PMSG_64 and C2PMSG_67 when it ended
-    AmdMmhubState hub_before, hub_after;   // the memory hub as the firmware left it, and after the bring-up (its first fault, if any)
+    AmdVmHubState hub_before, hub_after;   // the memory hub as the firmware left it, and after the bring-up (its first fault, if any)
+    AmdVmHubState gfxhub_before, gfxhub_after;   // the same for the graphics hub
+    uint64_t gc_base0 = 0, gc_base1 = 0;   // graphics' register bases
+    AmdGfx11Rings::Error ring_error = AmdGfx11Rings::Error::None;
+    AmdGfx11Rings::Status gfx, sdma;       // the ring tests (gfx: SCRATCH_REG0 through the CP; sdma: a dword written to memory)
+    bool sdma_tested = false;              // (SDMA is tried even when the gfx ring failed)
+    bool doorbells = false;                // the doorbell page was mapped
+    uint32_t nbio_doorbell_before = 0, nbio_doorbell_after = 0;   // RCC_DEV0_EPF0_0_RCC_DOORBELL_APER_EN
   };
 
   // Where the video memory is: the GPU's addresses (MMHUB FB_LOCATION) and the system address of its start (FB_OFFSET).
@@ -59,7 +69,13 @@ class AmdGfx11Device {
 
   // `registers` reach the register BAR (bar_dwords of it); the discovery table gives the block bases. Everything must outlive the device.
   AmdGfx11Device(IVcnRegisters& registers, uint64_t bar_dwords, const AmdIpDiscoveryInfo& discovery, AmdCarveOut& memory, const IClock* clock)
-      : regs_(registers), bar_dwords_(bar_dwords), discovery_(discovery), memory_(memory), clock_(clock), psp_(registers, mp0_base(discovery), memory, clock) {}
+      : regs_(registers),
+        bar_dwords_(bar_dwords),
+        discovery_(discovery),
+        memory_(memory),
+        clock_(clock),
+        psp_(registers, mp0_base(discovery), memory, clock),
+        rings_(registers, bar_dwords, gc_bases(discovery), memory, clock) {}
   ~AmdGfx11Device() { stop(); }
   AmdGfx11Device(const AmdGfx11Device&) = delete;
   AmdGfx11Device& operator=(const AmdGfx11Device&) = delete;
@@ -68,12 +84,18 @@ class AmdGfx11Device {
   static bool supported(const AmdIpDiscoveryInfo& discovery);
 
   [[nodiscard]] Report start(const AmdGfx11Files& files, ConstByteView toc_file, const VideoMemory& memory);
-  // Takes the PSP's ring down (before the system lets go of the GPU).
+  // The first page of the doorbell BAR (BAR 2), before start(): amdgpu hands write pointers over through it.
+  void set_doorbells(const MmioRegion& page) {
+    rings_.set_doorbells(page);
+    doorbells_ = page.valid();
+  }
+  // Halts the rings' engines and takes the PSP's ring down (before the system lets go of the GPU).
   void stop();
   bool running() const { return running_; }
 
  private:
   static uint64_t mp0_base(const AmdIpDiscoveryInfo& discovery);
+  static AmdGfx11Rings::Bases gc_bases(const AmdIpDiscoveryInfo& discovery);
   // smu_msg_v1_send_msg on the SMU 14.0.0 mailbox (MP1 C2PMSG_66 message, _82 argument, _90 response): the response, 0 if none came.
   uint32_t smu_message(uint16_t message, uint32_t argument, bool wait_previous);
   bool register_address(uint16_t hw_id, uint8_t segment, uint32_t offset, uint32_t* dword) const;
@@ -85,8 +107,12 @@ class AmdGfx11Device {
   AmdCarveOut& memory_;
   const IClock* clock_;
   AmdPsp13 psp_;
+  AmdGfx11Rings rings_;
+  AmdVmHubLayout layout_;
   bool running_ = false;
   bool hub_on_ = false;
+  bool gfxhub_on_ = false;
+  bool doorbells_ = false;
   uint64_t mmhub_base_ = 0;
 };
 

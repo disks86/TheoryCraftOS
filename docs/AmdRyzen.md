@@ -93,15 +93,25 @@ step completes in about 0.6 s, and the RLC reports boot complete with the comman
 | Step | File | Notes |
 | --- | --- | --- |
 | Video memory window | `AmdCarveOut` | 192 MiB of the 512 MiB carve-out (FB_LOCATION, FB_OFFSET), clear of the GOP framebuffer and of the last 64 MiB. **Mapped uncached and flushed from the caches**: UEFI maps the carve-out write-back, and with that mapping the PSP never saw the ring. At boot, the window's last page is compared with BAR 0. |
-| Memory hub | `AmdMmhub33` | `mmhub_v3_3_gart_enable`: a 512 MiB GART at the top of the 48-bit space, the system aperture, the TLBs, the L2 cache, context 0 and contexts 1-15, the stand-alone walker, then a TLB flush. The firmware had already set the aperture itself. |
+| Memory hub | `AmdVmHub` (`kAmdMmhub33`) | `mmhub_v3_3_gart_enable`: a 512 MiB GART at the top of the 48-bit space, the system aperture, the TLBs, the L2 cache, context 0 and contexts 1-15, the stand-alone walker, then a TLB flush. The firmware had already set the aperture itself. |
 | PSP | `AmdPsp13` | KM ring (C2PMSG_64/69/70/71/67), LOAD_TOC from `psp_14_0_1_toc.bin`, SETUP_TMR (the PSP asks for 140 MiB, 1 MiB aligned), LOAD_IP_FW, AUTOLOAD_RLC. The command header's `buf_size`/`buf_version` stay zero, as in amdgpu. C2PMSG_81 is a sign of life (a moving counter), not a version. |
 | Firmware | `AmdGfx11Firmware` | 17 images cut from the linux-firmware files in `firmware/`: SDMA, PFP, ME, MEC (without its jump table), MES and MES KIQ, IMU, the RLC lists, IRAM/DRAM, RLC_P and RLC_G. On 11.5.1 the CP firmware is F32, not RS64. |
 | SMU | `AmdGfx11Device` | EnableGfxImu (0x16, argument 1) on the SMU 14.0.0 mailbox (MP1 C2PMSG_66/82/90). The RLC does not boot without it. |
 | RLC boot | `AmdGfx11Device` | Waits for RLC_RLCS_BOOTLOAD_STATUS bit 31 and CP_STAT 0. |
+| Graphics hub | `AmdVmHub` (`kAmdGfxhub115`) | `gfxhub_v11_5_0_gart_enable` with the memory hub's GART table: the same registers and fields at other offsets, so one class with a register table serves both hubs. No walker, no semaphore on the flush, retry-fault interrupt on. Both hubs flush with type 1: the memory hub on the Framework Desktop did not acknowledge amdgpu's type 0. Reading an invalidation engine's semaphore register takes the semaphore, so nothing reads it for a log. |
+| Clear state | `AmdGfx11Rings`, `AmdGfx11ClearState.hpp` | The 934 context-register defaults of amdgpu's `clearstate_gfx11.h` (generated, licence kept) as a 960-dword buffer for the RLC (RLC_CSIB, save/restore machine on). |
+| Constants | `AmdGfx11Rings` | `gfx_v11_0_init_golden_registers` and `gfx_v11_0_constants_init` without its reads: GRBM_CNTL.READ_TIMEOUT, DB_RING_CONTROL, SH_MEM for all 16 VMIDs, no GDS/GWS/OA for VMIDs 1-15. |
+| gfx rings 0 and 1 | `AmdGfx11Rings` | `gfx_v11_0_cp_gfx_resume`/`_start` as with `amdgpu.async_gfx_ring=0`: CP_RB0 on pipe 0 and CP_RB1 on pipe 1 (two F32 pipes while TMZ is off, its default), the ME and PFP unhalted, the clear state through ring 0 and CLEAR_STATE through ring 1, then the ring test (SET_UCONFIG_REG writes 0xDEADBEEF to SCRATCH_REG0). The write pointer goes to CP_RB0_WPTR, then, if nothing moves, through the doorbell (BAR 2, doorbell 0x8B * 2, NBIO's doorbell aperture on). **Does not run on the Framework Desktop**: once unhalted, the PFP loops between instructions 0xe3 and 0xe6 with a register read pending (CP_STALLED_STAT2.PFP_RCIU_READ_PENDING) and never fetches either ring, with the register or the doorbell. A pipe reset, GFXOFF disallowed through the SMU, and the RLC's clock and power gating off changed nothing. amdgpu only starts graphics 11 gfx queues by mapping them (MAP_QUEUES through the KIQ, or MES), and has no direct-register path for them. The next step is the KIQ (`gfx_v11_0_kiq_init_register`), then MAP_QUEUES for the gfx queue with its MQD. |
+| SDMA 0 ring | `AmdGfx11Rings` | `sdma_v6_0_gfx_resume_instance` for queue 0 (16 KiB, write pointer in bytes, polled copy in memory), then the ring test (a WRITE_LINEAR packet stores 0xDEADBEEF in memory). **Passes on the Framework Desktop in 10 us** with the write pointer in its register. If that does not move it, the doorbell (0x100 * 2) is tried. SDMA is tried even when the gfx ring failed. |
 
-`tests/AmdSoc21Test.cpp` runs this against a model of the PSP, SMU and hub. The test checks the image cuts against the real files, with truncations
-and bit flips. Not done yet: the gfxhub, the KIQ/MES and gfx/compute rings, SDMA rings, interrupts, power gating, DCN, and any 3D or compute
-submission. Only graphics 11.5.1's microcode is shipped; 11.5.0 (Strix Point) and 11.5.2 (Krackan) are refused.
+Every write and read pointer is polled: there is no interrupt handler (IH 6.1) yet. At shutdown the SDMA queue is turned off and the CP and SDMA
+are halted before the PSP's ring is taken down. When the gfx ring test fails, the boot log shows the CP's state as amdgpu's hang dump reads it, and
+the bring-up is stopped (the graphics engine is left to the firmware).
+
+`tests/AmdSoc21Test.cpp` runs this against a model of the PSP, SMU, both hubs, the command processor and SDMA, which parse every packet put in
+the rings, and an engine that moves only on a doorbell. The test checks the image cuts against the real files, with truncations and bit flips.
+Not done yet: a running gfx ring (see above), the KIQ, MES and compute queues, NBIO's CSDMA doorbell range, interrupts, power gating (GFXOFF stays off: the driver never sends AllowGfxOff), the shader constants of `gfx_v11_0_constants_init`
+(SH_MEM, GDS), DCN, and any 3D or compute submission. Only graphics 11.5.1's microcode is shipped; 11.5.0 (Strix Point) and 11.5.2 (Krackan) are refused.
 
 ## NPU
 

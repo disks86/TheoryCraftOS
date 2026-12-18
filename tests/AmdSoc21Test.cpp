@@ -18,7 +18,8 @@
 
 // Host tests for the graphics 11.5 bring-up (Strix Halo and its relatives): the firmware files the repository ships are cut into the images the
 // PSP takes, checked against the layouts amdgpu reads (and every truncation and header bit flip must be refused or stay inside the file); then the
-// whole bring-up runs against a model of the PSP's trusted OS and of the RLC, which checks each command buffer, ring frame, alignment and image.
+// whole bring-up runs against a model of the PSP's trusted OS and of the RLC, which checks each command buffer, ring frame, alignment and image, and
+// of the command processor and SDMA, which parse every packet the driver puts in their rings.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -26,6 +27,7 @@
 #include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11Device.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11Firmware.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdSoc21Probe.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11ClearState.hpp"
 
 using namespace hardware;
 
@@ -123,7 +125,10 @@ struct FakeClock final : IClock {
 };
 
 constexpr uint64_t kMp1 = 0x16800, kMp0 = 0x16000, kGc0 = 0x1260, kGc1 = 0xA000, kMm1 = 0x1A000;
-constexpr uint32_t kSem17 = AmdMmhub33::kInvalidateEng0Sem + 17, kAck17 = AmdMmhub33::kInvalidateEng0Ack + 17, kReq17 = AmdMmhub33::kInvalidateEng0Req + 17;   // dword bases (Strix Halo's own come from its table)
+constexpr uint32_t kSem17 = kAmdMmhub33.invalidate_eng0_sem + 17, kAck17 = kAmdMmhub33.invalidate_eng0_ack + 17, kReq17 = kAmdMmhub33.invalidate_eng0_req + 17;   // dword bases (Strix Halo's own come from its table)
+constexpr uint32_t kGfxAck17 = kAmdGfxhub115.invalidate_eng0_ack + 17, kGfxReq17 = kAmdGfxhub115.invalidate_eng0_req + 17;
+using Rings = AmdGfx11Rings;
+constexpr uint32_t gc(Rings::Reg r) { return static_cast<uint32_t>((r.segment ? kGc1 : kGc0) + r.offset); }
 constexpr uint64_t kMcBase = 0x8000000000ull, kPhysical = 0x2060000000ull;
 
 struct FakeGpu final : IVcnRegisters {
@@ -143,6 +148,15 @@ struct FakeGpu final : IVcnRegisters {
   uint32_t refuse_type = 0;        // LOAD_IP_FW of this type answers status 7
   bool silent = false;             // no fence is ever written
   bool never_boots = false;        // the RLC never says "boot complete"
+  bool cp_dead = false, sdma_dead = false;   // the engine never fetches
+  bool doorbell_only = false;      // the engines ignore their write-pointer registers and move only on a doorbell
+  std::vector<uint8_t>* doorbell_page = nullptr;
+  uint64_t gfx_doorbell_seen = 0, sdma_doorbell_seen = 0;
+  // The command processor and SDMA as the model saw them.
+  uint32_t gfx_flushes = 0, gfx_packets = 0, clear_states = 0, context_registers = 0, sdma_writes = 0;
+  uint64_t cp0_rptr = 0, cp1_rptr = 0, sdma_rptr = 0;    // dwords consumed
+  uint32_t clear_states1 = 0;
+  std::vector<uint32_t> context = std::vector<uint32_t>(0x400, 0);   // SET_CONTEXT_REG's registers, from 0xa000
   int errors = 0;
 
   FakeGpu(std::vector<uint8_t>& m, uint64_t mc) : memory(m), window_mc(mc) {
@@ -153,8 +167,91 @@ struct FakeGpu final : IVcnRegisters {
   }
   // The system aperture covers the video memory, context 0 is on, and the L1 TLBs are on.
   bool hub_ready() const {
-    const uint64_t low = uint64_t{regs[kMm1 + AmdMmhub33::kApertureLow]} << 18, high = uint64_t{regs[kMm1 + AmdMmhub33::kApertureHigh]} << 18;
-    return (regs[kMm1 + AmdMmhub33::kContext0Cntl] & 1) && (regs[kMm1 + AmdMmhub33::kL1TlbCntl] & 1) && low == kMcBase && high == ((kMcBase + (512ull << 20) - 1) & ~((1ull << 18) - 1));
+    const uint64_t low = uint64_t{regs[kMm1 + kAmdMmhub33.aperture_low]} << 18, high = uint64_t{regs[kMm1 + kAmdMmhub33.aperture_high]} << 18;
+    return (regs[kMm1 + kAmdMmhub33.context0_cntl] & 1) && (regs[kMm1 + kAmdMmhub33.l1_tlb_cntl] & 1) && low == kMcBase && high == ((kMcBase + (512ull << 20) - 1) & ~((1ull << 18) - 1));
+  }
+  bool gfxhub_ready() const {
+    const uint64_t low = uint64_t{regs[kGc0 + kAmdGfxhub115.aperture_low]} << 18, high = uint64_t{regs[kGc0 + kAmdGfxhub115.aperture_high]} << 18;
+    return (regs[kGc0 + kAmdGfxhub115.context0_cntl] & 1) && (regs[kGc0 + kAmdGfxhub115.l1_tlb_cntl] & 1) && low == kMcBase && high == ((kMcBase + (512ull << 20) - 1) & ~((1ull << 18) - 1));
+  }
+  // The gfx ring: CP_RB0 programmed, the ME and PFP running, the graphics hub on. Every packet from the last read pointer to the write pointer is
+  // parsed: what the driver sends is NOP, the clear-state sequence and SET_UCONFIG_REG; anything else is an error.
+  void run_cp(uint64_t wptr, uint32_t pipe = 0) {
+    const Rings::Reg cntl_reg = pipe ? Rings::kCpRb1Cntl : Rings::kCpRb0Cntl, active = pipe ? Rings::kCpRb1Active : Rings::kCpRbActive;
+    const uint32_t cntl = regs[gc(cntl_reg)];
+    if (cp_dead || (regs[gc(Rings::kCpMeCntl)] & (1u << 26 | 1u << 28)) || !regs[gc(active)]) return;
+    if (!gfxhub_ready() || (pipe == 0 && !(cntl & (1u << 29)))) { ++errors; return; }
+    const uint64_t base = pipe ? (uint64_t{regs[gc(Rings::kCpRb1BaseHi)]} << 32 | regs[gc(Rings::kCpRb1Base)]) << 8
+                               : (uint64_t{regs[gc(Rings::kCpRb0BaseHi)]} << 32 | regs[gc(Rings::kCpRb0Base)]) << 8;
+    const uint32_t dwords = 2u << (cntl & 0x3F), mask = dwords - 1;
+    if (((cntl >> 8) & 0x3F) != (cntl & 0x3F) - 2) ++errors;
+    uint64_t& cp_rptr = pipe ? cp1_rptr : cp0_rptr;
+    auto next = [&]() { return mem32(base + (cp_rptr++ & mask) * 4); };
+    bool in_preamble = false;
+    while (cp_rptr < wptr) {
+      const uint32_t header = next();
+      if ((header >> 30) != 3) { ++errors; return; }
+      const uint32_t op = (header >> 8) & 0xFF, count = (header >> 16) & 0x3FFF;
+      ++gfx_packets;
+      if (op == 0x10 && count == 0x3FFF) continue;   // one-dword NOP
+      std::vector<uint32_t> body(count + 1);
+      for (uint32_t& d : body) d = next();
+      switch (op) {
+        case 0x4A:   // PREAMBLE_CNTL
+          if (body[0] == 2u << 28) in_preamble = true;
+          else if (body[0] == 3u << 28 && in_preamble) in_preamble = false;
+          else ++errors;
+          break;
+        case 0x28:   // CONTEXT_CONTROL
+          if (count != 1 || body[0] != 0x80000000u || body[1] != 0x80000000u) ++errors;
+          break;
+        case 0x69:   // SET_CONTEXT_REG
+          if (!in_preamble || body[0] + count > context.size()) { ++errors; break; }
+          for (uint32_t i = 0; i < count; ++i) context[body[0] + i] = body[1 + i];
+          context_registers += count;
+          break;
+        case 0x12:   // CLEAR_STATE
+          ++(pipe ? clear_states1 : clear_states);
+          break;
+        case 0x79:   // SET_UCONFIG_REG: registers from 0xc000
+          for (uint32_t i = 0; i < count; ++i) regs[0xc000 + body[0] + i] = body[1 + i];
+          break;
+        default: ++errors; printf("  unexpected PM4 op %x\n", op);
+      }
+    }
+    const uint64_t rptr_addr = pipe ? uint64_t{regs[gc(Rings::kCpRb1RptrAddrHi)]} << 32 | regs[gc(Rings::kCpRb1RptrAddr)]
+                                    : uint64_t{regs[gc(Rings::kCpRb0RptrAddrHi)]} << 32 | regs[gc(Rings::kCpRb0RptrAddr)];
+    set_mem32(rptr_addr, static_cast<uint32_t>(cp_rptr));
+  }
+  // SDMA 0, queue 0: enabled, unhalted, reading through the graphics hub; the write pointer and the write-back are in bytes.
+  void run_sdma(uint64_t wptr_bytes) {
+    const uint32_t cntl = regs[gc(Rings::kSdmaRbCntl)];
+    if (sdma_dead || !(cntl & 1) || (regs[gc(Rings::kSdmaF32Cntl)] & 1)) return;
+    if (!gfxhub_ready() || !(cntl & (1u << 12)) || !(cntl & (1u << 23))) { ++errors; return; }
+    const uint64_t base = (uint64_t{regs[gc(Rings::kSdmaRbBaseHi)]} << 40) | (uint64_t{regs[gc(Rings::kSdmaRbBase)]} << 8);
+    const uint32_t dwords = 1u << ((cntl >> 1) & 0x1F), mask = dwords - 1;
+    const uint64_t wptr = wptr_bytes >> 2;
+    const uint64_t poll = uint64_t{regs[gc(Rings::kSdmaWptrPollAddrHi)]} << 32 | regs[gc(Rings::kSdmaWptrPollAddrLo)];
+    if (mem32(poll) != static_cast<uint32_t>(wptr << 2)) ++errors;   // the polled copy agrees with the register
+    auto next = [&]() { return mem32(base + (sdma_rptr++ & mask) * 4); };
+    while (sdma_rptr < wptr) {
+      const uint32_t header = next();
+      const uint32_t op = header & 0xFF, sub = (header >> 8) & 0xFF;
+      if (op == 0) continue;   // NOP
+      if (op == 2 && sub == 0) {
+        const uint64_t dst = next() | uint64_t{next()} << 32;
+        const uint32_t n = (next() & 0xFFFFF) + 1;
+        for (uint32_t i = 0; i < n; ++i) set_mem32(dst + i * 4, next());
+        ++sdma_writes;
+        continue;
+      }
+      ++errors;
+      printf("  unexpected SDMA op %x/%x\n", op, sub);
+      return;
+    }
+    const uint64_t rptr_addr = uint64_t{regs[gc(Rings::kSdmaRbRptrAddrHi)]} << 32 | regs[gc(Rings::kSdmaRbRptrAddrLo)];
+    set_mem32(rptr_addr, static_cast<uint32_t>(sdma_rptr << 2));
+    set_mem32(rptr_addr + 4, 0);
   }
   uint8_t* at(uint64_t mc, uint64_t bytes) {
     if (mc < window_mc || mc - window_mc + bytes > memory.size()) { ++errors; printf("  PSP read outside the carve-out: %llx\n", (unsigned long long)mc); return nullptr; }
@@ -163,10 +260,39 @@ struct FakeGpu final : IVcnRegisters {
   uint32_t mem32(uint64_t mc) { uint8_t* p = at(mc, 4); uint32_t v = 0; if (p) memcpy(&v, p, 4); return v; }
   void set_mem32(uint64_t mc, uint32_t v) { if (uint8_t* p = at(mc, 4)) memcpy(p, &v, 4); }
 
-  uint32_t read(uint32_t dword) override { return dword < regs.size() ? regs[dword] : 0xFFFFFFFFu; }
+  bool semaphore_taken = false;
+  uint32_t read(uint32_t dword) override {
+    if (dword == kMm1 + kSem17) {   // reading the semaphore takes it: 1 if it was free, 0 while someone holds it
+      const bool got = !semaphore_taken;
+      semaphore_taken = true;
+      return got ? 1 : 0;
+    }
+    check_doorbells();
+    return dword < regs.size() ? regs[dword] : 0xFFFFFFFFu;
+  }
+  // A doorbell is a write to the page; the model notices it on its next register access.
+  void check_doorbells() {
+    if (!doorbell_page) return;
+    uint64_t v;
+    memcpy(&v, doorbell_page->data() + Rings::kGfxDoorbellIndex * 4, 8);
+    const uint32_t control = regs[gc(Rings::kCpRbDoorbellControl)];
+    if (v != gfx_doorbell_seen && (control & (1u << 30)) && ((control >> 2) & 0x3FFFFFF) == Rings::kGfxDoorbellIndex) {
+      gfx_doorbell_seen = v;
+      run_cp(v, 0);
+    }
+    memcpy(&v, doorbell_page->data() + Rings::kSdmaDoorbellIndex * 4, 8);
+    if (v != sdma_doorbell_seen && (regs[gc(Rings::kSdmaDoorbell)] & (1u << 28)) && ((regs[gc(Rings::kSdmaDoorbellOffset)] >> 2) & 0x3FFFFFF) == Rings::kSdmaDoorbellIndex) {
+      sdma_doorbell_seen = v;
+      run_sdma(v);
+    }
+  }
   void write(uint32_t dword, uint32_t value) override {
     if (dword >= regs.size()) { ++errors; return; }
-    if (dword == kMm1 + kSem17) return;   // (releasing it leaves it free)
+    check_doorbells();
+    if (dword == kMm1 + kSem17) {   // writing 0 releases it
+      if (value == 0) semaphore_taken = false;
+      return;
+    }
     if (dword == kMp1 + 0x0282) {   // an SMU message: EnableGfxImu (argument 1) after autoload powers graphics up, and the RLC boots
       const bool good = value == 0x16 && regs[kMp1 + 0x0292] == 1 && regs[kMp1 + 0x029a] == 0;
       regs[kMp1 + 0x029a] = smu_answer ? smu_answer : (good ? 1 : 0xFE);
@@ -178,10 +304,18 @@ struct FakeGpu final : IVcnRegisters {
       return;
     }
     regs[dword] = value;
+    if (dword == kGc0 + kGfxReq17) {   // a graphics hub flush: no semaphore on this hub
+      regs[kGc0 + kGfxAck17] = value & 0xFFFF;
+      ++gfx_flushes;
+      if ((value & 0xFFFF) != 1 || !gfxhub_ready()) ++errors;
+    }
+    if (dword == gc(Rings::kCpRb1Wptr) && !doorbell_only) run_cp(uint64_t{regs[gc(Rings::kCpRb1WptrHi)]} << 32 | regs[gc(Rings::kCpRb1Wptr)], 1);
+    if (dword == gc(Rings::kCpRb0Wptr) && !doorbell_only) run_cp(uint64_t{regs[gc(Rings::kCpRb0WptrHi)]} << 32 | regs[gc(Rings::kCpRb0Wptr)]);
+    if (dword == gc(Rings::kSdmaRbWptr) && !doorbell_only) run_sdma(uint64_t{regs[gc(Rings::kSdmaRbWptrHi)]} << 32 | regs[gc(Rings::kSdmaRbWptr)]);
     if (dword == kMm1 + kReq17) {   // a TLB flush: acknowledged for the VMIDs asked
       regs[kMm1 + kAck17] = value & 0xFFFF;
       ++flushes;
-      if ((value & 0xFFFF) != 1 || !(regs[kMm1 + AmdMmhub33::kL1TlbCntl] & 1)) ++errors;
+      if ((value & 0xFFFF) != 1 || !(regs[kMm1 + kAmdMmhub33.l1_tlb_cntl] & 1)) ++errors;
     }
     if (dword == kMp0 + AmdPsp13::kC2pmsg64) {
       if (value == 0x00020000u && !hub_ready()) {   // the PSP reads through the memory hub: without it, no answer
@@ -282,10 +416,36 @@ static void test_bring_up(const Files& f) {
   CHECK(rig.gpu.smu_messages == 1 && r.smu_response == 1);
   CHECK(rig.gpu.flushes == 1 && (r.hub_after.l1_tlb_cntl & 1) && (r.hub_after.context0_cntl & 1) && r.hub_before.l1_tlb_cntl == 0);
   // GART context 0: the flat table (by system address, valid), over the top 512 MiB of the 48-bit space.
-  const uint64_t pd = uint64_t{rig.gpu.regs[kMm1 + AmdMmhub33::kContext0BaseHi]} << 32 | rig.gpu.regs[kMm1 + AmdMmhub33::kContext0BaseLo];
+  const uint64_t pd = uint64_t{rig.gpu.regs[kMm1 + kAmdMmhub33.context0_base_hi]} << 32 | rig.gpu.regs[kMm1 + kAmdMmhub33.context0_base_lo];
   CHECK((pd & 1) && (pd & ~uint64_t{0xFFF}) >= kPhysical + (128u << 20) && (pd & 0xFFE) == 0);
-  CHECK(rig.gpu.regs[kMm1 + AmdMmhub33::kContext0StartLo] == static_cast<uint32_t>(0xFFFF00000000ull >> 12) && rig.gpu.regs[kMm1 + AmdMmhub33::kContext0EndHi] == 0xF);
+  CHECK(rig.gpu.regs[kMm1 + kAmdMmhub33.context0_start_lo] == static_cast<uint32_t>(0xFFFF00000000ull >> 12) && rig.gpu.regs[kMm1 + kAmdMmhub33.context0_end_hi] == 0xF);
   CHECK(rig.gpu.loaded.size() == 17 && rig.gpu.loaded.back() == static_cast<uint32_t>(AmdPspFirmwareType::RlcG));
+  // The graphics hub: on, with the memory hub's GART table, flushed once.
+  CHECK(rig.gpu.gfx_flushes == 1 && (r.gfxhub_after.l1_tlb_cntl & 1) && r.gfxhub_before.l1_tlb_cntl == 0);
+  CHECK(rig.gpu.regs[kGc0 + kAmdGfxhub115.context0_base_lo] == rig.gpu.regs[kMm1 + kAmdMmhub33.context0_base_lo]);
+  CHECK(r.gc_base0 == kGc0 && r.gc_base1 == kGc1);
+  // The clear state: in the RLC's buffer and through the gfx ring, every context register of the table with its default.
+  const uint32_t csb_dwords = rig.gpu.regs[gc(Rings::kRlcCsibLength)];
+  CHECK(csb_dwords == Rings::clear_state_dwords() && csb_dwords == 960 && (rig.gpu.regs[gc(Rings::kRlcSrmCntl)] & 3) == 3);
+  const uint64_t csb = uint64_t{rig.gpu.regs[gc(Rings::kRlcCsibAddrHi)]} << 32 | rig.gpu.regs[gc(Rings::kRlcCsibAddrLo)];
+  CHECK(rig.gpu.mem32(csb) == 0xC0004A00u && rig.gpu.mem32(csb + 4) == 2u << 28 && rig.gpu.mem32(csb + (csb_dwords - 2) * 4) == 0xC0001200u);
+  CHECK(rig.gpu.clear_states == 1 && rig.gpu.context_registers == gfx11_clear_state::kRegisterCount + 1);
+  bool defaults = true;
+  for (const gfx11_clear_state::Extent& e : gfx11_clear_state::kExtents)
+    for (uint32_t i = 0; i < e.count; ++i) defaults &= rig.gpu.context[e.first_register - 0xa000 + i] == e.values[i];
+  CHECK(defaults && rig.gpu.context[0xd7] == 0);   // (PA_SC_TILE_STEERING_OVERRIDE)
+  CHECK(rig.gpu.context[0x2a0 - 0] == gfx11_clear_state::kContext5[0]);
+  // The ring tests: the scratch register through the CP, a dword through SDMA, and both read pointers written back (padded to the fetch size).
+  CHECK(rig.gpu.regs[gc(Rings::kScratchReg0)] == Rings::kTestValue && r.gfx.value == Rings::kTestValue);
+  CHECK(r.gfx.written_back == rig.gpu.cp0_rptr && r.gfx.written_back % 256 == 0 && r.gfx.written_back == 1280);
+  CHECK(r.sdma.value == Rings::kTestValue && rig.gpu.sdma_writes == 1 && r.sdma.written_back == 16);
+  // Ring 1 on pipe 1: CLEAR_STATE alone, as amdgpu sends it; the constants of gfx_v11_0_constants_init.
+  CHECK(rig.gpu.clear_states1 == 1 && rig.gpu.cp1_rptr == 256 && rig.gpu.regs[gc(Rings::kCpRb1Active)] == 1 && !(rig.gpu.regs[gc(Rings::kCpRb1Cntl)] & (1u << 29)));
+  CHECK((rig.gpu.regs[gc(Rings::kGrbmCntl)] & 0xFF) == 0xFF && (rig.gpu.regs[gc(Rings::kDbRingControl)] & 3) == 0 && (rig.gpu.regs[gc(Rings::kTcpCntl)] & 0x20000000u));
+  CHECK(rig.gpu.regs[gc(Rings::kShMemConfigReg)] == 0xC00C && (rig.gpu.regs[gc(Rings::kGrbmGfxCntl)] & 0xFF) == 0);
+  CHECK(rig.gpu.regs[gc(Rings::kCpMaxContext)] == 7 && rig.gpu.regs[gc(Rings::kCpDeviceId)] == 1 && rig.gpu.regs[gc(Rings::kCpRbVmid)] == 0);
+  CHECK((rig.gpu.regs[gc(Rings::kSdmaRbCntl)] >> 1 & 0x1F) == 12 && (rig.gpu.regs[gc(Rings::kSdmaRbCntl)] & (1u << 11)) && !(rig.gpu.regs[gc(Rings::kSdmaRbCntl)] & (1u << 8)));
+  CHECK((rig.gpu.regs[gc(Rings::kSdmaUtcl1Page)] & 0x0100F000u) == (0x01000000u | 2u << 12 | 3u << 14) && (rig.gpu.regs[gc(Rings::kSdmaIbCntl)] & 1));
   // The bytes the PSP read are the images', whole.
   AmdFirmwareImage images[kAmdGfx11MostImages];
   const char* problem = nullptr;
@@ -295,6 +455,9 @@ static void test_bring_up(const Files& f) {
   CHECK(device.start(f.views(), view(f.toc), kVram).step == AmdGfx11Device::Step::Blocks);   // (already running)
   device.stop();
   CHECK(rig.gpu.ring_mc == 0 && !device.running());
+  // Stopped: SDMA's queue off and the engine halted, the ME and PFP halted.
+  CHECK(!(rig.gpu.regs[gc(Rings::kSdmaRbCntl)] & 1) && (rig.gpu.regs[gc(Rings::kSdmaF32Cntl)] & 1) && (rig.gpu.regs[gc(Rings::kCpMeCntl)] & (1u << 26 | 1u << 28)) == (1u << 26 | 1u << 28));
+  CHECK(rig.gpu.errors == 0);
 }
 
 static void test_failures(const Files& f) {
@@ -319,6 +482,49 @@ static void test_failures(const Files& f) {
     AmdGfx11Device device(rig.gpu, 0x20000, rig.table, rig.carve, &rig.clock);
     const AmdGfx11Device::Report r = device.start(f.views(), view(f.toc), kVram);
     CHECK(r.step == AmdGfx11Device::Step::Toc && r.error == AmdPspError::Timeout);
+  }
+  {  // The command processor never fetches: the gfx ring test times out; SDMA is tried anyway and passes.
+    Rig rig;
+    rig.gpu.cp_dead = true;
+    AmdGfx11Device device(rig.gpu, 0x20000, rig.table, rig.carve, &rig.clock);
+    const AmdGfx11Device::Report r = device.start(f.views(), view(f.toc), kVram);
+    CHECK(r.step == AmdGfx11Device::Step::GfxTest && r.error == AmdPspError::Timeout && r.ring_error == Rings::Error::Timeout);
+    CHECK(r.gfx.value == Rings::kTestSeed && r.gfx.written_back == 0 && r.gfx.kick == Rings::Status::Kick::None);
+    CHECK(r.sdma_tested && r.sdma.value == Rings::kTestValue && r.sdma.kick == Rings::Status::Kick::Register);
+  }
+  {  // Engines that move only on a doorbell: both tests pass through it, and amdgpu's doorbell layout is used.
+    Rig rig;
+    std::vector<uint8_t> page(4096, 0);
+    rig.gpu.doorbell_only = true;
+    rig.gpu.doorbell_page = &page;
+    AmdGfx11Device device(rig.gpu, 0x20000, rig.table, rig.carve, &rig.clock);
+    device.set_doorbells(MmioRegion(reinterpret_cast<uint64_t>(page.data()), page.size()));
+    const AmdGfx11Device::Report r = device.start(f.views(), view(f.toc), kVram);
+    CHECK(r.step == AmdGfx11Device::Step::Done && r.doorbells && rig.gpu.errors == 0);
+    CHECK(r.gfx.kick == Rings::Status::Kick::Doorbell && r.sdma.kick == Rings::Status::Kick::Doorbell && r.sdma.value == Rings::kTestValue);
+    CHECK(rig.gpu.gfx_doorbell_seen == 1280 && rig.gpu.sdma_doorbell_seen == 64);
+  }
+  {  // Without a doorbell page the register is all there is: a doorbell-only engine fails both tests, and SDMA is still tried after gfx fails.
+    Rig rig;
+    rig.gpu.doorbell_only = true;
+    AmdGfx11Device device(rig.gpu, 0x20000, rig.table, rig.carve, &rig.clock);
+    const AmdGfx11Device::Report r = device.start(f.views(), view(f.toc), kVram);
+    CHECK(r.step == AmdGfx11Device::Step::GfxTest && r.sdma_tested && r.sdma.kick == Rings::Status::Kick::None && !r.doorbells);
+  }
+  {  // SDMA never fetches.
+    Rig rig;
+    rig.gpu.sdma_dead = true;
+    AmdGfx11Device device(rig.gpu, 0x20000, rig.table, rig.carve, &rig.clock);
+    const AmdGfx11Device::Report r = device.start(f.views(), view(f.toc), kVram);
+    CHECK(r.step == AmdGfx11Device::Step::SdmaTest && r.error == AmdPspError::Timeout && r.sdma.value == Rings::kTestSeed);
+    CHECK(rig.gpu.regs[gc(Rings::kScratchReg0)] == Rings::kTestValue);
+  }
+  {  // Graphics' second base too low for SET_UCONFIG_REG to reach SCRATCH_REG0: refused before anything is written to the rings.
+    Rig rig;
+    for (uint32_t i = 0; i < rig.table.block_count; ++i)
+      if (rig.table.blocks[i].hw_id == kAmdHwIdGc) rig.table.blocks[i].instance.base[1] = 0x2000;
+    AmdGfx11Device device(rig.gpu, 0x20000, rig.table, rig.carve, &rig.clock);
+    CHECK(device.start(f.views(), view(f.toc), kVram).step == AmdGfx11Device::Step::Blocks);
   }
   {  // The RLC never boots.
     Rig rig;
