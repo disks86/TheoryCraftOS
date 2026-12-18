@@ -1477,6 +1477,8 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   // The Vega M's 3D node, made when the card is up (further down). Declared here so that it outlives the Direct3D kernel, whose adapter for the card draws with it.
   UniquePointer<graphics::RenderNode> vega_node;
 #endif
+  // The Strix Halo graphics engine's own 3D node (a Direct3D adapter when it passes), made when the engine is up; it outlives the Direct3D kernel too.
+  UniquePointer<graphics::RenderNode> gfx11_node;
   // The kernel half of Direct3D (what a Windows program's D3D runtime reaches through the D3DKMT system calls): one adapter per GPU of the pool.
   dxgk::Kernel dxg_kernel(shared_allocator);
   uint32_t dxg_fallbacks = 0;
@@ -1565,12 +1567,12 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   // What each accelerated GPU really does with Direct3D 9 / 10 / 11 programs, against the CPU renderer (dxgk::run_conformance): the verdicts are in the log.
   // (on a thread with a real stack, like the OpenGL scenes below: the CPU renderer runs the scenes' shader programs, tens of KiB deep, and this function's own frame
   // leaves little of the firmware's boot stack. Past its end is the firmware's pool: a scene wrote over its protocol list, and the next firmware call faulted.)
-  if (dxg_adapters > 1) kernel::run_on_large_stack([&] {
-    for (uint32_t i = 0; i + 1 < dxg_adapters; ++i) {
+  // (one adapter's scenes against the reference adapter's, a line each; also for the Strix Halo engine's adapter, made later in the boot)
+  auto dxg_conformance = [&](uint32_t i, uint32_t reference) {
       dxgk::Adapter* a = dxg_kernel.adapter(i);
-      if (!a || !a->caps().accelerated) continue;
+      if (!a || !a->caps().accelerated) return;
       Entry(Level::Info, "Direct3D").text("conformance on ").text(a->caps().name);
-      const uint32_t bad = dxgk::run_conformance(shared_allocator, dxg_kernel, i, dxg_adapters - 1, [](void*, const dxgk::SceneResult& r) {
+      const uint32_t bad = dxgk::run_conformance(shared_allocator, dxg_kernel, i, reference, [](void*, const dxgk::SceneResult& r) {
         const bool wrong = r.verdict == dxgk::SceneVerdict::Differs || r.verdict == dxgk::SceneVerdict::Broken;
         Entry e(wrong ? Level::Warning : r.verdict == dxgk::SceneVerdict::Refused ? Level::Info : Level::Ok, "Direct3D");
         e.text(r.name).text(": ");
@@ -1582,7 +1584,9 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         }
       }, nullptr);
       Entry(bad ? Level::Warning : Level::Ok, "Direct3D").dec(bad).text(" conformance scene(s) wrong");
-    }
+  };
+  if (dxg_adapters > 1) kernel::run_on_large_stack([&] {
+    for (uint32_t i = 0; i + 1 < dxg_adapters; ++i) dxg_conformance(i, dxg_adapters - 1);
   });
   Entry(dxg_fallbacks ? Level::Warning : Level::Ok, "Direct3D").text("kernel mode driver: ").dec(dxg_adapters).text(" adapter(s)");
   if (dxg_fallbacks) Entry(Level::Warning, "Direct3D").dec(dxg_fallbacks).text(" GPU(s) failed the Direct3D self-test and use the CPU renderer");
@@ -3308,6 +3312,28 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
           ring("SDMA 0 ring", r.sdma, r.sdma_tested, r.sdma_tested && r.sdma.value == hardware::AmdGfx11Rings::kTestValue);
           Entry db(Level::Info, "GPU");
           db.text(r.doorbells ? "doorbell page mapped; NBIO doorbell aperture " : "no doorbell page; NBIO doorbell aperture ").hex(r.nbio_doorbell_before).text(" -> ").hex(r.nbio_doorbell_after);
+        }
+      }
+      // 3D on the engine: its own render node, held to the same self-tests as the other back ends, then a Direct3D adapter if it draws the
+      // Direct3D triangle. Like the Vega M's, each draw is a round trip to the GPU, so the desktop's own renderer does not use it.
+      if (hardware::AmdGfx11Rings* rings = video_codecs.amd_gfx11_draw_rings()) {
+        gfx11_node = UniquePointer<graphics::RenderNode>::make(shared_allocator, nullptr, nullptr, nullptr, shared_allocator, true, nullptr, false, nullptr, rings);
+        if (gfx11_node && gfx11_node->accelerated()) {
+          graphics::DxgFallback gfx11_why;
+          bool gfx11_fell_back = false;
+          const uint32_t reference = dxg_adapters - 1;   // (the CPU renderer's adapter, the last one so far)
+          if (graphics::register_dxg_node(dxg_kernel, *gfx11_node, shared_allocator, false, &gfx11_fell_back, &gfx11_why, ram.total_bytes() / 2)) {
+            uint32_t index = dxg_adapters++;
+            while (dxg_kernel.adapter(index + 1)) ++index;   // (the one just added: the last; dxg_adapters counts the same ones)
+            Entry(Level::Ok, "GPU").text("3D: the graphics engine is a Direct3D adapter (each draw is a round trip to the GPU)");
+            kernel::run_on_large_stack([&] { dxg_conformance(index, reference); });
+          } else {
+            Entry(Level::Warning, "GPU").text("3D: the graphics engine failed the Direct3D self-test, step ").text(gfx11_why.step).text(gfx11_why.picture_wrong ? " (the picture was wrong)" : "");
+            gfx11_node = UniquePointer<graphics::RenderNode>();
+          }
+        } else {
+          Entry(Level::Warning, "GPU").text("3D: not used - ").text(gfx11_node ? gfx11_node->software_reason() : "out of memory");
+          gfx11_node = UniquePointer<graphics::RenderNode>();
         }
       }
     }

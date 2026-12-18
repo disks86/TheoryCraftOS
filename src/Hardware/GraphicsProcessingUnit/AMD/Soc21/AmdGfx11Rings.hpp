@@ -20,6 +20,7 @@
 #include <stdint.h>
 #include "Hardware/Clock/IClock.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdCarveOut.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11Draw.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGpuVm.hpp"
 #include "Hardware/Mmio.hpp"
 #include "Hardware/VideoCodec/AMD/AmdVcn1.hpp"
@@ -150,6 +151,13 @@ class AmdGfx11Rings {
   };
   static constexpr uint32_t kDrawStats = 8;
   [[nodiscard]] Error test_draw(DrawReport* report);
+  // One draw for the graphics device (AmdGfx11Draw.hpp, AmdGfx11RenderDraw.cpp): the request's code, constants, descriptors, vertices,
+  // textures and targets into the render block (carved out on first use, kRenderBytes), its stream on the graphics ring, a fence at the end
+  // of the pipe, and the targets read back into the request's views. BadState: the request is not drawable (Gfx11DrawLayout::compute);
+  // NoMemory: it does not fit the block; Timeout: the fence did not come (the engine is then left as it is).
+  static constexpr uint64_t kRenderBytes = 40ull << 20;
+  [[nodiscard]] Error draw(const Gfx11DrawRequest& request);
+  uint64_t draws() const { return render_draws_; }
   [[nodiscard]] Error start_sdma();
   [[nodiscard]] Error test_sdma(Status* status);
   // gfx_v11_0_hw_fini and sdma_v6_0_hw_fini for these rings: SDMA's queue and IBs off and the engine halted, the gfx queues unmapped through
@@ -471,6 +479,9 @@ class AmdGfx11Rings {
   const IClock* clock_;
   AmdCarveOut::Block user_memory_;   // the user-queue self-test's pages
   AmdCarveOut::Block draw_memory_;   // the draw self-test's shaders, target and attribute ring
+  AmdCarveOut::Block render_memory_;   // the graphics device's draws (draw())
+  uint32_t render_sequence_ = 0;
+  uint64_t render_draws_ = 0;
   AmdCarveOut::Block writeback_, clear_state_, kiq_eop_, compute_eop_, ib_, shader_, output_, mes_eop_, mes_resource1_;
   Ring gfx_, gfx1_, sdma_, kiq_, compute_, mes_;
   uint64_t mes_start_[2] = {};

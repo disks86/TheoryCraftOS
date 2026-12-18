@@ -58,6 +58,7 @@ class AmdCarveOut {
   void write32(const Block& b, uint64_t offset, uint32_t value) const;
   uint32_t read32(const Block& b, uint64_t offset) const;
   void write_bytes(const Block& b, uint64_t offset, ConstByteView data) const;
+  void read_bytes(const Block& b, uint64_t offset, ByteView out) const;
   void fill(const Block& b, uint64_t offset, uint64_t bytes, uint8_t value) const;
 
  private:

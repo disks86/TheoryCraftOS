@@ -307,6 +307,7 @@ AmdGfx11Device::Report AmdGfx11Device::start(const AmdGfx11Files& files, ConstBy
   if (cp_step == Step::None && rings_.gfx_running()) {
     r.draw_tried = true;
     draw_error = rings_.test_draw(&r.draw);
+    draw_ok_ = draw_error == AmdGfx11Rings::Error::None && r.draw.step == AmdGfx11Rings::DrawStep::Done;
   }
   if (cp_step != Step::None) [[unlikely]] return ring_step(cp_step, cp_error);
   if (re != AmdGfx11Rings::Error::None) [[unlikely]] return ring_step(r.sdma_tested ? Step::SdmaTest : Step::SdmaRing, re);
@@ -349,6 +350,7 @@ void AmdGfx11Device::stop() {
   rings_.stop();
   if (running_) psp_.stop();
   running_ = false;
+  draw_ok_ = false;
   // The hubs are left on: the PSP and whatever firmware it started may still be reading through it.
 }
 

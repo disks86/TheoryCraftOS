@@ -102,6 +102,8 @@ class SystemVideoCodecs {
     bool alias_checked = false;
   };
   AmdGfx11Start start_amd_gfx11(filesystem::IFileSystem& files, uint64_t framebuffer_base, uint64_t framebuffer_bytes, const IClock* clock);
+  // The graphics engine start_amd_gfx11 brought up, when it runs and drew its test triangle (for the 3D device); null otherwise.
+  AmdGfx11Rings* amd_gfx11_draw_rings() { return amd_gfx11_ ? amd_gfx11_->device.draw_rings() : nullptr; }
 
   UniquePointer<IVideoDecoder> create_decoder(const DecoderConfig& config);
   UniquePointer<IVideoEncoder> create_encoder(const EncoderConfig& config);

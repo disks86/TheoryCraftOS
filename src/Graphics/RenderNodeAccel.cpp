@@ -28,11 +28,12 @@
 #ifdef TCOS_AMD_VEGAM
 #include "Graphics/Graphics3D/Vega/VegaGraphicsDevice.hpp"
 #endif
+#include "Graphics/Graphics3D/Gfx11/Gfx11GraphicsDevice.hpp"
 
 namespace graphics {
 
-void RenderNode::build_accelerated(hardware::VirtioGpu* virtio, hardware::VmwareSvgaGpu* svga, hardware::IntelGpu* intel, hardware::AmdVegaM* vega, allocators::IAllocator& allocator,
-                                   bool allow_acceleration, bool allow_intel_render) {
+void RenderNode::build_accelerated(hardware::VirtioGpu* virtio, hardware::VmwareSvgaGpu* svga, hardware::IntelGpu* intel, hardware::AmdVegaM* vega, hardware::AmdGfx11Rings* gfx11,
+                                   allocators::IAllocator& allocator, bool allow_acceleration, bool allow_intel_render) {
   if (!allow_acceleration) {
     reason_ = "acceleration was switched off";
   } else if (virtio) {
@@ -90,6 +91,27 @@ void RenderNode::build_accelerated(hardware::VirtioGpu* virtio, hardware::Vmware
 #else
     (void)vega;
 #endif
+  } else if (gfx11) {
+    // The graphics engine of a Strix Halo APU, on the strength of its own tests: it must create every kind of object and draw the test picture, or the CPU renderer stays.
+    void* memory = allocator.allocate(sizeof(Gfx11GraphicsDevice));
+    Gfx11GraphicsDevice* device = memory ? new (memory) Gfx11GraphicsDevice(allocator, *gfx11) : nullptr;
+    if (device && device->usable() && self_test(*device) && drawing_test(*device)) {
+      gpu_device_ = device;
+      active_ = device;
+      gfx11_device_ = device;
+      gfx11_allocator_ = &allocator;
+    } else {
+      reason_text_.assign("the Strix Halo engine did not draw the test picture");
+      if (device && *device->last_error()) {
+        reason_text_.append(": ");
+        reason_text_.append(device->last_error());
+      }
+      reason_ = reason_text_.c_str();
+      if (device) {
+        device->~Gfx11GraphicsDevice();
+        allocator.deallocate(device);
+      }
+    }
   } else if (intel && allow_intel_render) {
     // The render engine of the Intel GPU, on the strength of its own test: the device must draw the test picture, or the CPU renderer stays.
     void* memory = allocator.allocate(sizeof(IntelRenderStack));
@@ -184,7 +206,7 @@ void RenderNode::destroy_accelerated() {
     venus_device_ = nullptr;
     raw_device_ = nullptr;
   }
-  if (raw_device_ && !intel_stack_ && !vega_device_) {
+  if (raw_device_ && !intel_stack_ && !vega_device_ && !gfx11_device_) {
     if (svga_) static_cast<SvgaDevice*>(raw_device_)->~SvgaDevice();
     else static_cast<VirglDevice*>(raw_device_)->~VirglDevice();
   }
@@ -195,6 +217,11 @@ void RenderNode::destroy_accelerated() {
     vega_device_ = nullptr;
   }
 #endif
+  if (gfx11_device_) {   // (after the locked wrapper that points to it)
+    gfx11_device_->~Gfx11GraphicsDevice();
+    gfx11_allocator_->deallocate(gfx11_device_);
+    gfx11_device_ = nullptr;
+  }
   if (intel_stack_) {   // (after the locked wrapper that points into it)
     intel_stack_->~IntelRenderStack();
     intel_allocator_->deallocate(intel_stack_);

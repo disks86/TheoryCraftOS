@@ -105,6 +105,9 @@ class AmdGfx11Device {
   // Halts the rings' engines and takes the PSP's ring down (before the system lets go of the GPU).
   void stop();
   bool running() const { return running_; }
+  // The rings for the graphics device's draws (AmdGfx11Rings::draw), while the engine runs and its draw self-test passed; null otherwise.
+  // One caller at a time (Gfx11GraphicsDevice sits behind the render node's ScheduledDevice).
+  AmdGfx11Rings* draw_rings() { return running_ && draw_ok_ ? &rings_ : nullptr; }
 
  private:
   static uint64_t mp0_base(const AmdIpDiscoveryInfo& discovery);
@@ -135,6 +138,7 @@ class AmdGfx11Device {
   };
   AmdVmHubLayout layout_;
   bool running_ = false;
+  bool draw_ok_ = false;
   bool hub_on_ = false;
   bool gfxhub_on_ = false;
   bool doorbells_ = false;
