@@ -42,8 +42,24 @@ namespace videoedit {
 
 // The sample frame (at the project's rate) a video frame starts at.
 int64_t sample_of_frame(const Project& project, int64_t frame);
-// The time in a clip's media that frame `frame` of the timeline shows (the middle of the frame, at the clip's speed).
+// The time in a clip's media that frame `frame` of the timeline shows (the start of the frame at the clip's speed, as MLT counts it).
 int64_t clip_media_us(const Project& project, const Clip& clip, int64_t frame);
+
+// Where a title's text and box go in a frame of a given size: the font's pixel size, the lines' height and the top of the first,
+// and the box behind the text (when the title has one). The renderer draws by it and the Kdenlive writer writes it.
+struct TitleLayout {
+  int32_t px = 0;             // the font's size in pixels
+  int64_t ascent = 0;         // from the top of a line to its baseline
+  int64_t line_height = 0;
+  int64_t block = 0;          // the height of all lines
+  int64_t top = 0;            // the top of the first line
+  int64_t margin_x = 0;       // the distance kept from the left and right sides
+  int64_t widest = 0;         // the width of the widest line
+  int64_t box_x = 0, box_y = 0, box_w = 0, box_h = 0;   // the box, before it is cut to the frame
+};
+// The font a title is drawn with (the system's sans-serif, bold or not, at layout.px).
+[[nodiscard]] font::FontHandle title_font(font::FontSet& fonts, const MediaItem& item, int32_t px);
+[[nodiscard]] TitleLayout layout_title(font::FontSet& fonts, const MediaItem& item, int64_t width, int64_t height);
 
 class Renderer {
  public:
@@ -77,10 +93,16 @@ class Renderer {
                                uint32_t progress, const graphics::Surface& target);
   [[nodiscard]] bool title_picture(const MediaItem& item, uint32_t width, uint32_t height, graphics::Surface* out);
   [[nodiscard]] bool draw_title_text(const MediaItem& item, const graphics::Surface& layer);
+  // How a clip's sound comes in (or the one before it goes out) over a transition: its first sample, its samples (its frames' worth),
+  // its frames, and whether it is a mix with the clip before (which, as in Kdenlive, runs one frame past that clip's end).
+  struct SoundTransition {
+    int64_t first = 0, samples = 0, frames = 0;
+    bool mix = false;
+  };
   // Adds a clip's sound for the samples [span_first, span_end) to `acc`, which holds the samples from `window_first` on. `outgoing`: the clip
   // goes on past its end under the transition of the clip after it (no fades; it goes out over the transition's samples).
   [[nodiscard]] bool mix_clip(const Project& project, const Clip& clip, int64_t window_first, int64_t span_first, int64_t span_end,
-                              int64_t transition_first, int64_t transition_samples, bool outgoing, ArrayView<int32_t> acc);
+                              const SoundTransition& transition, bool outgoing, ArrayView<int32_t> acc);
 
   allocators::IAllocator& allocator_;
   SourcePool pool_;

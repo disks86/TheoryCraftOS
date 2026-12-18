@@ -75,11 +75,11 @@ in the last tractor) and a hand-made MLT file both work. Then:
 | the sequence's `<track hide="both">` | a muted audio track, a hidden video track |
 | entries (`in`/`out` inclusive) and blanks; times as frames, clock times (`hh:mm:ss.sss`, counted the way MLT does: floor(fps x h x 3600) + floor(fps x m x 60) + round(fps x s)) or SMPTE time codes (`;`: drop-frame) | clips where they stand |
 | two clips of a track's two playlists that overlap, with a `luma` (video) or `mix` (sound) transition over them | the later clip's transition over the overlap; the earlier clip is cut where the later starts (its media goes on under the transition in the editor, as it does in Kdenlive) |
-| luma `resource` empty / `linear_x.pgm` / `linear_y.pgm`, `reverse` | dissolve / wipe from the left (`reverse`: right) / from the top (`reverse`: bottom); other luma files become dissolves, said |
-| `qtblend` (or `affine`) `rect` "x y w h opacity" (pixels or %) | size (the smaller of the width and height shares), offset of its middle, opacity; keyframes: the first, said; rotation and blend modes: said |
-| `avfilter.eq` `av.brightness`, `av.contrast`, `av.saturation` | brightness x 100; contrast c from the factor f: (100 - 100/f)/0.9 for f >= 1, 100f - 100 below; saturation x 100 (gamma: said) |
+| luma `resource` empty / `linear_x.pgm` or `luma01.pgm` / `linear_y.pgm` or `luma02.pgm`, `reverse` | dissolve / wipe from the left (`reverse`: right) / from the top (`reverse`: bottom); other luma files become dissolves, said |
+| `qtblend` (or `affine`) `rect` "x y w h opacity" (pixels or %) | size (the smaller of the width and height shares), offset of its middle, opacity; a value that moves (two keyframes or more): the first, said (one keyframe, as Kdenlive saves a still transform, is no animation); rotation and blend modes: said |
+| `avfilter.eq` `av.brightness`, `av.contrast`, `av.saturation` | the settings that give the same picture (see writing, below): contrast c from the factor f = 256/255 x `av.contrast`: (100 - 100/f)/0.9 for f >= 1, 100f - 100 below; then brightness and saturation for that contrast (gamma: said) |
 | `brightness` (Kdenlive's Brightness, a factor) | brightness (factor - 1) x 50: a middle grey matches, said |
-| `fade_from_black` / `fade_to_black` / `fadein` / `fadeout` | fade in / out over the filter's length |
+| `fade_from_black` / `fade_to_black` / `fadein` / `fadeout` | fade in / out over the filter's length (a fade through black, Kdenlive's "Fade from Black" switch, becomes a fade to the tracks below, said: the same on the lowest track) |
 | `volume` `level` (dB; -100 or less is silence) or `gain` | volume (to 400 %) |
 | a video track's clips | muted when their media has sound: Kdenlive keeps a clip's sound on an audio track, which is read as a clip of its own |
 | `set.test_audio` on an audio track's producer (a disabled clip) | a muted clip |
@@ -105,20 +105,47 @@ The mapping is the reading table the other way round, with these choices:
   length (as far as its media reaches; a shorter mix is said), and the two go in the track's two playlists. A run of mixes alternates
   between the playlists, and Kdenlive reverses a mix whose incoming clip is in the first one, which mirrors a linear wipe; so each run
   starts in the playlist that lets most of its wipes run the right way, and wipes that still come out mirrored are said.
-- A transition over the tracks below (no clip right before it) becomes a fade from black with transparency, which is what a dissolve
-  over the tracks below is; a wipe there shows as a dissolve in Kdenlive, said. The filter carries a `tcos:transition` property that
-  Kdenlive ignores, so the editor reads it back as the transition it was.
+- A mix's transition runs from the incoming clip's start to the outgoing clip's end, one past its last frame, as Kdenlive writes and
+  rewrites it on loading: MLT then shows o / (n + 1) of the new clip on frame o of an n-frame mix, and the editor's renderer counts
+  transitions the same way. Sound goes the same way: MLT's mix ramps the gain within each frame from the frame before's share to this
+  frame's, so the new sound is silent through the first frame and still coming in through the frame after the mix (the old clip has
+  ended there); the editor mixes its sound so, sample for sample.
+- A transition over the tracks below (no clip right before it) becomes a fade in to transparency (`fade_from_black` with the alpha
+  keyframed, to (n - 1) / (n + 1) on its last frame as a mix goes), which is what a dissolve over the tracks below is; a wipe there shows
+  as a dissolve in Kdenlive, said. The filter carries a `tcos:transition` property that Kdenlive ignores, so the editor reads it back as
+  the transition it was.
 - The sound of clips on video tracks is written on audio tracks of their own ("V1 sound"), between the audio and video tracks, with the
   clip's volume and fades and crossfades for its mixes, as Kdenlive keeps it; the video track's copy has its sound off. Reading it back
   gives those audio tracks and muted video clips (the same sound, but an extra track).
-- Transform: `qtblend` with the frame scaled about its middle and moved, in fractions of pixels; brightness, contrast and saturation:
-  Kdenlive's Video Equalizer (`avfilter.eq`), which works on brightness and colour apart, so colours come out close, not the same (said).
-- Volume: a `volume` filter in dB; fades: `fade_from_black`/`fade_to_black` (level and alpha) on video, `fadein`/`fadeout` on sound,
-  ending where the clip is cut (not where it runs on under the next clip's mix).
-- Titles: a `kdenlivetitle` producer with a text item 5 % in from the sides, as wide as the frame less those margins, aligned as the
-  title is, at the top, middle or bottom with the editor's margins; a line is taken as 1.2 times the font size, so the place is close
-  to, not exactly, where the editor draws it. The box is a rectangle item behind the text, as wide as the text item.
-- Lumas are named by Kdenlive's install path on Linux (`/usr/share/kdenlive/lumas/HD/linear_x.pgm`, `linear_y.pgm`).
+- Transform: `qtblend` with the frame scaled about its middle and moved, in fractions of pixels.
+- Brightness, contrast and saturation: Kdenlive's Video Equalizer (`avfilter.eq`, ffmpeg's eq), with the settings that give the
+  editor's picture. eq works on the studio-range brightness Y (16 to 235): Y' = 256 (`av.contrast` (Y/255 - 1/2) + 1/2 +
+  `av.brightness`), and multiplies the colour (U, V) by `av.saturation`. The editor stretches R, G and B about 128 by its contrast factor
+  f, adds its brightness B (0 to 255 for 0 to 100 %) and then pulls the colours to grey by its saturation s, which is Y' = f (Y - 128)
+  + 128 + B with the colour times f s. So the writer uses `av.contrast` = 255 f / 256, `av.brightness` = (219/255 (128 (1 - f) + B)
+  + 111.5 f - 112) / 256 and `av.saturation` = f s. Where that is beyond eq (saturation over 3, brightness beyond 1), it is held at the
+  limit, said.
+- Volume: a `volume` filter in dB; fades: `fade_from_black`/`fade_to_black` with the alpha keyframed and the level at 1 (Kdenlive's
+  default, a fade to the tracks below, the editor's fade), `fadein`/`fadeout` on sound, ending where the clip is cut (not where it runs
+  on under the next clip's mix). As in Kdenlive, frame o of an n-frame fade shows o / (n - 1) of the clip: none on its first frame, all
+  of it on its last (the other way round for a fade out); the editor's renderer counts fades the same way. A sound fade's gain is
+  ramped within each frame from the frame before's level, as MLT's `volume` filter does: silent through the first frame of a fade in.
+- Speed: a `timewarp` producer; MLT shows media at o x speed on frame o of the clip (the start of the frame), and so does the editor.
+- Colour space: the profile's `colorspace` is 601 below 720 lines and 709 from there up. MLT converts every frame to the profile's colour
+  space and takes untagged media to be 601 when they are under 720 lines, so a 709 profile would shift the colours of SD video by up to
+  6 %; the editor does no conversion, so this keeps the two the same.
+- Titles: a `kdenlivetitle` producer laid out by the renderer's own `layout_title` (the same fonts, line height and text widths): a
+  text item 5 % in from the sides, as wide as the frame less those margins, aligned as the title is, at the top, middle or bottom with
+  the editor's margins, in Liberation Sans (the editor's sans-serif, which Kdenlive's Flatpak and most Linux systems have); the box is a
+  rectangle item exactly where the renderer fills it.
+- Wipes use MLT's own lumas, `luma01.pgm` (a horizontal bar) and `luma02.pgm` (a vertical bar), which MLT 7 makes when they are asked
+  for and Kdenlive takes as present wherever it is installed. Its own `linear_x.pgm`/`linear_y.pgm` are in a different folder for each
+  kind of installation (`/usr/share/kdenlive/lumas/HD`, `/app/share/...` in the Flatpak, the AppImage's mount): when the path is wrong,
+  Kdenlive's document checker finds the file, but rendering without a window (`kdenlive --render`) keeps the wrong path and the wipe
+  comes out as another one.
+- The profile is named in `kdenlive:docproperties.profile` (`atsc_1080p_25`, `atsc_720p_30`, `uhd_2160p_25`, ...; `custom_<rate>`
+  for other sizes, which Kdenlive saves as a custom profile of its own): without the name, Kdenlive calls the project's profile
+  corrupted and uses its default one. Kdenlive takes whole frame rates and 23.98, 29.97 and 59.94 only; it warns about others, said.
 
 ## The window
 
@@ -151,14 +178,25 @@ can be used meanwhile (File > Stop Export ends it and deletes the unfinished fil
   saved as a Kdenlive project and opened from it.
 - `KDENLIVE_DUMP=<file> tests/run_host_tests.sh VideoEditorTest` keeps the Kdenlive document of the round-trip test, to open in Kdenlive
   or to play with MLT's `melt`.
+- Checked against Kdenlive itself on 2026-12-17 (Kdenlive 26.12.0 and MLT 7.43 from Flathub, `org.kde.kdenlive`):
+  `KDENLIVE_SCENARIOS=<folder> KDENLIVE_SCENARIOS_ALL=1 tests/run_host_tests.sh VideoEditorTest` writes four projects with the editor's
+  picture of every frame and its sound beside them: `mixes`, `effects` and `titles` of colour clips and titles (every kind of mix,
+  transforms, opacity, colours, fades, a dissolve over the track below, three titles), and `media` with files the test writes (a Y4M
+  video, at normal and double speed, a PNG picture, and two WAV sounds with volume, fades and a crossfade). Kdenlive opened them with no
+  complaint (`kdenlive --verify-file`) and rendered them (`kdenlive --render`; `QT_QPA_PLATFORM=offscreen` hangs on any dialog, Qt's
+  `vnc` platform shows it): all 660 frames match the editor's within a mean of 2 of 255 (the edges of wipes and of text differ by a
+  pixel), and `melt`'s WAV of the media project matches the editor's sound within 1 in every frame (Kdenlive's own MP4 differs by
+  AAC's loss only). They were then opened in Kdenlive's window and saved from there; those files are kept in `tests/data/kdenlive` (the
+  machine's paths replaced) and `test_kdenlive_saved_by_kdenlive` reads them back to the same clips, effects, transitions and titles
+  with nothing to report, and reads copies cut short and with bytes changed without harm.
 
 ## Open gaps
 
-- Kdenlive projects were checked against Kdenlive's file-format notes, its test projects and effect definitions, and MLT's sources,
-  not against Kdenlive or `melt` themselves (neither is on the build host). Not tried there: whether Kdenlive opens what the editor
-  writes without changing it, the direction of a reversed luma wipe (taken from the MLT source as read: `reverse` runs the mix
-  backwards), the Linux path of Kdenlive's luma files, and how Kdenlive's title renderer places the text. Clip groups (Kdenlive links a
-  clip's picture and sound) are not written, so Kdenlive moves the two apart.
+- Kdenlive projects were checked in Kdenlive 26.12 only, with Y4M, PNG and WAV media the test writes: video with its own sound (a
+  video clip's sound track), MP4 and other compressed media, and projects saved by Kdenlive versions before 26.12 (beyond the
+  hand-written 22.12 sample) were not tried. Clip groups (Kdenlive links a clip's picture and sound) are not written, so Kdenlive moves
+  the two apart. The editor converts no colour spaces: SD media tagged as BT.709 (or HD media as 601) look up to 6 % different in
+  Kdenlive.
 - Export is MP4 (H.264 and AAC) and WAV only: no WebM, no AVI, no other codecs, and no hardware encoder is chosen on purpose (the
   system's video codecs decide).
 - Sound of another sample rate is resampled linearly.
