@@ -147,13 +147,14 @@ void fill(const graphics::Surface& dst, Box dest, Box cut, uint32_t color, uint3
   }
 }
 
-// How far a clip is faded in or out at a frame (0 .. 256).
+// How far a clip is faded in or out at a frame (0 .. 256). As in Kdenlive, a fade of n frames goes from nothing on its first frame
+// to all of the clip on its last (and the other way for a fade out): frame o of it shows o / (n - 1).
 uint32_t fade_at(const Clip& c, int64_t frame) {
   const int64_t o = frame - c.position, left = c.length - 1 - o;
   int64_t f = 256;
-  if (c.fx.fade_in > 0 && o < c.fx.fade_in) f = o * 256 / c.fx.fade_in;
+  if (c.fx.fade_in > 0 && o < c.fx.fade_in) f = c.fx.fade_in > 1 ? o * 256 / (c.fx.fade_in - 1) : 0;
   if (c.fx.fade_out > 0 && left < c.fx.fade_out) {
-    const int64_t out = left * 256 / c.fx.fade_out;
+    const int64_t out = c.fx.fade_out > 1 ? left * 256 / (c.fx.fade_out - 1) : 0;
     f = out < f ? out : f;
   }
   return static_cast<uint32_t>(f < 0 ? 0 : f);
@@ -185,9 +186,11 @@ int64_t sample_of_frame(const Project& project, int64_t frame) {
 
 int64_t clip_media_us(const Project& project, const Clip& clip, int64_t frame) {
   const ProjectSettings& s = project.settings();
-  // In 1/200 of a frame: where the clip starts in its media, and how far the middle of this frame is from there.
-  const __int128 half_frames = static_cast<__int128>(clip.in) * 200 + static_cast<__int128>(2 * (frame - clip.position) + 1) * clip.speed;
-  return static_cast<int64_t>(half_frames * s.fps_den * 1000000 / (static_cast<__int128>(s.fps_num) * 200));
+  // In 1/200 of a frame: where the clip starts in its media, and how far the start of this frame is from there at the clip's speed (as
+  // MLT's timewarp counts: frame o shows the media at o x speed), and 1/200 of a frame more, so that a media frame that starts right
+  // there is not missed by the rounding of its time (speeds are whole percents: the 1/200 never reaches the next frame).
+  const __int128 steps = static_cast<__int128>(clip.in) * 200 + static_cast<__int128>(2 * (frame - clip.position)) * clip.speed + 1;
+  return static_cast<int64_t>(steps * s.fps_den * 1000000 / (static_cast<__int128>(s.fps_num) * 200));
 }
 
 Renderer::Renderer(allocators::IAllocator& allocator, const MediaServices& services)
@@ -217,7 +220,8 @@ bool Renderer::render_frame(const Project& project, int64_t frame, const graphic
     if (!c) continue;
     const int64_t o = frame - c->position;
     if (c->transition_frames > 0 && o < c->transition_frames) {
-      const uint32_t progress = static_cast<uint32_t>((o + 1) * 256 / (c->transition_frames + 1));
+      // (as Kdenlive's mixes go: MLT runs them to the first frame after them, so frame o of n shows o / (n + 1) of the new clip)
+      const uint32_t progress = static_cast<uint32_t>(o * 256 / (c->transition_frames + 1));
       if (const Clip* before = project.adjoining_before(i, *c)) {
         if (!draw_clip(project, *before, frame, true, 256, kNoTransition, 0, target)) [[unlikely]] return false;
       }
@@ -282,6 +286,46 @@ bool Renderer::draw_clip(const Project& project, const Clip& clip, int64_t frame
   return true;
 }
 
+font::FontHandle title_font(font::FontSet& fonts, const MediaItem& item, int32_t px) {
+  font::FontQuery query;
+  query.families = "sans-serif";
+  query.default_generic = font::GenericFamily::SansSerif;
+  query.weight = item.title.bold ? 700 : 400;
+  query.size = font::fixed_from_px(px);
+  return fonts.match(query);
+}
+
+TitleLayout layout_title(font::FontSet& fonts, const MediaItem& item, int64_t w, int64_t h) {
+  TitleLayout l;
+  int64_t px = int64_t{item.title.size} * h / 1080;
+  l.px = static_cast<int32_t>(px < 4 ? 4 : px);
+  const font::FontHandle handle = title_font(fonts, item, l.px);
+  const font::ScaledMetrics metrics = fonts.metrics(handle);
+  l.ascent = metrics.ascent / font::kFixedOne;
+  l.line_height = metrics.line_spacing() / font::kFixedOne;
+  l.line_height = l.line_height < 1 ? l.px : l.line_height;
+  // The lines and their widths.
+  const StringView text = item.text.view();
+  uint32_t lines = 1;
+  for (const char c : text) lines += c == '\n';
+  StringView rest = text, line;
+  while (rest.next_token('\n', &line)) {
+    const int64_t width = fonts.measure(handle, line) / font::kFixedOne;
+    l.widest = width > l.widest ? width : l.widest;
+  }
+  l.block = int64_t{lines} * l.line_height;
+  l.margin_x = w * 5 / 100;
+  const int64_t margin_y = h * 5 / 100;
+  l.top = item.title.place == TextPlace::Top ? margin_y : item.title.place == TextPlace::Middle ? (h - l.block) / 2 : h - margin_y - l.block;
+  const int64_t pad = l.px / 4;
+  const int64_t x = item.title.align == TextAlign::Left ? l.margin_x : item.title.align == TextAlign::Center ? (w - l.widest) / 2 : w - l.margin_x - l.widest;
+  l.box_x = x - pad;
+  l.box_y = l.top - pad;
+  l.box_w = l.widest + 2 * pad;
+  l.box_h = l.block + 2 * pad;
+  return l;
+}
+
 bool Renderer::title_picture(const MediaItem& item, uint32_t width, uint32_t height, graphics::Surface* out) {
   uint64_t key = hash(0xcbf29ce484222325ull, item.text.view().bytes());
   const uint32_t style[] = {item.title.color, item.title.box, item.title.size, item.title.bold, static_cast<uint32_t>(item.title.align), static_cast<uint32_t>(item.title.place)};
@@ -328,43 +372,16 @@ bool Renderer::draw_title_text(const MediaItem& item, const graphics::Surface& l
   }
   font::FontSet& fonts = *fonts_;
   const int64_t w = layer.width, h = layer.height;
-  int32_t px = static_cast<int32_t>(int64_t{item.title.size} * h / 1080);
-  px = px < 4 ? 4 : px;
-  font::FontQuery query;
-  query.families = "sans-serif";
-  query.default_generic = font::GenericFamily::SansSerif;
-  query.weight = item.title.bold ? 700 : 400;
-  query.size = font::fixed_from_px(px);
-  const font::FontHandle handle = fonts.match(query);
-  const font::ScaledMetrics metrics = fonts.metrics(handle);
-  const int64_t ascent = metrics.ascent / font::kFixedOne;
-  int64_t line_height = metrics.line_spacing() / font::kFixedOne;
-  line_height = line_height < 1 ? px : line_height;
-
-  // The lines and their widths.
+  const TitleLayout l = layout_title(fonts, item, w, h);
+  const font::FontHandle handle = title_font(fonts, item, l.px);
   const StringView text = item.text.view();
-  uint32_t lines = 1;
-  for (const char c : text) lines += c == '\n';
   font::GlyphRun run(allocator_);
-  int64_t widest = 0;
-  {
-    StringView rest = text, line;
-    while (rest.next_token('\n', &line)) {
-      const int64_t width = fonts.measure(handle, line) / font::kFixedOne;
-      widest = width > widest ? width : widest;
-    }
-  }
-  const int64_t block = int64_t{lines} * line_height;
-  const int64_t margin_x = w * 5 / 100, margin_y = h * 5 / 100;
-  const int64_t top = item.title.place == TextPlace::Top ? margin_y : item.title.place == TextPlace::Middle ? (h - block) / 2 : h - margin_y - block;
   auto line_x = [&](int64_t width) {
-    return item.title.align == TextAlign::Left ? margin_x : item.title.align == TextAlign::Center ? (w - width) / 2 : w - margin_x - width;
+    return item.title.align == TextAlign::Left ? l.margin_x : item.title.align == TextAlign::Center ? (w - width) / 2 : w - l.margin_x - width;
   };
   const Box all{0, 0, w, h};
   if (item.title.box >> 24) {
-    const int64_t pad = px / 4;
-    const int64_t x = item.title.align == TextAlign::Left ? margin_x : item.title.align == TextAlign::Center ? (w - widest) / 2 : w - margin_x - widest;
-    const Box box = intersect({x - pad, top - pad, x + widest + pad, top + block + pad}, all);
+    const Box box = intersect({l.box_x, l.box_y, l.box_x + l.box_w, l.box_y + l.box_h}, all);
     for (int64_t y = box.y0; y < box.y1; ++y)
       for (int64_t x2 = box.x0; x2 < box.x1; ++x2) layer.pixels[static_cast<uint64_t>(y) * layer.pitch + static_cast<uint64_t>(x2)] = item.title.box;
   }
@@ -372,7 +389,7 @@ bool Renderer::draw_title_text(const MediaItem& item, const graphics::Surface& l
   StringView rest = text, line;
   for (uint32_t n = 0; rest.next_token('\n', &line); ++n) {
     if (!fonts.shape(handle, line, font::ShapeOptions(), &run)) [[unlikely]] return false;
-    const int64_t baseline = top + int64_t{n} * line_height + ascent;
+    const int64_t baseline = l.top + int64_t{n} * l.line_height + l.ascent;
     font::Fixed pen = static_cast<font::Fixed>(line_x(run.width / font::kFixedOne) * font::kFixedOne);
     for (const font::ShapedGlyph& g : run.glyphs) {
       const font::Fixed at = pen + g.x_offset;
@@ -415,14 +432,20 @@ bool Renderer::render_sound(const Project& project, int64_t first, ArrayView<int
       if (end <= first) continue;
       const MediaItem* item = project.find_media(c.media);
       if (!item || !item->has_audio || c.muted) continue;
-      int64_t t_first = start, t_samples = 0;
-      if (c.transition_frames > 0) t_samples = sample_of_frame(project, c.position + c.transition_frames) - start;
-      if (!mix_clip(project, c, first, start, end, t_first, t_samples, false, acc)) [[unlikely]] return false;
+      SoundTransition tr;
+      tr.first = start;
+      const Clip* before = nullptr;
+      if (c.transition_frames > 0) {
+        tr.samples = sample_of_frame(project, c.position + c.transition_frames) - start;
+        tr.frames = c.transition_frames;
+        before = project.adjoining_before(i, c);
+        tr.mix = before != nullptr;
+      }
+      if (!mix_clip(project, c, first, start, end, tr, false, acc)) [[unlikely]] return false;
       // The clip before it plays on, going out, under the transition.
-      if (t_samples > 0) {
-        const Clip* before = project.adjoining_before(i, c);
-        const MediaItem* before_item = before ? project.find_media(before->media) : nullptr;
-        if (before_item && before_item->has_audio && !before->muted && !mix_clip(project, *before, first, start, start + t_samples, t_first, t_samples, true, acc)) [[unlikely]]
+      if (before) {
+        const MediaItem* before_item = project.find_media(before->media);
+        if (before_item && before_item->has_audio && !before->muted && !mix_clip(project, *before, first, start, start + tr.samples, tr, true, acc)) [[unlikely]]
           return false;
       }
     }
@@ -434,8 +457,8 @@ bool Renderer::render_sound(const Project& project, int64_t first, ArrayView<int
   return true;
 }
 
-bool Renderer::mix_clip(const Project& project, const Clip& clip, int64_t window_first, int64_t span_first, int64_t span_end, int64_t transition_first,
-                        int64_t transition_samples, bool outgoing, ArrayView<int32_t> acc) {
+bool Renderer::mix_clip(const Project& project, const Clip& clip, int64_t window_first, int64_t span_first, int64_t span_end,
+                        const SoundTransition& transition, bool outgoing, ArrayView<int32_t> acc) {
   const MediaItem* item = project.find_media(clip.media);
   MediaSource* source = item ? pool_.get(*item) : nullptr;
   if (!source || !source->has_sound()) {
@@ -450,6 +473,17 @@ bool Renderer::mix_clip(const Project& project, const Clip& clip, int64_t window
   const int64_t clip_start = sample_of_frame(project, clip.position), clip_end = sample_of_frame(project, clip.end());
   const int64_t fade_in = clip.fx.fade_in ? sample_of_frame(project, clip.position + clip.fx.fade_in) - clip_start : 0;
   const int64_t fade_out = clip.fx.fade_out ? clip_end - sample_of_frame(project, clip.end() - clip.fx.fade_out) : 0;
+  // Fades go as MLT's volume filter takes them (Kdenlive's fadein and fadeout): frame k of an n-frame fade is at k / (n - 1), and
+  // the gain runs from one frame's value to the next over the frame's samples, so t samples in it is at (t - f) / (total - f), f being
+  // a frame's samples: silent through the first frame, all there at the end of the last.
+  const int64_t in_frame = clip.fx.fade_in ? fade_in / clip.fx.fade_in : 0, out_frame = clip.fx.fade_out ? fade_out / clip.fx.fade_out : 0;
+  const int64_t fade_out_start = clip_end - fade_out;
+  // A transition goes as MLT's mix does over Kdenlive's n + 1 frames (the sound of a transition over the tracks below is written to
+  // go the same way): frame k is at k / (n + 1), reached from the frame before's value over the frame's samples, so t samples in it
+  // is at (t - f) / (n + 1) f. A mix's new clip is still coming in through the frame after the transition (the clip before has
+  // ended there), and is all there after it.
+  const int64_t t_frame = transition.frames > 0 ? transition.samples / transition.frames : 0;
+  const int64_t t_span = transition.samples + (transition.mix && !outgoing ? t_frame : 0), t_whole = transition.samples + t_frame;
   const uint64_t rate = source->sample_rate();
   // The place in the media of sample `n` of the timeline, in 1/2^32 media sample frames:
   //   (in * den * rate * 100 * project_rate + (n - clip_start) * speed * rate * num) * 2^32 / (num * 100 * project_rate)
@@ -477,12 +511,18 @@ bool Renderer::mix_clip(const Project& project, const Clip& clip, int64_t window
       const int64_t n = from + j;
       int64_t gain = volume;
       if (!outgoing) {
-        if (n - clip_start < fade_in) gain = gain * (n - clip_start) / fade_in;
-        if (clip_end - 1 - n < fade_out) gain = gain * (clip_end - 1 - n) / fade_out;
+        if (n - clip_start < fade_in) {
+          const int64_t t = n - clip_start - in_frame, span = fade_in - in_frame;
+          gain = t <= 0 || span <= 0 ? 0 : gain * t / span;
+        }
+        if (n >= fade_out_start) {
+          const int64_t t = n - fade_out_start - out_frame, span = fade_out - out_frame;
+          gain = span <= 0 ? 0 : t <= 0 ? gain : gain * (span - t) / span;
+        }
       }
-      const int64_t into = n - transition_first;
-      if (transition_samples > 0 && into >= 0 && into < transition_samples) {
-        const int64_t p = (into + 1) * 65536 / (transition_samples + 1);
+      const int64_t into = n - transition.first;
+      if (transition.samples > 0 && into >= 0 && into < t_span) {
+        const int64_t p = into > t_frame ? (into - t_frame) * 65536 / t_whole : 0;
         gain = gain * (outgoing ? 65536 - p : p) >> 16;
       }
       if (gain <= 0) continue;

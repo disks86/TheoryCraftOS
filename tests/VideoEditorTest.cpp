@@ -533,7 +533,7 @@ static void test_frames() {
     CHECK(r.missing() == 0);
     // At double speed it goes two frames a step.
     CHECK(p.set_speed(clip, 200) == Status::Ok);
-    CHECK(r.render_frame(p, 13, c.surface) && near(red_of(c.at(32, 24)), 20 + 8 * 11, 4));   // (the middle of frame 3 is 3.5 frames in: 7 of the media)
+    CHECK(r.render_frame(p, 13, c.surface) && near(red_of(c.at(32, 24)), 20 + 8 * 10, 4));   // (frame 3 shows 6 frames in, as in MLT)
     CHECK(p.set_speed(clip, 100) == Status::Ok);
 
     // Effects: half the size leaves black around it; moved right, the left edge is black too.
@@ -560,10 +560,11 @@ static void test_frames() {
     CHECK(p.set_effects(clip, fx) == Status::Ok);
     CHECK(r.render_frame(p, 10, c.surface) && near(red_of(c.at(32, 24)), 26, 3));
     fx = Effects();
-    fx.fade_in = 4;
+    fx.fade_in = 5;   // (as in Kdenlive: frame o of it shows o / 4, all of the clip on its last frame)
     CHECK(p.set_effects(clip, fx) == Status::Ok);
     CHECK(r.render_frame(p, 10, c.surface) && c.at(32, 24) == 0xFF000000);
     CHECK(r.render_frame(p, 12, c.surface) && near(red_of(c.at(32, 24)), (20 + 8 * 6) / 2, 4));
+    CHECK(r.render_frame(p, 14, c.surface) && near(red_of(c.at(32, 24)), 20 + 8 * 8, 4));
     CHECK(p.set_effects(clip, Effects()) == Status::Ok);
 
     // A green colour on the track above covers it; a picture (blue, square) is fitted into the frame's middle.
@@ -576,10 +577,11 @@ static void test_frames() {
     CHECK(r.render_frame(p, 12, c.surface) && near(red_of(c.at(32, 24)), 20 + 8 * 6, 4));
     CHECK(p.set_track_flags(0, false, false, false) == Status::Ok);
     // A dissolve over the video: at its middle, half of each.
-    CHECK(p.set_transition(top, TransitionKind::Dissolve, 3) == Status::Ok);   // progress (o + 1) / 4: 1/4, 2/4, 3/4
-    CHECK(r.render_frame(p, 13, c.surface));
+    CHECK(p.set_transition(top, TransitionKind::Dissolve, 3) == Status::Ok);   // progress o / 4 as Kdenlive's mixes: 0, 1/4, 2/4
+    CHECK(r.render_frame(p, 12, c.surface) && near(red_of(c.at(32, 24)), 20 + 8 * 6, 4));
+    CHECK(r.render_frame(p, 14, c.surface));
     const uint32_t mid = c.at(32, 24);
-    CHECK(near(green_of(mid), (255 + 64) / 2, 4) && near(red_of(mid), (20 + 8 * 7) / 2, 4));
+    CHECK(near(green_of(mid), (255 + 64) / 2, 4) && near(red_of(mid), (20 + 8 * 8) / 2, 4));
     // A wipe from the left: the left of the frame is new, the right still old.
     CHECK(p.set_transition(top, TransitionKind::WipeLeft, 3) == Status::Ok);
     CHECK(r.render_frame(p, 13, c.surface) && c.at(5, 24) == 0xFF00FF00 && near(red_of(c.at(60, 24)), 20 + 8 * 7, 4));
@@ -676,11 +678,12 @@ static void test_sound() {
     fx.volume = 50;
     CHECK(p.set_effects(clip, fx) == Status::Ok);
     CHECK(r.render_sound(p, 3840, ArrayView<int16_t>(out, 200)) && out[0] == 960 && out[198] == (1920 + 99) / 2);
-    // A fade in over 2 frames starts from silence.
+    // A fade in over 2 frames, as MLT does it: silent through the first frame, then up over the second (half way in its middle).
     fx = Effects();
     fx.fade_in = 2;
     CHECK(p.set_effects(clip, fx) == Status::Ok);
-    CHECK(r.render_sound(p, 3840, ArrayView<int16_t>(out, 2 * 3840)) && out[0] == 0 && near(static_cast<uint32_t>(out[2 * 1920]), (1920 + 1920) / 2, 2));
+    CHECK(r.render_sound(p, 3840, ArrayView<int16_t>(out, 2 * 3840)) && out[0] == 0 && out[2 * 1919] == 0 && out[2 * 1920] == 0);
+    CHECK(near(static_cast<uint32_t>(out[2 * 2880]), (1920 + 2880) / 2, 2) && near(static_cast<uint32_t>(out[2 * 3839]), (1920 + 3839) * 1919 / 1920, 2));
     CHECK(p.set_effects(clip, Effects()) == Status::Ok);
     // Double speed: every other sample.
     CHECK(p.set_speed(clip, 200) == Status::Ok);
@@ -709,17 +712,45 @@ static void test_sound() {
     CHECK(x.reset(small_settings()) == Status::Ok);
     const uint32_t s2 = add_file(x, rig, a, "/s.wav");
     uint32_t second = 0;
-    CHECK(x.add_clip(2, s2, 0, 0, 10) == Status::Ok && x.add_clip(2, s2, 10, 0, 10, &second) == Status::Ok);
+    CHECK(x.add_clip(2, s2, 0, 0, 10) == Status::Ok && x.add_clip(2, s2, 10, 0, 20, &second) == Status::Ok);
     CHECK(x.set_transition(second, TransitionKind::Dissolve, 10) == Status::Ok);
     const int64_t start = sample_of_frame(x, 10);
-    CHECK(r.render_sound(x, start, ArrayView<int16_t>(out, 2 * 4000)));
-    // Sample j of the transition: the first clip (at its sample start + j) going out, the second (at its sample j) coming in.
-    const int64_t samples = sample_of_frame(x, 20) - start;
-    for (const int64_t j : {int64_t{0}, int64_t{1999}, int64_t{3999}}) {
-      const int64_t p = (j + 1) * 65536 / (samples + 1);
+    // Sample j of the transition: the first clip (at its sample start + j) going out, the second (at its sample j) coming in, as MLT's
+    // mix goes over Kdenlive's 11 frames: nothing of the second through the first frame, then (j - f) / 11 f (f: a frame's samples).
+    const int64_t samples = sample_of_frame(x, 20) - start, f = samples / 10;
+    List<int16_t> mixed(a);
+    CHECK(mixed.resize(static_cast<uint64_t>(samples + 2 * f) * 2) && r.render_sound(x, start, mixed.view()));
+    for (const int64_t j : {int64_t{0}, f - 1, f + 960, int64_t{3999}, samples - 1}) {
+      const int64_t p = j > f ? (j - f) * 65536 / (samples + f) : 0;
       const int64_t want = ((((start + j) % 20000) * (65536 - p)) >> 16) + ((j * p) >> 16);
-      CHECK(near(static_cast<uint32_t>(out[2 * j]), static_cast<uint32_t>(want), 2));
+      CHECK(near(static_cast<uint32_t>(mixed[static_cast<uint64_t>(2 * j)]), static_cast<uint32_t>(want), 2));
     }
+    // The frame after it: the first clip has ended, the second is still coming in (at 9/11 to 10/11); then all of it.
+    CHECK(near(static_cast<uint32_t>(mixed[static_cast<uint64_t>(2 * samples)]), static_cast<uint32_t>(samples * 9 / 11), 2) &&
+          near(static_cast<uint32_t>(mixed[static_cast<uint64_t>(2 * (samples + f))]), static_cast<uint32_t>((samples + f) % 20000), 1));
+
+    // A sound mixed into silence: the clip going out reads on from where it stopped, inside the 16384-frame window the WAV stream
+    // holds, and its reads cross the window's end. Each read must get all it asked for (a stream may hand over less, at the edge of
+    // what it holds), or the sound drops out there.
+    ByteBuffer quiet(a);
+    CHECK(make_level_wav(a, 0, &quiet));
+    rig.files.add("/quiet.wav", quiet.view());
+    Project y(a);
+    CHECK(y.reset(small_settings()) == Status::Ok);
+    const uint32_t loud = add_file(y, rig, a, "/s.wav"), none = add_file(y, rig, a, "/quiet.wav");
+    uint32_t into = 0;
+    CHECK(y.add_clip(2, loud, 0, 0, 35) == Status::Ok && y.add_clip(2, none, 35, 0, 20, &into) == Status::Ok);
+    CHECK(y.set_transition(into, TransitionKind::Dissolve, 10) == Status::Ok);
+    List<int16_t> out_mix(a);
+    const int64_t mix_start = sample_of_frame(y, 35), mix_samples = sample_of_frame(y, 45) - mix_start, frame_samples = mix_samples / 10;
+    CHECK(out_mix.resize(static_cast<uint64_t>(sample_of_frame(y, 45)) * 2) && r.render_sound(y, 0, out_mix.view()));
+    uint32_t wrong = 0;
+    for (int64_t n = mix_start; n < mix_start + mix_samples; ++n) {
+      const int64_t t = n - mix_start, p = t > frame_samples ? (t - frame_samples) * 65536 / (mix_samples + frame_samples) : 0;
+      const int64_t want = ((n % 20000) * (65536 - p)) >> 16;
+      wrong += !near(static_cast<uint32_t>(out_mix[static_cast<uint64_t>(n) * 2]), static_cast<uint32_t>(want), 2);
+    }
+    CHECK(wrong == 0);
 
     // A video file without sound adds nothing; with its track muted, neither does a sound.
     const uint32_t video = add_file(x, rig, a, "/v.y4m");
@@ -992,7 +1023,9 @@ static void test_kdenlive_round_trip() {
     CHECK(d.contains("<property name=\"resource\">/Desktop/Audio/music.wav</property>"));
     CHECK(d.contains("<property name=\"resource\">0x336699ff</property>"));
     CHECK(d.contains("mlt_service\">timewarp<") && d.contains("<property name=\"resource\">2:/Desktop/Audio/music.wav</property>"));
-    CHECK(d.contains("linear_x.pgm") && d.contains("kdenlive_id\">fade_from_black<") && d.contains("avfilter.eq"));
+    CHECK(d.contains("<property name=\"resource\">luma01.pgm</property>") && d.contains("kdenlive_id\">fade_from_black<") && d.contains("avfilter.eq"));
+    // Fades are Kdenlive's fades to transparent (its default): the level stays, the alpha goes.
+    CHECK(d.contains("<property name=\"level\">1</property>\n    <property name=\"alpha\">0=0;-1=1</property>") && !d.contains("\"level\">0=0;-1=1<"));
     CHECK(d.contains("{\"comment\":\"Start \\\"here\\\" &amp; &lt;now&gt;\\\\\",\"pos\":12,\"type\":0}"));
     // (KDENLIVE_DUMP=<file> keeps the document, to open it in Kdenlive or check it with MLT's melt)
     if (const char* dump = getenv("KDENLIVE_DUMP")) {
@@ -1002,7 +1035,7 @@ static void test_kdenlive_round_trip() {
       }
     }
     String report(a);
-    CHECK(wrote.text(&report) && report.view().contains("Video Equalizer") && report.view().contains("show as dissolves") == false);
+    CHECK(wrote.text(&report) && !report.view().contains("Video Equalizer") && report.view().contains("show as dissolves") == false);
 
     Project q(a);
     kdenlive::Report read(a);
@@ -1143,7 +1176,7 @@ static const char kKdenlive22[] = R"(<?xml version='1.0' encoding='utf-8'?>
    <filter id="filter0">
     <property name="mlt_service">qtblend</property>
     <property name="kdenlive_id">qtblend</property>
-    <property name="rect">480 270 960 540 0.5</property>
+    <property name="rect">00:00:00.000=480 270 960 540 0.5</property>
     <property name="rotation">15</property>
    </filter>
    <filter id="filter1">
@@ -1235,7 +1268,8 @@ static void test_kdenlive_reading() {
         CHECK(x.fx.scale == 50 && x.fx.offset_x == 0 && x.fx.offset_y == 0 && x.fx.opacity == 50 && x.fx.fade_in == 5);
         const Clip& y = v.clips[1];
         CHECK(y.position == 88 && y.in == 100 && y.length == 60 && y.transition_frames == 2 && y.transition == TransitionKind::Dissolve);
-        CHECK(y.fx.brightness == -20 && y.fx.contrast == 0 && y.fx.saturation == 50);
+        // (eq's brightness is a step of the studio-range Y, 16 to 235: -0.2 of it is 23% of the full range)
+        CHECK(y.fx.brightness == -23 && y.fx.contrast == 0 && y.fx.saturation == 50);
         const Clip& z = v.clips[2];
         CHECK(z.position == 148 && z.length == 30 && q.media_at(1).id == z.media);
       }
@@ -1246,11 +1280,90 @@ static void test_kdenlive_reading() {
     CHECK(report.text(&text));
     printf("  notes for the Kdenlive 22 project:\n%.*s", static_cast<int>(text.size()), text.view().data());
     CHECK(text.view().contains("Rotation") && text.view().contains("frei0r.cartoon") && text.view().contains("Composition \"wipe\""));
+    // (one keyframe, as Kdenlive saves a transform that does not move, is no animation)
+    CHECK(!text.view().contains("Keyframed"));
+  }
+  {
+    // A transform that moves is read at its first keyframe, and said so.
+    Rig rig(a);
+    const char* doc =
+        "<mlt><profile width='64' height='48' frame_rate_num='25' frame_rate_den='1'/>"
+        "<producer id='c'><property name='resource'>0xff0000ff</property><property name='mlt_service'>color</property></producer>"
+        "<playlist id='pl'><entry producer='c' in='0' out='9'><filter><property name='mlt_service'>qtblend</property>"
+        "<property name='rect'>00:00:00.000=16 12 32 24 1;00:00:00.200=0 0 64 48 1</property></filter></entry></playlist>"
+        "<tractor id='t'><track producer='pl'/></tractor></mlt>";
+    Project q(a);
+    kdenlive::Report report(a);
+    CHECK(kdenlive::read(doc, "/", &rig.services, &q, &report) == Status::Ok);
+    CHECK(q.track_count() == 1 && q.track(0).clips.count() == 1 && q.track(0).clips[0].fx.scale == 50);
+    String text(a);
+    CHECK(report.text(&text) && text.view().contains("Keyframed transforms"));
   }
   CHECK(a.live == 0);
 }
 
 // Times as MLT reads them, media found on disk, and files that are not projects.
+// Brightness, contrast and saturation are written as Kdenlive's Video Equalizer and read back to the same settings across their range
+// (where the equalizer can hold them), and vertical wipes use MLT's vertical bar.
+static void test_kdenlive_colours() {
+  TestAllocator a;
+  {
+    Rig rig(a);
+    Project p(a);
+    CHECK(p.reset(small_settings()) == Status::Ok);
+    MediaItem m = color_item(a, 0xFF336699);
+    uint32_t media = 0;
+    CHECK(p.add_media(static_cast<MediaItem&&>(m), &media) == Status::Ok);
+    struct Want {
+      int16_t b, c;
+      uint16_t s;
+    };
+    List<Want> wanted(a);
+    int64_t at = 0;
+    for (int b = -100; b <= 100; b += 25)
+      for (int c = -100; c <= 100; c += 25)
+        for (int s = 0; s <= 200; s += 50) {
+          // (a steep contrast with much saturation, or a strong brightness with it, is more than the equalizer holds)
+          const double f = c >= 0 ? 100.0 / (100 - c * 0.9) : (100.0 + c) / 100;
+          if (f * s / 100 > 3 || c == -100) continue;
+          const double eb = ((219.0 / 255) * (128 * (1 - f) + b * 255 / 100) + 111.5 * f - 112) / 256;
+          if (eb < -1 || eb > 1) continue;
+          uint32_t id = 0;
+          CHECK(p.add_clip(0, media, at, 0, 2, &id) == Status::Ok);
+          Effects fx;
+          fx.brightness = static_cast<int16_t>(b);
+          fx.contrast = static_cast<int16_t>(c);
+          fx.saturation = static_cast<uint16_t>(s);
+          CHECK(p.set_effects(id, fx) == Status::Ok);
+          CHECK(wanted.push_back(Want{fx.brightness, fx.contrast, fx.saturation}));
+          at += 2;
+        }
+    uint32_t wipe = 0;
+    CHECK(p.add_clip(0, media, at, 0, 10, &wipe) == Status::Ok && p.set_transition(wipe, TransitionKind::WipeDown, 1) == Status::Ok);
+    String d(a);
+    kdenlive::Report wrote(a);
+    CHECK(kdenlive::write(p, "/", &d, &wrote) == Status::Ok);
+    CHECK(wrote.count() == 0);
+    CHECK(d.view().contains("<property name=\"resource\">luma02.pgm</property>") && !d.view().contains("linear_"));
+    Project q(a);
+    kdenlive::Report read(a);
+    CHECK(kdenlive::read(d.view(), "/", &rig.services, &q, &read) == Status::Ok);
+    CHECK(q.track_count() >= 1 && q.track(0).clips.count() == wanted.count() + 1);
+    if (q.track_count() >= 1 && q.track(0).clips.count() == wanted.count() + 1) {
+      uint32_t wrong = 0;
+      for (uint64_t i = 0; i < wanted.count(); ++i) {
+        const Effects& fx = q.track(0).clips[i].fx;
+        const bool same = fx.brightness == wanted[i].b && fx.contrast == wanted[i].c && fx.saturation == wanted[i].s;
+        if (!same && wrong++ < 5)
+          printf("  colours %d %d %u came back as %d %d %u\n", wanted[i].b, wanted[i].c, wanted[i].s, fx.brightness, fx.contrast, fx.saturation);
+      }
+      CHECK(wrong == 0);
+      CHECK(q.track(0).clips[wanted.count()].transition == TransitionKind::WipeDown);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 static void test_kdenlive_details() {
   TestAllocator a;
   {
@@ -1384,6 +1497,301 @@ static void test_kdenlive_large() {
   CHECK(a.live == 0);
 }
 
+// Projects of colour clips and titles (no media files needed) that were written, opened in Kdenlive 26.12, saved there and kept in
+// tests/data/kdenlive: mixes (every kind of wipe and a dissolve), effects (transforms, opacity, colours, fades, a dissolve over the
+// track below) and titles (three places, two lines, a box).
+enum class Scenario { Mixes, Effects, Titles, Media };
+constexpr const char* kScenarioNames[] = {"mixes", "effects", "titles", "media"};
+
+// The media files of the media scenario: the test video (30 frames, red 20 + 8 x frame), a blue square picture, and three seconds of
+// stereo sound at one level (the level shows the volume and the fades plainly). They are put in `folder` of the rig, under the names in
+// `paths` (which the rig's files refer to: the caller keeps them).
+using ScenarioPaths = char[4][512];
+static bool add_scenario_media(TestAllocator& a, Rig& rig, const char* folder, ScenarioPaths& paths, ByteBuffer* y4m, ByteBuffer* png, ByteBuffer* wav,
+                               ByteBuffer* wav2) {
+  if (!make_y4m(a, y4m) || !make_png(a, png)) return false;
+  media::AudioData sound(a);
+  audio::StreamFormat f;
+  f.sample_rate = 48000;
+  f.channels = 2;
+  if (!sound.create(f, 48000 * 3)) return false;
+  for (int16_t& v : sound.samples()) v = 8000;
+  if (!media::encode_wav(sound, wav)) return false;
+  for (int16_t& v : sound.samples()) v = -4000;   // (a second sound, for a crossfade that shows)
+  if (!media::encode_wav(sound, wav2)) return false;
+  snprintf(paths[0], sizeof(paths[0]), "%s/v.y4m", folder);
+  rig.files.add(paths[0], y4m->view());
+  snprintf(paths[1], sizeof(paths[1]), "%s/p.png", folder);
+  rig.files.add(paths[1], png->view());
+  snprintf(paths[2], sizeof(paths[2]), "%s/s.wav", folder);
+  rig.files.add(paths[2], wav->view());
+  snprintf(paths[3], sizeof(paths[3]), "%s/s2.wav", folder);
+  rig.files.add(paths[3], wav2->view());
+  return true;
+}
+
+static void build_scenario(TestAllocator& a, Scenario which, Project& p, Rig& rig, const char* folder) {
+  ProjectSettings s;
+  s.width = 320;
+  s.height = 180;
+  s.fps_num = 25;
+  s.sample_rate = 48000;
+  CHECK(p.reset(s) == Status::Ok);
+  auto colour = [&](uint32_t argb, const char* name) {
+    MediaItem m = color_item(a, argb);
+    static_cast<void>(m.name.assign(name));
+    uint32_t id = 0;
+    CHECK(p.add_media(static_cast<MediaItem&&>(m), &id) == Status::Ok);
+    return id;
+  };
+  auto clip = [&](uint32_t track, uint32_t media, int64_t at, int64_t length) {
+    uint32_t id = 0;
+    CHECK(p.add_clip(track, media, at, 0, length, &id) == Status::Ok);
+    return id;
+  };
+  if (which == Scenario::Mixes) {
+    const uint32_t red = colour(0xFFFF0000, "red"), blue = colour(0xFF0000FF, "blue"), green = colour(0xFF00FF00, "green"),
+                   yellow = colour(0xFFFFFF00, "yellow"), magenta = colour(0xFFFF00FF, "magenta");
+    clip(1, red, 0, 50);
+    CHECK(p.set_transition(clip(1, blue, 50, 50), TransitionKind::WipeLeft, 20) == Status::Ok);
+    CHECK(p.set_transition(clip(1, green, 100, 50), TransitionKind::WipeRight, 20) == Status::Ok);
+    CHECK(p.set_transition(clip(1, yellow, 150, 50), TransitionKind::WipeUp, 20) == Status::Ok);
+    CHECK(p.set_transition(clip(1, magenta, 200, 50), TransitionKind::WipeDown, 20) == Status::Ok);
+    CHECK(p.set_transition(clip(1, red, 250, 50), TransitionKind::Dissolve, 20) == Status::Ok);
+  } else if (which == Scenario::Effects) {
+    const uint32_t grey = colour(0xFF808080, "grey"), white = colour(0xFFFFFFFF, "white"), teal = colour(0xFF336699, "teal"),
+                   red = colour(0xFFFF0000, "red"), blue = colour(0xFF0000FF, "blue");
+    clip(1, grey, 0, 100);
+    Effects fx;
+    fx.scale = 50;
+    fx.offset_x = 25;
+    fx.offset_y = -10;
+    CHECK(p.set_effects(clip(0, white, 0, 50), fx) == Status::Ok);
+    fx = Effects();
+    fx.opacity = 50;
+    CHECK(p.set_effects(clip(0, white, 50, 50), fx) == Status::Ok);
+    fx = Effects();
+    fx.brightness = 20;
+    fx.contrast = 40;
+    fx.saturation = 150;
+    CHECK(p.set_effects(clip(1, teal, 100, 25), fx) == Status::Ok);
+    fx = Effects();
+    fx.brightness = -30;
+    fx.contrast = -40;
+    fx.saturation = 50;
+    CHECK(p.set_effects(clip(1, teal, 125, 25), fx) == Status::Ok);
+    clip(1, teal, 150, 25);
+    fx = Effects();
+    fx.fade_in = 10;
+    fx.fade_out = 10;
+    CHECK(p.set_effects(clip(1, red, 175, 50), fx) == Status::Ok);
+    CHECK(p.set_transition(clip(0, blue, 190, 30), TransitionKind::Dissolve, 10) == Status::Ok);
+  } else if (which == Scenario::Media) {
+    // The video whole, then at double speed, the picture, and the sound on an audio track at half volume with fades.
+    char path[512];
+    snprintf(path, sizeof(path), "%s/v.y4m", folder);
+    const uint32_t video = add_file(p, rig, a, path);
+    snprintf(path, sizeof(path), "%s/p.png", folder);
+    const uint32_t picture = add_file(p, rig, a, path);
+    snprintf(path, sizeof(path), "%s/s.wav", folder);
+    const uint32_t sound = add_file(p, rig, a, path);
+    CHECK(video != 0 && picture != 0 && sound != 0);
+    clip(1, video, 0, 30);
+    CHECK(p.set_speed(clip(1, video, 30, 15), 200) == Status::Ok);
+    clip(1, picture, 45, 15);
+    Effects fx;
+    fx.volume = 50;
+    fx.fade_in = 10;
+    fx.fade_out = 10;
+    CHECK(p.set_effects(clip(2, sound, 0, 60), fx) == Status::Ok);
+    // A crossfade from one sound to the other on the second audio track.
+    snprintf(path, sizeof(path), "%s/s2.wav", folder);
+    const uint32_t other = add_file(p, rig, a, path);
+    CHECK(other != 0);
+    clip(3, sound, 0, 30);
+    CHECK(p.set_transition(clip(3, other, 30, 30), TransitionKind::Dissolve, 10) == Status::Ok);
+  } else {
+    const uint32_t grey = colour(0xFF404040, "grey");
+    clip(1, grey, 0, 75);
+    const TextAlign aligns[] = {TextAlign::Right, TextAlign::Center, TextAlign::Left};
+    const TextPlace places[] = {TextPlace::Top, TextPlace::Middle, TextPlace::Bottom};
+    for (uint32_t i = 0; i < 3; ++i) {
+      MediaItem t(a);
+      t.kind = MediaKind::Title;
+      static_cast<void>(t.name.assign("title"));
+      static_cast<void>(t.text.assign(i == 1 ? "Two lines\nof text" : "Hello there"));
+      t.title.align = aligns[i];
+      t.title.place = places[i];
+      t.title.bold = i != 2;
+      t.title.color = i == 0 ? 0xFFFFCC00 : 0xFFFFFFFF;
+      t.title.box = i == 2 ? 0xC0000080 : 0;
+      uint32_t id = 0;
+      CHECK(p.add_media(static_cast<MediaItem&&>(t), &id) == Status::Ok);
+      clip(0, id, i * 25, 25);
+    }
+  }
+}
+
+static bool read_text_file(const char* path, String* out) {
+  FILE* f = fopen(path, "rb");
+  if (!f) return false;
+  char chunk[4096];
+  bool ok = true;
+  for (size_t got; ok && (got = fread(chunk, 1, sizeof(chunk), f)) > 0;) ok = out->append(StringView(chunk, got));
+  fclose(f);
+  return ok;
+}
+
+// The project read from what Kdenlive saved has the same clips on its video tracks as the one written (Kdenlive adds its two audio
+// tracks; these projects have no sound), with nothing to report.
+static void check_saved_by_kdenlive(TestAllocator& a, Rig& rig, const Project& p, const char* name, StringView saved) {
+  Project q(a);
+  kdenlive::Report read(a);
+  CHECK(kdenlive::read(saved, "/home/user/Videos/Projects", &rig.services, &q, &read) == Status::Ok);
+  String text(a);
+  CHECK(read.text(&text));
+  if (read.count() != 0) printf("  %s as Kdenlive saved it:\n%.*s", name, static_cast<int>(text.size()), text.view().data());
+  CHECK(read.count() == 0);
+  uint32_t qi = 0;
+  for (uint32_t i = 0; i < p.track_count(); ++i) {
+    const Track& t = p.track(i);
+    if (t.kind != TrackKind::Video) continue;
+    while (qi < q.track_count() && q.track(qi).kind != TrackKind::Video) ++qi;
+    CHECK(qi < q.track_count());
+    if (qi >= q.track_count()) return;
+    const Track& u = q.track(qi++);
+    CHECK(t.clips.count() == u.clips.count());
+    for (uint64_t k = 0; k < t.clips.count() && k < u.clips.count(); ++k) {
+      const Clip& x = t.clips[k];
+      const Clip& y = u.clips[k];
+      const MediaItem* mx = p.find_media(x.media);
+      const MediaItem* my = q.find_media(y.media);
+      const bool same_item = mx && my && mx->kind == my->kind && mx->text.equals(my->text.view()) &&
+                             (mx->kind != MediaKind::Color || mx->color == my->color) && (mx->kind != MediaKind::Title || mx->title == my->title);
+      const bool same = same_clip(p, x, q, y) && same_item;
+      if (!same)
+        printf("  %s track %u clip %llu differs: at %lld+%lld transition %d/%d, read %lld+%lld transition %d/%d\n", name, i,
+               static_cast<unsigned long long>(k), static_cast<long long>(x.position), static_cast<long long>(x.length), static_cast<int>(x.transition),
+               static_cast<int>(x.transition_frames), static_cast<long long>(y.position), static_cast<long long>(y.length),
+               static_cast<int>(y.transition), static_cast<int>(y.transition_frames));
+      CHECK(same);
+    }
+  }
+}
+
+static void test_kdenlive_saved_by_kdenlive() {
+  TestAllocator a;
+  {
+    Rig rig(a);
+    ByteBuffer y4m(a), png(a), wav(a), wav2(a);
+    ScenarioPaths paths;
+    CHECK(add_scenario_media(a, rig, "/home/user/Videos/Projects", paths, &y4m, &png, &wav, &wav2));
+    for (uint32_t i = 0; i < 4; ++i) {
+      Project p(a);
+      build_scenario(a, static_cast<Scenario>(i), p, rig, "/home/user/Videos/Projects");
+      // What the editor writes for it now is what Kdenlive opened (its saved copy keeps these as they were written).
+      String wrote(a);
+      kdenlive::Report report(a);
+      CHECK(kdenlive::write(p, "/home/user/Videos/Projects", &wrote, &report) == Status::Ok && report.count() == 0);
+      char path[256];
+      snprintf(path, sizeof(path), "tests/data/kdenlive/%s.kdenlive", kScenarioNames[i]);
+      String saved(a);
+      CHECK(read_text_file(path, &saved));
+      CHECK(saved.view().contains("kdenliveversion\">26.12.0<"));
+      check_saved_by_kdenlive(a, rig, p, kScenarioNames[i], saved.view());
+      // Cut short or with a byte changed anywhere, it is read or refused, never anything worse (the sanitizers watch).
+      const StringView whole = saved.view();
+      for (uint64_t at = 0; at < whole.size(); at += 211) {
+        Project q(a);
+        kdenlive::Report r(a);
+        static_cast<void>(kdenlive::read(whole.first(at), "/", &rig.services, &q, &r));
+        String flipped(a);
+        CHECK(flipped.append(whole));
+        if (flipped.size() == whole.size()) {
+          flipped.set(at, static_cast<char>(flipped[at] ^ (1u << (at % 7))));
+          Project z(a);
+          kdenlive::Report rz(a);
+          static_cast<void>(kdenlive::read(flipped.view(), "/", &rig.services, &z, &rz));
+        }
+      }
+    }
+  }
+  CHECK(a.live == 0);
+}
+
+// KDENLIVE_SCENARIOS=<folder>: writes the scenarios there as .kdenlive files, with the editor's own pictures of chosen frames beside
+// them (<name>-<frame>.ppm; KDENLIVE_SCENARIOS_ALL=1 for every frame), to play with MLT's melt or render with Kdenlive and compare.
+static void write_ppm(const char* path, const Canvas& c) {
+  FILE* f = fopen(path, "wb");
+  if (!f) return;
+  fprintf(f, "P6\n%u %u\n255\n", c.surface.width, c.surface.height);
+  for (uint32_t y = 0; y < c.surface.height; ++y)
+    for (uint32_t x = 0; x < c.surface.width; ++x) {
+      const uint32_t p = c.at(x, y);
+      const unsigned char rgb[3] = {static_cast<unsigned char>(red_of(p)), static_cast<unsigned char>(green_of(p)), static_cast<unsigned char>(blue_of(p))};
+      fwrite(rgb, 1, 3, f);
+    }
+  fclose(f);
+}
+
+static void kdenlive_scenarios() {
+  const char* folder = getenv("KDENLIVE_SCENARIOS");
+  if (!folder) return;
+  const std::initializer_list<int64_t> chosen[] = {
+      {40, 60, 110, 160, 210, 260, 290}, {10, 60, 110, 135, 160, 179, 194, 215, 222}, {10, 35, 60}, {5, 29, 30, 31, 44, 50}};
+  TestAllocator a;
+  {
+    Rig rig(a);
+    ByteBuffer y4m(a), png(a), wav(a), wav2(a);
+    ScenarioPaths paths;
+    CHECK(add_scenario_media(a, rig, folder, paths, &y4m, &png, &wav, &wav2));
+    const ConstByteView media_files[] = {y4m.view(), png.view(), wav.view(), wav2.view()};
+    const char* media_names[] = {"v.y4m", "p.png", "s.wav", "s2.wav"};
+    for (uint32_t i = 0; i < 4; ++i) {
+      char path[512];
+      snprintf(path, sizeof(path), "%s/%s", folder, media_names[i]);
+      if (FILE* f = fopen(path, "wb")) {
+        fwrite(media_files[i].data(), 1, media_files[i].size(), f);
+        fclose(f);
+      }
+    }
+    for (uint32_t i = 0; i < 4; ++i) {
+      Project p(a);
+      build_scenario(a, static_cast<Scenario>(i), p, rig, folder);
+      String doc(a);
+      kdenlive::Report report(a);
+      CHECK(kdenlive::write(p, folder, &doc, &report) == Status::Ok);
+      char path[512];
+      snprintf(path, sizeof(path), "%s/%s.kdenlive", folder, kScenarioNames[i]);
+      if (FILE* f = fopen(path, "wb")) {
+        fwrite(doc.view().data(), 1, doc.size(), f);
+        fclose(f);
+      }
+      Renderer r(a, rig.services);
+      Canvas c(a, p.settings().width, p.settings().height);
+      List<int64_t> frames(a);
+      if (getenv("KDENLIVE_SCENARIOS_ALL"))
+        for (int64_t f = 0; f < p.duration(); ++f) CHECK(frames.push_back(f));
+      else
+        for (const int64_t f : chosen[i]) CHECK(frames.push_back(f));
+      for (const int64_t frame : frames) {
+        CHECK(r.render_frame(p, frame, c.surface));
+        snprintf(path, sizeof(path), "%s/%s-%lld.ppm", folder, kScenarioNames[i], static_cast<long long>(frame));
+        write_ppm(path, c);
+      }
+      // The sound of the whole project, as 16-bit stereo samples (<name>.s16).
+      List<int16_t> sound(a);
+      const int64_t samples = sample_of_frame(p, p.duration());
+      CHECK(sound.resize(static_cast<uint64_t>(samples) * 2) && r.render_sound(p, 0, sound.view()));
+      snprintf(path, sizeof(path), "%s/%s.s16", folder, kScenarioNames[i]);
+      if (FILE* f = fopen(path, "wb")) {
+        fwrite(sound.view().data(), 2, sound.count(), f);
+        fclose(f);
+      }
+    }
+  }
+}
+
 int main() {
   test_model();
   test_file();
@@ -1399,6 +1807,9 @@ int main() {
   test_kdenlive_details();
   test_kdenlive_damage();
   test_kdenlive_large();
+  test_kdenlive_colours();
+  test_kdenlive_saved_by_kdenlive();
+  kdenlive_scenarios();
   if (g_failed) {
     printf("VideoEditorTest: %d FAILED\n", g_failed);
     return 1;

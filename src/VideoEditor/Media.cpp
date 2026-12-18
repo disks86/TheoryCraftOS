@@ -232,7 +232,15 @@ uint32_t MediaSource::read_sound(uint64_t frame, ArrayView<int16_t> out) {
   const uint32_t frame_bytes = uint32_t{channels_} * bytes_;
   raw_.clear();
   if (!raw_.append_unwritten(uint64_t{wanted} * frame_bytes)) [[unlikely]] return 0;
-  const uint32_t got = sound_->read(frame, raw_.writable_view()) / frame_bytes;
+  // A stream may give less than asked (at the edge of what it holds) without being at its end: read on until it gives nothing.
+  ByteView into = raw_.writable_view();
+  uint64_t filled = 0;
+  while (filled < into.size()) {
+    const uint64_t more = sound_->read(frame + filled / frame_bytes, into.subview(filled)) / frame_bytes * frame_bytes;
+    if (more == 0) break;
+    filled += more;
+  }
+  const uint32_t got = static_cast<uint32_t>(filled / frame_bytes);
   ConstByteView raw = raw_.view();
   for (uint32_t i = 0; i < got; ++i) {
     int16_t left = 0, right = 0;

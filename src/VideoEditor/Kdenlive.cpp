@@ -21,6 +21,7 @@
 #include "Math/FloatMath.hpp"
 #include "Presentation/Xml.hpp"
 #include "VideoEditor/Media.hpp"
+#include "VideoEditor/Render.hpp"
 
 namespace videoedit::kdenlive {
 
@@ -43,7 +44,30 @@ constexpr uint32_t kMaxImportClips = 20000;
 constexpr int kClipAudio = 1, kClipVideo = 2, kClipAV = 3, kClipColor = 4, kClipImage = 5, kClipText = 6, kClipTimeline = 17;
 // The mark Kdenlive puts on the transitions and filters it adds itself (track compositing, track volume).
 constexpr StringView kInternalAdded = "237";
-constexpr StringView kLumaFolder = "/usr/share/kdenlive/lumas/HD/";
+// Wipes use MLT's own lumas, which MLT 7 makes when they are asked for (luma01 a horizontal bar, luma02 a vertical one): Kdenlive
+// takes them as present wherever it is installed, where its own lumas (/usr/share/kdenlive/lumas/HD/linear_x.pgm and so on) are in a
+// different folder for each kind of installation, and one it cannot find turns a wipe into another one.
+constexpr StringView kLumaHorizontal = "luma01.pgm";
+constexpr StringView kLumaVertical = "luma02.pgm";
+
+// Kdenlive's Video Equalizer is ffmpeg's eq, which works on the studio-range brightness (Y from 16 to 235) and the colour (U, V)
+// separately: Y' = 256 (contrast (Y / 255 - 1/2) + 1/2 + brightness), the colour times the saturation. The editor stretches each of
+// R, G and B about the middle (factor f), adds its brightness (B, full range) and then pulls the colours towards their grey by its
+// saturation, which in Y and colour is Y' = f (Y - 128) + 128 + B with the colour times f s. These give the same picture (to rounding
+// and the clipping at the ends) for these settings:
+constexpr double kStudioRange = 219.0 / 255;
+struct EqSettings {
+  double brightness = 0, contrast = 1, saturation = 1;
+};
+double editor_contrast_factor(int32_t contrast) { return contrast >= 0 ? 100.0 / (100 - contrast * 0.9) : (100.0 + contrast) / 100; }
+EqSettings eq_from_editor(int32_t brightness, int32_t contrast, int32_t saturation) {
+  const double f = editor_contrast_factor(contrast), b = brightness * 255 / 100;   // (the renderer's whole steps)
+  EqSettings e;
+  e.contrast = f * 255 / 256;
+  e.brightness = (kStudioRange * (128 * (1 - f) + b) + 111.5 * f - 112) / 256;
+  e.saturation = f * saturation / 100;
+  return e;
+}
 
 // ===================================================================================================================================
 // Numbers
@@ -653,6 +677,18 @@ struct Known {
   int64_t frames = 0;            // its length in frames as the document says (0: unknown)
 };
 
+// The value of an MLT property that may be keyframed ("0=a;25=b", or "00:00:00.000=a" as Kdenlive writes a value that does not
+// change): it is cut to its first keyframe's value. True when there is more than one keyframe (the value changes, which is lost).
+bool first_keyframe(StringView* value) {
+  const uint64_t semi = value->find(';');
+  StringView first = semi == StringView::npos ? *value : value->first(semi);
+  const StringView rest = semi == StringView::npos ? StringView() : value->substr(semi + 1);
+  const uint64_t eq = first.find('=');
+  if (eq != StringView::npos) first = first.substr(eq + 1);
+  *value = first;
+  return rest.contains('=');
+}
+
 class Importer {
  public:
   Importer(const Document& doc, StringView folder, const MediaServices* services, Project& project, Report& report)
@@ -1031,6 +1067,8 @@ void Importer::read_effects(const List<UniquePointer<Filter>>& filters, int64_t 
       clip->transition_frames = span > clip->transition_frames ? span : clip->transition_frames;
       continue;
     }
+    if ((id.equals("fade_from_black") || id.equals("fade_to_black")) && find_prop(f.props, "level").contains('='))
+      report_.note("Fades through black become fades to the tracks below (the same on the lowest track).");
     if (id.equals("fade_from_black") || id.equals("fadein") || (service.equals("volume") && id.equals("fade_in"))) {
       clip->fx.fade_in = span > clip->fx.fade_in ? span : clip->fx.fade_in;
       continue;
@@ -1041,13 +1079,7 @@ void Importer::read_effects(const List<UniquePointer<Filter>>& filters, int64_t 
     }
     if (service.equals("qtblend") || service.equals("affine")) {
       StringView rect = find_prop(f.props, service.equals("affine") ? "transition.rect" : "rect");
-      if (rect.contains('=') || rect.contains(';')) {
-        report_.note("Keyframed transforms are read at their first keyframe.");
-        const uint64_t eq = rect.find('=');
-        rect = rect.substr(eq + 1);
-        const uint64_t semi = rect.find(';');
-        if (semi != StringView::npos) rect = rect.first(semi);
-      }
+      if (first_keyframe(&rect)) report_.note("Keyframed transforms are read at their first keyframe.");
       double v[5] = {0, 0, static_cast<double>(s.width), static_cast<double>(s.height), 1};
       uint32_t n = 0;
       StringView rest = rect.trimmed(), token;
@@ -1089,26 +1121,28 @@ void Importer::read_effects(const List<UniquePointer<Filter>>& filters, int64_t 
       if (!parse_double(find_prop(f.props, "av.contrast"), &c)) c = 1;
       if (!parse_double(find_prop(f.props, "av.saturation"), &sat)) sat = 1;
       if (parse_double(find_prop(f.props, "av.gamma"), &gamma) && gamma != 1) report_.note("Gamma (Video Equalizer) is left out.");
-      clip->fx.brightness = static_cast<int16_t>(clamp64(round_to_int(b * 100), -100, 100));
+      // The other way round from eq_from_editor: the factor, then the brightness and saturation for it.
       // The editor's contrast: a factor of 100 / (100 - 0.9 c) above 0, (100 + c) / 100 below.
+      const double f = c * 256 / 255;
       int64_t contrast = 0;
-      if (c >= 1) contrast = round_to_int((100 - 100 / c) / 0.9);
-      else contrast = round_to_int(c * 100 - 100);
+      if (f >= 1) contrast = round_to_int((100 - 100 / f) / 0.9);
+      else contrast = round_to_int(f * 100 - 100);
       if (contrast < -100 || contrast > 100) report_.note("Contrast beyond what the editor holds is brought into its range.");
       clip->fx.contrast = static_cast<int16_t>(clamp64(contrast, -100, 100));
-      if (sat > 2) report_.note("Saturation above 200% is brought down to 200%.");
-      clip->fx.saturation = static_cast<uint16_t>(clamp64(round_to_int(sat * 100), 0, 200));
+      const double fe = editor_contrast_factor(clip->fx.contrast);
+      const double full = ((256 * b - 111.5 * fe + 112) / kStudioRange - 128 * (1 - fe)) * 100 / 255;
+      if (full < -100.5 || full > 100.5) report_.note("Brightness beyond what the editor holds is brought into its range.");
+      clip->fx.brightness = static_cast<int16_t>(clamp64(round_to_int(full), -100, 100));
+      const int64_t saturation = fe > 0 ? round_to_int(sat * 100 / fe) : 100;
+      if (saturation > 200) report_.note("Saturation above 200% is brought down to 200%.");
+      clip->fx.saturation = static_cast<uint16_t>(clamp64(saturation, 0, 200));
       continue;
     }
     if (service.equals("brightness") && (id.equals("brightness") || id.empty())) {
       // Kdenlive's brightness multiplies; the editor's adds. A middle grey comes out the same.
       double level = 1;
       StringView text = find_prop(f.props, "level");
-      if (text.contains('=')) {
-        report_.note("Keyframed brightness is read at its first keyframe.");
-        text = text.substr(text.find('=') + 1);
-        if (text.contains(';')) text = text.first(text.find(';'));
-      }
+      if (first_keyframe(&text)) report_.note("Keyframed brightness is read at its first keyframe.");
       if (!parse_double(text, &level)) level = 1;
       report_.note("Brightness (a factor in Kdenlive) is turned into the editor's brightness, which adds: only middle tones match.");
       clip->fx.brightness = static_cast<int16_t>(clamp64(round_to_int((level - 1) * 50), -100, 100));
@@ -1116,11 +1150,7 @@ void Importer::read_effects(const List<UniquePointer<Filter>>& filters, int64_t 
     }
     if (service.equals("volume")) {
       StringView level = find_prop(f.props, "level");
-      if (level.contains('=')) {
-        report_.note("Keyframed volume is read at its first keyframe.");
-        level = level.substr(level.find('=') + 1);
-        if (level.contains(';')) level = level.first(level.find(';'));
-      }
+      if (first_keyframe(&level)) report_.note("Keyframed volume is read at its first keyframe.");
       double gain = 1;
       double db = 0;
       if (!level.empty() && parse_double(level.ends_with("dB") ? level.first(level.size() - 2) : level, &db)) {
@@ -1253,8 +1283,9 @@ Status Importer::place_clips(uint32_t track, List<Placed>& gathered, const Node&
         const StringView resource = find_prop(t->props, service.equals("composite") ? "luma" : "resource");
         const bool reverse = find_prop(t->props, "reverse").equals("1") ^ find_prop(t->props, "invert").equals("1") ^
                              find_prop(t->props, "luma_invert").equals("1");
-        if (resource.ends_with("linear_x.pgm")) kind = reverse ? TransitionKind::WipeRight : TransitionKind::WipeLeft;
-        else if (resource.ends_with("linear_y.pgm")) kind = reverse ? TransitionKind::WipeDown : TransitionKind::WipeUp;
+        // (Kdenlive's linear lumas, or MLT's own bars)
+        if (resource.ends_with("linear_x.pgm") || resource.ends_with(kLumaHorizontal)) kind = reverse ? TransitionKind::WipeRight : TransitionKind::WipeLeft;
+        else if (resource.ends_with("linear_y.pgm") || resource.ends_with(kLumaVertical)) kind = reverse ? TransitionKind::WipeDown : TransitionKind::WipeUp;
         else if (!resource.empty()) report_.note("Mixes with other luma wipes than the linear ones become dissolves.");
       } else if (!service.equals("mix")) {
         report_.note("Mixes other than dissolves and wipes become dissolves.");
@@ -1578,7 +1609,7 @@ class Exporter {
   };
   bool relative_path(StringView path, String* out) const;
   bool write_producer(const MediaItem& m, StringView id, uint32_t bin_id, int64_t length, int variant, uint16_t speed);
-  bool write_title_xml(const MediaItem& m, String* out) const;
+  bool write_title_xml(const MediaItem& m, String* out);
   bool producer_id(String* out, uint32_t media_index, int variant, uint16_t speed) const;
   bool write_entry(const Clip& c, int64_t cut_length, uint32_t media_index, bool audio, bool muted_variant, bool lead_in);
   bool write_playlist(uint32_t index, const OutTrack& t, uint8_t layer);
@@ -1598,6 +1629,7 @@ class Exporter {
   List<uint8_t> layer_;   // (scratch) the playlist each clip of a track goes in
   Index media_by_id_;     // the bin's items by id
   List<int64_t> longest_; // by item: the furthest frame of it a clip uses
+  UniquePointer<font::FontSet> fonts_;   // made for the first title, to lay it out as the renderer does
   int64_t duration_ = 0;
   uint32_t mirrored_wipes_ = 0, short_mixes_ = 0;
 };
@@ -1637,29 +1669,31 @@ bool Exporter::producer_id(String* out, uint32_t media_index, int variant, uint1
   return true;
 }
 
-bool Exporter::write_title_xml(const MediaItem& m, String* x) const {
+bool Exporter::write_title_xml(const MediaItem& m, String* x) {
   const ProjectSettings& s = p_.settings();
   const int64_t w = s.width, h = s.height;
-  int64_t px = int64_t{m.title.size} * h / 1080;
-  px = px < 4 ? 4 : px;
-  uint32_t lines = 1;
-  for (const char c : m.text.view()) lines += c == '\n';
-  const int64_t block = static_cast<int64_t>(lines) * px * 6 / 5;   // (a line is about 1.2 times the font's size)
-  const int64_t margin_x = w * 5 / 100, margin_y = h * 5 / 100;
-  const int64_t top = m.title.place == TextPlace::Top ? margin_y : m.title.place == TextPlace::Middle ? (h - block) / 2 : h - margin_y - block;
-  const int64_t box_w = w - 2 * margin_x;
+  if (!fonts_) {
+    fonts_ = UniquePointer<font::FontSet>::make(a_, a_);
+    if (!fonts_ || !fonts_->add_bundled_fonts()) [[unlikely]] {
+      fonts_.reset();
+      return false;
+    }
+  }
+  // Placed as the renderer places it: Kdenlive's text item starts at its position, its lines aligned in a box as wide as the space
+  // between the margins, and the box behind it is the rectangle the renderer fills.
+  const TitleLayout l = layout_title(*fonts_, m, w, h);
+  const int64_t px = l.px, block = l.block, top = l.top, margin_x = l.margin_x, box_w = w - 2 * margin_x;
   const int qt_align = m.title.align == TextAlign::Left ? 1 : m.title.align == TextAlign::Right ? 2 : 4;
   bool ok = put(x, "<kdenlivetitle LC_NUMERIC=\"C\"") && put_attr_int(x, "width", w) && put_attr_int(x, "height", h) &&
             put_attr_int(x, "duration", media_length(m)) && put_attr_int(x, "out", media_length(m) - 1) && put(x, ">\n");
   if (ok && (m.title.box >> 24)) {
-    const int64_t pad = px / 4;
-    ok = put(x, " <item type=\"QGraphicsRectItem\" z-index=\"0\">\n  <position") && put_attr_int(x, "x", margin_x - pad) &&
-         put_attr_int(x, "y", top - pad) && put(x, ">\n   <transform>1,0,0,0,1,0,0,0,1</transform>\n  </position>\n  <content brushcolor=\"") &&
-         append_title_color(x, m.title.box) && put(x, "\" pencolor=\"0,0,0,0\" penwidth=\"0\" rect=\"0,0,") && x->append_int(box_w + 2 * pad) &&
-         x->push_back(',') && x->append_int(block + 2 * pad) && put(x, "\"/>\n </item>\n");
+    ok = put(x, " <item type=\"QGraphicsRectItem\" z-index=\"0\">\n  <position") && put_attr_int(x, "x", l.box_x) &&
+         put_attr_int(x, "y", l.box_y) && put(x, ">\n   <transform>1,0,0,0,1,0,0,0,1</transform>\n  </position>\n  <content brushcolor=\"") &&
+         append_title_color(x, m.title.box) && put(x, "\" pencolor=\"0,0,0,0\" penwidth=\"0\" rect=\"0,0,") && x->append_int(l.box_w) &&
+         x->push_back(',') && x->append_int(l.box_h) && put(x, "\"/>\n </item>\n");
   }
   ok = ok && put(x, " <item type=\"QGraphicsTextItem\" z-index=\"1\">\n  <position") && put_attr_int(x, "x", margin_x) && put_attr_int(x, "y", top) &&
-       put(x, ">\n   <transform>1,0,0,0,1,0,0,0,1</transform>\n  </position>\n  <content font=\"Sans Serif\"") &&
+       put(x, ">\n   <transform>1,0,0,0,1,0,0,0,1</transform>\n  </position>\n  <content font=\"Liberation Sans\"") &&
        put_attr_int(x, "font-pixel-size", px) && put(x, " font-italic=\"0\" font-underline=\"0\"") &&
        put_attr_int(x, "font-weight", m.title.bold ? 700 : 400) && put(x, " font-color=\"") && append_title_color(x, m.title.color) &&
        put(x, "\" font-outline=\"0\" font-outline-color=\"0,0,0,255\" shadow=\"0;#64000000;3;3;3\" typewriter=\"0;2;1;0;0\"") &&
@@ -1793,29 +1827,33 @@ bool Exporter::write_entry(const Clip& c, int64_t cut_length, uint32_t mi, bool 
            prop(o, "    ", "distort", "0") && prop(o, "    ", "kdenlive:collapsed", "0") && put(o, "   </filter>\n");
     }
     if (ok && (fx.brightness != 0 || fx.contrast != 0 || fx.saturation != 100)) {
-      const double contrast = fx.contrast >= 0 ? 100.0 / (100 - fx.contrast * 0.9) : (100.0 + fx.contrast) / 100;
+      EqSettings e = eq_from_editor(fx.brightness, fx.contrast, fx.saturation);
+      // (the eq's limits; the editor goes further only with a steep contrast and more saturation together)
+      e.saturation = e.saturation > 3 ? 3 : e.saturation;
+      e.brightness = e.brightness < -1 ? -1 : e.brightness > 1 ? 1 : e.brightness;
       ok = put(o, "   <filter>\n") && prop(o, "    ", "mlt_service", "avfilter.eq") && prop(o, "    ", "kdenlive_id", "avfilter.eq") &&
-           prop_decimal(o, "    ", "av.brightness", fx.brightness / 100.0, 2) && prop_decimal(o, "    ", "av.contrast", contrast, 4) &&
-           prop_decimal(o, "    ", "av.saturation", fx.saturation / 100.0, 2) && prop(o, "    ", "av.gamma", "1") && prop(o, "    ", "kdenlive:collapsed", "0") &&
+           prop_decimal(o, "    ", "av.brightness", e.brightness, 4) && prop_decimal(o, "    ", "av.contrast", e.contrast, 4) &&
+           prop_decimal(o, "    ", "av.saturation", e.saturation, 4) && prop(o, "    ", "av.gamma", "1") && prop(o, "    ", "kdenlive:collapsed", "0") &&
            put(o, "   </filter>\n");
     }
     if (ok && fx.fade_in > 0) {
       ok = put(o, "   <filter") && put_attr_int(o, "in", in) && put_attr_int(o, "out", in + fx.fade_in - 1) && put(o, ">\n") &&
            prop(o, "    ", "mlt_service", "brightness") && prop(o, "    ", "kdenlive_id", "fade_from_black") && prop(o, "    ", "start", "0") &&
-           prop(o, "    ", "level", "0=0;-1=1") && prop(o, "    ", "alpha", "0=0;-1=1") && put(o, "   </filter>\n");
+           prop(o, "    ", "level", "1") && prop(o, "    ", "alpha", "0=0;-1=1") && put(o, "   </filter>\n");
     }
     if (ok && lead_in) {
       // A transition over the tracks below: Kdenlive fades the clip in over them (a wipe there becomes a dissolve); the mark tells
-      // the editor what it was.
+      // the editor what it was. It goes as a mix does, to (n - 1) / (n + 1) on its last frame (then the clip shows whole).
       ok = put(o, "   <filter") && put_attr_int(o, "in", in) && put_attr_int(o, "out", in + c.transition_frames - 1) && put(o, ">\n") &&
            prop(o, "    ", "mlt_service", "brightness") && prop(o, "    ", "kdenlive_id", "fade_from_black") && prop(o, "    ", "start", "0") &&
-           prop(o, "    ", "level", "0=0;-1=1") && prop(o, "    ", "alpha", "0=0;-1=1") &&
-           prop(o, "    ", "tcos:transition", transition_name_of(c.transition)) && put(o, "   </filter>\n");
+           prop(o, "    ", "level", "1") && put(o, "    <property name=\"alpha\">0=0;-1=") &&
+           append_decimal(o, c.transition_frames > 1 ? static_cast<double>(c.transition_frames - 1) / (c.transition_frames + 1) : 0, 6) &&
+           put(o, "</property>\n") && prop(o, "    ", "tcos:transition", transition_name_of(c.transition)) && put(o, "   </filter>\n");
     }
     if (ok && fx.fade_out > 0) {
       ok = put(o, "   <filter") && put_attr_int(o, "in", cut_out - fx.fade_out + 1) && put_attr_int(o, "out", cut_out) && put(o, ">\n") &&
            prop(o, "    ", "mlt_service", "brightness") && prop(o, "    ", "kdenlive_id", "fade_to_black") && prop(o, "    ", "start", "1") &&
-           prop(o, "    ", "level", "0=1;-1=0") && prop(o, "    ", "alpha", "0=1;-1=0") && put(o, "   </filter>\n");
+           prop(o, "    ", "level", "1") && prop(o, "    ", "alpha", "0=1;-1=0") && put(o, "   </filter>\n");
     }
   } else {
     if (fx.volume != 100) {
@@ -1824,13 +1862,14 @@ bool Exporter::write_entry(const Clip& c, int64_t cut_length, uint32_t mi, bool 
            prop(o, "    ", "kdenlive_id", "volume") && prop_decimal(o, "    ", "level", db, 4) && prop(o, "    ", "kdenlive:collapsed", "0") &&
            put(o, "   </filter>\n");
     }
-    // A transition over the tracks below (no clip before it to mix from) brings the sound in like a fade; the mark tells the editor
-    // it was one.
+    // A transition over the tracks below (no clip before it to mix from) brings the sound in like a fade, to (n - 1) / (n + 1) on its
+    // last frame as a mix goes (then all of it); the mark tells the editor it was one.
     if (ok && lead_in) {
       ok = put(o, "   <filter") && put_attr_int(o, "in", in) && put_attr_int(o, "out", in + c.transition_frames - 1) && put(o, ">\n") &&
            prop(o, "    ", "window", "75") && prop(o, "    ", "max_gain", "20dB") && prop(o, "    ", "mlt_service", "volume") &&
-           prop(o, "    ", "kdenlive_id", "fadein") && prop(o, "    ", "gain", "0") && prop(o, "    ", "end", "1") &&
-           prop(o, "    ", "tcos:transition", transition_name_of(c.transition)) && put(o, "   </filter>\n");
+           prop(o, "    ", "kdenlive_id", "fadein") && prop(o, "    ", "gain", "0") && put(o, "    <property name=\"end\">") &&
+           append_decimal(o, c.transition_frames > 1 ? static_cast<double>(c.transition_frames - 1) / (c.transition_frames + 1) : 0, 6) &&
+           put(o, "</property>\n") && prop(o, "    ", "tcos:transition", transition_name_of(c.transition)) && put(o, "   </filter>\n");
     }
     if (ok && fx.fade_in > 0) {
       ok = put(o, "   <filter") && put_attr_int(o, "in", in) && put_attr_int(o, "out", in + fx.fade_in - 1) && put(o, ">\n") &&
@@ -1905,7 +1944,8 @@ bool Exporter::write_track_tractor(uint32_t index, const OutTrack& t) {
     if (c.transition_frames <= 0 || track.clips[k - 1].end() != c.position) continue;
     if (t.companion && (!clip_sound(c) || !clip_sound(track.clips[k - 1]))) continue;
     const bool reverse = layer_[k] == 0;
-    ok = put(o, "  <transition") && put_attr_int(o, "in", c.position) && put_attr_int(o, "out", c.position + c.transition_frames - 1) && put(o, ">\n") &&
+    // (Kdenlive's mix ends where the clip before it does, one past its last frame: MLT plays it to there)
+    ok = put(o, "  <transition") && put_attr_int(o, "in", c.position) && put_attr_int(o, "out", c.position + c.transition_frames) && put(o, ">\n") &&
          prop_int(o, "   ", "a_track", 0) && prop_int(o, "   ", "b_track", 1) && prop_int(o, "   ", "kdenlive:mixcut", 0) &&
          prop_int(o, "   ", "reverse", reverse ? 1 : 0);
     if (!ok) break;
@@ -1916,7 +1956,7 @@ bool Exporter::write_track_tractor(uint32_t index, const OutTrack& t) {
       String resource(a_);
       if (c.transition != TransitionKind::Dissolve) {
         const bool horizontal = c.transition == TransitionKind::WipeLeft || c.transition == TransitionKind::WipeRight;
-        if (!resource.append(kLumaFolder) || !resource.append(horizontal ? "linear_x.pgm" : "linear_y.pgm")) return false;
+        if (!resource.append(horizontal ? kLumaHorizontal : kLumaVertical)) [[unlikely]] return false;
       }
       ok = prop(o, "   ", "mlt_service", "luma") && prop(o, "   ", "kdenlive_id", "luma") && prop(o, "   ", "resource", resource.view()) &&
            prop_int(o, "   ", "softness", 0) && prop_int(o, "   ", "alpha_over", 1) && prop_int(o, "   ", "fix_background_alpha", 1) && prop_int(o, "   ", "invert", 0);
@@ -1998,6 +2038,18 @@ Status Exporter::run() {
   }
   if (companions) report_.note("The sound of clips on video tracks is written on audio tracks of its own, as Kdenlive keeps it.");
 
+  // The MLT profile it is (Kdenlive checks the document's <profile> only when the properties name one; a name that does not match is
+  // passed over for the <profile>, so a size of the editor's own still works).
+  String profile_name(a_);
+  {
+    const bool whole = s.fps_den == 1;
+    const uint32_t fps_code = whole ? s.fps_num : s.fps_den == 1001 && s.fps_num == 24000 ? 2398 : s.fps_den == 1001 && s.fps_num == 30000 ? 2997
+                                                : s.fps_den == 1001 && s.fps_num == 60000 ? 5994 : 0;
+    if (fps_code == 0) report_.note("Kdenlive takes whole frame rates and 23.98, 29.97 and 59.94 only: it warns about this project's rate when it opens it.");
+    const StringView base = s.width == 1920 && s.height == 1080 ? StringView("atsc_1080p_") : s.width == 1280 && s.height == 720 ? StringView("atsc_720p_")
+                          : s.width == 3840 && s.height == 2160 ? StringView("uhd_2160p_") : StringView("custom_");
+    if (!profile_name.append(base) || !profile_name.append_uint(fps_code ? fps_code : s.fps_num)) [[unlikely]] return Status::OutOfMemory;
+  }
   String uuid(a_), docid(a_);
   if (!make_uuid(&uuid, 1)) [[unlikely]] return Status::OutOfMemory;
   const uint32_t media = p_.media_count();
@@ -2023,8 +2075,10 @@ Status Exporter::run() {
       a = b;
       b = r;
     }
+    // The colour space as MLT's own profiles give it: BT.601 below 720 lines, BT.709 from there. MLT converts every frame to it; with
+    // BT.709 in a small project, MLT's colours of BT.601 video come out up to 6 % off the editor's.
     ok = ok && put_attr_int(o, "display_aspect_num", s.width / a) && put_attr_int(o, "display_aspect_den", s.height / a) &&
-         put_attr_int(o, "frame_rate_num", s.fps_num) && put_attr_int(o, "frame_rate_den", s.fps_den) && put_attr_int(o, "colorspace", 709) &&
+         put_attr_int(o, "frame_rate_num", s.fps_num) && put_attr_int(o, "frame_rate_den", s.fps_den) && put_attr_int(o, "colorspace", s.height < 720 ? 601 : 709) &&
          put(o, "/>\n");
   }
   // The bin's producers.
@@ -2122,7 +2176,7 @@ Status Exporter::run() {
   // The bin: the document's properties, its clips and the sequence.
   ok = ok && put(o, " <playlist id=\"main_bin\">\n") && prop(o, "  ", "kdenlive:folder.-1.2", "Sequences") && prop_int(o, "  ", "kdenlive:sequenceFolder", 2) &&
        prop(o, "  ", "kdenlive:docproperties.version", "1.1") && prop(o, "  ", "kdenlive:docproperties.kdenliveversion", "24.12.0") &&
-       prop(o, "  ", "kdenlive:docproperties.uuid", uuid.view()) && prop(o, "  ", "kdenlive:docproperties.activetimeline", uuid.view()) &&
+       prop(o, "  ", "kdenlive:docproperties.uuid", uuid.view()) && prop(o, "  ", "kdenlive:docproperties.profile", profile_name.view()) && prop(o, "  ", "kdenlive:docproperties.activetimeline", uuid.view()) &&
        prop(o, "  ", "kdenlive:docproperties.opensequences", uuid.view()) && prop_int(o, "  ", "kdenlive:docproperties.audioChannels", 2) &&
        prop_int(o, "  ", "kdenlive:docproperties.compositing", 1) && prop_int(o, "  ", "kdenlive:docproperties.seekOffset", 30000) &&
        prop(o, "  ", "kdenlive:docproperties.guidesCategories", "[{\"color\":\"#9b59b6\",\"comment\":\"Category 1\",\"index\":0}]") &&
@@ -2150,8 +2204,11 @@ Status Exporter::run() {
       if (c.transition_frames > 0 && c.transition != TransitionKind::Dissolve && track.kind == TrackKind::Video &&
           (k == 0 || track.clips[k - 1].end() != c.position))
         report_.note("Wipes over the tracks below show as dissolves in Kdenlive.");
-      if (c.fx.brightness != 0 || c.fx.contrast != 0 || c.fx.saturation != 100)
-        report_.note("Brightness, contrast and saturation are written as Kdenlive's Video Equalizer, which works on brightness and colour separately: colours come out close, not the same.");
+      if (c.fx.brightness != 0 || c.fx.contrast != 0 || c.fx.saturation != 100) {
+        const EqSettings e = eq_from_editor(c.fx.brightness, c.fx.contrast, c.fx.saturation);
+        if (e.saturation > 3) report_.note("Saturation times a steep contrast goes beyond Kdenlive's Video Equalizer (300%): those clips come out less colourful.");
+        if (e.brightness < -1 || e.brightness > 1) report_.note("Brightness with this contrast goes beyond Kdenlive's Video Equalizer: those clips come out less bright or dark.");
+      }
     }
     if (track.kind == TrackKind::Video && track.muted) report_.note("Video tracks with their sound off are written with the sound track off.");
   }
