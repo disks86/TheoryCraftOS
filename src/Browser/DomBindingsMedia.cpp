@@ -558,7 +558,13 @@ NATIVE(video_quality_native) {
   return true;
 }
 
-NATIVE(el_capture_stream) { return vm.throw_error(ErrorKind::TypeError, "captureStream is not supported"); }
+NATIVE(el_capture_stream) {
+  (void)args; (void)argc; (void)result;
+  dom::Node* n = node_of(self);   // (a tainted canvas is refused first, as HTML asks: what a stream of it would carry is not the page's to have)
+  if (n && n->is_tag("canvas") && !objs(vm).canvas_origin_clean(n->serial)) [[unlikely]]
+    return throw_dom(vm, "SecurityError", "Failed to execute 'captureStream' on 'HTMLCanvasElement': Canvas is not origin-clean.");
+  return vm.throw_error(ErrorKind::TypeError, "captureStream is not supported");
+}
 
 // --- The 2D context -----------------------------------------------------------------------------------------------------------------
 
@@ -568,6 +574,9 @@ CanvasBitmap* context_bitmap(PageObjects& objects, const Value& self) {
   if (!self.is_object() || self.as_object()->host != &kContextClass) return nullptr;
   return objects.existing_canvas(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(self.as_object()->host_data)));
 }
+
+// The serial of the canvas element a 2D context draws on (the context's host data; see context_bitmap).
+uint32_t context_canvas(const Value& self) { return static_cast<uint32_t>(reinterpret_cast<uintptr_t>(self.as_object()->host_data)); }
 
 #define CTX()                                              \
   PageObjects& objects = objs(vm);                         \
@@ -616,21 +625,34 @@ bool parse_color(StringView text, uint32_t* out) {
   return parse_css_color_alpha(text, out);
 }
 
-// An ImageSource for an <img>, <canvas> or <video> element value.
-bool source_pixels(Vm& vm, const Value& v, ImageSource* src) {
+// An ImageSource for an <img>, <canvas> or <video> element value (an OffscreenCanvas and an ImageBitmap are canvases too). `origin_clean`: are its pixels
+// CORS-same-origin (HTML's "the image argument is not origin-clean": a picture or video of another origin without CORS, or a canvas that is tainted)?
+bool source_pixels(Vm& vm, const Value& v, ImageSource* src, bool* origin_clean) {
+  *origin_clean = false;
   dom::Node* n = node_of(v);
   if (!n || !n->is_element()) return false;
   PageObjects& o = objs(vm);
-  if (n->is_tag("img")) return o.image_pixels(n->serial, src);
-  if (n->is_tag("video")) return o.video_pixels(n->serial, src);
+  if (n->is_tag("img")) return o.image_pixels(n->serial, src, origin_clean);
+  if (n->is_tag("video")) return o.video_pixels(n->serial, src, origin_clean);
   if (n->is_tag("canvas")) {
     flush_gl(impl(vm), n->serial);   // (a WebGL canvas draws lazily)
+    PageObjects::Lock lock(o);
     CanvasBitmap* b = o.existing_canvas(n->serial);
     if (!b) return false;
     *src = b->snapshot();
+    *origin_clean = o.canvas_origin_clean(n->serial);
     return src->valid();
   }
   return false;
+}
+
+// The SecurityError of a read of a tainted canvas.
+bool throw_tainted(Vm& vm, const char* operation) {
+  String m(vm.allocator());
+  m.append("Failed to execute '");
+  m.append(operation);
+  m.append("': The canvas has been tainted by cross-origin data.");
+  return throw_dom(vm, "SecurityError", m.view());
 }
 
 bool is_source_element(const Value& v) {
@@ -639,7 +661,7 @@ bool is_source_element(const Value& v) {
 }
 
 // Reads a fill or stroke style value into a paint. `*valid` is false when it is not one (the assignment is ignored).
-bool read_style(Vm& vm, CanvasBitmap* bm, const Value& v, CanvasPaint* paint, String* normalized, bool* valid) {
+bool read_style(Vm& vm, CanvasBitmap* bm, uint32_t canvas, const Value& v, CanvasPaint* paint, String* normalized, bool* valid) {
   *valid = false;
   DomBindings::Impl& c = impl(vm);
   if (v.is_object()) {
@@ -672,8 +694,15 @@ bool read_style(Vm& vm, CanvasBitmap* bm, const Value& v, CanvasPaint* paint, St
     }
     Value source;
     if (vm.get_plain(o, key_of(vm, "__pat"), &source)) {   // a pattern
+      // (HTML: a pattern made from something that is not origin-clean taints the canvas whose fillStyle or strokeStyle it becomes. It is drawn from its
+      // element as that is now, so the element's state now counts as well as the one the pattern was made with)
+      Value made_clean;
+      const bool pattern_clean = vm.get_plain(o, key_of(vm, "__pclean"), &made_clean) && Vm::to_boolean(made_clean);
       ImageSource src;
-      if (!source_pixels(vm, source, &src)) return true;
+      bool source_clean = false;
+      const bool have = source_pixels(vm, source, &src, &source_clean);
+      if (!pattern_clean || (have && !source_clean)) objs(vm).taint_canvas(canvas);
+      if (!have) return true;
       Value rx, ry;
       vm.get_plain(o, key_of(vm, "__rx"), &rx);
       vm.get_plain(o, key_of(vm, "__ry"), &ry);
@@ -786,7 +815,7 @@ HostClass::Set ctx_set(Vm& vm, JsObject* o, JsString* key, const Value& value) {
     CanvasPaint p;
     bool valid;
     String normalized(vm.allocator());
-    if (!read_style(vm, bm, value, &p, &normalized, &valid)) [[unlikely]] return HostClass::Set::Threw;
+    if (!read_style(vm, bm, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(o->host_data)), value, &p, &normalized, &valid)) [[unlikely]] return HostClass::Set::Threw;
     if (valid) {
       (IS("fillStyle") ? s.fill : s.stroke) = p;
       if (p.kind != CanvasPaint::Kind::Solid) vm.define(o, key_of(vm, IS("fillStyle") ? "__fs" : "__ss"), value, 0);
@@ -1020,8 +1049,13 @@ NATIVE(ctx_create_pattern) {
   } else {
     return throw_dom(vm, "SyntaxError", "The repetition mode is not valid.");
   }
+  // (its origin-clean flag is that of the picture as it is now; one not loaded yet has no pixels of anybody)
+  ImageSource now;
+  bool clean = false;
+  const bool loaded = source_pixels(vm, args[0], &now, &clean);
   JsObject* p = vm.new_object(c.pattern_proto);
   vm.define(p, key_of(vm, "__pat"), args[0], 0);
+  vm.define(p, key_of(vm, "__pclean"), bool_value(!loaded || clean), 0);
   vm.define(p, key_of(vm, "__rx"), bool_value(rx), 0);
   vm.define(p, key_of(vm, "__ry"), bool_value(ry), 0);
   *result = Value::make_object(p);
@@ -1703,7 +1737,8 @@ NATIVE(ctx_draw_image) {
     if (!finite(v[i - 1])) return true;
   }
   ImageSource src;
-  if (!source_pixels(vm, source, &src)) {
+  bool clean = false;
+  if (!source_pixels(vm, source, &src, &clean)) {
     dom::Node* n = node_of(source);
     if (n && n->is_tag("img")) {
       PageObjects::ImageState st(vm.allocator());
@@ -1713,9 +1748,11 @@ NATIVE(ctx_draw_image) {
     return true;   // (not there yet: nothing to draw)
   }
   const double iw = src.width, ih = src.height;
+  if (argc == 9 && (v[2] == 0 || v[3] == 0)) return true;   // (a source rectangle of no size paints nothing, and taints nothing)
   if (argc == 3) bm->draw_image(src, 0, 0, iw, ih, v[0], v[1], iw, ih);
   else if (argc == 5) bm->draw_image(src, 0, 0, iw, ih, v[0], v[1], v[2], v[3]);
   else bm->draw_image(src, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+  if (!clean) objects.taint_canvas(context_canvas(self));   // (HTML: once something not origin-clean is drawn, the canvas is never clean again)
   objects.mark_dirty();
   return true;
 }
@@ -1766,6 +1803,7 @@ NATIVE(ctx_get_image_data) {
   if (w < 0) { x += w; w = -w; }
   if (h < 0) { y += h; h = -h; }
   if (w < 1 || h < 1) [[unlikely]] return throw_dom(vm, "IndexSizeError", "The source width or height is zero.");
+  if (!objects.canvas_origin_clean(context_canvas(self))) [[unlikely]] return throw_tainted(vm, "getImageData' on 'CanvasRenderingContext2D");
   if (w * h > 8.0 * 1024 * 1024) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "The image data is too large.");
   const uint32_t iw = static_cast<uint32_t>(w), ih = static_cast<uint32_t>(h);
   List<uint32_t> pixels(vm.allocator());
@@ -1871,6 +1909,7 @@ bool canvas_encode(Vm& vm, dom::Node* n, StringView type, double quality, ByteBu
   flush_gl(impl(vm), n->serial);
   PageObjects& objects = objs(vm);
   PageObjects::Lock lock(objects);
+  if (!objects.canvas_origin_clean(n->serial)) [[unlikely]] return false;   // (the callers have thrown already; nothing of a tainted canvas is ever written out)
   CanvasBitmap* bm = objects.canvas(n->serial, attribute_size(n, "width", 300), attribute_size(n, "height", 150));
   if (!bm) return false;
   const ImageSource src = bm->snapshot();
@@ -1922,6 +1961,7 @@ NATIVE(canvas_to_data_url) {
   dom::Node* n = this_node(vm, self);
   if (!n) return false;
   if (!n->is_tag("canvas")) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "toDataURL is not a function");
+  if (!objs(vm).canvas_origin_clean(n->serial)) [[unlikely]] return throw_dom(vm, "SecurityError", "Failed to execute 'toDataURL' on 'HTMLCanvasElement': Tainted canvases may not be exported.");
   String type(vm.allocator());
   if (argc > 0 && !args[0].is_nullish() && !arg_text(vm, args[0], &type)) return false;
   double quality = -1;
@@ -1944,6 +1984,7 @@ NATIVE(canvas_to_blob) {
   const Value callback = arg_at(args, argc, 0);
   if (!Vm::is_callable(callback)) [[unlikely]]
     return vm.throw_error(ErrorKind::TypeError, "Failed to execute 'toBlob' on 'HTMLCanvasElement': The callback provided as parameter 1 is not a function.");
+  if (!objs(vm).canvas_origin_clean(n->serial)) [[unlikely]] return throw_dom(vm, "SecurityError", "Failed to execute 'toBlob' on 'HTMLCanvasElement': Tainted canvases may not be exported.");
   String type(vm.allocator());
   if (argc > 1 && !args[1].is_nullish() && !arg_text(vm, args[1], &type)) return false;
   ByteBuffer bytes(vm.allocator());
@@ -1962,6 +2003,44 @@ NATIVE(canvas_to_blob) {
   return vm.call(hook, Value(), given, 3, &ignored);
 }
 
+// OffscreenCanvas.transferToImageBitmap() (HTML): a new ImageBitmap gets the pixels, and the canvas a transparent black bitmap of the same size. The bitmap is
+// origin-clean only if the canvas was (so a tainted canvas cannot be laundered through it). Scripts' ImageBitmaps are canvases that draw off the page.
+NATIVE(offscreen_transfer) {
+  (void)self;
+  DomBindings::Impl& c = impl(vm);
+  const Value canvas = arg_at(args, argc, 0);
+  dom::Node* n = node_of(canvas);
+  if (!n || !n->is_tag("canvas")) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  Value kind;
+  if (!vm.get_plain(canvas.as_object(), key_of(vm, "__ctxkind"), &kind) || !kind.is_string()) [[unlikely]]
+    return throw_dom(vm, "InvalidStateError", "Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': Cannot transfer an ImageBitmap from an OffscreenCanvas with no context");
+  const uint32_t w = attribute_size(n, "width", 300), h = attribute_size(n, "height", 150);
+  dom::Node* copy = c.doc.create_element("canvas");
+  if (!copy) [[unlikely]] return throw_dom_error(vm, dom::DomError::OutOfMemory);
+  String text(vm.allocator());
+  text.append_uint(w);
+  dom::set_attribute(copy, "width", text.view());
+  text.clear();
+  text.append_uint(h);
+  dom::set_attribute(copy, "height", text.view());
+  flush_gl(c, n->serial);
+  PageObjects& objects = objs(vm);
+  PageObjects::Lock lock(objects);
+  if (w != 0 && h != 0) {
+    CanvasBitmap* from = objects.canvas(n->serial, w, h);
+    CanvasBitmap* to = objects.canvas(copy->serial, w, h);
+    if (!from || !to) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+    const ImageSource pixels = from->snapshot();
+    if (!pixels.valid()) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+    to->put_image_data(pixels, 0, 0, 0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h));
+    if (kind.as_string()->view().equals("2d")) from->clear_pixels();   // (a WebGL drawing buffer is kept: see docs/WebBrowser.md, preserveDrawingBuffer)
+  }
+  if (!objects.canvas_origin_clean(n->serial)) objects.taint_canvas(copy->serial);
+  objects.mark_dirty();
+  *result = node_value(c, copy);
+  return true;
+}
+
 NATIVE(offscreen_canvas_constructor) {
   (void)self;
   DomBindings::Impl& c = impl(vm);
@@ -1976,6 +2055,8 @@ NATIVE(offscreen_canvas_constructor) {
   text.append_uint(static_cast<uint64_t>(h > 0 ? h : 0));
   dom::set_attribute(canvas, "height", text.view());
   *result = node_value(c, canvas);
+  // (it is an OffscreenCanvas to scripts: convertToBlob, transferToImageBitmap, instanceof; the prelude gives that prototype the canvas's width and height)
+  if (result->is_object() && c.offscreen_canvas_proto) result->as_object()->proto = c.offscreen_canvas_proto;
   return true;
 }
 
@@ -1986,6 +2067,7 @@ bool install_media(DomBindings::Impl& c) {
   JsObject* g = vm.global();
   JsObject* ep = c.element_proto;
   vm.define_native(g, "__video_quality", video_quality_native, 1);
+  vm.define_native(g, "__offscreen_transfer", offscreen_transfer, 1);
   vm.define_native(ep, "play", el_play, 0);
   vm.define_native(ep, "pause", el_pause, 0);
   vm.define_native(ep, "load", el_load, 0);
@@ -2075,13 +2157,14 @@ bool install_media(DomBindings::Impl& c) {
   };
   for (const Method& m : kMethods) vm.define_native(p, m.name, m.fn, m.arity);
   make_class("CanvasRenderingContext2D", [](Vm& v, const Value&, const Value*, uint32_t, Value*) { return v.throw_error(ErrorKind::TypeError, "Illegal constructor"); }, p, 0);
-  make_class("OffscreenCanvas", offscreen_canvas_constructor, vm.new_plain(), 2);
+  c.offscreen_canvas_proto = vm.new_plain();
+  make_class("OffscreenCanvas", offscreen_canvas_constructor, c.offscreen_canvas_proto, 2);
   return !vm.halted();
 }
 
 JsObject* make_byte_array(DomBindings::Impl& c, StringView bytes) { return make_bytes(c, bytes, false); }
 
-bool media_source_pixels(Vm& vm, const Value& v, ImageSource* src) { return source_pixels(vm, v, src); }
+bool media_source_pixels(Vm& vm, const Value& v, ImageSource* src, bool* origin_clean) { return source_pixels(vm, v, src, origin_clean); }
 
 bool byte_array_bytes(const Value& v, StringView* out) {
   ArrayView<uint8_t> bytes;

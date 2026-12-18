@@ -52,6 +52,7 @@ struct WebBrowser::Fetched {
   String headers;   // the response's header lines as the server sent them ("Name: value\r\n" each; empty for files and built-in pages)
   ByteBuffer body;
   uint32_t status = 0;
+  bool left_origin = false;   // a redirect took it to another origin than that of `address` (browser::NetResponse::left_origin)
 };
 
 namespace {
@@ -1159,6 +1160,7 @@ bool WebBrowser::fetch(StringView address, Fetched* page, uint64_t limit, bool s
     return false;
   }
   if (!result.url.empty()) page->address.assign(result.url.view());
+  page->left_origin = result.left_origin;
   StringView type;
   browser::header_value(result.headers.view(), "Content-Type", &type);
   page->type.assign(type);
@@ -1910,10 +1912,23 @@ void WebBrowser::on_toggle_dark(void* self, Control&) {
 
 bool WebBrowser::Env::fetch_bytes(StringView address, uint64_t limit, ByteBuffer* out) { return owner_.fetch_subresource(address, limit, out); }
 
+// An element's resource. Without crossorigin it is the browser's own load (from the downloads started ahead, as fetch_bytes()): CORS-same-origin when the
+// address is of the page's origin and no redirect took it elsewhere. With crossorigin it is a CORS request, made now (an answer fetched ahead without CORS is
+// not one the server meant for a CORS request: Vary: Origin), whose answer is checked.
+bool WebBrowser::Env::fetch_element(const browser::ElementFetch& request, ByteBuffer* out, bool* cors_same_origin) {
+  *cors_same_origin = false;
+  if (request.cors != browser::CorsSetting::None) return IPageEnvironment::fetch_element(request, out, cors_same_origin);
+  bool left_origin = true;
+  if (!owner_.fetch_subresource(request.address, request.limit, out, &left_origin)) return false;
+  *cors_same_origin = !left_origin && browser::same_origin_address(owner_.allocator(), request.page_address, request.address);
+  return true;
+}
+
 // The answer for a subresource: a download that was started ahead of time is used (and waited for, up to the time limit); anything else is fetched here.
-bool WebBrowser::fetch_subresource(StringView address, uint64_t limit, ByteBuffer* body) {
+bool WebBrowser::fetch_subresource(StringView address, uint64_t limit, ByteBuffer* body, bool* left_origin) {
   ByteBuffer got(allocator());
-  switch (prefetcher_.take(address, kSubresourceTimeoutMs + 2000, &got)) {
+  bool left = false;
+  switch (prefetcher_.take(address, kSubresourceTimeoutMs + 2000, &got, &left)) {
     case browser::ResourcePrefetcher::Result::Hit: break;
     case browser::ResourcePrefetcher::Result::Failed: return false;
     case browser::ResourcePrefetcher::Result::Miss: {
@@ -1921,18 +1936,21 @@ bool WebBrowser::fetch_subresource(StringView address, uint64_t limit, ByteBuffe
       f.address.assign(address);
       if (!fetch(address, &f, kMaxFileBytes, true) || f.status >= 400) return false;
       if (!got.append(f.body.view())) [[unlikely]] return false;
+      left = f.left_origin;
       break;
     }
   }
+  if (left_origin) *left_origin = left;
   return got.size() <= limit && body->append(got.view());
 }
 
 // Runs on a download thread: fetches like fetch_subresource() would, without the prefetcher.
-bool WebBrowser::prefetch_one(void* self, StringView address, ByteBuffer* body) {
+bool WebBrowser::prefetch_one(void* self, StringView address, ByteBuffer* body, bool* left_origin) {
   auto* b = static_cast<WebBrowser*>(self);
   Fetched f(b->allocator());
   f.address.assign(address);
   if (!b->fetch(address, &f, kMaxFileBytes, true) || f.status >= 400) return false;
+  *left_origin = f.left_origin;
   return body->append(f.body.view());
 }
 

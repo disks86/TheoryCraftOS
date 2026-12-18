@@ -236,13 +236,53 @@ it, on the same stack. Those beyond that stay empty. So does an `<iframe>` whose
 
 `toDataURL()` and `toBlob()` write PNG (by default and for types it does not write), JPEG (with its quality), WebP and BMP. `toBlob()` writes the file when it is
 called, and gives its callback a `Blob` of it from a task of its own, after the script that asked has ended; a canvas with a width or height of 0 gives `null` (and
-`toDataURL()` gives `data:,`). Canvases are not marked as tainted by pictures from other origins, so neither throws a `SecurityError`: an open gap.
+`toDataURL()` gives `data:,`).
+
+## Pixels of other origins (the origin-clean flag)
+
+A canvas is origin-clean until something that is not CORS-same-origin is drawn on it, and then it stays tainted for good (resizing, `reset()` and clearing do not
+undo it). Its pixels then do not leave it: `getImageData()`, `toDataURL()`, `toBlob()`, `OffscreenCanvas.convertToBlob()` (it rejects), `captureStream()`, WebGL's
+`readPixels()`, and WebGL `texImage2D`/`texSubImage2D` and WebGPU `copyExternalImageToTexture` of a tainted source all throw a `SecurityError`.
+
+- What taints: `drawImage` of an `<img>`, `<video>`, SVG `<image>`, canvas, `ImageBitmap` or `OffscreenCanvas` that is not clean (a call with an empty source
+  rectangle draws nothing and does not taint), and a pattern made from one, once it is set as `fillStyle` or `strokeStyle`. An `ImageBitmap`
+  (`createImageBitmap`, `transferToImageBitmap`) is an offscreen canvas of its own and carries the flag of what it was made from.
+- What is clean: a resource of the page's origin that never left it on a redirect, a CORS answer that passed the check (`crossorigin`), and `data:` and `blob:`
+  addresses of the page. A page loaded from a file has an opaque origin, so pictures of files taint its canvases (as in other browsers).
+- An SVG picture is drawn without fetching anything it refers to, and with no scripts, so its flag is that of the SVG file. `<foreignObject>` in it does not change that.
+- The flag is kept per element (`PageObjects::CanvasSlot::origin_clean`); pictures and videos remember whether their answer was CORS-same-origin
+  (`CachedImage::cors_same_origin`, `VideoSlot::cors_same_origin`, and every segment of a DASH stream).
+- Workers have the same offscreen canvases. Their `createImageBitmap` of a `Blob` decodes it as a page does. An opaque `fetch()` answer reads as empty, so it gives no
+  pixels.
+
+### `crossorigin`
+
+`crossorigin` on `<img>`, `<video>`, `<audio>`, `<script>` and `<link>` (style sheets) makes the fetch a CORS request (`Browser/ElementFetch.hpp`,
+`element_fetch_options`). Without it the element's fetch is no-cors and sends credentials. `anonymous` (and the empty or an unknown value) is CORS with credentials only
+to the page's own origin. `use-credentials` is CORS with credentials, and needs `Access-Control-Allow-Credentials: true` and the exact origin. A request sends `Origin`. A
+resource whose CORS check fails is not used and its element fires `error`: a script does not run, a style sheet does not apply. A picture whose `crossorigin` changes is
+fetched again. The picture cache is keyed by the address and the CORS mode (the `Vary: Origin` case), and the browser's prefetcher, which fetches no-cors, never
+answers a CORS request.
+
+Redirects follow the Fetch standard (`fetch_resource`):
+
+- Once a request has been to another origin, a no-cors answer is opaque (tainting), even when it comes back to the page's origin.
+- A CORS request checks every redirect answer once it is cross-origin. After a redirect between two other origins, it sends `Origin: null`, which the
+  final answer must allow.
+- A CORS redirect to an address with a user name or password is a network error.
+
+A service worker's answer counts as what it is: one it makes is the page's own, a CORS answer is clean, and an opaque answer taints. An opaque answer to a CORS
+request is a network error (the element fires `error`).
+
+Open gaps: a cross-origin classic script that is not CORS-same-origin still reports its errors in full to `window.onerror` (no "muted errors"). An opaque answer a
+service worker passes on to a picture has an empty body, so the picture fails instead of loading tainted. `transferToImageBitmap` of a WebGL canvas keeps its drawing
+buffer (`preserveDrawingBuffer: false` is not done anywhere). `ImageBitmapRenderingContext.transferFromImageBitmap` is not there.
 
 ## The self-test in the kernel
 
 `tests/browser_qemu.sh` builds a kernel with `TCOS_BROWSER_SELFTEST` and runs it under QEMU (`scripts/qemu-run.py`). The kernel writes the test pages of
 `src/Desktop/BrowserSelfTest.cpp` to `/AppStore/WebBrowser/SelfTest` and opens each in a browser window, as a user would: event handlers, form controls, fixed and sticky
-boxes, `<foreignObject>` and pictures far from the window. A page checks itself with its scripts and prints `selftest: ok ...` or `selftest: fail ...`; what it needs a
+boxes, `<foreignObject>`, pictures far from the window and the origin-clean flag of canvases (a picture of a file taints). A page checks itself with its scripts and prints `selftest: ok ...` or `selftest: fail ...`; what it needs a
 person for it asks for on its console (`selftest: do click 120 45`, `do type hi`, `do key enter`, `do wheel 200 200 -10`), and the kernel does it with the mouse and
 keyboard of the page view. A page also fails when it reports a script error, or does not end within two minutes. Nothing is fetched from the network.
 

@@ -30,6 +30,13 @@ class IScriptRunner {
  public:
   // The text of the index-th <script src=...> of the page (counting them in the order the page names them; `src` as written); empty if it cannot be had.
   virtual StringView external(uint32_t index, StringView src) = 0;
+  // The same, given the element (its crossorigin attribute decides whether the request is a CORS one). The default asks external().
+  virtual StringView external_script(Node* script, uint32_t index, StringView src) {
+    (void)script;
+    return external(index, src);
+  }
+  // An external script was run, or could not be had: the runner fires load or error at its element (HTML, "execute the script element").
+  virtual void external_done(Node* script, uint32_t index) { (void)script; (void)index; }
   // A <script src defer>: true if the runner runs it itself once the whole page is read (external() gives its text then). False: it is run in its place.
   virtual bool defer(Node* script, uint32_t index) { (void)script; (void)index; return false; }
   // Runs one script (`script` is its element, already in the tree). What it wrote with document.write is appended to *written.

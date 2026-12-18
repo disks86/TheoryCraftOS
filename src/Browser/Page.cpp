@@ -47,6 +47,8 @@ class Page::FrameEnv final : public IPageEnvironment {
   FrameEnv(Page& owner, uint32_t serial) : owner_(owner), serial_(serial) {}
   bool fetch_text(StringView address, uint64_t limit, String* text) override { return owner_.env_.fetch_text(address, limit, text); }
   bool fetch_bytes(StringView address, uint64_t limit, ByteBuffer* out) override { return owner_.env_.fetch_bytes(address, limit, out); }
+  // (the request names the frame's page: its origin decides, not that of the page around it)
+  bool fetch_element(const ElementFetch& request, ByteBuffer* out, bool* cors_same_origin) override { return owner_.env_.fetch_element(request, out, cors_same_origin); }
   UniquePointer<IVideoClip> open_video(UniquePointer<ByteBuffer> data) override { return owner_.env_.open_video(util::move(data)); }
   UniquePointer<IVideoClip> open_audio(UniquePointer<ByteBuffer> data) override { return owner_.env_.open_audio(util::move(data)); }
   UniquePointer<media::IByteSource> open_source(StringView address) override { return owner_.env_.open_source(address); }
@@ -326,6 +328,14 @@ class PageObjectEnv final : public IObjectEnvironment {
  public:
   explicit PageObjectEnv(Page& page) : page_(page) {}
   bool fetch_bytes(StringView address, uint64_t limit, ByteBuffer* out) override { return page_.sw_fetch_bytes(address, "image", limit, out); }
+  bool fetch_element(const ElementFetch& request, ByteBuffer* out, bool* cors_same_origin) override { return page_.fetch_element(request, out, cors_same_origin); }
+  // A file read while it plays is that very address (IPageLoader::open_source follows no redirect): it is CORS-same-origin if the address is of the page's
+  // origin. One of another origin asked for with crossorigin is fetched whole instead, so that its answer can be checked.
+  UniquePointer<media::IByteSource> open_element_source(const ElementFetch& request, bool* cors_same_origin) override {
+    *cors_same_origin = page_.same_origin_as_page(request.address);
+    if (request.cors != CorsSetting::None && !*cors_same_origin) return UniquePointer<media::IByteSource>();
+    return page_.environment().open_source(request.address);
+  }
   UniquePointer<IVideoClip> open_video(UniquePointer<ByteBuffer> data) override { return page_.environment().open_video(util::move(data)); }
   UniquePointer<IVideoClip> open_audio(UniquePointer<ByteBuffer> data) override { return page_.environment().open_audio(util::move(data)); }
   UniquePointer<media::IByteSource> open_source(StringView address) override { return page_.environment().open_source(address); }
@@ -388,6 +398,52 @@ bool Page::sw_fetch_bytes(StringView address, StringView destination, uint64_t l
     }
   }
   return env_.fetch_bytes(address, limit, out);
+}
+
+bool IPageEnvironment::fetch_element(const ElementFetch& request, ByteBuffer* out, bool* cors_same_origin) {
+  *cors_same_origin = false;
+  if (request.cors == CorsSetting::None) return fetch_bytes(request.address, request.limit, out);
+  allocators::IAllocator& allocator = out->allocator();
+  String origin(allocator);
+  page_origin_of(allocator, request.page_address, &origin);
+  FetchOptions options;
+  element_fetch_options(request, origin.view(), &options);
+  options.now_ms = now_ms();
+  NetResponse response(allocator);
+  if (!http_request(options, &response) || response.status >= 400 || response.body.size() > request.limit) [[unlikely]] return false;
+  *cors_same_origin = element_answer_clean(response);
+  return out->append(response.body.view());
+}
+
+bool Page::same_origin_as_page(StringView address) { return same_origin_address(allocator_, address_.view(), address); }
+
+bool Page::fetch_element(const ElementFetch& request, ByteBuffer* out, bool* cors_same_origin) {
+  *cors_same_origin = false;
+  ElementFetch mine = request;
+  mine.page_address = address_.view();
+  if (sw_client_ != 0 && (request.address.starts_with("http://") || request.address.starts_with("https://"))) {
+    if (ServiceWorkerHub* hub = env_.service_workers()) {   // (the worker is told the request as the element makes it: no-cors, or CORS with its credentials)
+      String origin(allocator_);
+      page_origin_of(allocator_, address_.view(), &origin);
+      FetchOptions options;
+      element_fetch_options(mine, origin.view(), &options);
+      if (request.cors == CorsSetting::None) {   // (a worker sees a no-cors request of the page, not the browser's own load)
+        options.mode = FetchOptions::Mode::NoCors;
+        options.page_address = address_.view();
+      }
+      options.now_ms = env_.now_ms();
+      NetResponse response(allocator_);
+      switch (hub->intercept(sw_client_, options, request.destination, false, &response)) {
+        case ServiceWorkerHub::Intercept::Responded:
+          if (response.status >= 400 || response.body.size() > request.limit) [[unlikely]] return false;
+          *cors_same_origin = element_answer_clean(response);
+          return out->append(response.body.view());
+        case ServiceWorkerHub::Intercept::Failed: return false;
+        case ServiceWorkerHub::Intercept::Pass: break;
+      }
+    }
+  }
+  return env_.fetch_element(mine, out, cors_same_origin);
 }
 
 bool Page::fetch_text_via_sw(StringView address, const char* destination, uint64_t limit, String* text) {
@@ -634,9 +690,45 @@ StringView Page::external(uint32_t index, StringView src) {
     if (scripts_[i].serial == index + 1) return scripts_[i].text.view();
   Fetched f(allocator_);
   f.serial = index + 1;
-  if (resolve(src, &f.address)) fetch_text_via_sw(f.address.view(), "script", kMaxScriptBytes, &f.text);
+  if (resolve(src, &f.address)) f.ok = fetch_text_via_sw(f.address.view(), "script", kMaxScriptBytes, &f.text);
   if (!scripts_.push_back(util::move(f))) return StringView();
   return scripts_[scripts_.count() - 1].text.view();
+}
+
+// A <script src crossorigin> is fetched with a CORS request (credentials as the attribute says); a server of another origin that does not allow the page
+// gets the script refused: it does not run, and the element gets an error event. Without the attribute it is fetched as any script (external()).
+StringView Page::external_script(dom::Node* script, uint32_t index, StringView src) {
+  const CorsSetting cors = cors_setting_of(script);
+  if (cors == CorsSetting::None || index >= kMaxExternalScripts) return external(index, src);
+  for (uint64_t i = 0; i < scripts_.count(); ++i)
+    if (scripts_[i].serial == index + 1) return scripts_[i].text.view();
+  Fetched f(allocator_);
+  f.serial = index + 1;
+  if (resolve(src, &f.address)) {
+    ElementFetch request;
+    request.address = f.address.view();
+    request.cors = cors;
+    request.destination = "script";
+    request.limit = kMaxScriptBytes;
+    ByteBuffer body(allocator_);
+    bool clean = false;
+    if (f.address.view().starts_with("data:")) {   // (a data: script is the page's own: no request leaves the page)
+      String type(allocator_);
+      f.ok = decode_data_url(allocator_, f.address.view(), &type, &body);
+    } else {
+      f.ok = fetch_element(request, &body, &clean);
+    }
+    if (f.ok && !f.text.assign(StringView(body.view()))) [[unlikely]] f.ok = false;
+    if (!f.ok) f.text.clear();
+  }
+  if (!scripts_.push_back(util::move(f))) return StringView();
+  return scripts_[scripts_.count() - 1].text.view();
+}
+
+void Page::external_done(dom::Node* script, uint32_t index) {
+  bool ok = false;
+  for (const Fetched& f : scripts_.view()) ok = ok || (f.serial == index + 1 && f.ok);
+  if (bindings_) fire(script, ok ? "load" : "error", false);
 }
 
 bool Page::defer(dom::Node* script, uint32_t index) { return index < kMaxExternalScripts && deferred_.push_back(Deferred{script->serial, index}); }
@@ -648,11 +740,13 @@ void Page::run_deferred_scripts() {
     dom::Node* script = doc_.by_serial(deferred_[i].script);
     StringView src;
     if (!script || !dom::get_attribute(script, "src", &src)) continue;
-    const StringView source = external(deferred_[i].index, src);
-    if (source.empty()) continue;
-    running_deferred_ = true;
-    run(script, source, &written);
-    running_deferred_ = false;
+    const StringView source = external_script(script, deferred_[i].index, src);
+    if (!source.empty()) {
+      running_deferred_ = true;
+      run(script, source, &written);
+      running_deferred_ = false;
+    }
+    external_done(script, deferred_[i].index);
   }
   deferred_.clear();
 }
@@ -765,8 +859,24 @@ void Page::fetch_pending_styles() {
     Fetched f(allocator_);
     f.serial = n->serial;
     String text(allocator_);
-    if (resolve(href, &f.address) && fetch_text_via_sw(f.address.view(), "style", kMaxStyleSheetBytes, &text) &&
-        !rebase_css_urls(allocator_, text.view(), f.address.view(), &f.text)) [[unlikely]] note_error("Out of memory reading a style sheet");
+    if (resolve(href, &f.address)) {
+      // (<link crossorigin>: a CORS request, whose sheet is not applied when the server of another origin does not allow the page)
+      const CorsSetting cors = cors_setting_of(n);
+      if (cors == CorsSetting::None || f.address.view().starts_with("data:")) {
+        f.ok = fetch_text_via_sw(f.address.view(), "style", kMaxStyleSheetBytes, &text);
+      } else {
+        ElementFetch request;
+        request.address = f.address.view();
+        request.cors = cors;
+        request.destination = "style";
+        request.limit = kMaxStyleSheetBytes;
+        ByteBuffer body(allocator_);
+        bool clean = false;
+        f.ok = fetch_element(request, &body, &clean) && text.assign(StringView(body.view()));
+      }
+      if (f.ok && !rebase_css_urls(allocator_, text.view(), f.address.view(), &f.text)) [[unlikely]] note_error("Out of memory reading a style sheet");
+    }
+    objects_.queue_event(n->serial, f.ok ? "load" : "error");   // (fired with the objects' events, as a task: styles are being worked out now)
     sheets_.push_back(util::move(f));   // (even an empty answer: it is not asked for again)
   }
 }
@@ -4994,6 +5104,8 @@ class Page::WorkerEnv final : public IPageEnvironment {
   explicit WorkerEnv(Page& owner) : owner_(owner) {}
   bool fetch_text(StringView address, uint64_t limit, String* text) override { return owner_.env_.fetch_text(address, limit, text); }
   bool fetch_bytes(StringView address, uint64_t limit, ByteBuffer* out) override { return owner_.env_.fetch_bytes(address, limit, out); }
+  // (the request names the worker's address: its origin decides)
+  bool fetch_element(const ElementFetch& request, ByteBuffer* out, bool* cors_same_origin) override { return owner_.env_.fetch_element(request, out, cors_same_origin); }
   UniquePointer<IVideoClip> open_video(UniquePointer<ByteBuffer> data) override { return owner_.env_.open_video(util::move(data)); }
   UniquePointer<IVideoClip> open_audio(UniquePointer<ByteBuffer> data) override { return owner_.env_.open_audio(util::move(data)); }
   UniquePointer<media::IByteSource> open_source(StringView address) override { return owner_.env_.open_source(address); }
@@ -5194,6 +5306,8 @@ void Page::worker_pump() {
       if (engine_) w->page->engine_->vm().set_skew(engine_->vm().skew());
       w->page->run_due_timers(now);
       w->page->load_canvas_fonts();
+      // (a worker draws nothing, but its pictures are fetched and decoded as a page's are: createImageBitmap of a Blob waits for one)
+      if (w->page->doc_.version() != w->page->settled_version_) w->page->settle();
     }
     if (w->closed && !w->close_told) {
       w->close_told = true;

@@ -160,7 +160,9 @@ NATIVE(gpu_present) {
   return true;
 }
 
-bool pixels_of(Vm& vm, const Value& source, List<uint8_t>* out, uint32_t* w, uint32_t* h) {
+// The RGBA pixels of a copyExternalImageToTexture source. False with *tainted set for one that is not CORS-same-origin (WebGPU throws a SecurityError).
+bool pixels_of(Vm& vm, const Value& source, List<uint8_t>* out, uint32_t* w, uint32_t* h, bool* tainted) {
+  *tainted = false;
   ArrayView<uint8_t> raw;
   if (source.is_object()) {
     Value dv, wv, hv;
@@ -175,7 +177,12 @@ bool pixels_of(Vm& vm, const Value& source, List<uint8_t>* out, uint32_t* w, uin
     }
   }
   ImageSource src;
-  if (!media_source_pixels(vm, source, &src)) return false;
+  bool clean = false;
+  if (!media_source_pixels(vm, source, &src, &clean)) return false;
+  if (!clean) [[unlikely]] {
+    *tainted = true;
+    return false;
+  }
   *w = src.width;
   *h = src.height;
   if (!out->reserve(uint64_t{src.width} * src.height * 4)) [[unlikely]] return false;
@@ -569,7 +576,13 @@ NATIVE(gpu_call) {
       // (tex, mip, x, y, layer, source, flipY, premultiply)
       List<uint8_t> px(vm.allocator());
       uint32_t w = 0, h = 0;
-      if (!pixels_of(vm, a.at(5), &px, &w, &h)) { d->error.assign("could not read the pixels of the source"); *result = bool_value(false); break; }
+      bool tainted = false;
+      if (!pixels_of(vm, a.at(5), &px, &w, &h, &tainted)) {
+        if (tainted) [[unlikely]] return throw_dom(vm, "SecurityError", "Failed to execute 'copyExternalImageToTexture' on 'GPUQueue': The source is not origin-clean.");
+        d->error.assign("could not read the pixels of the source");
+        *result = bool_value(false);
+        break;
+      }
       *result = bool_value(d->copy_external(a.u32(0), a.u32(1), a.u32(2), a.u32(3), a.u32(4), ConstByteView(px.view().data(), px.count()), w, h, a.flag(6), a.flag(7)));
       break;
     }

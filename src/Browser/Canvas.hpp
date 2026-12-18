@@ -254,6 +254,8 @@ class CanvasBitmap {
   bool put_image_data(const ImageSource& source, int32_t dx, int32_t dy, int32_t dirty_x, int32_t dirty_y, int32_t dirty_w, int32_t dirty_h);
   // The pixels as they are now (flattens first).
   ImageSource snapshot();
+  // Makes every pixel transparent black, whatever the clip; the state (transform, styles, clip) and the path stay (OffscreenCanvas.transferToImageBitmap()).
+  void clear_pixels() { clear_all(); }
   // A picture held for createPattern(); returns its id (0 if memory ran out).
   uint32_t add_pattern(const ImageSource& source);
 

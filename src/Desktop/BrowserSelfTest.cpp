@@ -192,8 +192,52 @@ addEventListener('load', async () => {
 });
 </script>)HTML";
 
+// The origin-clean flag of canvases, in a page of the disk (whose origin is opaque, as in other browsers): a picture of a file taints a canvas, and then
+// its pixels do not leave it (getImageData, toDataURL, toBlob, WebGL); data: and blob: pictures the page made stay clean; a CORS request to a file fails.
+constexpr StringView kCanvasTaint = R"HTML(<!doctype html><meta charset=utf-8><title>Canvas taint</title>
+<body style="margin:0;font:16px sans-serif"><img id=file src="taint-picture.svg" width=40 height=40>
+<script>HARNESS
+const picture = (src, cors) => new Promise(r => { const i = new Image(); if (cors) i.crossOrigin = cors; i.onload = () => r(i); i.onerror = () => r(null); i.src = src });
+const canvasOf = src => { const c = document.createElement('canvas'); c.width = 8; c.height = 8; if (src) c.getContext('2d').drawImage(src, 0, 0); return c };
+const error = f => { try { f() } catch (e) { return e.name } return 'none' };
+addEventListener('load', async () => {
+  const own = canvasOf(); own.getContext('2d').fillStyle = '#0f0'; own.getContext('2d').fillRect(0, 0, 8, 8);
+  const data = await picture(own.toDataURL());
+  check('a data: picture leaves the canvas clean', data && error(() => canvasOf(data).getContext('2d').getImageData(0, 0, 1, 1)) === 'none', data);
+  const blob = await new Promise(r => own.toBlob(r));
+  const fromBlob = await picture(URL.createObjectURL(blob));
+  const px = fromBlob && Array.from(canvasOf(fromBlob).getContext('2d').getImageData(0, 0, 1, 1).data).join();
+  check('a blob: picture of the page leaves the canvas clean', px === '0,255,0,255', px);
+  const file = document.getElementById('file');
+  check('the picture of a file loaded', await until(() => file.complete && file.naturalWidth > 0, 10000), file.naturalWidth);
+  const tainted = canvasOf(file);
+  check('getImageData throws SecurityError', error(() => tainted.getContext('2d').getImageData(0, 0, 1, 1)) === 'SecurityError', '');
+  check('toDataURL throws SecurityError', error(() => tainted.toDataURL()) === 'SecurityError', '');
+  check('toBlob throws SecurityError', error(() => tainted.toBlob(() => {})) === 'SecurityError', '');
+  check('a canvas drawn from it is tainted', error(() => canvasOf(tainted).toDataURL()) === 'SecurityError', '');
+  tainted.width = 4;
+  check('it stays tainted when resized', error(() => tainted.toDataURL()) === 'SecurityError', '');
+  const bitmap = await createImageBitmap(file);
+  check('an ImageBitmap of it taints', error(() => canvasOf(bitmap).getContext('2d').getImageData(0, 0, 1, 1)) === 'SecurityError', '');
+  const pattern = canvasOf(); pattern.getContext('2d').fillStyle = pattern.getContext('2d').createPattern(file, 'repeat');
+  check('a pattern of it taints', error(() => pattern.toDataURL()) === 'SecurityError', '');
+  const off = new OffscreenCanvas(4, 4); off.getContext('2d').drawImage(file, 0, 0);
+  check('convertToBlob rejects', await off.convertToBlob().then(() => 'none', e => e.name) === 'SecurityError', '');
+  const gl = document.createElement('canvas').getContext('webgl');
+  if (gl) {
+    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
+    check('WebGL takes no pixels of it', error(() => gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, file)) === 'SecurityError', '');
+  }
+  check('a CORS request for a file fails', await picture('taint-picture.svg?cors', 'anonymous') === null, '');
+  finish();
+});
+</script>)HTML";
+
+// The picture kCanvasTaint draws, beside it on the disk.
+constexpr StringView kTaintPicture = R"SVG(<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><rect width="40" height="40" fill="#c00"/></svg>)SVG";
+
 constexpr TestPage kPages[] = {
-    {"handlers", kHandlers}, {"forms", kForms}, {"boxes", kBoxes}, {"foreignobject", kForeignObject}, {"pictures", kPictures},
+    {"handlers", kHandlers}, {"forms", kForms}, {"boxes", kBoxes}, {"foreignobject", kForeignObject}, {"pictures", kPictures}, {"canvastaint", kCanvasTaint},
 };
 
 SelfTestPrint g_print = nullptr;   // (run_browser_selftest's, for the one run there is)
@@ -337,6 +381,14 @@ bool run_browser_selftest(Desktop& shell, filesystem::IFileSystem& files, alloca
     return say("no folder for the pages"), false;
   const filesystem::Status made = files.create_directory(folder.view());
   if (made != filesystem::Status::Ok && made != filesystem::Status::AlreadyExists) [[unlikely]] return say("no folder for the pages"), false;
+  {   // (the files a page shows, beside the pages)
+    String path(allocator);
+    UniquePointer<filesystem::IFile> file;
+    uint64_t written = 0;
+    if (!path.assign(folder.view()) || !path.append("/taint-picture.svg") || files.open_file(path.view(), filesystem::OpenMode::CreateTruncate, &file) != filesystem::Status::Ok ||
+        file->write(0, kTaintPicture.bytes(), &written) != filesystem::Status::Ok || written != kTaintPicture.size()) [[unlikely]]
+      return say("not written: taint-picture.svg"), false;
+  }
   WebBrowser* web = shell.open_web_browser();
   if (!web) [[unlikely]] return say("no browser window"), false;
   kernel::sleep_ms(1000);

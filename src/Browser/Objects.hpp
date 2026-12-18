@@ -36,6 +36,7 @@
 // across a sequence of calls through Lock).
 #pragma once
 #include "Browser/Canvas.hpp"
+#include "Browser/ElementFetch.hpp"
 #include "Browser/CanvasText.hpp"
 #include "Browser/Svg.hpp"
 #include "Browser/SvgMotion.hpp"
@@ -116,6 +117,20 @@ class IObjectEnvironment {
   virtual bool fetch_bytes(StringView address, uint64_t limit, ByteBuffer* out) = 0;
   // The content of an address as something that is read while it plays, so that its size does not matter. Null if it has to be fetched whole (or is not there).
   virtual UniquePointer<media::IByteSource> open_source(StringView address) { (void)address; return UniquePointer<media::IByteSource>(); }
+  // An element's resource (see ElementFetch.hpp): the bytes, and whether they are CORS-same-origin for the page (*cors_same_origin), so that a canvas that
+  // draws them can be tainted. False if they cannot be had, a CORS request among them (crossorigin) that the server did not allow. An environment that cannot
+  // tell where an answer came from says it is not CORS-same-origin, and one that cannot make CORS requests fails them: neither ever guesses in the page's favour.
+  virtual bool fetch_element(const ElementFetch& request, ByteBuffer* out, bool* cors_same_origin) {
+    *cors_same_origin = false;
+    if (request.cors != CorsSetting::None) return false;
+    return fetch_bytes(request.address, request.limit, out);
+  }
+  // The same for a file read while it plays (open_source()); null when it has to be fetched whole with fetch_element() (a CORS request is, unless it stays at home).
+  virtual UniquePointer<media::IByteSource> open_element_source(const ElementFetch& request, bool* cors_same_origin) {
+    *cors_same_origin = false;
+    if (request.cors != CorsSetting::None) return UniquePointer<media::IByteSource>();
+    return open_source(request.address);
+  }
   // open_video() and open_audio() for such a source.
   virtual UniquePointer<IVideoClip> open_video_source(UniquePointer<media::IByteSource> source) { (void)source; return UniquePointer<IVideoClip>(); }
   virtual UniquePointer<IVideoClip> open_audio_source(UniquePointer<media::IByteSource> source) { (void)source; return UniquePointer<IVideoClip>(); }
@@ -268,15 +283,25 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
     explicit ImageState(allocators::IAllocator& a) : current_source(a) {}
   };
   void image_state(const dom::Node* img, ImageState* out);
-  // The picture to draw from (the frame showing now for an animation). False if the element has none. Valid until the next sync().
-  bool image_pixels(uint32_t serial, ImageSource* out);
+  // The picture to draw from (the frame showing now for an animation). False if the element has none. Valid until the next sync(). `origin_clean`: is the
+  // picture CORS-same-origin (a canvas that draws one that is not is tainted)?
+  bool image_pixels(uint32_t serial, ImageSource* out, bool* origin_clean);
   // The current picture of a video, for drawImage() (valid until the next call). False if there is none.
-  bool video_pixels(uint32_t serial, ImageSource* out);
+  bool video_pixels(uint32_t serial, ImageSource* out, bool* origin_clean);
 
   // --- Canvases (script side)
   // The canvas of an element with that size; made if it was not (null if memory or the total size limit ran out). A different size starts a new one.
   CanvasBitmap* canvas(uint32_t serial, uint32_t width, uint32_t height);
   CanvasBitmap* existing_canvas(uint32_t serial);
+  // The canvas's origin-clean flag (HTML): true until something that is not CORS-same-origin is drawn on it (taint_canvas()); then for as long as the element
+  // lives, whatever its size becomes. Its pixels may only be read back (toDataURL, toBlob, getImageData, convertToBlob, WebGL and WebGPU uploads) while it is set.
+  bool canvas_origin_clean(uint32_t serial);
+  void taint_canvas(uint32_t serial);
+  // Queues an event for an element that is not an object (a <link> whose style sheet loaded or failed): it is fired with the objects' events.
+  void queue_event(uint32_t serial, const char* type) {
+    Lock lock(*this);
+    queue(serial, type);
+  }
 
   // --- Videos (script side)
   // --- Media sources (the MediaSource and SourceBuffer objects of script work on this; the element plays what they hold)
@@ -362,6 +387,10 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
     uint64_t started_ms = 0;
     UniquePointer<ByteBuffer> encoded;   // the file it was decoded from (kMaxEncodedBytes), or none
     uint64_t encoded_order = 0;          // (when it was kept: the oldest go first)
+    // How it was asked for (an element's crossorigin), and whether what came is CORS-same-origin. The same address asked for in another mode is another entry:
+    // a no-cors answer is never handed to a CORS request (nor the other way), as the server may answer them differently (Vary: Origin).
+    CorsSetting cors = CorsSetting::None;
+    bool cors_same_origin = false;
   };
   struct ImageSlot {
     explicit ImageSlot(allocators::IAllocator& a) : url(a), source(a), next(a) {}
@@ -371,6 +400,7 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
     bool waiting = false, due = false;   // loading="lazy": `next` is not loaded yet; but is to be
     int32_t cache = -1;
     uint8_t state = 0;           // 0 nothing to show yet, 1 loaded, 2 failed
+    CorsSetting cors = CorsSetting::None;   // as `url` was asked for
     bool announced = false, seen = false;
     bool far = false;            // the page said that it is far from what the window shows (its picture may be released)
     Scaled scaled;
@@ -411,6 +441,10 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
     ArrayView<uint32_t> picture;
     uint32_t picture_serial = 0xFFFFFFFFu;
     bool have_picture = false;
+    // Is what it plays CORS-same-origin (the file, or every part of a DASH stream: see dash_fetcher)? Set when the file is opened; a canvas that draws a
+    // frame of one that is not is tainted.
+    bool cors_same_origin = false;
+    CorsSetting cors = CorsSetting::None;   // (the crossorigin it was fetched with: another one fetches it again)
     Scaled scaled, poster_scaled;
     int64_t position_us = 0;
   };
@@ -441,6 +475,7 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
     uint32_t serial = 0;
     UniquePointer<CanvasBitmap> bitmap;
     uint32_t width = 0, height = 0;
+    bool origin_clean = true;   // (kept when the bitmap is made again at another size: HTML never sets it back)
   };
 
   PartPictures* part_pictures_ = nullptr;
@@ -459,7 +494,7 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   bool svg_picture(const dom::Node* element, StringView address, IObjectEnvironment& env, StringView base, ImageSource* out);
   CanvasSlot* find_canvas_slot(uint32_t serial);
   CssImage* find_css_image(StringView url);
-  int32_t load_image_url(IObjectEnvironment& env, StringView url, bool* failed, bool lazy = false);
+  int32_t load_image_url(IObjectEnvironment& env, StringView url, CorsSetting cors, bool* failed, bool lazy = false);
   bool has_picture(StringView url) const;   // one that was loaded and decoded is kept for this address
   // Fetches (again) and decodes the picture of an entry (its pixels are not counted yet: `held` says how many there are). False if it could not be.
   bool decode_entry(CachedImage& entry, IObjectEnvironment& env);

@@ -68,6 +68,10 @@ class IPageEnvironment : public IObjectEnvironment {
   virtual IRtcService* rtc_service() { return nullptr; }
   // The text at an address (a script or a style sheet), at most `limit` bytes. False if it cannot be had.
   virtual bool fetch_text(StringView address, uint64_t limit, String* text) = 0;
+  // An element's resource for the page at request.page_address (see IObjectEnvironment::fetch_element). The default makes a CORS request (crossorigin) with
+  // http_request(), which checks the answer; without crossorigin it asks fetch_bytes(), which cannot say where the answer came from, so it is not
+  // CORS-same-origin. A browser that can tell (WebBrowser: the downloads remember their redirects) overrides it.
+  bool fetch_element(const ElementFetch& request, ByteBuffer* out, bool* cors_same_origin) override;
   // The page is going to ask for `address` (a script, style sheet or picture) soon: start getting it, without waiting. Optional; what it does not do the later
   // fetch_text() / fetch_bytes() does.
   virtual void prefetch(StringView address) { (void)address; }
@@ -447,6 +451,11 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   // The bytes at `address` for the document (a script, style sheet, picture, frame: `destination` says which), asked of the service worker in charge of the page first.
   // False if they cannot be had (or the status is 400 or more).
   bool sw_fetch_bytes(StringView address, StringView destination, uint64_t limit, ByteBuffer* out);
+  // An element's resource for this page (see ElementFetch.hpp): through the service worker in charge of the page if it answers, else the environment's.
+  // *cors_same_origin says whether a canvas may read it back.
+  [[nodiscard]] bool fetch_element(const ElementFetch& request, ByteBuffer* out, bool* cors_same_origin);
+  // Is `address` of this page's origin (never for a page without one: a file, about:blank)?
+  [[nodiscard]] bool same_origin_as_page(StringView address);
 
   // --- IDomHost: forms
   dom::Node* focused() override;
@@ -479,6 +488,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
 
   // --- dom::IScriptRunner
   StringView external(uint32_t index, StringView src) override;
+  StringView external_script(dom::Node* script, uint32_t index, StringView src) override;
+  void external_done(dom::Node* script, uint32_t index) override;
   bool defer(dom::Node* script, uint32_t index) override;
   void run(dom::Node* script, StringView source, String* written) override;
 
@@ -490,6 +501,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
     explicit Fetched(allocators::IAllocator& a) : address(a), text(a) {}
     uint32_t serial = 0;   // the link element (style sheets) or the position (scripts)
     String address, text;
+    bool ok = false;       // it was had (an empty file too); false: the fetch failed, or a CORS request was refused
   };
 
   bool start_engine();

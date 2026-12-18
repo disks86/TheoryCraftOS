@@ -90,8 +90,9 @@ struct Fake {
   uint32_t finished = 0;
 };
 
-static bool fake_fetch(void* context, StringView address, ByteBuffer* body) {
+static bool fake_fetch(void* context, StringView address, ByteBuffer* body, bool* left_origin) {
   Fake& f = *static_cast<Fake*>(context);
+  *left_origin = (address[address.size() - 1] - 'a') % 2 == 1;   // (as if every other address were redirected to another origin)
   const uint32_t now = __atomic_add_fetch(&f.active, 1, __ATOMIC_ACQ_REL);
   uint32_t seen = __atomic_load_n(&f.max_active, __ATOMIC_ACQUIRE);
   while (now > seen && !__atomic_compare_exchange_n(&f.max_active, &seen, now, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {}
@@ -130,7 +131,10 @@ static void test_parallel_and_bounded() {
   int hits = 0;
   for (const std::string& u : urls) {
     ByteBuffer got(a);
-    if (pool.take(StringView(u.data(), u.size()), 5000, &got) == ResourcePrefetcher::Result::Hit && got.size() == 16 && got.view()[0] == static_cast<uint8_t>(u.back())) ++hits;
+    bool left = true;
+    // (whether the answer came from another origin travels with it: the page needs it to know if a canvas that draws it is tainted)
+    if (pool.take(StringView(u.data(), u.size()), 5000, &got, &left) == ResourcePrefetcher::Result::Hit && got.size() == 16 && got.view()[0] == static_cast<uint8_t>(u.back()) &&
+        left == ((u.back() - 'a') % 2 == 1)) ++hits;
   }
   CHECK(hits == 16);
   CHECK(__atomic_load_n(&fake.max_active, __ATOMIC_ACQUIRE) <= ResourcePrefetcher::kMaxWorkers);

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The web browser in the real kernel under QEMU: a build with TCOS_BROWSER_SELFTEST writes its test pages (src/Desktop/BrowserSelfTest.cpp) to
-# /AppStore/WebBrowser/SelfTest and opens each in a browser window, as a user would: event handlers, form controls, fixed and sticky boxes, <foreignObject>
-# and pictures far from the window. What a page needs a person for (clicks, typing, the wheel) is done with the window's mouse and keyboard. Nothing is
+# /AppStore/WebBrowser/SelfTest and opens each in a browser window, as a user would: event handlers, form controls, fixed and sticky boxes, <foreignObject>,
+# pictures far from the window and the origin-clean flag of canvases. What a page needs a person for (clicks, typing, the wheel) is done with the window's mouse and keyboard. Nothing is
 # fetched from the network. The picture of the last page goes to <build>/browser.png.
 # TARGET picks the machine (default run-std). Uses its own build folder (build/browser-qemu).
 set -euo pipefail

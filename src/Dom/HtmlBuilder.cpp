@@ -2803,11 +2803,15 @@ class TreeBuilder {
     if (has_src && has_attribute(script, "defer") && !has_attribute(script, "async") && scripts_->defer(script, index)) return;
     String inline_text(doc_.allocator());
     text_content(script, &inline_text);
-    const StringView source = has_src ? scripts_->external(index, src) : inline_text.view();
-    if (source.empty()) return;
+    const StringView source = has_src ? scripts_->external_script(script, index, src) : inline_text.view();
+    if (source.empty()) {
+      if (has_src) scripts_->external_done(script, index);   // (an empty file loaded; one that failed is told of as such)
+      return;
+    }
     written_.clear();
     ++script_depth_;
     scripts_->run(script, source, &written_);
+    if (has_src) scripts_->external_done(script, index);
     if (!written_.empty()) input_.insert(pos_, written_.view());   // (what the script wrote is read next, in front of the rest of the page)
     written_.clear();
     --script_depth_;

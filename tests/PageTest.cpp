@@ -662,6 +662,39 @@ struct FakeEnvironment : IPageEnvironment {
     }
     return out->append(ConstByteView(reinterpret_cast<const uint8_t*>(it->second.data()), it->second.size()));
   }
+  // An element's resource. An address `net` has an answer for is served by that fake server, through the request layer (its headers, redirects and CORS
+  // answers count); the canned files (`blobs`, and `files` for scripts and style sheets) come from a server that sends no CORS headers and never redirects:
+  // CORS-same-origin when they are of the page's origin, and refused to a CORS request from another origin.
+  bool fetch_element(const ElementFetch& request, ByteBuffer* out, bool* cors_same_origin) override {
+    const std::string address(request.address.data(), request.address.size());
+    *cors_same_origin = false;
+    if (net.answers.count("GET " + address)) {   // (no-cors: the browser's own load, measured against the page's origin; or a CORS request of the page)
+      element_requests.push_back(address);
+      String origin(*allocator_for_clips);
+      page_origin_of(*allocator_for_clips, request.page_address, &origin);
+      FetchOptions options;
+      element_fetch_options(request, origin.view(), &options);
+      options.now_ms = clock;
+      NetResponse response(*allocator_for_clips);
+      if (!fetch_resource(*allocator_for_clips, net, jar, options, &response) || response.status >= 400 || response.body.size() > request.limit) return false;
+      *cors_same_origin = element_answer_clean(response);
+      return out->append(response.body.view());
+    }
+    const bool same = same_origin_address(*allocator_for_clips, request.page_address, request.address);
+    if (request.cors != CorsSetting::None && !same) {
+      fetched.push_back(address);
+      return false;
+    }
+    if (request.destination.equals("script") || request.destination.equals("style")) {
+      String text(*allocator_for_clips);
+      if (!fetch_text(request.address, request.limit, &text) || !out->append(text.view().bytes())) return false;
+    } else if (!fetch_bytes(request.address, request.limit, out)) {
+      return false;
+    }
+    *cors_same_origin = same;
+    return true;
+  }
+  std::vector<std::string> element_requests;   // (what went to `net` for elements)
   int opened_video = 0, opened_audio = 0;
   std::string last_video_data, last_audio_data;   // what the last clip was opened on
   UniquePointer<IVideoClip> open_video(UniquePointer<ByteBuffer> data) override {
@@ -2784,6 +2817,205 @@ static bool in_order(const std::string& text, std::initializer_list<const char*>
     at = found + strlen(t);
   }
   return true;
+}
+
+// The origin-clean flag of canvases, with two origins: the page is https://app.example/, and https://cdn.other/ is another site, served by the fake server
+// (`net`) with whatever CORS answers a case needs. Runs the page's script, lets pictures load and timers run, and returns what it logged.
+struct TaintSite {
+  TestAllocator& a;
+  FakeEnvironment env;
+  explicit TaintSite(TestAllocator& alloc) : a(alloc), env(alloc) {
+    const std::string green = make_picture(a, 4, 4, 0xFF00FF00u);
+    const char* acao = "Content-Type: image/png\r\nAccess-Control-Allow-Origin: *\r\n";
+    const char* exact = "Content-Type: image/png\r\nAccess-Control-Allow-Origin: https://app.example\r\nAccess-Control-Allow-Credentials: true\r\nVary: Origin\r\n";
+    env.net.answers["GET https://app.example/dir/same.png"] = {200, "Content-Type: image/png\r\n", green};
+    env.net.answers["GET https://cdn.other/plain.png"] = {200, "Content-Type: image/png\r\n", green};                 // (no CORS headers)
+    env.net.answers["GET https://cdn.other/open.png"] = {200, acao, green};                                             // (Access-Control-Allow-Origin: *)
+    env.net.answers["GET https://cdn.other/exact.png"] = {200, exact, green};                                           // (the page's origin, and credentials)
+    env.net.answers["GET https://app.example/dir/to-plain.png"] = {302, "Location: https://cdn.other/plain.png\r\n", ""};
+    env.net.answers["GET https://app.example/dir/to-open.png"] = {302, "Location: https://cdn.other/open.png\r\n", ""};
+    env.net.answers["GET https://cdn.other/back.png"] = {302, "Location: https://app.example/dir/same.png\r\n", ""};   // (no CORS on the redirect)
+    env.net.answers["GET https://cdn.other/back-open.png"] = {302, "Access-Control-Allow-Origin: *\r\nLocation: https://app.example/dir/same.png\r\n", ""};
+    env.net.answers["GET https://app.example/dir/self.png"] = {302, "Location: same.png\r\n", ""};
+  }
+  std::string run(const std::string& script, const char* body = "") {
+    MediaEnvironment media;
+    Page page(a, env, "https://app.example/dir/page.html", media, true);
+    const std::string html = std::string("<html><body>") + body +
+                             "<script>function out() { console.log(Array.prototype.join.call(arguments, ' ')); }"
+                             "function canvasOf(src) { var c = document.createElement('canvas'); c.width = 8; c.height = 8; var x = c.getContext('2d'); if (src) x.drawImage(src, 0, 0); return c; }"
+                             "function clean(c) { try { c.getContext('2d').getImageData(0, 0, 1, 1); } catch (e) { return e.name; } return 'clean'; }"
+                             "function picture(src, cors, then) { var i = new Image(); if (cors !== undefined) i.crossOrigin = cors; i.onload = function () { then(i); }; i.onerror = function () { out(src, 'error'); }; i.src = src; }" +
+                             script + "</script></body></html>";
+    page.load(html.c_str());
+    HtmlDocument doc(a);
+    for (int round = 0; round < 12; ++round) {
+      page.render(&doc);
+      page.run_due_timers(1e18);
+      page.step_objects(1e18);
+    }
+    if (getenv("SHOWLOG")) printf("TAINT %s\n  => %s\n", script.c_str(), page_log(page).c_str());
+    return page_log(page);
+  }
+};
+
+static void test_canvas_taint() {
+  TestAllocator a;
+  {
+    TaintSite site(a);
+    // a same-origin picture keeps the canvas clean; one of another site without CORS loads and draws, and taints it for good
+    CHECK(site.run("picture('same.png', undefined, function (i) { var c = canvasOf(i); out('same', clean(c), c.toDataURL().slice(0, 14), c.getContext('2d').getImageData(0, 0, 1, 1).data[1]); });"
+                   "picture('https://cdn.other/plain.png', undefined, function (i) { var c = canvasOf(i); var r = [i.naturalWidth, clean(c)];"
+                   " try { c.toDataURL(); } catch (e) { r.push(e.name, e.code, e instanceof DOMException); }"
+                   " try { c.toBlob(function () { r.push('blob'); }); } catch (e) { r.push(e.name); }"
+                   " try { c.toBlob(); } catch (e) { r.push(e.name); }"   // (no callback: TypeError first)
+                   " c.getContext('2d').clearRect(0, 0, 8, 8); c.width = 8; r.push(clean(c)); out('plain', r.join(' ')); });") ==
+          "same clean data:image/png 255 | plain 4 SecurityError SecurityError 18 true SecurityError TypeError SecurityError");
+    // CORS: anonymous with Access-Control-Allow-Origin: * is clean; with credentials it needs the exact origin and Allow-Credentials; a failed CORS check fires error
+    CHECK(site.run("picture('https://cdn.other/open.png', 'anonymous', function (i) { out('open', clean(canvasOf(i))); });"
+                   "picture('https://cdn.other/plain.png', '', function (i) { out('plain loaded'); });"
+                   "picture('https://cdn.other/open.png', 'use-credentials', function (i) { out('credentials *', 'loaded'); });"
+                   "picture('https://cdn.other/exact.png', 'use-credentials', function (i) { out('exact', clean(canvasOf(i))); });") ==
+          "open clean | https://cdn.other/plain.png error | https://cdn.other/open.png error | exact clean");
+    CHECK(site.env.net.sent.size() > 0);
+    {   // the requests: Origin goes with CORS ones; a no-cors one to another site sends none and asks for no CORS answer
+      bool cors_origin = false, plain_origin = false;
+      for (const std::string& s : site.env.net.sent) {
+        if (s.rfind("GET https://cdn.other/open.png", 0) == 0) cors_origin = cors_origin || s.find("Origin: https://app.example") != std::string::npos;
+        if (s.rfind("GET https://cdn.other/plain.png", 0) == 0 && s.find("Origin:") != std::string::npos) plain_origin = true;
+      }
+      CHECK(cors_origin);
+      CHECK(plain_origin);   // (the '' case is a CORS request to plain.png)
+    }
+    site.env.net.sent.clear();
+    CHECK(site.run("picture('https://cdn.other/plain.png', undefined, function (i) { out('plain', clean(canvasOf(i))); });") == "plain SecurityError");
+    for (const std::string& s : site.env.net.sent) CHECK(s.find("Origin:") == std::string::npos);
+    // redirects: to another site taints a no-cors picture, and a CORS one only loads when every response passes the check; a redirect within the origin is clean
+    CHECK(site.run("picture('to-plain.png', undefined, function (i) { out('to-plain', clean(canvasOf(i))); });"
+                   "picture('to-open.png', undefined, function (i) { out('to-open', clean(canvasOf(i))); });"
+                   "picture('to-open.png', 'anonymous', function (i) { out('to-open cors', clean(canvasOf(i))); });"
+                   "picture('to-plain.png', 'anonymous', function (i) { out('to-plain cors loaded'); });"
+                   "picture('https://cdn.other/back.png', undefined, function (i) { out('back', clean(canvasOf(i))); });"
+                   "picture('https://cdn.other/back.png', 'anonymous', function (i) { out('back cors loaded'); });"
+                   "picture('https://cdn.other/back-open.png', 'anonymous', function (i) { out('back-open cors loaded'); });"
+                   "picture('self.png', undefined, function (i) { out('self', clean(canvasOf(i))); });") ==
+          "to-plain SecurityError | to-open SecurityError | to-open cors clean | to-plain.png error | back SecurityError | https://cdn.other/back.png error | "
+          "https://cdn.other/back-open.png error | self clean");
+    // (back-open: once the request left the page's origin, the origin it sends is "null", and same.png answers with no Access-Control-Allow-Origin)
+    // data: and same-origin blob: pictures are clean; a canvas drawn from a tainted canvas is tainted; the flag survives resizing and reset()
+    CHECK(site.run("var d = canvasOf(); d.getContext('2d').fillRect(0, 0, 2, 2); var url = d.toDataURL();"
+                   "picture(url, undefined, function (i) { out('data', clean(canvasOf(i))); });"
+                   "d.toBlob(function (b) { picture(URL.createObjectURL(b), undefined, function (i) { out('blob', clean(canvasOf(i))); }); });"
+                   "picture('https://cdn.other/plain.png', undefined, function (i) { var t = canvasOf(i); var u = canvasOf(t); t.width = 3; t.getContext('2d').reset();"
+                   " out('chain', clean(u), clean(t), clean(canvasOf(canvasOf(u)))); });") ==
+          "data clean | chain SecurityError SecurityError SecurityError | blob clean");   // (toBlob's callback comes last)
+    // drawImage with an empty source rectangle draws nothing and does not taint; a tainted picture drawn outside the canvas still taints
+    CHECK(site.run("picture('https://cdn.other/plain.png', undefined, function (i) { var c = canvasOf(); c.getContext('2d').drawImage(i, 0, 0, 0, 0, 0, 0, 8, 8);"
+                   " var e = canvasOf(); e.getContext('2d').drawImage(i, 100, 100); out(clean(c), clean(e)); });") ==
+          "clean SecurityError");
+    // patterns carry the flag: filling with a tainted pattern taints, assigning it as a style taints, a clean one does not
+    CHECK(site.run("picture('https://cdn.other/plain.png', undefined, function (i) {"
+                   " var c = canvasOf(); var p = c.getContext('2d').createPattern(i, 'repeat'); out('made', clean(c));"
+                   " c.getContext('2d').fillStyle = p; out('style', clean(c));"
+                   " var s = canvasOf(); s.getContext('2d').strokeStyle = s.getContext('2d').createPattern(canvasOf(i), 'no-repeat'); out('stroke', clean(s));"
+                   " var q = canvasOf(); q.getContext('2d').fillStyle = q.getContext('2d').createPattern(canvasOf(), 'repeat'); q.getContext('2d').fillRect(0, 0, 8, 8); out('clean pattern', clean(q)); });") ==
+          "made clean | style SecurityError | stroke SecurityError | clean pattern clean");
+    // ImageBitmap: from a tainted picture, canvas or blob of another site it is tainted, and so is a canvas it is drawn on
+    CHECK(site.run("picture('https://cdn.other/plain.png', undefined, function (i) {"
+                   " createImageBitmap(i).then(function (b) { var c = canvasOf(b); out('bitmap', clean(c)); return createImageBitmap(canvasOf(i), 0, 0, 2, 2); })"
+                   " .then(function (b) { out('cropped', clean(canvasOf(b))); return createImageBitmap(canvasOf()); })"
+                   " .then(function (b) { out('clean bitmap', clean(canvasOf(b))); }); });") ==
+          "bitmap SecurityError | cropped SecurityError | clean bitmap clean");
+    // OffscreenCanvas (an interface of its own, with the canvas's size): convertToBlob rejects with SecurityError, a bitmap taken from it with transferToImageBitmap carries the flag, and the source starts clear
+    CHECK(site.run("picture('https://cdn.other/plain.png', undefined, function (i) {"
+                   " var o = new OffscreenCanvas(8, 8); var x = o.getContext('2d'); x.drawImage(i, 0, 0); out('interface', o instanceof OffscreenCanvas, o instanceof HTMLElement, o.width, x.canvas === o);"
+                   " try { x.getImageData(0, 0, 1, 1); } catch (e) { out('offscreen', e.name); }"
+                                      " o.convertToBlob().then(function () { out('converted'); }, function (e) { out('convert', e.name);"
+                   "  var b = o.transferToImageBitmap(); out('transfer', b.width, b.height, clean(canvasOf(b)));"
+                   "  var o2 = new OffscreenCanvas(4, 4); o2.getContext('2d').fillRect(0, 0, 4, 4); var b2 = o2.transferToImageBitmap(); out('clean transfer', clean(canvasOf(b2)), o2.getContext('2d').getImageData(0, 0, 1, 1).data[3]);"
+                   "  try { new OffscreenCanvas(2, 2).transferToImageBitmap(); } catch (e) { out('no context', e.name); } }); });") ==
+          "interface true false 8 true | offscreen SecurityError | convert SecurityError | transfer 8 8 SecurityError | clean transfer clean 0 | no context InvalidStateError");
+    // captureStream on a tainted canvas
+    CHECK(site.run("picture('https://cdn.other/plain.png', undefined, function (i) { try { canvasOf(i).captureStream(); } catch (e) { out(e.name); } });") == "SecurityError");
+    // WebGL and WebGPU take no pixels of another site
+    CHECK(site.run("picture('https://cdn.other/plain.png', undefined, function (i) {"
+                   " var g = document.createElement('canvas').getContext('webgl'); var t = g.createTexture(); g.bindTexture(g.TEXTURE_2D, t);"
+                   " try { g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, g.RGBA, g.UNSIGNED_BYTE, i); out('uploaded'); } catch (e) { out('texImage2D', e.name); }"
+                   " try { g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, g.RGBA, g.UNSIGNED_BYTE, canvasOf(i)); } catch (e) { out('canvas', e.name); }"
+                   " g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, g.RGBA, g.UNSIGNED_BYTE, canvasOf()); out('clean', g.getError());"
+                   " try { g.texSubImage2D(g.TEXTURE_2D, 0, 0, 0, g.RGBA, g.UNSIGNED_BYTE, i); } catch (e) { out('texSubImage2D', e.name); } });") ==
+          "texImage2D SecurityError | canvas SecurityError | clean 0 | texSubImage2D SecurityError");
+    CHECK(site.run("picture('https://cdn.other/plain.png', undefined, function (i) { navigator.gpu.requestAdapter().then(function (a) { return a.requestDevice(); }).then(function (d) {"
+                   " var t = d.createTexture({ size: [4, 4], format: 'rgba8unorm', usage: GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT });"
+                   " try { d.queue.copyExternalImageToTexture({ source: i }, { texture: t }, [4, 4]); out('copied'); } catch (e) { out('copyExternalImageToTexture', e.name); }"
+                   " var s = document.createElement('canvas'); s.width = 4; s.height = 4; s.getContext('2d').fillRect(0, 0, 4, 4); d.queue.copyExternalImageToTexture({ source: s }, { texture: t }, [4, 4]); out('clean copy'); }); });") ==
+          "copyExternalImageToTexture SecurityError | clean copy");
+    // the crossOrigin attribute reflects the CORS settings, limited to the known values
+    CHECK(site.run("var i = new Image(); var r = [String(i.crossOrigin)]; i.crossOrigin = ''; r.push(i.crossOrigin, i.getAttribute('crossorigin')); i.crossOrigin = 'USE-credentials'; r.push(i.crossOrigin);"
+                   " i.crossOrigin = 'nonsense'; r.push(i.crossOrigin); i.crossOrigin = null; r.push(String(i.crossOrigin), i.hasAttribute('crossorigin'));"
+                   " var v = document.createElement('video'); v.setAttribute('crossorigin', 'use-credentials'); var s = document.createElement('script'); s.crossOrigin = 'x';"
+                   " var l = document.createElement('link'); out(r.join(','), v.crossOrigin, s.crossOrigin, String(l.crossOrigin), String(document.createElement('audio').crossOrigin));") ==
+          "null,anonymous,,use-credentials,anonymous,null,false use-credentials anonymous null null");
+    // videos: one of another site without CORS taints when drawn; with crossorigin and Access-Control-Allow-Origin it is clean; a failed CORS check fires
+    // error; a video of the page's origin is clean
+    site.env.net.answers["GET https://cdn.other/plain.mp4"] = {200, "Content-Type: video/mp4\r\n", "movie"};
+    site.env.net.answers["GET https://cdn.other/open.mp4"] = {200, "Content-Type: video/mp4\r\nAccess-Control-Allow-Origin: *\r\n", "movie"};
+    site.env.net.answers["GET https://cdn.other/plain.mp4?cors"] = site.env.net.answers["GET https://cdn.other/plain.mp4"];
+    site.env.blobs["https://app.example/dir/same.mp4"] = "movie";
+    CHECK(site.run("function video(src, cors) { var v = document.createElement('video'); if (cors) v.crossOrigin = cors; v.onloadeddata = function () {"
+                   " var c = canvasOf(v); out(src, v.videoWidth, clean(c)); var g = document.createElement('canvas').getContext('webgl'); g.bindTexture(g.TEXTURE_2D, g.createTexture());"
+                   " try { g.texImage2D(g.TEXTURE_2D, 0, g.RGBA, g.RGBA, g.UNSIGNED_BYTE, v); out(src, 'texture', g.getError()); } catch (e) { out(src, 'texture', e.name); } };"
+                   " v.onerror = function () { out(src, 'error', v.error && v.error.code); }; v.src = src; document.body.appendChild(v); }"
+                   "video('https://cdn.other/plain.mp4'); video('https://cdn.other/open.mp4', 'anonymous'); video('https://cdn.other/plain.mp4?cors', 'anonymous'); video('same.mp4');") ==
+          "https://cdn.other/plain.mp4 64 SecurityError | https://cdn.other/plain.mp4 texture SecurityError | https://cdn.other/open.mp4 64 clean | https://cdn.other/open.mp4 texture 0 | "
+          "https://cdn.other/plain.mp4?cors error 4 | same.mp4 64 clean | same.mp4 texture 0");
+    // a dedicated worker: its offscreen canvases can be exported; a bitmap of a CORS answer is clean; an opaque answer gives no pixels to make one of
+    CHECK(site.run("var src = 'var log = []; var o = new OffscreenCanvas(4, 4); o.getContext(\\'2d\\').fillRect(0, 0, 4, 4);"
+                   " o.convertToBlob().then(function (b) { log.push(b.type); return fetch(\\'https://cdn.other/open.png\\'); }).then(function (r) { return r.blob(); }).then(createImageBitmap)"
+                   " .then(function (bm) { var c = new OffscreenCanvas(4, 4); c.getContext(\\'2d\\').drawImage(bm, 0, 0); log.push(c.getContext(\\'2d\\').getImageData(0, 0, 1, 1).data[1]);"
+                   "  return fetch(\\'https://cdn.other/plain.png\\', { mode: \\'no-cors\\' }); }).then(function (r) { log.push(r.type); return r.blob(); })"
+                   " .then(function (b) { log.push(b.size); return createImageBitmap(b); })"
+                   " .then(function () { log.push(\\'made\\'); }, function (e) { log.push(e.name); }).then(function () { postMessage(log.join(\\' \\')); });';"
+                   "var w = new Worker(URL.createObjectURL(new Blob([src]))); w.onmessage = function (e) { out('worker', e.data); }; w.onerror = function (e) { out('worker error', e.message); };") ==
+          "worker image/png 255 opaque 0 InvalidStateError");
+    // a picture whose crossorigin changes is fetched again in the new mode
+    CHECK(site.run("var i = document.getElementById('i'); i.onload = function () { var r = clean(canvasOf(i)); if (i.crossOrigin) { out('cors', r); return; } out('first', r); i.crossOrigin = 'anonymous'; };",
+                   "<img id=i src='https://cdn.other/open.png'>") ==
+          "first SecurityError | cors clean");
+  }
+  CHECK(a.live == 0);
+}
+
+// The crossorigin attribute on scripts and style sheets of the parser: a CORS request that fails fires error and the script does not run; without the
+// attribute another site's script runs (no-cors); a style sheet's load and error events.
+static void test_crossorigin_scripts_and_styles() {
+  TestAllocator a;
+  {
+    TaintSite site(a);
+    site.env.net.answers["GET https://cdn.other/plain.js"] = {200, "Content-Type: text/javascript\r\n", "out('plain.js ran');"};
+    site.env.net.answers["GET https://cdn.other/open.js"] = {200, "Content-Type: text/javascript\r\nAccess-Control-Allow-Origin: *\r\n", "out('open.js ran');"};
+    site.env.net.answers["GET https://cdn.other/cred.js"] = {200, "Content-Type: text/javascript\r\nAccess-Control-Allow-Origin: https://app.example\r\nAccess-Control-Allow-Credentials: true\r\n", "out('cred.js ran');"};
+    site.env.net.answers["GET https://cdn.other/plain.css"] = {200, "Content-Type: text/css\r\n", "p { color: red }"};
+    site.env.net.answers["GET https://cdn.other/open.css"] = {200, "Content-Type: text/css\r\nAccess-Control-Allow-Origin: *\r\n", "p { color: blue }"};
+    site.env.files["https://cdn.other/plain.js"] = "out('plain.js ran');";
+    const std::string log = site.run("",
+                                     "<script>function out(s) { console.log(s); }</script>"
+                                     "<link id=l1 rel=stylesheet crossorigin href='https://cdn.other/plain.css' onload=\"console.log('l1 load')\" onerror=\"console.log('l1 error')\">"
+                                     "<link id=l2 rel=stylesheet crossorigin href='https://cdn.other/open.css' onload=\"console.log('l2 load')\" onerror=\"console.log('l2 error')\">"
+                                     "<script crossorigin src='https://cdn.other/plain.js' onload=\"console.log('s1 load')\" onerror=\"console.log('s1 error')\"></script>"
+                                     "<script crossorigin=anonymous src='https://cdn.other/open.js' onload=\"console.log('s2 load')\" onerror=\"console.log('s2 error')\"></script>"
+                                     "<script crossorigin=use-credentials src='https://cdn.other/open.js' onload=\"console.log('s3 load')\" onerror=\"console.log('s3 error')\"></script>"
+                                     "<script crossorigin=use-credentials src='https://cdn.other/cred.js' onload=\"console.log('s4 load')\" onerror=\"console.log('s4 error')\"></script>"
+                                     "<script src='https://cdn.other/plain.js' onload=\"console.log('s5 load')\" onerror=\"console.log('s5 error')\"></script>");
+    for (const char* want : {"s1 error", "open.js ran", "s2 load", "s3 error", "cred.js ran", "s4 load", "plain.js ran", "s5 load", "l1 error", "l2 load"})
+      if (log.find(want) == std::string::npos) {
+        printf("   crossorigin page lacks '%s': %s\n", want, log.c_str());
+        CHECK(false);
+      }
+    CHECK(in_order(log, {"s1 error", "open.js ran", "s2 load", "s3 error", "cred.js ran", "s4 load", "plain.js ran", "s5 load"}));
+    CHECK(log.find("s1 load") == std::string::npos && log.find("open.js ran | open.js ran") == std::string::npos);
+  }
+  CHECK(a.live == 0);
 }
 
 static void test_mse() {
@@ -10068,6 +10300,54 @@ static void site_basic(FakeEnvironment& env) {
   serve(env, "/swr", "text/plain", "swr-net");
 }
 
+// Pictures a service worker answers: a response it makes is of the page's origin (clean); an opaque answer to a CORS request fails it (the picture fires error);
+// a CORS answer it passes on keeps the canvas clean.
+static void test_service_worker_pictures() {
+  const char* sw =
+      "self.addEventListener('install', function () { self.skipWaiting(); }); self.addEventListener('activate', function (e) { e.waitUntil(clients.claim()); });\n"
+      "self.addEventListener('fetch', function (e) {\n"
+      "  var u = new URL(e.request.url);\n"
+      "  if (u.pathname === '/made.png') e.respondWith(fetch('/same.png').then(function (r) { return r.arrayBuffer(); }).then(function (b) { return new Response(b, { headers: { 'Content-Type': 'image/png' } }); }));\n"
+      "  else if (u.pathname === '/opaque.png') e.respondWith(fetch('https://cdn.other/plain.png', { mode: 'no-cors' }));\n"
+      "  else if (u.pathname === '/cors.png') e.respondWith(fetch('https://cdn.other/open.png', { mode: 'cors' }));\n"
+      "});\n";
+  // (kSwPrelude's helpers without its timer for a stuck page: the pictures are fetched only when the page is drawn, and the clock must not run ahead to it)
+  const std::string page = std::string("var out = []; function log(x) { out.push(String(x)); } function done() { console.log(out.join(' ')); } "
+                                       "function fail(e) { log('ERR:' + (e && e.name ? e.name + ':' + e.message : e)); done(); } function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }\n") +
+      "function clean(i) { var c = document.createElement('canvas'); c.width = 4; c.height = 4; var x = c.getContext('2d'); x.drawImage(i, 0, 0); try { x.getImageData(0, 0, 1, 1); return 'clean'; } catch (e) { return e.name; } }\n"
+      "function picture(src, cors) { return new Promise(function (r) { var i = new Image(); if (cors) i.crossOrigin = cors; i.onload = function () { r(src + ' ' + clean(i)); }; i.onerror = function () { r(src + ' error'); }; i.src = src; document.body.appendChild(i); }); }\n"
+      "navigator.serviceWorker.register('/sw.js').then(function () { return navigator.serviceWorker.ready; }).then(function () { return wait(20); })\n"
+      ".then(function () { return picture('/made.png'); }).then(function (t) { log(t); return picture('/opaque.png', 'anonymous'); })\n"
+      ".then(function (t) { log(t); return picture('/cors.png', 'anonymous'); }).then(function (t) { log(t); done(); }).catch(fail);";
+  TestAllocator a;
+  {
+    FakeEnvironment env(a);
+    const std::string green = make_picture(a, 4, 4, 0xFF00FF00u);
+    serve(env, "/sw.js", "application/javascript", sw);
+    serve(env, "/same.png", "image/png", green);
+    env.net.answers["GET https://cdn.other/plain.png"] = {200, "Content-Type: image/png\r\n", green};
+    env.net.answers["GET https://cdn.other/open.png"] = {200, "Content-Type: image/png\r\nAccess-Control-Allow-Origin: *\r\n", green};
+    MediaEnvironment media;
+    Page p(a, env, "https://app.example/dir/page.html", media, true);
+    p.load(("<html><body><script>" + page + "</script></body></html>").c_str());
+    HtmlDocument doc(a);
+    for (int round = 0; round < 600 && page_log(p).empty(); ++round) {   // (the pictures are fetched when the page is drawn: before the clock goes on to the next timer)
+      p.render(&doc);
+      p.run_due_timers(static_cast<double>(env.clock));
+      p.render(&doc);
+      settle_page(p, env, 1);
+    }
+    const std::string got = page_log(p);
+    if (got != "/made.png clean /opaque.png error /cors.png clean") {
+      printf("   service worker pictures logged: %s\n", got.c_str());
+      for (const std::string& sent : env.net.sent) printf("     sent %s\n", sent.substr(0, sent.find('\n')).c_str());
+      for (const std::string& f : env.fetched) printf("     fetched %s\n", f.c_str());
+    }
+    CHECK(got == "/made.png clean /opaque.png error /cors.png clean");
+  }
+  CHECK(a.live == 0);
+}
+
 static void test_service_workers() {
   // register, the states in order, ready, the controller, fetch events (a cached shell, a made response, a rejected promise, a bad answer, a redirect, the network), messages
   CHECK(visits_are({{"https://app.example/dir/page.html", std::string(kSwPrelude) +
@@ -11421,7 +11701,7 @@ int main(int argc, char** argv) {
   }
   if (getenv("ONLY_SW")) {   // (just the Cache API and service worker tests)
     test_cache_api();
-    if (getenv("ONLY_SW")[0] == '2') test_service_workers();
+    if (getenv("ONLY_SW")[0] == '2') test_service_workers(), test_service_worker_pictures();
     if (getenv("ONLY_SW")[0] == '3') test_webrtc();
     printf(g_failed ? "%d check(s) failed\n" : "service worker tests passed\n", g_failed);
     return g_failed ? 1 : 0;
@@ -11491,6 +11771,7 @@ int main(int argc, char** argv) {
   RUN(test_clipboard);
   RUN(test_wasm);
   RUN(test_cache_api);
+  RUN(test_service_worker_pictures);
   RUN(test_webrtc);
   RUN(test_messaging);
   RUN(test_history_api);
@@ -11502,6 +11783,8 @@ int main(int argc, char** argv) {
   RUN(test_document_encoding);
   RUN(test_modules);
   RUN(test_inserted_classic_scripts);
+  RUN(test_canvas_taint);
+  RUN(test_crossorigin_scripts_and_styles);
   RUN(test_images);
   RUN(test_page_fonts);
   RUN(test_script_fonts);

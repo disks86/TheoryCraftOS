@@ -10384,6 +10384,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     // createImageBitmap, over an offscreen canvas
     if (!g.createImageBitmap && g.OffscreenCanvas) {
       var ImageBitmap = klass('ImageBitmap', null);
+      var PictureOf = g.Image;   // (taken now: a worker's prelude, which runs later, takes Image away, and its bitmaps of blobs are decoded with it)
       hide(g, 'createImageBitmap', function (source, sx, sy, sw, sh) {
         if (arguments.length < 1) return Promise.reject(typeErr("execute 'createImageBitmap' on 'Window'", '1 argument required, but only 0 present.'));
         return new Promise(function (resolve, reject) {
@@ -10401,7 +10402,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
             resolve(oc);
           };
           if (source instanceof g.Blob) {
-            var url = g.URL.createObjectURL(source), img = new g.Image();
+            var url = g.URL.createObjectURL(source), img = new PictureOf();
             img.onload = function () { g.URL.revokeObjectURL(url); finish(function (ctx) { ctx.drawImage(img, 0, 0); }, img.naturalWidth, img.naturalHeight); };
             img.onerror = function () { g.URL.revokeObjectURL(url); reject(new DOMException("Failed to execute 'createImageBitmap' on 'Window': The source image could not be decoded.", 'InvalidStateError')); };
             img.src = url;
@@ -12032,7 +12033,10 @@ const char kModulePrelude[] = R"JSPRELUDE((function (g) {
   }
 
   // ------------------------------------------------------------------------------------------------------------------------------- module records
-  function sourceOf(address) {
+  // The credentials mode of a script element's CORS request (its crossorigin attribute; a module without one is "anonymous"): "use-credentials" sends
+  // cookies to other origins, which must then allow it with Access-Control-Allow-Credentials.
+  function credentialsOf(el) { var v = el && el.getAttribute('crossorigin'); return v !== null && v !== undefined && String(v).toLowerCase() === 'use-credentials'; }
+  function sourceOf(address, withCredentials) {
     var failed = function () { return new TypeError('Failed to fetch dynamically imported module: ' + address); };
     if (address.indexOf('blob:') === 0) {
       var b = blobs[address] || (typeof g.__blob_at === 'function' ? g.__blob_at(address) : null);
@@ -12040,7 +12044,7 @@ const char kModulePrelude[] = R"JSPRELUDE((function (g) {
       return b.__bytes;
     }
     var x = new XMLHttpRequest();
-    try { x.open('GET', address, false); x.send(); } catch (e) { throw failed(); }
+    try { x.open('GET', address, false); if (withCredentials) x.withCredentials = true; x.send(); } catch (e) { throw failed(); }
     if (x.status < 200 || x.status > 299) throw failed();
     return x.responseText;
   }
@@ -12075,12 +12079,15 @@ const char kModulePrelude[] = R"JSPRELUDE((function (g) {
     return rec;
   }
   // `address` may carry the type of an import attribute ("address\x01json").
-  function recordFor(address) {
+  // (`withCredentials`: the module script element's crossorigin is use-credentials; what it imports is fetched with the same credentials mode, as HTML asks)
+  function recordFor(address, withCredentials) {
     var rec = records[address];
     if (rec) return rec;
     var cut = address.indexOf('\x01');
-    if (cut >= 0) return syntheticRecord(address, address.slice(0, cut), address.slice(cut + 1), sourceOf(address.slice(0, cut)));
-    return newRecord(address, address, sourceOf(address));
+    if (cut >= 0) return syntheticRecord(address, address.slice(0, cut), address.slice(cut + 1), sourceOf(address.slice(0, cut), withCredentials));
+    var made = newRecord(address, address, sourceOf(address, withCredentials));
+    if (withCredentials) made.credentials = true;
+    return made;
   }
   // A request of a module: the specifier, with the type of its import attribute after a \x01 when it has one.
   function resolveRequest(request, referrer) {
@@ -12093,7 +12100,7 @@ const char kModulePrelude[] = R"JSPRELUDE((function (g) {
     seen[rec.key] = true;
     if (!rec.depUrls) rec.depUrls = rec.requests.map(function (specifier) { return resolveRequest(specifier, rec.url); });
     rec.depRecs = rec.depUrls.map(function (address) {
-      var dep = recordFor(address);
+      var dep = recordFor(address, !!rec.credentials);
       if (dep.error) throw dep.error;
       if (!seen[dep.key]) load(dep, seen);
       return dep;
@@ -12237,7 +12244,7 @@ const char kModulePrelude[] = R"JSPRELUDE((function (g) {
         try {
           if (!address) body = null;
           else if (!cors && /^https?:$/.test(address.protocol) && typeof __classic_script_source === 'function') body = __classic_script_source(address.href);
-          else body = sourceOf(address.href);
+          else body = sourceOf(address.href, credentialsOf(el));
         } catch (e) { body = null; }
         if (body === null) { fire(el, 'error'); return; }
         runClassic(el, body);
@@ -12252,9 +12259,10 @@ const char kModulePrelude[] = R"JSPRELUDE((function (g) {
         if (hasSrc) {
           var u = parse(src, baseAddress());
           if (!u) throw new TypeError('Failed to resolve the module script address');
-          rec = recordFor(u.href);
+          rec = recordFor(u.href, credentialsOf(el));
         } else {
           rec = newRecord('inline:' + (++inlineCounter), baseAddress(), text);
+          if (credentialsOf(el)) rec.credentials = true;
         }
       } catch (e) {
         if (withEvents) fire(el, 'error'); else report(e);
@@ -12971,13 +12979,25 @@ const char kFinishPrelude[] = R"JSPRELUDE((function (g) {
   // canvases that draw off the page
   (function () {
     var OC = g.OffscreenCanvas;
-    if (typeof OC === 'function') {
-      M(OC, 'getContext', function (type, options) { return g.HTMLCanvasElement.prototype.getContext.call(this, type, options); });
+    // (the element's methods are taken now: a worker, whose prelude runs later, has no HTMLCanvasElement, but has offscreen canvases)
+    var CanvasProto = g.HTMLCanvasElement && g.HTMLCanvasElement.prototype;
+    if (typeof OC === 'function' && CanvasProto) {
+      M(OC, 'getContext', function (type, options) { return CanvasProto.getContext.call(this, type, options); });
+      // (an offscreen canvas is a <canvas> element that is never in the document: its size is the element's)
+      ['width', 'height'].forEach(function (name) {
+        var d = Object.getOwnPropertyDescriptor(CanvasProto, name);
+        if (d && !Object.prototype.hasOwnProperty.call(OC.prototype, name)) Object.defineProperty(OC.prototype, name, { get: d.get, set: d.set, enumerable: true, configurable: true });
+      });
       M(OC, 'convertToBlob', function (options) {
         var self = this, type = options && options.type !== undefined ? String(options.type) : 'image/png', quality = options ? options.quality : undefined;
-        return new Promise(function (resolve, reject) { g.HTMLCanvasElement.prototype.toBlob.call(self, function (b) { b ? resolve(b) : reject(domErr('Failed to execute convertToBlob: the canvas has no pixels.', 'InvalidStateError')); }, type, quality); });
+        return new Promise(function (resolve, reject) { CanvasProto.toBlob.call(self, function (b) { b ? resolve(b) : reject(domErr('Failed to execute convertToBlob: the canvas has no pixels.', 'InvalidStateError')); }, type, quality); });
       });
-      M(OC, 'transferToImageBitmap', function () { throw domErr("Failed to execute 'transferToImageBitmap' on 'OffscreenCanvas': The canvas has no context to transfer from.", 'InvalidStateError'); });
+      // (the bitmap is an offscreen canvas of its own, as createImageBitmap's are; it carries the canvas's origin-clean flag)
+      M(OC, 'transferToImageBitmap', function () {
+        var bm = __offscreen_transfer(this);
+        Object.defineProperty(bm, 'close', { value: function () { Object.defineProperty(bm, 'width', { value: 0, configurable: true }); Object.defineProperty(bm, 'height', { value: 0, configurable: true }); }, configurable: true });
+        return bm;
+      });
     }
     var ctx = function (name, parentless) {
       var C = need(name, null);
@@ -13328,6 +13348,8 @@ const char kFinishPrelude[] = R"JSPRELUDE((function (g) {
       var d;
       if (kind === 'string') d = { get: function () { var v = el(this).getAttribute(attr); return v === null ? '' : v; }, set: function (v) { el(this).setAttribute(attr, String(v)); } };
       else if (kind === 'nullable') d = { get: function () { return el(this).getAttribute(attr); }, set: function (v) { if (v === null || v === undefined) el(this).removeAttribute(attr); else el(this).setAttribute(attr, String(v)); } };
+      else if (kind === 'cors') d = { get: function () { var v = el(this).getAttribute(attr); return v === null ? null : String(v).toLowerCase() === 'use-credentials' ? 'use-credentials' : 'anonymous'; },   // (a CORS settings attribute: limited to its known values, the invalid one is "anonymous")
+                                      set: function (v) { if (v === null) el(this).removeAttribute(attr); else el(this).setAttribute(attr, String(v)); } };
       else if (kind === 'flag') d = { get: function () { return el(this).hasAttribute(attr); }, set: function (v) { if (v) el(this).setAttribute(attr, ''); else el(this).removeAttribute(attr); } };
       else if (kind === 'number') d = { get: function () { var v = parseInt(el(this).getAttribute(attr), 10); return v > 0 ? v : 0; }, set: function (v) { el(this).setAttribute(attr, String(v >>> 0)); } };
       else if (kind === 'zero') d = { get: function () { el(this); return 0; } };
@@ -13338,7 +13360,7 @@ const char kFinishPrelude[] = R"JSPRELUDE((function (g) {
     });
   };
   reflected(g.HTMLImageElement, 'string', 'sizes referrerPolicy decoding fetchPriority lowsrc align longDesc border attributionSrc');
-  reflected(g.HTMLImageElement, 'nullable', 'crossOrigin');
+  reflected(g.HTMLImageElement, 'cors', 'crossOrigin');
   reflected(g.HTMLImageElement, 'flag', 'isMap browsingTopics');
   reflected(g.HTMLImageElement, 'number', 'hspace vspace');
   reflected(g.HTMLImageElement, 'zero', 'x y');

@@ -42,8 +42,10 @@ class ResourcePrefetcher {
   static constexpr uint32_t kMaxWorkers = 4, kMaxEntries = 96;
   static constexpr uint64_t kMaxCachedBytes = 12u << 20;
 
-  // Fetches `address` and puts the body in `body`. True only for a usable answer (a status below 400). Called on worker threads, several at a time.
-  using FetchFunction = bool (*)(void* context, StringView address, ByteBuffer* body);
+  // Fetches `address` and puts the body in `body`; `left_origin` says whether a redirect took the request to another origin than that of the address (see
+  // NetResponse::left_origin: a picture that did is not CORS-same-origin for the page). True only for a usable answer (a status below 400). Called on worker
+  // threads, several at a time.
+  using FetchFunction = bool (*)(void* context, StringView address, ByteBuffer* body, bool* left_origin);
 
   enum class Result : uint8_t {
     Hit,     // the answer is in `out`
@@ -59,8 +61,9 @@ class ResourcePrefetcher {
 
   // Queues a download unless the address is already known. Returns at once. Safe from any thread.
   void request(StringView address);
-  // Takes the answer for `address`. A download that is running is waited for, up to `wait_ms`; one that is only queued is withdrawn (Miss). `out` is appended to.
-  Result take(StringView address, uint32_t wait_ms, ByteBuffer* out);
+  // Takes the answer for `address`. A download that is running is waited for, up to `wait_ms`; one that is only queued is withdrawn (Miss). `out` is appended to;
+  // `left_origin` (if given) is set for a Hit as the FetchFunction said.
+  Result take(StringView address, uint32_t wait_ms, ByteBuffer* out, bool* left_origin = nullptr);
   // Forgets everything that is not running; what is running is thrown away when it is done.
   void cancel_all();
   // Stops taking requests and waits for the running downloads. Called by the destructor.
@@ -75,6 +78,7 @@ class ResourcePrefetcher {
     String address;
     ByteBuffer body;
     State state = State::Queued;
+    bool left_origin = false;
     uint32_t generation = 0;
   };
 

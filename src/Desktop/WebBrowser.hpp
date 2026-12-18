@@ -293,6 +293,7 @@ class WebBrowser : public gui::Frame {
     Env(WebBrowser& owner, allocators::IAllocator& allocator);
     bool fetch_text(StringView address, uint64_t limit, String* text) override;
     bool fetch_bytes(StringView address, uint64_t limit, ByteBuffer* out) override;
+    bool fetch_element(const browser::ElementFetch& request, ByteBuffer* out, bool* cors_same_origin) override;
     void prefetch(StringView address) override;
     UniquePointer<browser::IVideoClip> open_video(UniquePointer<ByteBuffer> data) override;
     UniquePointer<browser::IVideoClip> open_audio(UniquePointer<ByteBuffer> data) override;
@@ -444,8 +445,8 @@ class WebBrowser : public gui::Frame {
   void update_key_capture();
   bool fetch_file(StringView path, Fetched* page, uint64_t limit = kMaxFileBytes);
   // The answer for a script, style sheet or picture: from the downloads started ahead of time when they have it, else fetched now. False if it cannot be had.
-  bool fetch_subresource(StringView address, uint64_t limit, ByteBuffer* body);
-  static bool prefetch_one(void* self, StringView address, ByteBuffer* body);   // (runs on a download thread)
+  bool fetch_subresource(StringView address, uint64_t limit, ByteBuffer* body, bool* left_origin = nullptr);
+  static bool prefetch_one(void* self, StringView address, ByteBuffer* body, bool* left_origin);   // (runs on a download thread)
   void show(Fetched& page);
   void remember(Request kind, StringView address);
   // Back / Forward to an entry of the document that is shown: nothing is loaded, the page gets a popstate.

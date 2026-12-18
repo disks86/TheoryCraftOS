@@ -73,7 +73,8 @@ struct DomBindings::Impl {
                    *fragment_proto = nullptr, *event_proto = nullptr, *token_list_proto = nullptr, *style_proto = nullptr, *computed_proto = nullptr,
                    *storage_proto = nullptr, *location_proto = nullptr, *history_proto = nullptr, *media_query_proto = nullptr, *exception_proto = nullptr,
                    *canvas_context_proto = nullptr, *gradient_proto = nullptr, *pattern_proto = nullptr, *path2d_proto = nullptr, *typed_array_proto = nullptr,
-                   *image_data_proto = nullptr, *text_metrics_proto = nullptr, *thenable_proto = nullptr, *time_ranges_proto = nullptr, *media_error_proto = nullptr, *shadow_root_proto = nullptr;
+                   *image_data_proto = nullptr, *text_metrics_proto = nullptr, *thenable_proto = nullptr, *time_ranges_proto = nullptr, *media_error_proto = nullptr, *shadow_root_proto = nullptr,
+                   *offscreen_canvas_proto = nullptr;   // (OffscreenCanvas.prototype: an offscreen canvas is a <canvas> that is never in the tree, with this prototype)
   // Named access on the window (window.someId): the names asked for since the document last changed, and the element each one is (nullptr: none).
   uint64_t named_version = ~uint64_t{0};
   List<String> named_names;
@@ -212,7 +213,8 @@ bool install_gpu(DomBindings::Impl& c);              // WebGPU's natives (DomBin
 bool install_gl(DomBindings::Impl& c);               // WebGL's natives (DomBindingsGl.cpp)
 void flush_gl(DomBindings::Impl& c, uint32_t serial);   // copies what a WebGL canvas has drawn into its bitmap
 // An ImageSource for an <img>, <canvas> or <video> element value (DomBindingsMedia.cpp).
-bool media_source_pixels(Vm& vm, const Value& v, ImageSource* src);
+// The pixels of an <img>, <video> or <canvas> value; `origin_clean` says whether they are CORS-same-origin (WebGL and WebGPU refuse to upload those that are not).
+bool media_source_pixels(Vm& vm, const Value& v, ImageSource* src, bool* origin_clean);
 bool install_rtc(DomBindings::Impl& c);              // RTCPeerConnection's natives (DomBindingsRtc.cpp)
 bool install_surface(DomBindings::Impl& c);          // the reference interface surface, as data (DomBindingsSurface.cpp)
 bool install_service_worker(DomBindings::Impl& c);   // the Cache API and service worker natives (DomBindingsServiceWorker.cpp)

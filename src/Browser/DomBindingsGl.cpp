@@ -163,8 +163,10 @@ NATIVE(gl_ops) {
   return true;
 }
 
-// The pixels of a script image source (<img>, <canvas>, <video>, ImageData) as RGBA bytes.
-bool source_rgba(Vm& vm, const Value& source, List<uint8_t>* out, uint32_t* w, uint32_t* h) {
+// The pixels of a script image source (<img>, <canvas>, <video>, ImageData) as RGBA bytes. False with *tainted set for a source that is not CORS-same-origin:
+// WebGL does not upload those (its pixels could be read back with readPixels), it throws a SecurityError.
+bool source_rgba(Vm& vm, const Value& source, List<uint8_t>* out, uint32_t* w, uint32_t* h, bool* tainted) {
+  *tainted = false;
   ArrayView<uint8_t> raw;
   if (source.is_object()) {
     Value dv, wv, hv;
@@ -179,7 +181,12 @@ bool source_rgba(Vm& vm, const Value& source, List<uint8_t>* out, uint32_t* w, u
     }
   }
   ImageSource src;
-  if (!media_source_pixels(vm, source, &src)) return false;
+  bool clean = false;
+  if (!media_source_pixels(vm, source, &src, &clean)) return false;
+  if (!clean) [[unlikely]] {
+    *tainted = true;
+    return false;
+  }
   *w = src.width;
   *h = src.height;
   if (!out->reserve(uint64_t{src.width} * src.height * 4)) [[unlikely]] return false;
@@ -258,8 +265,9 @@ NATIVE(gl_resize) {
   return true;
 }
 
-bool make_pixels_arg(Vm& vm, const Args& a, uint32_t i, ConstByteView* bytes, List<uint8_t>* store, uint32_t* w, uint32_t* h, bool* from_source) {
+bool make_pixels_arg(Vm& vm, const Args& a, uint32_t i, ConstByteView* bytes, List<uint8_t>* store, uint32_t* w, uint32_t* h, bool* from_source, bool* tainted) {
   *from_source = false;
+  *tainted = false;
   const Value d = a.at(i);
   ArrayView<uint8_t> raw;
   if (d.is_nullish()) return false;
@@ -267,7 +275,7 @@ bool make_pixels_arg(Vm& vm, const Args& a, uint32_t i, ConstByteView* bytes, Li
     *bytes = ConstByteView(raw.data(), raw.size());
     return true;
   }
-  if (source_rgba(vm, d, store, w, h)) {
+  if (source_rgba(vm, d, store, w, h, tainted)) {
     *bytes = ConstByteView(store->view().data(), store->count());
     *from_source = true;
     return true;
@@ -349,7 +357,9 @@ NATIVE(gl_call) {
         has = a.at(9).is_number() && gl.pixel_unpack_view(a.u64(9), &bytes);
         if (!has) { gl.set_error(0x502); break; }
       } else {
-        has = make_pixels_arg(vm, a, 9, &bytes, &store, &w, &h, &from_source);
+        bool tainted = false;
+        has = make_pixels_arg(vm, a, 9, &bytes, &store, &w, &h, &from_source, &tainted);
+        if (tainted) [[unlikely]] return throw_dom(vm, "SecurityError", "Failed to execute 'texImage2D' on 'WebGLRenderingContext': The image element contains cross-origin data, and may not be loaded.");
       }
       const uint32_t format = from_source ? 0x1908 : a.u32(7), type = from_source ? 0x1401 : a.u32(8);
       gl.tex_image(a.u32(0), a.i32(1), a.u32(2), w, h, a.u32(5), a.i32(6), format, type, bytes, has, a.flag(10));
@@ -363,7 +373,11 @@ NATIVE(gl_call) {
       bool from_source = false;
       if (a.at(10).is_number() || (gl.bound_buffer(0x88EC) && !a.at(10).is_nullish())) {
         if (!a.at(10).is_number() || !gl.pixel_unpack_view(a.u64(10), &bytes)) { gl.set_error(0x502); break; }
-      } else if (!make_pixels_arg(vm, a, 10, &bytes, &store, &w, &h, &from_source)) { gl.set_error(0x501); break; }
+      } else if (bool tainted = false; !make_pixels_arg(vm, a, 10, &bytes, &store, &w, &h, &from_source, &tainted)) {
+        if (tainted) [[unlikely]] return throw_dom(vm, "SecurityError", "Failed to execute 'texSubImage2D' on 'WebGLRenderingContext': The image element contains cross-origin data, and may not be loaded.");
+        gl.set_error(0x501);
+        break;
+      }
       const uint32_t format = from_source ? 0x1908 : a.u32(8), type = from_source ? 0x1401 : a.u32(9);
       gl.tex_sub_image(a.u32(0), a.i32(1), a.i32(2), a.i32(3), a.i32(4), w, h, a.u32(7), format, type, bytes, a.flag(11));
       break;
@@ -637,6 +651,8 @@ NATIVE(gl_call) {
     case op_drawElements: gl.draw_elements(a.u32(0), a.i32(1), a.u32(2), static_cast<uint64_t>(a.num(3)), a.at(4).is_nullish() ? 1 : a.i32(4)); touches_screen = true; break;
     case op_drawRangeElements: gl.draw_range_elements(a.u32(0), a.u32(1), a.u32(2), a.i32(3), a.u32(4), static_cast<uint64_t>(a.num(5))); touches_screen = true; break;
     case op_readPixels: {
+      // (a WebGL canvas cannot be tainted, as nothing of another origin is uploaded into it; were it ever, its pixels would not leave)
+      if (!objs(vm).canvas_origin_clean(e->serial)) [[unlikely]] return throw_dom(vm, "SecurityError", "Failed to execute 'readPixels' on 'WebGLRenderingContext': The canvas has been tainted by cross-origin data.");
       ArrayView<uint8_t> raw;
       if (a.at(6).is_number()) {   // an offset into the pixel pack buffer
         ByteView into;

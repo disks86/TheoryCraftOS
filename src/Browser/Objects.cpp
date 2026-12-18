@@ -375,7 +375,7 @@ bool PageObjects::svg_picture(const dom::Node* element, StringView address, IObj
   String absolute(allocator_);
   bool failed = false;
   int32_t at = -1;
-  if (address.starts_with("data:") || address.starts_with("blob:") ? absolute.assign(address) : resolve_reference(allocator_, base, address, &absolute)) at = load_image_url(env, absolute.view(), &failed);
+  if (address.starts_with("data:") || address.starts_with("blob:") ? absolute.assign(address) : resolve_reference(allocator_, base, address, &absolute)) at = load_image_url(env, absolute.view(), element->is_tag("image") ? cors_setting_of(element) : CorsSetting::None, &failed);
   else failed = absolute.assign(address);
   if (element->is_tag("image") && (at >= 0 || failed)) {   // (each address is told of once)
     SvgPicture* known = nullptr;
@@ -704,16 +704,22 @@ void PageObjects::revoke_blob(StringView url) {
   }
 }
 
+CorsSetting cors_setting_of(const dom::Node* element) {
+  StringView value;
+  if (!element || !dom::get_attribute(element, "crossorigin", &value)) return CorsSetting::None;
+  return value.equals_ignore_case("use-credentials") ? CorsSetting::UseCredentials : CorsSetting::Anonymous;   // (the empty and the invalid value are anonymous)
+}
+
 bool PageObjects::fetch_blob(StringView url, ByteBuffer* out) {
   for (uint64_t i = 0; i < blobs_.count(); ++i)
     if (blobs_[i]->url.view().equals(url)) return out->append(blobs_[i]->data.view());
   return false;
 }
 
-int32_t PageObjects::load_image_url(IObjectEnvironment& env, StringView url, bool* failed, bool lazy) {
+int32_t PageObjects::load_image_url(IObjectEnvironment& env, StringView url, CorsSetting cors, bool* failed, bool lazy) {
   *failed = false;
   for (uint64_t i = 0; i < cache_.count(); ++i)
-    if (cache_[i]->url.view().equals(url)) {
+    if (cache_[i]->url.view().equals(url) && cache_[i]->cors == cors) {
       *failed = !cache_[i]->ok;
       return cache_[i]->ok ? static_cast<int32_t>(i) : -1;
     }
@@ -723,6 +729,7 @@ int32_t PageObjects::load_image_url(IObjectEnvironment& env, StringView url, boo
   ++fetches;
   auto entry = UniquePointer<CachedImage>::make(allocator_, allocator_);
   if (!entry || !entry->url.assign(url)) [[unlikely]] return -1;
+  entry->cors = cors;
   if (decode_entry(*entry, env)) {
     entry->ok = true;
     // (no room left for it even when the pictures far from the window give theirs back: it keeps its size, and is decoded when it is near and there is room)
@@ -742,13 +749,22 @@ bool PageObjects::decode_entry(CachedImage& entry, IObjectEnvironment& env) {
     fetched = UniquePointer<ByteBuffer>::make(allocator_, allocator_);
     if (!fetched) [[unlikely]] return false;
     bool got;
-    if (url.starts_with("data:")) {
+    if (url.starts_with("data:")) {   // (a data: address is CORS-same-origin, whatever page holds it)
       String type(allocator_);
       got = decode_data_url(allocator_, url, fetched.get(), &type);
-    } else if (url.starts_with("blob:")) {
+      entry.cors_same_origin = true;
+    } else if (url.starts_with("blob:")) {   // (only the page's own blobs are here: those it made with URL.createObjectURL)
       got = fetch_blob(url, fetched.get());
+      entry.cors_same_origin = true;
     } else {
-      got = env.fetch_bytes(url, kMaxImageBytes, fetched.get());
+      ElementFetch request;
+      request.address = url;
+      request.cors = entry.cors;
+      request.destination = "image";
+      request.limit = kMaxImageBytes;
+      bool clean = false;
+      got = env.fetch_element(request, fetched.get(), &clean);
+      entry.cors_same_origin = got && clean;   // (fetched again, the answer may come from elsewhere this time: it is what counts now)
     }
     if (!got) [[unlikely]] return false;
   }
@@ -957,7 +973,8 @@ void PageObjects::sync_image(dom::Node* n, IObjectEnvironment& env, StringView b
     if (candidate.view().starts_with("data:") || candidate.view().starts_with("blob:")) resolved = slot->next.assign(candidate.view());
     else resolved = resolve_reference(allocator_, base, candidate.view(), &slot->next);
   }
-  if (resolved && slot->url.view().equals(slot->next.view()) && slot->state != 0) {
+  const CorsSetting cors = cors_setting_of(n);
+  if (resolved && slot->url.view().equals(slot->next.view()) && slot->state != 0 && slot->cors == cors) {
     slot->waiting = slot->due = false;
     return;
   }
@@ -985,10 +1002,11 @@ void PageObjects::sync_image(dom::Node* n, IObjectEnvironment& env, StringView b
   }
   slot->waiting = slot->due = false;
   slot->url.assign(slot->next.view());
+  slot->cors = cors;
   release_scaled(&slot->scaled);
   slot->announced = false;
   bool failed;
-  const int32_t idx = load_image_url(env, slot->url.view(), &failed, lazy);
+  const int32_t idx = load_image_url(env, slot->url.view(), cors, &failed, lazy);
   if (idx >= 0) {
     slot->cache = idx;
     slot->state = 1;
@@ -1048,18 +1066,18 @@ bool is_dash_address(StringView address) {
 // What a DASH client fetches through: the page's environment. A byte range is cut from the whole file, which is kept while the client asks for ranges of it.
 class DashEnvironmentFetcher final : public media::IDashFetcher {
  public:
-  DashEnvironmentFetcher(allocators::IAllocator& a, IObjectEnvironment* env, const uint64_t* clock) : env_(env), clock_(clock), url_(a), whole_(a) {}
+  DashEnvironmentFetcher(allocators::IAllocator& a, IObjectEnvironment* env, const uint64_t* clock, CorsSetting cors) : env_(env), clock_(clock), url_(a), whole_(a), cors_(cors) {}
   void set_environment(IObjectEnvironment* env) { env_ = env; }
+  // Was every part fetched so far CORS-same-origin? (Once one was not, the pictures it brought are in the stream: it stays so.)
+  bool cors_same_origin() const { return __atomic_load_n(&clean_, __ATOMIC_ACQUIRE); }
   bool fetch(StringView url, media::DashRange range, ByteBuffer* out) override {
     if (!env_) return false;
-    if (!range.present) {
-      if (url.starts_with("data:") || url.starts_with("blob:")) return false;
-      return env_->fetch_bytes(url, PageObjects::kMaxVideoBytes, out);
-    }
+    if (url.starts_with("data:") || url.starts_with("blob:")) return false;
+    if (!range.present) return get(url, out);
     if (!url_.view().equals(url)) {
       whole_.clear();
       url_.clear();
-      if (!env_->fetch_bytes(url, PageObjects::kMaxVideoBytes, &whole_)) return false;
+      if (!get(url, &whole_)) return false;
       url_.assign(url);
     }
     const ConstByteView all = whole_.view();
@@ -1071,10 +1089,23 @@ class DashEnvironmentFetcher final : public media::IDashFetcher {
   int64_t wall_clock_s() override { return *clock_ > 1000000000000ull ? static_cast<int64_t>(*clock_ / 1000) : 0; }
 
  private:
+  bool get(StringView url, ByteBuffer* out) {
+    ElementFetch request;
+    request.address = url;
+    request.cors = cors_;
+    request.destination = "video";
+    request.limit = PageObjects::kMaxVideoBytes;
+    bool clean = false;
+    if (!env_->fetch_element(request, out, &clean)) return false;
+    if (!clean) __atomic_store_n(&clean_, false, __ATOMIC_RELEASE);
+    return true;
+  }
   IObjectEnvironment* env_;
   const uint64_t* clock_;
   String url_;
   ByteBuffer whole_;
+  CorsSetting cors_;
+  bool clean_ = true;
 };
 
 void PageObjects::release_mse(VideoSlot& v) {
@@ -1114,6 +1145,7 @@ void PageObjects::attach_mse(VideoSlot& v, dom::Node* n, uint32_t source, String
   v.ended = v.seeking = v.throttled = false;
   v.played_end_us = 0;
   v.error_code = 0;
+  v.cors_same_origin = true;   // (what a media source plays the page's script put into it: it could read all of it)
   release_scaled(&v.scaled);
   if (!mse_.attach(source, n->serial)) {   // (it plays in another element already)
     v.state = 2;
@@ -1225,7 +1257,13 @@ void PageObjects::start_dash(VideoSlot& v, dom::Node* n, StringView address, IOb
   v.picture_serial = 0xFFFFFFFFu;
   release_scaled(&v.scaled);
   auto manifest = UniquePointer<ByteBuffer>::make(allocator_, allocator_);
-  if (!manifest || !env.fetch_bytes(address, 8u << 20, manifest.get())) {
+  ElementFetch request;
+  request.address = address;
+  request.cors = v.cors;
+  request.destination = "video";
+  request.limit = 8u << 20;
+  bool manifest_clean = false;
+  if (!manifest || !env.fetch_element(request, manifest.get(), &manifest_clean)) {
     v.state = 2;
     v.error_code = manifest ? 2 : 3;   // MEDIA_ERR_NETWORK
     v.wants_play = v.play_pending = false;
@@ -1246,7 +1284,8 @@ void PageObjects::start_dash(VideoSlot& v, dom::Node* n, StringView address, IOb
     return;
   }
   v.dash_source = source;
-  v.dash_fetcher = UniquePointer<DashEnvironmentFetcher>::make(allocator_, allocator_, &env, &now_ms_);
+  v.cors_same_origin = manifest_clean;   // (and every segment: the fetcher says)
+  v.dash_fetcher = UniquePointer<DashEnvironmentFetcher>::make(allocator_, allocator_, &env, &now_ms_, v.cors);
   v.dash = UniquePointer<media::DashClient>::make(allocator_, allocator_, mse_, source, *v.dash_fetcher);
   if (!v.dash_fetcher || !v.dash || !v.dash->start(address, manifest->view())) {
     const uint8_t code = v.dash ? v.dash->error() : 3;
@@ -1302,7 +1341,7 @@ void PageObjects::sync_video(dom::Node* n, IObjectEnvironment& env, StringView b
       if (!slot->poster.view().equals(abs.view())) {
         slot->poster.assign(abs.view());
         bool failed;
-        slot->poster_cache = load_image_url(env, abs.view(), &failed);
+        slot->poster_cache = load_image_url(env, abs.view(), CorsSetting::None, &failed);
         release_scaled(&slot->poster_scaled);
         dirty_ = true;
       }
@@ -1338,8 +1377,10 @@ void PageObjects::sync_video(dom::Node* n, IObjectEnvironment& env, StringView b
   }
   String absolute(allocator_);
   const bool resolved = candidate.view().starts_with("data:") || candidate.view().starts_with("blob:") ? absolute.assign(candidate.view()) : resolve_reference(allocator_, base, candidate.view(), &absolute);
+  const CorsSetting cors = cors_setting_of(n);   // (another crossorigin is another request: the file is fetched again)
+  const bool same_cors = slot->cors == cors;
   if (resolved && !slot->audio && is_dash_address(absolute.view())) {   // a DASH manifest: the page plays it through a media source of its own
-    if (slot->dash && slot->url.view().equals(absolute.view()) && slot->state != 0) {
+    if (slot->dash && slot->url.view().equals(absolute.view()) && slot->state != 0 && same_cors) {
       if (slot->dash_fetcher) slot->dash_fetcher->set_environment(&env);
       if (slot->mse_clip) slot->mse_clip->set_environment(&env);
       return;
@@ -1348,6 +1389,7 @@ void PageObjects::sync_video(dom::Node* n, IObjectEnvironment& env, StringView b
     ++*fetched;
     if (slot->clip) queue(n->serial, "emptied");
     if (slot->clip || slot->state != 0) slot->rate = slot->default_rate;
+    slot->cors = cors;
     start_dash(*slot, n, absolute.view(), env);
     return;
   }
@@ -1360,7 +1402,7 @@ void PageObjects::sync_video(dom::Node* n, IObjectEnvironment& env, StringView b
       return;
     }
   }
-  if (resolved && slot->url.view().equals(absolute.view()) && slot->state != 0) {
+  if (resolved && slot->url.view().equals(absolute.view()) && slot->state != 0 && (same_cors || slot->mse_source != 0)) {
     if (slot->mse_clip) slot->mse_clip->set_environment(&env);
     if (slot->clip) slot->clip->set_looping(slot->loop);
     return;
@@ -1375,6 +1417,8 @@ void PageObjects::sync_video(dom::Node* n, IObjectEnvironment& env, StringView b
     slot->rate = slot->default_rate;
   }
   slot->url.assign(resolved ? absolute.view() : candidate.view());
+  slot->cors = cors;
+  slot->cors_same_origin = false;
   slot->clip = UniquePointer<IVideoClip>();
   slot->error_code = 0;
   slot->have_picture = false;
@@ -1389,21 +1433,30 @@ void PageObjects::sync_video(dom::Node* n, IObjectEnvironment& env, StringView b
   }
   // A loader that can read from where the file is does so while it plays; else the file is fetched whole.
   const bool inside = absolute.view().starts_with("data:") || absolute.view().starts_with("blob:");
-  UniquePointer<media::IByteSource> source = inside ? UniquePointer<media::IByteSource>() : env.open_source(absolute.view());
+  ElementFetch request;
+  request.address = absolute.view();
+  request.cors = cors;
+  request.destination = slot->audio ? StringView("audio") : StringView("video");
+  request.limit = kMaxVideoBytes;
+  bool clean = false;
+  UniquePointer<media::IByteSource> source = inside ? UniquePointer<media::IByteSource>() : env.open_element_source(request, &clean);
   const bool streamed = static_cast<bool>(source);
   if (streamed) slot->clip = slot->audio ? env.open_audio_source(util::move(source)) : env.open_video_source(util::move(source));
   auto bytes = streamed ? UniquePointer<ByteBuffer>() : UniquePointer<ByteBuffer>::make(allocator_, allocator_);
   bool got = false;
   if (bytes) {
-    if (absolute.view().starts_with("data:")) {
+    if (absolute.view().starts_with("data:")) {   // (data: and the page's own blobs are CORS-same-origin)
       String type(allocator_);
       got = decode_data_url(allocator_, absolute.view(), bytes.get(), &type);
+      clean = true;
     } else if (absolute.view().starts_with("blob:")) {
       got = fetch_blob(absolute.view(), bytes.get());
+      clean = true;
     } else {
-      got = env.fetch_bytes(absolute.view(), kMaxVideoBytes, bytes.get());
+      got = env.fetch_element(request, bytes.get(), &clean);   // (a CORS request the server refused fails here: the element gets an error)
     }
   }
+  slot->cors_same_origin = clean;
   if (got) slot->clip = slot->audio ? env.open_audio(util::move(bytes)) : env.open_video(util::move(bytes));
   if (!slot->clip) {
     slot->state = 2;
@@ -1521,7 +1574,7 @@ void PageObjects::fetch_css_images(IObjectEnvironment& env, StringView base) {
       continue;
     }
     bool failed;
-    c->cache = load_image_url(env, absolute.view(), &failed);
+    c->cache = load_image_url(env, absolute.view(), CorsSetting::None, &failed);
     c->state = c->cache >= 0 ? 1 : 2;
     if (c->state == 1 && cache_[static_cast<uint64_t>(c->cache)]->started_ms == 0) cache_[static_cast<uint64_t>(c->cache)]->started_ms = now_ms_ ? now_ms_ : 1;
     dirty_ = true;
@@ -1999,11 +2052,13 @@ void PageObjects::image_state(const dom::Node* img, ImageState* out) {
   if (String wanted(allocator_); choose_source(img, media_, &wanted) && !wanted.view().equals(s->source.view())) out->complete = false;
 }
 
-bool PageObjects::image_pixels(uint32_t serial, ImageSource* out) {
+bool PageObjects::image_pixels(uint32_t serial, ImageSource* out, bool* origin_clean) {
   Lock lock(*this);
+  *origin_clean = false;
   ImageSlot* s = find_image(serial);
   if (!s || s->state != 1 || s->cache < 0) return false;
   const CachedImage& c = *cache_[static_cast<uint64_t>(s->cache)];
+  *origin_clean = c.cors_same_origin;
   if (c.released) {   // (far from the window, its pixels given back: the next sync() decodes it again, as a script wants it)
     restore_due_ = restore_due_ || c.held != 0;
     s->far = false;
@@ -2017,10 +2072,13 @@ bool PageObjects::image_pixels(uint32_t serial, ImageSource* out) {
   return true;
 }
 
-bool PageObjects::video_pixels(uint32_t serial, ImageSource* out) {
+bool PageObjects::video_pixels(uint32_t serial, ImageSource* out, bool* origin_clean) {
   Lock lock(*this);
+  *origin_clean = false;
   VideoSlot* v = find_video(serial);
   if (!v || !v->clip || v->picture.empty()) return false;
+  // (a DASH stream is clean only while every part of it fetched so far was: a manifest may name segments on any server)
+  *origin_clean = v->cors_same_origin && (!v->dash_fetcher || v->dash_fetcher->cors_same_origin());
   const uint32_t cw = v->clip->width();
   uint32_t picture_serial = 0;
   if (cw && v->clip->copy_picture(v->picture, cw, &picture_serial)) {
@@ -2036,6 +2094,24 @@ bool PageObjects::video_pixels(uint32_t serial, ImageSource* out) {
 }
 
 PageObjects::CanvasSlot* PageObjects::find_canvas_slot(uint32_t serial) { return find_canvas(serial); }
+
+bool PageObjects::canvas_origin_clean(uint32_t serial) {
+  Lock lock(*this);
+  const CanvasSlot* s = find_canvas(serial);
+  return !s || s->origin_clean;   // (a canvas with no slot has never been drawn on)
+}
+
+void PageObjects::taint_canvas(uint32_t serial) {
+  Lock lock(*this);
+  CanvasSlot* s = find_canvas(serial);
+  if (!s) {   // (not drawn on yet, but it must stay tainted when it is: a slot without a bitmap keeps the flag)
+    auto fresh = UniquePointer<CanvasSlot>::make(allocator_);
+    if (!fresh || !canvases_.push_back(util::move(fresh))) [[unlikely]] return;
+    s = canvases_[canvases_.count() - 1].get();
+    s->serial = serial;
+  }
+  s->origin_clean = false;
+}
 
 CanvasBitmap* PageObjects::existing_canvas(uint32_t serial) {
   Lock lock(*this);

@@ -84,7 +84,8 @@ void ResourcePrefetcher::work() {
       return;
     }
     ByteBuffer body(allocator_);
-    const bool ok = fetch_(context_, address.view(), &body);   // (no lock held: this is the slow part)
+    bool left_origin = false;
+    const bool ok = fetch_(context_, address.view(), &body, &left_origin);   // (no lock held: this is the slow part)
     kernel::ScopedMutex lock(mutex_);
     if (entry->generation != generation_ || closed_) {   // a new page was opened meanwhile: nobody wants it
       remove_locked(entry);
@@ -92,6 +93,7 @@ void ResourcePrefetcher::work() {
     }
     if (ok && cached_bytes_ <= kMaxCachedBytes && body.size() <= kMaxCachedBytes - cached_bytes_ && entry->body.append(body.view())) {
       cached_bytes_ += entry->body.size();
+      entry->left_origin = left_origin;
       entry->state = State::Done;
     } else if (ok) {
       remove_locked(entry);   // (over the budget: the caller fetches it itself if it wants it)
@@ -101,7 +103,7 @@ void ResourcePrefetcher::work() {
   }
 }
 
-ResourcePrefetcher::Result ResourcePrefetcher::take(StringView address, uint32_t wait_ms, ByteBuffer* out) {
+ResourcePrefetcher::Result ResourcePrefetcher::take(StringView address, uint32_t wait_ms, ByteBuffer* out, bool* left_origin) {
   if (!kernel::running()) return Result::Miss;
   for (uint64_t waited_us = 0;; waited_us += 1000) {
     {
@@ -114,6 +116,7 @@ ResourcePrefetcher::Result ResourcePrefetcher::take(StringView address, uint32_t
           return Result::Miss;
         case State::Done: {
           const bool ok = out->append(entry->body.view());
+          if (left_origin) *left_origin = entry->left_origin;
           remove_locked(entry);
           return ok ? Result::Hit : Result::Miss;
         }
