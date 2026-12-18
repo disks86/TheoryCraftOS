@@ -71,6 +71,8 @@ class IWaitHook {
 // The private driver data of D3DKMTEscape, all little-endian 32-bit words (the user-mode driver and the kernel agree on it; the kernel checks everything):
 //   request:  op, then the operation's words        reply (to the buffer given): the words listed
 //   CreateShader     kind (| constant base << 8, Dxbc only), stage, code_bytes, code (padded to a word)   reply: handle
+//                    [, kShaderBoundConstantsTag, mask]   (after the code, Dxbc only: the bound constant buffers, ShaderDesc::bound_constant_buffers - bit n cb<n>, n below 14, not 0;
+//                    the adapter's kFeature3BoundConstantBuffers)
 //   CreatePipeline   vertex_shader, fragment_shader, vertex_stride, attribute_count, varying_count, texture_count, cull (| kCullConservative), front_face, flags (1 depth test, 2 depth write,
 //                    4 blend), then per attribute (4 of them): location, format, offset; then stencil: enable, compare, fail_op, depth_fail_op, pass_op, masks (compare,
 //                    write, reference: one word each)                                                                                       reply: handle

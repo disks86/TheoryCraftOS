@@ -104,6 +104,7 @@ enum WaveType : uint8_t { kWaveF32 = 0, kWaveI32, kWaveU32, kWaveF64, kWaveI64, 
 enum WaveOp : uint8_t { kWaveSum = 0, kWaveProduct, kWaveMin, kWaveMax, kWaveAnd, kWaveOr, kWaveXor };
 
 enum RegType : uint8_t { kPatchOut = 21 /* a hull shader's patch constant output register (fork and join phases) */, kPatchIn = 22 /* a domain shader's patch constant input register */, kTemp = 0, kInput = 1, kConst = 2, kAddrTex = 3, kRastOut = 4, kAttrOut = 5, kTexCrdOut = 6, kColorOut = 8, kDepthOut = 9, kSampler = 10, kConstBool = 14, kCoverageOut = 23 /* (a pixel shader's SV_Coverage output, oMask: the integer in x) */,
+               kBoundConst = 24 /* (not in a token stream: element `number` of a bound constant buffer, Src::buffer its storage slot - graphics::constant_buffer_slot) */,
                kSysValue = 20 /* (not in a token stream: a Shader Model 4 system value; number: kSysPosition ...) */ };
 enum SysValue : uint8_t { kSysPosition = 0, kSysFrontFacing, kSysPrimitiveId, kSysVertexId, kSysInstanceId, kSysDispatchThreadId, kSysGroupId, kSysGroupThreadId, kSysGroupIndex, kSysOutputControlPointId, kSysForkInstanceId, kSysJoinInstanceId, kSysDomainLocation, kSysGsInstanceId,
                         // (Shader Model 6.1+, from the DXIL translator: SV_ViewID of every stage, a pixel shader's SV_Barycentrics - perspective-correct and noperspective - and SV_ShadingRate)
@@ -151,6 +152,7 @@ struct D3d9Program::Instruction {
     uint8_t relative_component = 0;
     int16_t relative_temp = -1;    // the temporary whose component (an integer) is added to the register number; -1: a0 (Direct3D 9)
     uint16_t relative_limit = 0;   // with a relative address: the register number it must stay below (a constant buffer's end); 0: no such check
+    uint16_t buffer = 0;           // kBoundConst: the storage slot of the bound constant buffer (graphics::constant_buffer_slot of the program's stage)
   };
   struct Dst {
     uint8_t type = 0;

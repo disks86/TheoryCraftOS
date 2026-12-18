@@ -3247,7 +3247,13 @@ bool SoftwareDevice::submit(ICommandBuffer* commands) {
         break;
       }
       case RecordedCommand::Type::BindStorageBuffer: {
-        if (cmd.unit >= kMaxStorageBuffers || !cmd.buffer) return false;   // (the bindings may change between draws)
+        if (cmd.unit >= kMaxStorageBuffers) [[unlikely]] return false;   // (the bindings may change between draws)
+        if (!cmd.buffer) {
+          if (!constant_buffer_slot_of(cmd.unit)) [[unlikely]] return false;
+          storage[cmd.unit] = ByteView();   // (a bound constant buffer's slot unbound: its shaders read 0 there)
+          images.bind_buffer_residency(cmd.unit, ConstByteView(), 0);
+          break;
+        }
         ByteView whole = cmd.buffer->map(), part;
         if (!whole.try_subview(cmd.offset, cmd.count, &part)) [[unlikely]] return false;
         storage[cmd.unit] = part;

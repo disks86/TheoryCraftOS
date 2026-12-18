@@ -42,6 +42,7 @@ enum Command : uint32_t {
   kSetScissorState,
   kBlit = 16,
   kSetStreamoutTargets = 25,
+  kSetUniformBuffer = 27,   // shader type, index, offset, length, resource (0: none) - a uniform buffer of a stage; index 0 is SET_CONSTANT_BUFFER's
   kBindSamplerStates = 18,
   kBeginQuery = 19,
   kEndQuery = 20,
@@ -154,6 +155,7 @@ constexpr uint32_t kBindRenderTarget = 1u << 1;
 constexpr uint32_t kBindSamplerView = 1u << 3;
 constexpr uint32_t kBindVertexBuffer = 1u << 4;
 constexpr uint32_t kBindIndexBuffer = 1u << 5;
+constexpr uint32_t kBindConstantBuffer = 1u << 6;   // a uniform buffer (SET_UNIFORM_BUFFER)
 constexpr uint32_t kBindCustom = 1u << 17;   // a buffer kept in the host's system memory: where query results are written (read back with a transfer)
 constexpr uint32_t kBindScanout = 1u << 18;
 

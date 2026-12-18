@@ -2189,7 +2189,16 @@ NtStatus Kernel::escape(ProcessId pid, Handle device, ConstByteView request, Byt
       desc.constant_base = kind_word >> 8;
       desc.stage = static_cast<graphics::ShaderStage>(stage);
       desc.code = in.take(bytes);
-      if (!in.ok() || !in.at_end()) [[unlikely]] return status::kInvalidParameter;
+      if (!in.ok()) [[unlikely]] return status::kInvalidParameter;
+      // (the tagged parts after the code: kShaderBoundConstantsTag, the bound constant buffers of a Dxbc shader - each part at most once)
+      bool have_bound = false;
+      while (!in.at_end()) {
+        const uint32_t tag = in.le32();
+        if (!in.ok() || tag != kShaderBoundConstantsTag || have_bound || kind != static_cast<uint32_t>(ShaderKind::Dxbc)) [[unlikely]] return status::kInvalidParameter;
+        desc.bound_constant_buffers = in.le32();
+        if (!in.ok() || desc.bound_constant_buffers == 0 || (desc.bound_constant_buffers >> graphics::kMaxBoundConstantBuffers) != 0) [[unlikely]] return status::kInvalidParameter;
+        have_bound = true;
+      }
       if (reply.size() < 4) return status::kBufferTooSmall;
       Handle h = 0;
       const NtStatus st = create_shader_locked(*p, device, desc, &h);

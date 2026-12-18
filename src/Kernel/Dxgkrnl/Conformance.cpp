@@ -67,10 +67,10 @@ class Rig {
     return s == status::kSuccess;
   }
 
-  Handle shader(const char* name, ShaderKind kind, graphics::ShaderStage stage, ConstByteView code) {
+  Handle shader(const char* name, ShaderKind kind, graphics::ShaderStage stage, ConstByteView code, uint32_t bound_constant_buffers = 0) {
     Handle h = 0;
     ShaderDesc d;
-    d.kind = kind, d.stage = stage, d.code = code;
+    d.kind = kind, d.stage = stage, d.code = code, d.bound_constant_buffers = bound_constant_buffers;
     step(name, ok() ? kernel_.create_shader(kProcess, device_, d, &h) : status_);
     return h;
   }
@@ -934,6 +934,40 @@ void scene_dxbc_constant_buffer(Rig& rig, ArrayView<uint32_t> out) {
   w.draw(6);
   w.end_pass();
   rig.render(w, {target, vb});
+  rig.read(target, out);
+}
+
+// ps_cbuf.dxbc again, its cb0 a bound constant buffer (kFeature3BoundConstantBuffers: virgl's uniform buffer 1, read through the address register) - 1 KiB at offset 512 of a
+// 2 KiB constant buffer allocation, the other bytes another pattern -, the vertex shader's matrix in the push constants: the picture of the scene before.
+void scene_dxbc_bound_constant_buffer(Rig& rig, ArrayView<uint32_t> out) {
+  if (!rig.has3(graphics::kFeature3BoundConstantBuffers)) return void(rig.step("bound constant buffers", status::kNotSupported));
+  auto vert = [](float x, float y, float u, float v) { return Vertex{x, y, 0.5f, u / 2, v / 2, 0.5f, 1}; };
+  const Vertex v[6] = {vert(-1, -1, 0, 0), vert(1, -1, 1, 0), vert(-1, 1, 0, 1), vert(-1, 1, 0, 1), vert(1, -1, 1, 0), vert(1, 1, 1, 1)};
+  float block[128 * 4];
+  for (uint32_t j = 0; j < 128; ++j) block[j * 4 + 0] = block[j * 4 + 1] = block[j * 4 + 2] = block[j * 4 + 3] = 1.0f;   // (what the binding leaves out)
+  for (uint32_t j = 0; j < 64; ++j) {
+    float* row = block + (32 + j) * 4;   // (from byte 512)
+    row[0] = static_cast<float>(j) / 64.0f, row[1] = 1.0f - static_cast<float>(j) / 64.0f, row[2] = static_cast<float>(j & 1), row[3] = 0.25f;
+  }
+  for (uint32_t i = 0; i < 16; ++i) block[32 * 4 + i] = kIdentity[i];
+  namespace b = conformance_blobs;
+  Handle vs = rig.vertex_shader(bytes_of(b::k_vs, sizeof b::k_vs));
+  Handle ps = rig.shader("create_shader (pixel, bound cb0)", ShaderKind::Dxbc, graphics::ShaderStage::Fragment, bytes_of(b::k_ps_cbuf, sizeof b::k_ps_cbuf), 0x1);
+  PipelineDesc pd = colour_pipeline_desc(vs, ps);
+  pd.varying_count = 3;
+  Handle pipe = rig.pipeline(pd);
+  Handle target = rig.image(kAllocRenderTarget, Format::A8R8G8B8, kSize, kSize);
+  Handle vb = rig.buffer(kAllocVertexBuffer, bytes_of(v, sizeof v));
+  Handle cb = rig.buffer(kAllocConstantBuffer, bytes_of(block, sizeof block));
+  CommandWriter w(rig.allocator());
+  begin(w, 0, kNoAllocation, {0, 0, 0, 1});
+  w.bind_pipeline(pipe);
+  w.bind_vertex_buffer(1);
+  w.push_constants(bytes_of(kIdentity, sizeof kIdentity));
+  w.bind_constant_buffer(graphics::ShaderStage::Fragment, 0, 2, 512, 1024);
+  w.draw(6);
+  w.end_pass();
+  rig.render(w, {target, vb, cb});
   rig.read(target, out);
 }
 
@@ -3854,6 +3888,7 @@ const Entry kScenes[] = {
     {"Direct3D 10 texture, linear filter (DXBC)", scene_dxbc_texture_linear},
     {"Direct3D 10 pixel shader arithmetic (DXBC)", scene_dxbc_math},
     {"Direct3D 10 indexed constant buffer, 1 KiB (DXBC)", scene_dxbc_constant_buffer},
+    {"Direct3D 11 bound constant buffer, indexed (DXBC)", scene_dxbc_bound_constant_buffer},
     {"Direct3D 10 Load, SampleLevel, SV_Position, SV_IsFrontFace (DXBC)", scene_texel_access},
     {"Direct3D 10 the same into a back buffer", scene_texel_access_back_buffer},
     {"Direct3D 10 triangle strip", scene_strip},

@@ -204,7 +204,8 @@ enum AllocationFlags : uint32_t {
   kAllocShared = 1u << 7,        // may be shared with other processes (Kernel::share_allocation)
   kAllocUnorderedAccess = 1u << 9,   // a buffer compute shaders read and write (BindUav; the adapter's kFeatureCompute); may also be a vertex or index buffer
   kAllocStreamOutput = 1u << 10,   // a buffer a geometry shader's stream output is written to (SetStreamOutput; the adapter's kFeatureStreamOutput): read by locking it
-  kAllocConstantBuffer = 1u << 11,   // a buffer of constants (Direct3D 12 root constant buffer views and descriptors); system memory only, never resident: read by the CPU when a draw needs it
+  kAllocConstantBuffer = 1u << 11,   // a buffer of constants (Direct3D 12 root constant buffer views and descriptors): read by the CPU when a draw needs it; on an adapter with
+                                     // graphics::kFeature3BoundConstantBuffers also a device buffer (kBufferConstant) the stream's BindConstantBuffer makes resident, never written by the GPU
   kAllocHeap = 1u << 13,             // Direct3D 12 resource heap: memory other allocations are placed in (AllocationDesc::heap / heap_offset); system memory only, never resident, no other flags but kAllocShared-free
   kAllocReserved = 1u << 14,         // Direct3D 12 reserved (tiled) buffer or texture (VidMm::create, tile_shape, AllocationDesc::tile_narrow). A buffer: with the flags of a vertex, index, storage or stream output buffer; its size a multiple of kTileBytes; no memory of its own - Kernel::update_tile_mappings maps its 64 KiB tiles to places in heaps (an unmapped tile reads as zero and drops writes).
                                      // A texture: of a colour or block-compressed format, one sample, any kind (2D, array, cube, volume), any levels; sampled (kAllocTexture), and also drawn into (kAllocRenderTarget) or a storage image - not block-compressed
@@ -402,7 +403,12 @@ struct ShaderDesc {
   graphics::ShaderStage stage = graphics::ShaderStage::Vertex;   // for Tgsi and D3d9Tokens
   ConstByteView code;                                            // Tgsi: the text; D3d9Tokens, D3d9Bytecode: little-endian 32-bit tokens (bytecode: the stage is the one it says)
   uint32_t constant_base = 0;   // Dxbc: where the program's constant buffers begin in the pipeline's block of constants, in 16-byte registers (D3d9Program::compile_dxbc)
+  // Dxbc: the constant buffers that are bound buffers of their own (bit n: cb<n>, n below graphics::kMaxBoundConstantBuffers), set with the stream's BindConstantBuffer and not laid
+  // into the block of constants (D3d9Program::compile_dxbc's bound_mask). Not 0 needs the adapter's graphics::kFeature3BoundConstantBuffers.
+  uint32_t bound_constant_buffers = 0;
 };
+// The escape CreateShader's tagged part after the code: the bound constant buffers (ShaderDesc::bound_constant_buffers), one word; Dxbc only, at most once.
+constexpr uint32_t kShaderBoundConstantsTag = 0x31424243;   // 'CBB1'
 
 // The escape CreatePipeline's tagged parts after the constant blend colour (DxgKernel.cpp): the rasterizer state of PipelineDesc (fill mode .. logic_op, and the back faces' stencil
 // reference), 16 words; the step rates of the per-instance attributes (graphics::VertexAttribute::step_rate), a word for each attribute from the first (a per-vertex

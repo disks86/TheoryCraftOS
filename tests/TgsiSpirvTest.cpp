@@ -174,7 +174,7 @@ static void compile_all() {
   CHECK(system(mk.c_str()) == 0);
   const bool validate = have_validator();
   if (!validate) printf("spirv-val is not installed: modules are compiled, not validated\n");
-  int compiled = 0, valid = 0;
+  int compiled = 0, valid = 0, bound_constant_texts = 0;
   for (size_t i = 0; i < g_texts.size(); ++i) {
     const Text& t = g_texts[i];
     graphics::tgsi::Program p(a);
@@ -206,6 +206,20 @@ static void compile_all() {
     o.shared_bytes = 32768;
     graphics::tgsi::CompileResult r(a);
     ++g_checks;
+    // (a Direct3D text with bound constant buffers - DCL CONST[n][...], n >= 1: kFeature3BoundConstantBuffers - is never given to Venus, which does not report the feature yet:
+    // the translator takes constant buffer 0 only. It must refuse such a text, not compile it wrong; docs/Direct3DKernelMode.md, "Bound constant buffers".)
+    bool bound_constants = false;
+    for (const char* at = strstr(t.tgsi.c_str(), "DCL CONST["); at; at = strstr(at + 1, "DCL CONST[")) {
+      const char* after = at + 10;
+      while (*after >= '0' && *after <= '9') ++after;
+      bound_constants |= after[0] == ']' && after[1] == '[';
+    }
+    if (bound_constants && t.where.compare(0, 3, "d3d") == 0) {
+      const bool refused = !graphics::tgsi::compile_spirv(p, o, &r) && strstr(r.error.c_str(), "constant buffers other than 0");
+      if (!refused) printf("FAILED %s #%zu: a text with bound constant buffers was not refused\n", t.where.c_str(), i), ++g_failed;
+      ++bound_constant_texts;
+      continue;
+    }
     if (!graphics::tgsi::compile_spirv(p, o, &r)) {
       printf("FAILED compile %s #%zu line %u: %s\n", t.where.c_str(), i, r.line, r.error.c_str());
       ++g_failed;
@@ -235,7 +249,8 @@ static void compile_all() {
       printf("\n");
     }
   }
-  printf("compiled %d of %zu, %d valid\n", compiled, g_texts.size(), valid);
+  printf("compiled %d of %zu, %d valid; %d with bound constant buffers refused (Venus has no kFeature3BoundConstantBuffers)\n", compiled, g_texts.size(), valid, bound_constant_texts);
+  CHECK(bound_constant_texts >= 1);
 }
 
 // ---- hand-written texts for what the corpus has little of ----------------------------------------------------------------------------------------------

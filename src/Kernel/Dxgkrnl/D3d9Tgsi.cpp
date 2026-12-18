@@ -725,6 +725,41 @@ String TgsiEmitter::operand(const Instr::Src& s, uint32_t offset, uint32_t slot,
       }
       break;
     }
+    case kBoundConst: {
+      // (a bound constant buffer, cb<n>: the two-dimensional CONST[n + 1][element] - CONST[0] is the push constants -, which the device binds as uniform buffer n + 1; see
+      // TgsiBindings::constant_buffers)
+      const uint32_t n = s.buffer >= graphics::kConstantBufferSlotBase ? (s.buffer - graphics::kConstantBufferSlotBase) % graphics::kMaxBoundConstantBuffers : graphics::kMaxBoundConstantBuffers;
+      const uint32_t reg = s.number + offset;
+      if (n >= graphics::kMaxBoundConstantBuffers || !(p_.bound_constant_buffers() >> n & 1) || (!s.relative && reg >= p_.bound_constant_rows(n))) [[unlikely]] {
+        unsupported_ = true;
+        break;
+      }
+      add(base, "CONST[");
+      add_uint(base, n + 1);
+      if (s.relative) {
+        // (the address register as for the push constants: one address per instruction; out of range the host's uniform block access rules apply, see Direct3DKernelMode.md)
+        const int key = s.relative_temp >= 0 ? 16 + s.relative_temp * 4 + s.relative_component : -1;
+        if ((s.relative_temp < 0 && s.relative_component != 0) || (s.relative_temp >= 0 && s.relative_temp >= static_cast<int>(kScratch)) || (relative_key_ != -2 && relative_key_ != key)) {
+          unsupported_ = true;
+          break;
+        }
+        if (s.relative_temp >= 0 && relative_key_ != key) {
+          String component = temp(static_cast<uint32_t>(s.relative_temp), "");
+          add(component, ".");
+          for (int k = 0; k < 4; ++k) add(component, StringView(&"xyzw"[s.relative_component & 3], 1));
+          String target = str();
+          add(target, "ADDR[0].x");
+          line("UARL", &target, &component);
+        }
+        relative_key_ = key;
+        add(base, "][ADDR[0].x+");
+      } else {
+        add(base, "][");
+      }
+      add_uint(base, reg);
+      add(base, "]");
+      break;
+    }
     default: unsupported_ = true; break;
   }
   String swz = str();
@@ -2556,6 +2591,14 @@ void TgsiEmitter::assemble(String* out) {
   add(*out, "DCL CONST[0..");
   add_uint(*out, p_.constant_registers_ - 1);
   add(*out, "]\n");
+  for (uint32_t n = 0; n < graphics::kMaxBoundConstantBuffers; ++n) {   // (the bound constant buffers: CONST[n + 1], TgsiBindings::constant_buffers)
+    if (!(p_.bound_constant_buffers() >> n & 1)) continue;
+    add(*out, "DCL CONST[");
+    add_uint(*out, n + 1);
+    add(*out, "][0..");
+    add_uint(*out, p_.bound_constant_rows(n) - 1u);
+    add(*out, "]\n");
+  }
   if (compare_used_) {   // (the comparisons of the samplers bound, one register for each unit: ShaderModuleDesc::sampler_constants)
     add(*out, "DCL CONST[");
     add_uint(*out, graphics::kSamplerCompareRegister);
@@ -2659,6 +2702,9 @@ if (vertex_ || domain_) {
 // The host's binding points of the storage the program declares: buffers, u# images and t# views of buffers, each kind numbered from 0 in slot order. False when there are more than the
 // host takes.
 bool TgsiEmitter::assign_bindings() {
+  bindings_.constant_buffers = static_cast<uint16_t>(p_.bound_constant_buffers());
+  bindings_.constant_buffer_base = static_cast<uint16_t>(graphics::constant_buffer_slot(p_.stage_, 0));
+  for (uint32_t n = 0; n < graphics::kMaxBoundConstantBuffers; ++n) bindings_.constant_rows[n] = static_cast<uint16_t>(p_.bound_constant_rows(n));
   for (int16_t& h : storage_host_) h = -1;
   for (int16_t& h : image_host_) h = -1;
   for (uint32_t slot = 0; slot < graphics::kMaxStorageBuffers; ++slot) {
