@@ -107,6 +107,7 @@ bool CacheStore::read(StringView origin, StringView name, uint32_t index, Entry*
   out->redirected = e.redirected;
   out->unsafe_status = e.unsafe_status;
   out->unsafe_content_type.assign(e.unsafe_content_type.view());
+  out->unverified = e.unverified;
   if (with_body) out->body.assign(e.body.view());
   else out->body.clear();
   return true;
@@ -142,6 +143,24 @@ bool CacheStore::erase(StringView origin, StringView name, uint32_t index) {
   c->entries.remove_at(index);
   ++version_;
   return true;
+}
+
+bool CacheStore::verify(StringView origin, StringView address, uint32_t unsafe_status, StringView unsafe_content_type) {
+  kernel::ScopedMutex lock(mutex_);
+  Origin* o = find_origin(origin, false);
+  if (!o) return false;
+  bool any = false;
+  for (UniquePointer<Cache>& cache : o->caches) {
+    for (Entry& e : cache->entries) {
+      if (!e.unverified || !(e.url.view().equals(address) || e.response_url.view().equals(address))) continue;
+      if (!e.unsafe_content_type.assign(unsafe_content_type)) [[unlikely]] return any;
+      e.unsafe_status = unsafe_status;
+      e.unverified = false;
+      any = true;
+    }
+  }
+  if (any) ++version_;
+  return any;
 }
 
 uint64_t CacheStore::usage(StringView origin) {

@@ -311,9 +311,14 @@ everything.
   Fetcher keeps those of an opaque answer for the host (`NetResponse::unsafe_status`, `unsafe_content_type`), and `__worker_import_source` checks them.
   They travel with the opaque body wherever it goes, never where a script can read them: the bindings keep them next to the body they hold for an opaque
   `Response` (`OpaqueBodies::keep`, under the number the `Response` carries), the Cache API stores them with the entry (`CacheStore::Entry::unsafe_status`,
-  saved in `web_cache_opaque`, by the position of the entry, so that a store saved before has none, and such an import is refused), and a service worker's
+  saved in `web_cache_opaque`, by the position of the entry), and a service worker's
   `respondWith` hands them to `ServiceWorkerHub::intercept` (`FetchAnswer::unsafe_status`). So an import that a service worker answers with an opaque
-  response, straight from its `fetch()` or out of `caches`, is checked as one from the network. A service worker's own imports
+  response, straight from its `fetch()` or out of `caches`, is checked as one from the network. An opaque entry that a build before this kept has neither:
+  `BrowserStore` loads it marked unverified (`CacheStore::Entry::unverified`, carried by `OpaqueBodies`, `FetchAnswer` and
+  `NetResponse::unsafe_unverified`). The first import it answers asks the network once more, without CORS and past the service worker
+  (`FetchOptions::skip_service_worker`), keeps what it says in every unverified entry of that address of the origin (`CacheStore::verify`, saved with the
+  store from then on) and checks it, while the script that runs is still the cached one. When the network cannot be had, the import is a `NetworkError` and
+  the entry stays unverified. A service worker's own imports
   (`ServiceWorkerHub::worker_import`) must be 2xx and JavaScript too, of any origin, and carry the same flag (`Import::muted`), kept with the cached imports
   and in the saved registration (a `!` before the address).
   In both, the text goes from the host to `__run_classic_script` and is never held by anything the worker's script could have replaced.
@@ -336,8 +341,18 @@ same text to an ordinary string, which is another key, so `obj.__dev` in a page 
 are left out of every listing (`Object.getOwnPropertyNames`, `Reflect.ownKeys`, `for-in`, `Object.keys`, `JSON.stringify`, the
 inspector's `describe`); a `Proxy`'s traps are never called with one (the operation acts on the proxy object itself, so the library cannot be lied to through
 a page's handler), host get and set hooks skip them, and `freeze`, `seal` and `preventExtensions` do not stop the library from keeping its state on an
-object a page has frozen. Where a hidden key could reach page code (a library function returning a property name, a page calling a library function with
-one), it turns back into the ordinary string (`to_property_key` in page code, `push_frame` when page code calls into the library). Names made at run time
+object a page has frozen. A hidden key lives only in the library's own frames, its constants and the hidden slots of objects. `Vm::plain` turns it into the
+ordinary string of its text wherever it would leave them: a store under an ordinary key or into an array element (`define`, `put_ex`, `put_member_ex`,
+`array_push`, the natives that write elements, and the JIT's inline element store, which leaves library code's strings to the helper), and every way into
+page code (arguments and `this` of a page function, a library function's return, a native's answer, an exception a page catches, a value a page's `await`
+or generator resumes with, a library generator's yield). So no value a page's script holds is ever a hidden key: `ScriptTest` hands one over by 82 routes
+(returns, arrays, objects, spread, `arguments`, throws, callbacks, `call`/`bind`, getters, setters, proxy traps, wrappers, promises, `await`, generators,
+Map and Set, the JSON reviver, `Object.entries`, string methods, `sort`/`reduce`/`forEach`, top-level bindings), and `PageTest` walks every property value,
+getter result, error message, `String()`, JSON, `structuredClone` and `postMessage` result of the platform objects, each looked at by a host probe
+(`Page::add_hidden_probe`). Because a page never holds one, the data a page hands the browser stays page data: a page's own `__r` given through
+`structuredClone`, `postMessage`, IndexedDB, the Cache API, `Object.assign` or an init dictionary is never read as the browser's slot, and nothing of the
+browser's comes out of `Object.assign` (`test_hidden_boundaries`). The slots also serve as brand checks that cannot be forged: `Response`, `Request` and
+`Blob` refuse an object made from their prototype ("Illegal invocation"; a rejected promise for the operations that return one). Names made at run time
 use `__hidden_key(name)`, and `__fresh_key(text)` makes one no table holds (each WeakMap's own key). `Page::hidden_key_names` lists them for tests;
 `PageTest`'s `test_hidden_properties` walks some 100 instances and every interface object and prototype of a window and a worker, through listings, `in`,
 reads, descriptors and a spying `Proxy`, and checks that a page that writes, deletes or freezes those names does not change what the objects do.

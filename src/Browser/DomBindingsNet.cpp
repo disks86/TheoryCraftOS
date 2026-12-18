@@ -320,7 +320,7 @@ void build_answer(Vm& vm, NetJob& job, Value* result) {
   vm.define_named(r, "opaque", bool_value(response.opaque));
   vm.define_named(r, "headers", str_value(vm, response.headers.view()));
   if (response.opaque) {   // (another origin's bytes without CORS: kept out of the script's reach, which gets the number of the kept body)
-    vm.define_named(r, "opaqueBody", num_value(c.opaque_bodies.keep(response.body.view(), response.unsafe_status, response.unsafe_content_type.view())));
+    vm.define_named(r, "opaqueBody", num_value(c.opaque_bodies.keep(response.body.view(), response.unsafe_status, response.unsafe_content_type.view(), response.unsafe_unverified)));
     vm.define_named(r, "body", Value::make_object(make_byte_array(c, StringView())));
     return;
   }
@@ -869,7 +869,7 @@ NATIVE(url_resolve) {
 
 }  // namespace
 
-uint32_t OpaqueBodies::keep(ConstByteView body, uint32_t unsafe_status, StringView unsafe_content_type) {
+uint32_t OpaqueBodies::keep(ConstByteView body, uint32_t unsafe_status, StringView unsafe_content_type, bool unverified) {
   if (body.size() > kMaxBytes) [[unlikely]] return 0;
   UniquePointer<ByteBuffer> copy = UniquePointer<ByteBuffer>::make(allocator_, allocator_);
   UniquePointer<String> type = UniquePointer<String>::make(allocator_, allocator_);
@@ -880,7 +880,7 @@ uint32_t OpaqueBodies::keep(ConstByteView body, uint32_t unsafe_status, StringVi
   }
   const uint32_t id = next_id_;
   next_id_ = next_id_ == UINT32_MAX ? 1 : next_id_ + 1;
-  if (!kept_.push_back(Kept{id, util::move(copy), unsafe_status, util::move(type)})) [[unlikely]] return 0;
+  if (!kept_.push_back(Kept{id, util::move(copy), unsafe_status, util::move(type), unverified})) [[unlikely]] return 0;
   bytes_ += body.size();
   return id;
 }
@@ -891,10 +891,11 @@ const ByteBuffer* OpaqueBodies::find(uint32_t id) const {
   return nullptr;
 }
 
-bool OpaqueBodies::unsafe_of(uint32_t id, uint32_t* status, String* content_type) const {
+bool OpaqueBodies::unsafe_of(uint32_t id, uint32_t* status, String* content_type, bool* unverified) const {
   for (const Kept& k : kept_.view())
     if (k.id == id && id != 0) {
       *status = k.unsafe_status;
+      *unverified = k.unverified;
       return content_type->assign(k.unsafe_content_type->view());
     }
   return false;

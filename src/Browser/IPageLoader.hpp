@@ -75,9 +75,11 @@ struct NetResponse {
   // What a Clear-Site-Data header asked to be cleared (fetch_resource() already did the cookies): 1 cookies, 2 storage, 4 cache.
   uint8_t clear_site_data = 0;
   // Of an opaque answer the Fetcher made: the status and Content-Type it really had, which never reach a script. HTML checks them when a worker imports
-  // a script of another origin without CORS (the "unsafe response"). 0 and empty for anything else, and for an opaque answer a service worker handed over.
+  // a script of another origin without CORS (the "unsafe response"). 0 and empty for anything else. A service worker's opaque answer carries them from where
+  // it was fetched; one out of a cache entry that an older build kept has none, and says so (unsafe_unverified: the importer asks the network once).
   uint32_t unsafe_status = 0;
   String unsafe_content_type;
+  bool unsafe_unverified = false;
 };
 
 // A WebSocket connection made for a page (see IPageLoader::open_websocket). The page calls poll() often and reads what has arrived.

@@ -1951,6 +1951,7 @@ ServiceWorkerHub::Intercept ServiceWorkerHub::intercept(uint32_t client, const F
   response->body.append(answer.body.view().bytes());
   response->redirected = answer.redirected;
   response->unsafe_status = opaque_answer ? answer.unsafe_status : 0;   // (what HTML checks of an opaque import, as on a direct fetch)
+  response->unsafe_unverified = opaque_answer && answer.unsafe_unverified;
   if (!response->unsafe_content_type.assign(opaque_answer ? answer.unsafe_content_type.view() : StringView())) [[unlikely]] return Intercept::Failed;
   return Intercept::Responded;
 }

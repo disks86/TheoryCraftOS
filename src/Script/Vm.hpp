@@ -211,6 +211,8 @@ class Vm {
   void set_property_flags(JsObject* object, JsString* key, uint8_t bits, uint8_t mask);
   // Sets a property directly (replacing one that is there), with the given flags.
   void define(JsObject* object, JsString* key, const Value& value, uint8_t flags = kDefaultFlags);
+  // define() without plain(): for the host's own tables of hidden keys (the table of them), which no script reaches.
+  void define_kept(JsObject* object, JsString* key, const Value& value, uint8_t flags = kDefaultFlags);
   // A property with a getter and / or a setter (undefined: leave that part as it is). `flags` may carry kEnumerable.
   void define_accessor(JsObject* object, JsString* key, const Value& getter, const Value& setter, uint8_t flags = kEnumerable);
   void define_named(JsObject* object, StringView name, const Value& value, uint8_t flags = kDefaultFlags) { define(object, intern(name), value, flags); }
@@ -256,6 +258,11 @@ class Vm {
   JsString* key(StringView name) { return is_internal_name(name) ? hidden_key(name) : intern(name); }
   // Is a page's script running (not the library, not the host between scripts)? Its hands turn a hidden key into the public key of its text.
   bool in_page_code() const { return frames_.count() > 0 && !frames_[frames_.count() - 1].code->library; }
+  // A value leaving the library's hands: a hidden key becomes the ordinary string of its text. A hidden key lives only in the library's own frames, its
+  // constants and the hidden slots of objects: everything that stores a value where a page could read it (a property under an ordinary key, an array
+  // element) and everything that hands one to page code (arguments, `this`, a return, a native's result, a caught exception, a resumed coroutine) passes it
+  // through here, so no page ever holds one, and a page's own "__x" is never a library's slot (see JsString::hidden).
+  Value plain(const Value& v) { return v.is_string() && v.as_string()->hidden ? Value::make_string(intern(v.as_string()->view())) : v; }
   // Direct eval: the instruction before the Call of `eval(...)` leaves here where it was called from, and the eval function takes it (take_pending_eval).
   struct PendingEval {
     FunctionCode* code = nullptr;

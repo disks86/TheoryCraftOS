@@ -1851,7 +1851,9 @@ bool Vm::ensure_items(JsObject* o, uint32_t capacity) {
   return true;
 }
 
-void Vm::define(JsObject* o, JsString* key, const Value& value, uint8_t flags) {
+void Vm::define(JsObject* o, JsString* key, const Value& value, uint8_t flags) { define_kept(o, key, key->hidden ? value : plain(value), flags); }   // (only a hidden slot keeps a hidden key: see plain())
+
+void Vm::define_kept(JsObject* o, JsString* key, const Value& value, uint8_t flags) {
   if (o == sentinel_ || halted_) return;
   barrier(o);
   if (o->okind == ObjKind::Array) {
@@ -1925,7 +1927,7 @@ JsString* Vm::hidden_key(StringView name) {
   JsString* fresh = fresh_hidden_key(name);
   JsString* by = intern(name);
   if (!fresh || !by || !hidden_keys_) [[unlikely]] return fresh;
-  define(hidden_keys_, by, Value::make_string(fresh), kWritable);
+  define_kept(hidden_keys_, by, Value::make_string(fresh), kWritable);   // (the table of hidden keys holds them as they are: no script reaches it)
   return fresh;
 }
 
@@ -1966,14 +1968,14 @@ bool Vm::array_push(JsObject* a, const Value& v) {
   if (a->okind != ObjKind::Array) return false;
   if (!ensure_items(a, a->length + 1)) [[unlikely]] return false;
   barrier(a);
-  a->items[a->length++] = v;
+  a->items[a->length++] = plain(v);   // (an element is never a hidden slot: see plain())
   return true;
 }
 
 bool Vm::array_push_bound(JsObject* b, const Value& v) {
   if (!ensure_items(b, b->length + 1)) [[unlikely]] return false;
   barrier(b);
-  b->items[b->length++] = v;
+  b->items[b->length++] = plain(v);
   return true;
 }
 
@@ -2275,7 +2277,8 @@ bool Vm::get_member(const Value& base, const Value& key, Value* out) {
   return get(base, k, out);
 }
 
-bool Vm::put_ex(const Value& base, JsString* key, const Value& value, bool strict) {
+bool Vm::put_ex(const Value& base, JsString* key, const Value& given, bool strict) {
+  const Value value = key->hidden ? given : plain(given);   // (only a hidden slot keeps a hidden key: see plain())
   if (base.is_nullish()) [[unlikely]] {
     String message(allocator_);
     message.append("Cannot set properties of ");
@@ -2349,7 +2352,8 @@ bool Vm::put_ex(const Value& base, JsString* key, const Value& value, bool stric
   return true;
 }
 
-bool Vm::put_member_ex(const Value& base, const Value& key, const Value& value, bool strict) {
+bool Vm::put_member_ex(const Value& base, const Value& key, const Value& given, bool strict) {
+  const Value value = key.is_string() && key.as_string()->hidden ? given : plain(given);   // (only a hidden slot keeps a hidden key: see plain())
   uint32_t i;
   if (base.is_object() && array_index(key, &i)) {
     JsObject* o = base.as_object();
@@ -3398,13 +3402,9 @@ bool Vm::push_frame(JsObject* fn, const Value& this_value, const Value* args, ui
   Env* env = new_env(code->slot_count, fn->env);
   if (!env) [[unlikely]] return throw_error(ErrorKind::RangeError, "out of memory");
   Value* slots = env->slots();
-  // A page's script calling the library (Reflect.get, a platform method): a hidden key among the arguments is the page's key of its text from here on,
-  // so whatever the library does with a key it is given reaches only what the page could reach itself (see JsString::hidden).
-  const bool crossing = code->library && in_page_code();
-  const auto argument = [&](uint32_t k) {
-    const Value v = args[k];
-    return crossing && v.is_string() && v.as_string()->hidden ? Value::make_string(intern(v.as_string()->view())) : v;
-  };
+  // Only the library hands a hidden key to the library: arguments that come from page code, or that go to it, are plain (see plain()).
+  const bool crossing = !code->library || in_page_code();
+  const auto argument = [&](uint32_t k) { return crossing ? plain(args[k]) : args[k]; };
   for (uint32_t i = 0; i < code->param_count; ++i) {
     if (code->has_rest && i + 1 == code->param_count) {
       JsObject* rest = new_array(argc > i ? argc - i : 0);
@@ -3430,6 +3430,7 @@ bool Vm::push_frame(JsObject* fn, const Value& this_value, const Value* args, ui
   f.pc = 0;
   f.env = env;
   f.this_value = code->is_arrow ? fn->bound_this : (this_value.is_nullish() && !construct && !code->strict ? Value::make_object(global_) : this_value);   // (strict code keeps an undefined `this`)
+  if (crossing) f.this_value = plain(f.this_value);
   if (!code->is_arrow && !code->strict && !code->library && !construct && !f.this_value.is_object() && !f.this_value.is_nullish()) {   // sloppy code gets the wrapper of a primitive
     JsObject* boxed = box(f.this_value);
     if (boxed) f.this_value = Value::make_object(boxed);
@@ -3471,7 +3472,7 @@ bool Vm::unwind(uint32_t entry_depth) {
     f.env = h.env;
     f.pc = h.pc;
     sp_ = h.stack;
-    stack_[sp_++] = exception_;
+    stack_[sp_++] = f.code->library ? exception_ : plain(exception_);   // (caught by page code: see plain())
     has_exception_ = false;
     exception_ = Value();
     throw_line_ = 0;
@@ -3552,6 +3553,7 @@ bool Vm::call_value(const Value& function, const Value& this_value, const Value*
     --native_depth_;
     sp_ = base;
     if (!ok) return false;
+    if (in_page_code()) r = plain(r);   // (called for page code - a getter it reads: see plain())
     if (epilogue_pending_) {
       keeping(&r, [this] { run_epilogue(); });   // (the result is kept while the epilogue runs script)
     }
@@ -3967,6 +3969,7 @@ reload:
           const bool ok = callee.as_object()->native(*this, this_for_call, args, argc, &result) && !has_exception_;
           --native_depth_;
           CHECK(ok);
+          if (!code->library) result = plain(result);   // (a native's answer to page code: see plain())
           if (epilogue_pending_) {
             keeping(&result, [this] { run_epilogue(); });
           }
@@ -4093,6 +4096,7 @@ reload:
         while (handlers_.count() > done.handlers) handlers_.remove_at(handlers_.count() - 1);
         sp_ = done.base;
         if (done.construct && !result.is_object()) result = done.construct_this;
+        if (done.code->library && in_page_code()) result = plain(result);   // (back to page code: see plain())
         if (frames_.count() <= entry_depth) {
           last_result_ = result;
           return true;
@@ -4522,7 +4526,7 @@ bool Vm::run_coroutine(JsObject* co, bool start, bool throwing, const Value& inp
     const uint32_t index = static_cast<uint32_t>(frames_.count());
     for (uint64_t i = 0; i < s->handlers.count(); ++i) handlers_.push_back(Handler{s->handlers[i].pc, s->handlers[i].stack + base, index, s->handlers[i].env});
     frames_.push_back(f);
-    if (!throwing) stack_[sp_++] = input;
+    if (!throwing) stack_[sp_++] = s->code->library ? input : plain(input);   // (what a page's await gets: see plain())
     s->stack.clear();
     s->handlers.clear();
   }
@@ -4618,7 +4622,7 @@ bool Vm::run_generator(JsObject* co, bool start, int mode, const Value& input, V
     const uint32_t index = static_cast<uint32_t>(frames_.count());
     for (uint64_t i = 0; i < s->handlers.count(); ++i) handlers_.push_back(Handler{s->handlers[i].pc, s->handlers[i].stack + base, index, s->handlers[i].env});
     frames_.push_back(f);
-    if (mode == 0) stack_[sp_++] = input;
+    if (mode == 0) stack_[sp_++] = s->code->library ? input : plain(input);
     s->stack.clear();
     s->handlers.clear();
   }
@@ -4646,11 +4650,11 @@ bool Vm::run_generator(JsObject* co, bool start, int mode, const Value& input, V
   if (ok) {
     if (suspended_) {   // a yield
       suspended_ = false;
-      *value = await_value_;
+      *value = s->code->library && in_page_code() ? plain(await_value_) : await_value_;   // (a library generator's value for page code: see plain())
       await_value_ = Value();
       return true;
     }
-    *value = last_result_;
+    *value = s->code->library && in_page_code() ? plain(last_result_) : last_result_;
     last_result_ = Value();
     *done = true;
     s->done = true;

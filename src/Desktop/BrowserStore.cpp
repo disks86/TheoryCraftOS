@@ -75,7 +75,7 @@ bool BrowserStore::save(browser::CookieJar& cookies, browser::StorageHub& local_
                                 DbParam::from_bytes(e->body.view().bytes()), DbParam::from_text(e->response_url.view()), DbParam::from_text(e->response_type.view()),
                                 DbParam::from_int(e->redirected ? 1 : 0)};
       ok = run("INSERT INTO web_cache_entries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", ArrayView<const DbParam>(params, 13));
-      if (ok && (e->unsafe_status != 0 || !e->unsafe_content_type.empty())) {
+      if (ok && !e->unverified && (e->unsafe_status != 0 || !e->unsafe_content_type.empty())) {
         const DbParam opaque[] = {DbParam::from_int(position - 1), DbParam::from_int(e->unsafe_status), DbParam::from_text(e->unsafe_content_type.view())};
         ok = run("INSERT INTO web_cache_opaque VALUES (?, ?, ?)", ArrayView<const DbParam>(opaque, 3));
       }
@@ -174,6 +174,10 @@ bool BrowserStore::load(browser::CookieJar& cookies, browser::StorageHub& local_
         int64_t unsafe_status = 0;
         if (opaque->get_int(next_opaque, 1, &unsafe_status) && unsafe_status > 0 && unsafe_status < 1000) e.unsafe_status = static_cast<uint32_t>(unsafe_status);
         e.unsafe_content_type.assign(opaque->text(next_opaque, 2));
+      } else if (e.response_type.view().equals("opaque")) {
+        // (kept by a build before they were: not known yet - the first importScripts() it answers asks the network, see CacheStore::Entry::unverified. Until
+        // then it is saved without them, and so stays unverified)
+        e.unverified = true;
       }
       if (caches.restore(rows->text(r, 0), rows->text(r, 1), util::move(e)) && cache_entries) ++*cache_entries;
     }

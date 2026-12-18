@@ -384,18 +384,21 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
   var B = Blob.prototype;
   // ("UTF-8 decode": a byte order mark at the start is not part of the text)
   var utf8Decode = function (bytes) { var t = __utf8_clean(bytes); return t.charCodeAt(0) === 0xFEFF ? t.slice(1) : t; };
-  method(B, 'text', function () { return Promise.resolve(utf8Decode(this.__bytes)); });
-  method(B, 'arrayBuffer', function () { return Promise.resolve(__string_to_bytes(this.__bytes)); });
-  method(B, 'bytes', function () { return Promise.resolve(__string_to_bytes(this.__bytes)); });
+  // (the brand check: the bytes are the browser's own slot, which no object a page makes has - a TypeError, or for a promise a rejection with one)
+  var blobBytes = function (o) { var b = o !== null && typeof o === 'object' ? o.__bytes : undefined; if (typeof b !== 'string') throw new TypeError('Illegal invocation'); return b; };
+  var blobRead = function (o, then) { try { return Promise.resolve(then(blobBytes(o))); } catch (e) { return Promise.reject(e); } };
+  method(B, 'text', function () { return blobRead(this, utf8Decode); });
+  method(B, 'arrayBuffer', function () { return blobRead(this, function (b) { return __string_to_bytes(b); }); });
+  method(B, 'bytes', function () { return blobRead(this, function (b) { return __string_to_bytes(b); }); });
   method(B, 'slice', function (start, end, type) {
-    var size = this.__bytes.length;
+    var size = blobBytes(this).length;
     start = start === undefined ? 0 : Math.trunc(start);
     end = end === undefined ? size : Math.trunc(end);
     start = start < 0 ? Math.max(size + start, 0) : Math.min(start, size);
     end = end < 0 ? Math.max(size + end, 0) : Math.min(end, size);
     return new Blob([this.__bytes.slice(start, Math.max(start, end))], { type: type === undefined ? '' : type });
   });
-  method(B, 'stream', function () { return makeStream(this.__bytes); });
+  method(B, 'stream', function () { return makeStream(blobBytes(this)); });
   function File(parts, name, options) {
     if (!(this instanceof File)) throw typeError("construct 'File'", "Please use the 'new' operator, this DOM object constructor cannot be called as a function.");
     if (arguments.length < 2) throw typeError("construct 'File'", "2 arguments required, but only " + arguments.length + " present.");
@@ -2751,20 +2754,28 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     b.used = true;
     return drain(b.stream);
   }
-  function installBody(proto) {
-    Object.defineProperty(proto, 'body', { get: function () { return bodyStreamOf(this); }, enumerable: true, configurable: true });
-    Object.defineProperty(proto, 'bodyUsed', { get: function () { return bodyUsedOf(this); }, enumerable: true, configurable: true });
-    method(proto, 'text', function () { return consume(this, 'text').then(utf8Decode); });
-    method(proto, 'json', function () { return consume(this, 'json').then(function (b) { return JSON.parse(utf8Decode(b)); }); });
-    method(proto, 'arrayBuffer', function () { return consume(this, 'arrayBuffer').then(function (b) { return __string_to_bytes(b).buffer; }); });
-    method(proto, 'bytes', function () { return consume(this, 'bytes').then(function (text) { return __string_to_bytes(text); }); });   // (the host's natives are never handed to what a page can replace)
-    method(proto, 'blob', function () {
-      var type = this.headers.get('content-type') || '';
-      return consume(this, 'blob').then(function (b) { return new Blob([b], { type: type }); });
+  // The brand checks of Request and Response: the browser's own slots, which no page can give an object of its own (a hidden key: see script::Vm::plain).
+  // An attribute or operation on anything else is a TypeError ("Illegal invocation"); an operation that returns a promise rejects with it, as WebIDL says.
+  function isResponse(o) { return o !== null && typeof o === 'object' && o.__b !== undefined && o.__r !== undefined; }
+  function isRequest(o) { return o !== null && typeof o === 'object' && o.__b !== undefined && o.__q !== undefined; }
+  function illegal() { return new TypeError('Illegal invocation'); }
+  function installBody(proto, mine) {
+    var reading = function (what, then) {
+      method(proto, what, function () { return mine(this) ? then(this) : Promise.reject(illegal()); });
+    };
+    Object.defineProperty(proto, 'body', { get: function () { if (!mine(this)) throw illegal(); return bodyStreamOf(this); }, enumerable: true, configurable: true });
+    Object.defineProperty(proto, 'bodyUsed', { get: function () { if (!mine(this)) throw illegal(); return bodyUsedOf(this); }, enumerable: true, configurable: true });
+    reading('text', function (self) { return consume(self, 'text').then(utf8Decode); });
+    reading('json', function (self) { return consume(self, 'json').then(function (b) { return JSON.parse(utf8Decode(b)); }); });
+    reading('arrayBuffer', function (self) { return consume(self, 'arrayBuffer').then(function (b) { return __string_to_bytes(b).buffer; }); });
+    reading('bytes', function (self) { return consume(self, 'bytes').then(function (text) { return __string_to_bytes(text); }); });   // (the host's natives are never handed to what a page can replace)
+    reading('blob', function (self) {
+      var type = self.__h.get('content-type') || '';
+      return consume(self, 'blob').then(function (b) { return new Blob([b], { type: type }); });
     });
-    method(proto, 'formData', function () {
-      var type = this.headers.get('content-type');
-      return consume(this, 'formData').then(function (b) { return parseFormBody(b, type); });
+    reading('formData', function (self) {
+      var type = self.__h.get('content-type');
+      return consume(self, 'formData').then(function (b) { return parseFormBody(b, type); });
     });
   }
   // a copy of the body of `self` for a clone
@@ -2794,13 +2805,14 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     hide(this, '__b', { bytes: b.bytes, stream: b.stream, used: false });
     if (b.type && !this.__h.has('content-type')) this.__h.set('content-type', b.type);
   }
-  installBody(Response.prototype);
+  installBody(Response.prototype, isResponse);
   [['type', function (r) { return r.type; }], ['url', function (r) { return r.url; }], ['redirected', function (r) { return r.redirected; }], ['status', function (r) { return r.status; }],
    ['ok', function (r) { return r.status >= 200 && r.status <= 299; }], ['statusText', function (r) { return r.statusText; }]].forEach(function (p) {
-    Object.defineProperty(Response.prototype, p[0], { get: function () { return p[1](this.__r); }, enumerable: true, configurable: true });
+    Object.defineProperty(Response.prototype, p[0], { get: function () { if (!isResponse(this)) throw illegal(); return p[1](this.__r); }, enumerable: true, configurable: true });
   });
-  Object.defineProperty(Response.prototype, 'headers', { get: function () { return this.__h; }, enumerable: true, configurable: true });
+  Object.defineProperty(Response.prototype, 'headers', { get: function () { if (!isResponse(this)) throw illegal(); return this.__h; }, enumerable: true, configurable: true });
   method(Response.prototype, 'clone', function () {
+    if (!isResponse(this)) throw illegal();
     if (bodyUsedOf(this)) throw new TypeError("Failed to execute 'clone' on 'Response': Response body is already used");
     var copy = Object.create(Response.prototype), r = this.__r;
     hide(copy, '__r', { type: r.type, url: r.url, redirected: r.redirected, status: r.status, statusText: r.statusText, opaqueBody: r.opaqueBody });
@@ -2937,18 +2949,22 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     }
     hide(this, '__b', b);
   }
-  installBody(Request.prototype);
+  installBody(Request.prototype, isRequest);
+  var requestGetter = function (k, read) {
+    Object.defineProperty(Request.prototype, k, { get: function () { if (!isRequest(this)) throw illegal(); return read(this); }, enumerable: true, configurable: true });
+  };
   ['method', 'url', 'mode', 'credentials', 'cache', 'redirect', 'referrerPolicy', 'integrity', 'keepalive', 'priority'].forEach(function (k) {
-    Object.defineProperty(Request.prototype, k, { get: function () { return this.__q[k]; }, enumerable: true, configurable: true });
+    requestGetter(k, function (q) { return q.__q[k]; });
   });
-  Object.defineProperty(Request.prototype, 'referrer', { get: function () { return this.__q.referrer; }, enumerable: true, configurable: true });
-  Object.defineProperty(Request.prototype, 'headers', { get: function () { return this.__h; }, enumerable: true, configurable: true });
-  Object.defineProperty(Request.prototype, 'signal', { get: function () { return this.__sig; }, enumerable: true, configurable: true });
-  Object.defineProperty(Request.prototype, 'destination', { get: function () { return this.__q.destination || ''; }, enumerable: true, configurable: true });
-  Object.defineProperty(Request.prototype, 'duplex', { get: function () { return 'half'; }, enumerable: true, configurable: true });
-  Object.defineProperty(Request.prototype, 'isReloadNavigation', { get: function () { return false; }, enumerable: true, configurable: true });
-  Object.defineProperty(Request.prototype, 'isHistoryNavigation', { get: function () { return false; }, enumerable: true, configurable: true });
+  requestGetter('referrer', function (q) { return q.__q.referrer; });
+  requestGetter('headers', function (q) { return q.__h; });
+  requestGetter('signal', function (q) { return q.__sig; });
+  requestGetter('destination', function (q) { return q.__q.destination || ''; });
+  requestGetter('duplex', function () { return 'half'; });
+  requestGetter('isReloadNavigation', function () { return false; });
+  requestGetter('isHistoryNavigation', function () { return false; });
   method(Request.prototype, 'clone', function () {
+    if (!isRequest(this)) throw illegal();
     if (bodyUsedOf(this)) throw new TypeError("Failed to execute 'clone' on 'Request': Request body is already used");
     var copy = Object.create(Request.prototype);
     hide(copy, '__q', JSON.parse(JSON.stringify(this.__q)));
@@ -5897,6 +5913,9 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
   };
   var fsRequest = function (options) {
     var el = this;
+    // (WebIDL: an operation that returns a promise turns a `this` of the wrong kind into a rejection, and does nothing else - no event for an object that is no
+    // element)
+    if (!__is_element(el)) return Promise.reject(new TypeError('Illegal invocation'));
     if (options !== undefined && options !== null) {
       if (typeof options !== 'object') return Promise.reject(new TypeError("Failed to execute 'requestFullscreen' on 'Element': The provided value is not of type 'FullscreenOptions'."));
       var ui = options.navigationUI === undefined ? 'auto' : String(options.navigationUI);

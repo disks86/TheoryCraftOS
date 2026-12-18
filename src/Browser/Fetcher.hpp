@@ -55,6 +55,8 @@ struct FetchOptions {
   StringView referrer;
   StringView referrer_policy;   // "" is the default (strict-origin-when-cross-origin): a redirect to another origin cuts the address down to the origin
   bool allow_data = true;
+  // The Fetch Standard's service-workers mode "none": the page's service worker is not asked (re-checking what it answered: __worker_import_source).
+  bool skip_service_worker = false;
 };
 
 // Makes the request and fills `response`. False (with response->error set) when the request failed or the rules refused it; true for any answer, whatever

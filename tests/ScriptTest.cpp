@@ -77,16 +77,29 @@ static std::string eval(const char* source) {
 }
 
 // The same, after `library` has run as the host's library code (it can reach the host's internal names, which a script cannot).
-static std::string eval_after_library(const char* library, const char* source) {
+// hiddenOf(v): whether `v` is one of the library's hidden keys (JsString::hidden) - what no value a page's script holds may ever be. A native, so the value
+// is looked at as the page has it, before anything (a store, a call into script) would turn it into a plain string.
+static bool native_hidden_of(Vm& vm, const Value& self, const Value* args, uint32_t argc, Value* result) {
+  (void)vm;
+  (void)self;
+  *result = Value::make_bool(argc > 0 && args[0].is_string() && args[0].as_string()->hidden);
+  return true;
+}
+
+// Runs `library` as the host's library code, then `source` as a page's script, then (when given) `check` after the microtasks `source` queued have run.
+static std::string eval_after_library(const char* library, const char* source, const char* check = nullptr) {
   TestAllocator a;
   std::string out;
   {
     TestHost host;
     Engine e(a, &host);
     e.vm().set_jit(g_jit, 1);
+    e.vm().define_native(e.vm().global(), "hiddenOf", native_hidden_of, 1);
     String error(a), result(a);
     if (!e.run_library(library, &error)) out = std::string("LIBRARY ERR: ") + error.c_str();
-    else if (e.run(source, &error, &result)) out = std::string(result.c_str());
+    else if (!e.run(source, &error, &result)) out = std::string("ERR: ") + error.c_str();
+    else if (!check) out = std::string(result.c_str());
+    else if (e.run(check, &error, &result)) out = std::string(result.c_str());
     else out = std::string("ERR: ") + error.c_str();
   }
   if (a.live != 0) {
@@ -96,8 +109,8 @@ static std::string eval_after_library(const char* library, const char* source) {
   return out;
 }
 
-static bool is_after_library(const char* library, const char* source, const char* expected) {
-  const std::string got = eval_after_library(library, source);
+static bool is_after_library(const char* library, const char* source, const char* expected, const char* check = nullptr) {
+  const std::string got = eval_after_library(library, source, check);
   if (got != expected) {
     printf("   %s\n   gives   %s\n   expects %s\n", source, got.c_str(), expected);
     return false;
@@ -1340,6 +1353,44 @@ static const char* const kHiddenLibrary =
     "Box.dynamic = function (o, v) { o[__hidden_key('__dyn' + 1)] = v; return o['__dyn1']; };"
     "globalThis.Box = Box;";
 
+// Every way the library could hand a value to a page's script, each with a hidden key ('__kept' in library code) in it. Leak.self() says what the library
+// itself holds: a hidden key in its own hands (the probe works), and a plain string once it is an element, even of the library's own array.
+static const char* const kLeakLibrary =
+    "let topLet = '__kept'; var topVar = '__kept';"
+    "var Leak = {};"
+    "Leak.self = function () { return [hiddenOf('__kept'), hiddenOf(['__kept'][0]) ].join(); };"
+    "Leak.ret = function () { return '__kept'; };"
+    "Leak.viaVar = function () { var k = '__kept'; return k; };"
+    "Leak.closure = function () { return function () { return '__kept'; }; };"
+    "Leak.array = function () { return ['__kept']; };"
+    "Leak.pushed = function () { var a = []; a.push('__kept'); a.unshift('__kept'); a.splice(1, 0, '__kept'); a[3] = '__kept'; return a; };"
+    "Leak.filled = function () { return new Array(2).fill('__kept'); };"
+    "Leak.object = function () { var o = { k: '__kept' }; o.m = '__kept'; o['n'] = '__kept'; Object.defineProperty(o, 'd', { value: '__kept', enumerable: true }); return o; };"
+    "Leak.spread = function () { return [...['__kept'], ...Array.of('__kept'), ...Array.from(['__kept'])]; };"
+    "Leak.args = function () { return (function () { return arguments; })('__kept'); };"
+    "Leak.thrown = function () { throw '__kept'; };"
+    "Leak.error = function () { return new Error('__kept'); };"
+    "Leak.call = function (f) { return f('__kept', '__kept'); };"
+    "Leak.callThis = function (f) { return f.call('__kept'); };"
+    "Leak.bound = (function () { 'use strict'; return this; }).bind('__kept');"
+    "Leak.getter = Object.defineProperty({}, 'g', { get: function () { return '__kept'; }, enumerable: true });"
+    "Leak.setterSees = function (o) { o.s = '__kept'; };"
+    "Leak.proxy = new Proxy({}, { get: function () { return '__kept'; }, ownKeys: function () { return ['a']; }, getOwnPropertyDescriptor: function () { return { value: '__kept', enumerable: true, configurable: true }; } });"
+    "Leak.wrapper = function () { return Object('__kept'); };"
+    "Leak.promise = function () { return Promise.resolve('__kept'); };"
+    "Leak.rejected = function () { return Promise.reject('__kept'); };"
+    "Leak.async = async function () { await null; return '__kept'; };"
+    "Leak.gen = function* () { var back = yield '__kept'; yield back === undefined ? '__kept' : back; return '__kept'; };"
+    "Leak.map = function () { return new Map([['__kept', '__kept']]); };"
+    "Leak.set = function () { return new Set(['__kept']); };"
+    "Leak.json = function () { return JSON.parse('{\"a\":1}', function (k, v) { return k === 'a' ? '__kept' : v; }); };"
+    "Leak.entries = function () { return Object.entries({ a: '__kept' }).concat(Object.values({ b: '__kept' })); };"
+    "Leak.string = function () { return ['__kept'.toString(), '__kept'.valueOf(), String('__kept'), '__kept'.concat('')]; };"
+    "Leak.sort = function (f) { return ['__kept', '__kept'].sort(f); };"
+    "Leak.reduce = function (f) { return ['__kept'].reduce(f, '__kept'); };"
+    "Leak.forEach = function (f) { ['__kept'].forEach(f); new Map([['__kept', '__kept']]).forEach(f); };"
+    "globalThis.Leak = Leak;";
+
 // What the library keeps on objects is under hidden keys: a page's script does not see them, cannot name them, cannot stop them being written, and a proxy
 // it hands the library is not asked about them.
 static void test_hidden_keys() {
@@ -1369,6 +1420,36 @@ static void test_hidden_keys() {
                          "var o = Box.keep({}, 'secret'), k = Box.literal(), d = {}; Box.dynamic(d, 'dyn'); o[k] = 'mine';"
                          "[typeof k, k, k === '__kept', k.length, o[k], Box.read(o), Reflect.get(o, k), Object.keys(o).join(), Object.getOwnPropertyDescriptor(o, k).value, d['__dyn1'], Object.keys(d).length].join()",
                          "string,__kept,true,6,mine,secret,mine,__kept,mine,,0"));
+  // no way out: whatever the library hands over, by any of the ways a value reaches a page's script, is a plain string there
+  CHECK(is_after_library(kLeakLibrary,
+                         "var bad = [], n = 0, names = [], H = function (what, v) { n++; names.push(what); if (hiddenOf(v) || v !== '__kept') bad.push(what + '=' + String(v)); };"
+                         "var each = function (what, list) { for (var i = 0; i < list.length; i++) H(what + i, list[i]); };"
+                         "H('ret', Leak.ret()); H('var', Leak.viaVar()); H('closure', Leak.closure()()); H('array', Leak.array()[0]);"
+                         "var p = Leak.pushed(); each('pushed', p); var f = Leak.filled(); H('filled', f[0]); H('filled1', f[1]);"
+                         "var o = Leak.object(); H('o.k', o.k); H('o.m', o.m); H('o.n', o['n']); H('o.d', o.d); each('values', Object.values(o)); for (var key in o) H('forin', o[key]);"
+                         "each('spread', Leak.spread()); var args = Leak.args(); H('args', args[0]);"
+                         "try { Leak.thrown(); } catch (e) { H('thrown', e); } H('message', Leak.error().message);"
+                         "Leak.call(function (a, b) { H('arg0', a); H('arg1', b); H('arguments', arguments[0]); });"
+                         "H('this', Leak.callThis(function () { 'use strict'; H('this-in', this); return this; })); H('bound', Leak.bound());"
+                         "H('getter', Leak.getter.g); H('getter-desc', Object.getOwnPropertyDescriptor(Leak.getter, 'g').get());"
+                         "Leak.setterSees({ set s(v) { H('setter', v); } });"
+                         "H('proxy-get', Leak.proxy.anything); H('proxy-desc', Object.getOwnPropertyDescriptor(Leak.proxy, 'a').value); H('proxy-assign', Object.assign({}, Leak.proxy).a);"
+                         "H('wrapper', Leak.wrapper().valueOf()); H('wrapper-str', Leak.wrapper().toString());"
+                         "var g = Leak.gen(); H('gen1', g.next().value); H('gen2', g.next('__kept').value); H('gen3', g.next().value); for (var y of Leak.gen()) H('for-of', y);"
+                         "each('gen-spread', [...Leak.gen()]); var [d1] = Leak.gen(); H('destructure', d1);"
+                         "Leak.map().forEach(function (v, k) { H('map-v', v); H('map-k', k); }); for (var [mk, mv] of Leak.map()) { H('map-of-k', mk); H('map-of-v', mv); }"
+                         "H('map-keys', Leak.map().keys().next().value); Leak.set().forEach(function (v) { H('set', v); }); H('set-of', [...Leak.set()][0]);"
+                         "H('json', Leak.json().a); H('entries', Leak.entries()[0][1]); H('values', Leak.entries()[1]); each('string', Leak.string());"
+                         "each('sorted', Leak.sort(function (a, b) { H('sort-a', a); H('sort-b', b); return 0; }));"
+                         "H('reduce', Leak.reduce(function (acc, v) { H('reduce-acc', acc); H('reduce-v', v); return acc; }));"
+                         "Leak.forEach(function (v) { H('forEach', v); });"
+                         "H('topLet', topLet); H('topVar', topVar); H('global', globalThis.topVar);"
+                         "Leak.promise().then(function (v) { H('then', v); }); Leak.rejected().catch(function (v) { H('catch', v); });"
+                         "(async function () { H('await', await Leak.promise()); H('await-async', await Leak.async()); try { await Leak.rejected(); } catch (e) { H('await-catch', e); } })();"
+                         "Leak.async().then(function (v) { H('async-then', v); });"
+                         "Leak.self()",
+                         "true,false -> 0 bad of 82, async true", "Leak.self() + ' -> ' + bad.length + ' bad of ' + n + (bad.length ? ': ' + bad.join(' ') : '') + ', async ' + "
+                         "['then', 'catch', 'await', 'await-async', 'await-catch', 'async-then'].every(function (w) { return names.indexOf(w) >= 0; })"));
   // WeakMap and Map entries cannot be read or forged through the objects that are their keys
   CHECK(is("var k = {}, w = new WeakMap([[k, 'w']]), m = new Map([[k, 'm']]), other = {};"
            "var names = Object.getOwnPropertyNames(k).concat(Reflect.ownKeys(k).map(String));"

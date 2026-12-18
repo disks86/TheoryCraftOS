@@ -44,6 +44,9 @@ class CacheStore {
     // them; a worker's importScripts() checks them (NetResponse::unsafe_status).
     uint32_t unsafe_status = 0;
     String unsafe_content_type;
+    // An opaque response kept by a build before they were (loaded from a store without them, BrowserStore): not known yet. The first importScripts() it answers
+    // asks the network once (DomBindings, __worker_import_source) and verify() keeps what came back.
+    bool unverified = false;
     uint64_t bytes() const {
       return method.size() + url.size() + request_headers.size() + status_text.size() + headers.size() + body.size() + response_url.size() + unsafe_content_type.size() + 64;
     }
@@ -65,6 +68,9 @@ class CacheStore {
   // Replaces the entry at `index` (-1: adds a new one). False if the cache is gone, the quota would be passed or memory ran out; *over_quota says which.
   bool write(StringView origin, StringView name, int64_t index, Entry&& entry, bool* over_quota);
   bool erase(StringView origin, StringView name, uint32_t index);
+  // The status and Content-Type an unverified opaque response of `origin` (Entry::unverified) really has, now that the network said: kept for every such
+  // entry whose request or response is for `address`, in every cache of the origin. False if there was none.
+  bool verify(StringView origin, StringView address, uint32_t unsafe_status, StringView unsafe_content_type);
 
   // --- Accounting and saving
   uint64_t usage(StringView origin);

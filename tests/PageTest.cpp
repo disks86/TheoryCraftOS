@@ -447,7 +447,7 @@ struct FakeNet final : IPageLoader {
     const std::string key = std::string(request.method.data(), request.method.size()) + " " + std::string(request.url.data(), request.url.size());
     sent.push_back(key + "\n" + std::string(request.headers.data(), request.headers.size()) + "\n" + std::string(reinterpret_cast<const char*>(request.body.data()), request.body.size()));
     auto it = answers.find(key);
-    if (it == answers.end() && key.find("http://down.example/") != std::string::npos) {
+    if (it == answers.end() && (key.find("http://down.example/") != std::string::npos || key.find("https://down.other/") != std::string::npos)) {   // (hosts that cannot be reached)
       response->error.assign("connection failed");
       return false;
     }
@@ -2847,6 +2847,7 @@ struct TaintSite {
   std::string run(const std::string& script, const char* body = "") {
     MediaEnvironment media;
     Page page(a, env, "https://app.example/dir/page.html", media, true);
+    page.add_hidden_probe();
     const std::string html = std::string("<html><body>") + body +
                              "<script>function out() { console.log(Array.prototype.join.call(arguments, ' ')); }"
                              "function canvasOf(src) { var c = document.createElement('canvas'); c.width = 8; c.height = 8; var x = c.getContext('2d'); if (src) x.drawImage(src, 0, 0); return c; }"
@@ -3219,12 +3220,58 @@ function audit() {
   });
   return bad;
 }
-// (a proxy that notes every internal-looking key one of its traps is handed)
+// What the browser hands the page - every property value and getter result of every object and prototype, the errors its methods throw at a wrong
+// `this`, what String(), JSON, Object.entries, for-in and structuredClone make of the objects - is never one of the library's hidden keys (hiddenOf: the
+// host's probe; see script::Vm::plain).
+var looked = 0;
+function values() {
+  var bad = [];
+  function H(what, v) {
+    looked++;
+    if (hiddenOf(v)) bad.push(what + '=' + String(v));
+    try { if (v && typeof v.then === 'function') v.then(function (r) { H(what + ' resolved', r); }, function (r) { H(what + ' rejected', r); H(what + ' rejected message', r && r.message); }); } catch (e) { }
+  }
+  function walk(label, o, deep) {
+    var chain = [];
+    try { for (var q = o; q && chain.length < 10; q = Object.getPrototypeOf(q)) chain.push(q); } catch (e) { chain = [o]; }
+    chain.forEach(function (q) {
+      var ks = [];
+      try { ks = Reflect.ownKeys(q); } catch (e) { H(label + ' ownKeys threw', e.message); }
+      ks.forEach(function (k) {
+        H(label + ' key', k);
+        var d;
+        try { d = Object.getOwnPropertyDescriptor(q, k); } catch (e) { H(label + ' desc threw', e.message); return; }
+        if (!d) return;
+        if ('value' in d) H(label + '.' + String(k), d.value);
+        var got = function (g, as) { try { var v = g.call(as); H(label + ' get ' + String(k), v); if (deep && v && typeof v === 'object') walk(label + '.' + String(k), v, false); } catch (e) { H(label + ' get threw', e); H(label + ' get message', e && e.message); } };
+        if (d.get) { got(d.get, o); got(d.get, {}); }
+        if (typeof d.value === 'function' && q !== o && !/^(setTimeout|setInterval|requestAnimationFrame|requestIdleCallback|queueMicrotask|requestVideoFrameCallback)$/.test(String(k))) {
+          // (a method at a wrong `this`: the error it throws; not the ones that take a callback to run later, which they would be given none)
+          try { H(label + ' ' + String(k) + ' result', d.value.call({})); } catch (e) { H(label + ' ' + String(k) + ' threw', e); H(label + ' ' + String(k) + ' message', e && e.message); H(label + ' ' + String(k) + ' name', e && e.name); }
+        }
+      });
+    });
+    try { H(label + ' String', String(o)); } catch (e) { H(label + ' String threw', e.message); }
+    try { H(label + ' JSON', JSON.stringify(o)); } catch (e) { H(label + ' JSON threw', e.message); }
+    try { Object.entries(o).forEach(function (e) { H(label + ' entry key', e[0]); H(label + ' entry', e[1]); }); } catch (e) { }
+    try { for (var k in o) { try { H(label + ' for-in ' + k, o[k]); } catch (e) { } } } catch (e) { }
+    try { var c = structuredClone(o); if (c && typeof c === 'object') Reflect.ownKeys(c).forEach(function (k) { H(label + ' clone key', k); H(label + ' clone', c[k]); }); }
+    catch (e) { H(label + ' clone threw', e); H(label + ' clone message', e && e.message); }
+  }
+  objs.forEach(function (p) { walk(p[0], p[1], true); });
+  ctors.forEach(function (p) { walk(p[0], p[1], false); });
+  return bad;
+}
+// (a proxy that notes every internal-looking key one of its traps is handed, and any hidden key at all)
 var trapped = [];
 function spy(t) {
   var h = {};
   ['get', 'set', 'has', 'defineProperty', 'getOwnPropertyDescriptor', 'deleteProperty', 'ownKeys', 'getPrototypeOf', 'apply', 'construct'].forEach(function (trap) {
-    h[trap] = function (tt, k) { if (internal(k)) trapped.push(trap + ' ' + k); return Reflect[trap].apply(null, arguments); };
+    h[trap] = function (tt, k) {
+      if (internal(k)) trapped.push(trap + ' ' + k);
+      for (var i = 1; i < arguments.length; i++) if (hiddenOf(arguments[i])) trapped.push(trap + ' hidden ' + String(arguments[i]));
+      return Reflect[trap].apply(null, arguments);
+    };
   });
   return new Proxy(t, h);
 }
@@ -3301,6 +3348,18 @@ function later() {
       add('encoder', dev.createCommandEncoder());
     }) : null,
     r.text(), b.text(),
+    new Promise(function (resolve) {   // (what the browser made, posted to the page and through a channel)
+      var made = [new DOMMatrix(), x2.getImageData(0, 0, 1, 1), new URL('https://a.example/?q=1').searchParams.toString(), Object.fromEntries(new Headers({ a: '1' })), new Date(1), /x/g, new Blob(['m']),
+                  Object.getOwnPropertyDescriptors(Headers.prototype), [location.href, document.title, navigator.userAgent]];
+      var seen = [], ch = new MessageChannel();
+      function look(o, depth) { if (hiddenOf(o)) seen.push('hidden ' + String(o)); if (depth < 3 && o && typeof o === 'object') try { Reflect.ownKeys(o).forEach(function (k) { if (hiddenOf(k)) seen.push('hidden key ' + k); var v; try { v = o[k]; } catch (e) { return; } look(v, depth + 1); }); } catch (e) { } }
+      var left = 2;
+      var done = function (e) { look(e.data, 0); if (--left === 0) resolve(seen.length ? seen.join(' ') : 'none'); };
+      window.addEventListener('message', function on(e) { window.removeEventListener('message', on); done(e); });
+      ch.port2.onmessage = done;
+      var plain = made.map(function (m) { try { structuredClone(m); return m; } catch (e) { return String(m); } });
+      window.postMessage(plain, '*'); ch.port1.postMessage(plain);
+    }),
     new Promise(function (resolve) {   // (a worker: its global scope and what it makes)
       var source = 'onmessage = function (e) { var names = e.data, bad = [], objs = [["self", self], ["headers", new Headers({ a: "1" })], ["response", new Response("r")], ["blob", new Blob(["b"])],' +
                    ' ["url", new URL("https://a.example/")], ["event", new Event("e")], ["map", new Map()], ["weak", new WeakMap()], ["date", new Date()], ["readable", new ReadableStream()], ["location", location],' +
@@ -3313,13 +3372,15 @@ function later() {
       w.onmessage = function (e) { resolve(e.data); }; w.onerror = function (e) { resolve('worker error ' + e.message); };
       w.postMessage(names);
     })
-  ]).then(function (got) { return got[3] + got[4] + ' worker ' + got[5]; });
+  ]).then(function (got) { return got[3] + got[4] + ' posted ' + got[5] + ' worker ' + got[6]; });
 }
 later().then(function (bodies) {
   var bad = audit();
   out('objects', objs.length > 90, 'ctors', ctors.length > 300, 'audit', bad.length ? bad.slice(0, 12).join(' | ') + ' (' + bad.length + ')' : 'none');
   out('traps', trapped.length ? trapped.slice(0, 12).join(' | ') : 'none', 'used', used.join(','));
   out('spoiled', plain === spoiled, plain === frozen, 'bodies', bodies);
+  var hiddenValues = values();
+  out('values', looked > 20000, hiddenValues.length ? hiddenValues.slice(0, 12).join(' | ') + ' (' + hiddenValues.length + ')' : 'none');
   if (plain !== spoiled || plain !== frozen) out('plain', plain, '| spoiled', spoiled, '| frozen', frozen);
 }, function (e) { out('failed', e && e.message); });
 )JS";
@@ -3330,7 +3391,72 @@ later().then(function (bodies) {
   CHECK(log.find("traps none used TypeError,201,text/plain,POST,a=1,true,1,TypeError,TypeError,TypeError,1,{\"a\":[1]},1,1,2,7,TypeError,[object HTMLElement],TypeError,0,TypeError,context,false,true,true,true") !=
         std::string::npos);
   CHECK(log.find("error:") == std::string::npos);
-  CHECK(log.find("spoiled true true bodies abcde worker 15 none") != std::string::npos);
+  CHECK(log.find("spoiled true true bodies abcde posted none worker 15 none") != std::string::npos);
+  CHECK(log.find("values true none") != std::string::npos);   // (no hidden key among what the browser hands over)
+}
+
+// What a page's script hands the browser and gets back, through every boundary where its data meets the browser's state - structuredClone, postMessage
+// (window and channel), IndexedDB, the Cache API, Object.assign both ways, the init dictionaries of the constructors, an object made to look like a
+// platform one: a page's own "__x" stays page data, it is never taken for the browser's state, and the browser's state never comes out as page data.
+static void test_hidden_boundaries() {
+  TestAllocator a;
+  {
+    TaintSite site(a);
+    const std::string got = site.run(R"JS(
+var r = [], data = { __r: { type: 'opaque', status: 0, opaqueBody: 1 }, __state: 'page-state', __b: 'page-b', __dev: 7, __kept: ['k'], plain: 1 };
+function keys(o) { return Object.keys(o).sort().join('+'); }
+function noHidden(o, depth) { if (hiddenOf(o)) return false; if (depth > 3 || !o || typeof o !== 'object') return true;
+  return Reflect.ownKeys(o).every(function (k) { return !hiddenOf(k) && noHidden(o[k], depth + 1); }); }
+// structuredClone: the page's names come back as its own data
+var c = structuredClone(data);
+r.push('clone ' + keys(c) + ' ' + c.__r.type + ' ' + c.__dev + ' ' + noHidden(c, 0));
+// Object.assign into platform objects: their own state is untouched; out of them: none of it comes along
+var resp = new Response('body', { status: 201 }); Object.assign(resp, data);
+var h = new Headers({ a: '1' }); Object.assign(h, data);
+r.push('into ' + resp.status + ' ' + resp.type + ' ' + resp.__state + ' ' + h.get('a') + ' ' + [...h.keys()].join());
+var from = Object.assign({}, new Response('x'), new Headers({ a: '1' }), document.createElement('canvas').getContext('2d'), new URL('https://a.example/'), new Blob(['b']));
+r.push('from ' + Object.keys(from).filter(function (k) { return k.indexOf('__') === 0; }).length + ' ' + noHidden(from, 0));
+// the init dictionaries: their "__x" members are not the browser's
+var r2 = new Response('x', { status: 202, __r: { type: 'opaque', status: 0 }, __body: 'forged', headers: { a: '1', __h: '2' } });
+var q = new Request('https://app.example/dir/x', { __b: 'evil', method: 'POST', body: 'b', __r: 1 });
+var b2 = new Blob(['ab'], { type: 'text/plain', __parts: ['forged'] });
+var e2 = new Event('go', { bubbles: true, __flags: 0, __stop: true });
+r.push('init ' + r2.type + ' ' + r2.status + ' ' + [...r2.headers.keys()].join() + ' ' + q.method + ' ' + b2.size + ' ' + e2.bubbles + ' ' + e2.cancelBubble);
+// an object made to look like a platform one, with "__x" members of its own: the browser's operations refuse it
+var fake = Object.assign(Object.create(Response.prototype), data);
+var fakeBlob = Object.assign(Object.create(Blob.prototype), { __parts: ['forged'], __size: 6, __type: 'text/plain' });
+var tries = [function () { return fake.status; }, function () { return Response.prototype.clone.call(fake); }, function () { return fakeBlob.slice(0, 1); }, function () { return fakeBlob.stream(); },
+             function () { return Headers.prototype.get.call(Object.assign(Object.create(Headers.prototype), { __list: [['a', 'forged']] }), 'a'); }];
+r.push('fake ' + tries.map(function (f) { try { var v = f(); return v === undefined ? 'undefined' : typeof v === 'object' ? 'object' : String(v); } catch (e) { return e.name; } }).join());
+Promise.all([
+  resp.text(), r2.text(), b2.text(), fake.text().then(function (t) { return 'read ' + t; }, function (e) { return e.name; }),
+  fakeBlob.text().then(function (t) { return 'read ' + t; }, function (e) { return e.name; }),
+  new Promise(function (resolve) { var ch = new MessageChannel(); ch.port2.onmessage = function (e) { resolve('port ' + keys(e.data) + ' ' + e.data.__r.type + ' ' + noHidden(e.data, 0)); }; ch.port1.postMessage(data); }),
+  new Promise(function (resolve) { window.addEventListener('message', function on(e) { window.removeEventListener('message', on); resolve('window ' + keys(e.data) + ' ' + e.data.__state); }); window.postMessage(data, '*'); }),
+  new Promise(function (resolve) {
+    var open = indexedDB.open('boundaries', 1);
+    open.onupgradeneeded = function () { open.result.createObjectStore('s'); };
+    open.onsuccess = function () {
+      var db = open.result, tx = db.transaction('s', 'readwrite');
+      tx.objectStore('s').put(data, 'k');
+      tx.oncomplete = function () { var g = db.transaction('s').objectStore('s').get('k'); g.onsuccess = function () { resolve('idb ' + keys(g.result) + ' ' + g.result.__r.opaqueBody + ' ' + noHidden(g.result, 0)); }; };
+    };
+    open.onerror = function () { resolve('idb error'); };
+  }),
+  caches.open('b').then(function (cache) {
+    var put = new Response('cached', { headers: { 'Content-Type': 'text/plain' } }); Object.assign(put, data);
+    return cache.put('https://app.example/dir/c', put).then(function () { return cache.match('https://app.example/dir/c'); })
+      .then(function (m) { return m.text().then(function (t) { return 'cache ' + m.type + ' ' + m.status + ' ' + t + ' ' + m.__state + ' ' + Object.keys(m).length; }); });
+  })
+]).then(function (all) { r.push('bodies ' + all.slice(0, 5).join(' '), all.slice(5).join(' | ')); out(r.join(' | ')); }, function (e) { out('failed ' + e.name + ' ' + e.message); });
+)JS");
+    if (getenv("SHOWLOG")) printf("BOUNDARIES %s\n", got.c_str());
+    CHECK(got.find("error:") == std::string::npos);
+    CHECK(got == "clone __b+__dev+__kept+__r+__state+plain opaque 7 true | into 201 default page-state 1 a | from 0 true | init default 202 __h,a,content-type POST 2 true false | "
+                 "fake TypeError,TypeError,TypeError,TypeError,TypeError | bodies body x ab TypeError TypeError | port __b+__dev+__kept+__r+__state+plain opaque true | "
+                 "window __b+__dev+__kept+__r+__state+plain page-state | idb __b+__dev+__kept+__r+__state+plain 1 true | cache default 200 cached undefined 0");
+  }
+  CHECK(a.live == 0);
 }
 
 // An error in an inline script is placed in the document, as browsers report it: its line counts from the document's first line, and on the script's first
@@ -10164,6 +10290,20 @@ static void test_fullscreen() {
     }
     CHECK(page_log(page).find("false") == 0 && page_log(page).find("TypeError null") != std::string::npos && page_log(page).find("error event") != std::string::npos && env.fullscreen_entered == 0);
   }
+  {   // called on something that is no element (a plain object, one made from Element.prototype): a rejected promise, and nothing else - no event, no error
+    FakeEnvironment env(a);
+    MediaEnvironment media;
+    Page page(a, env, "http://example.com/", media, true);
+    page.load("<html><body><script>var r = [];"
+              "[{}, Object.create(Element.prototype), Object.create(HTMLDivElement.prototype)].forEach(function (o, i) { Element.prototype.requestFullscreen.call(o).catch(function (e) { r.push(i + e.name + ':' + e.message) }); });"
+              "setTimeout(function () { console.log(r.join(' ')) }, 10);</script></body></html>");
+    for (int i = 0; i < 6; ++i) {
+      double due;
+      if (page.next_timer(&due) && due > static_cast<double>(env.clock)) env.clock = static_cast<uint64_t>(due);
+      page.run_due_timers(static_cast<double>(env.clock));
+    }
+    CHECK(page_log(page) == "0TypeError:Illegal invocation 1TypeError:Illegal invocation 2TypeError:Illegal invocation");
+  }
   CHECK(a.live == 0);
 }
 
@@ -10897,6 +11037,83 @@ static void test_service_worker_opaque_imports() {
       for (const std::string& sent : env.net.sent) printf("     sent %s\n", sent.substr(0, sent.find('\n')).c_str());
     }
     CHECK(got == want);
+  }
+  CHECK(a.live == 0);
+}
+
+
+// Opaque answers kept in the Cache API by a build before their own status and type were (loaded marked unverified: CacheStore::Entry::unverified): the
+// first importScripts() one answers asks the network once, past the service worker, keeps what it said in the entry and checks it - a script runs (the
+// cached text), one that is not JavaScript or not 2xx is a NetworkError - and when the network cannot be had it is a NetworkError, and stays unverified.
+static void test_service_worker_unverified_imports() {
+  const char* sw =
+      "self.addEventListener('install', function () { self.skipWaiting(); }); self.addEventListener('activate', function (e) { e.waitUntil(clients.claim()); });\n"
+      "self.addEventListener('fetch', function (e) {\n"
+      "  if (!/\\/old-[a-z]+\\.js$/.test(e.request.url)) return;\n"
+      "  e.respondWith(caches.open('legacy').then(function (c) { return c.match(e.request.url); }).then(function (r) { return r || Response.error(); }));\n"
+      "});\n";
+  const char* worker =
+      "var out = [];\n"
+      "function t(url) { try { importScripts(url); out.push(url.split('/').pop() + ' ' + self.got); } catch (e) { out.push(url.split('/').pop() + ' ' + e.name); } self.got = undefined; }\n"
+      "['https://cdn.other/old-ok.js', 'https://cdn.other/old-text.js', 'https://cdn.other/old-missing.js', 'https://down.other/old-down.js', 'https://cdn.other/old-ok.js'].forEach(t);\n"
+      "postMessage(out.join(' '));\n";
+  const std::string page = std::string("var out = []; function log(x) { out.push(String(x)); } function done() { console.log(out.join(' ')); } "
+                                       "function fail(e) { log('ERR:' + (e && e.name ? e.name + ':' + e.message : e)); done(); } function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }\n") +
+      "navigator.serviceWorker.register('/sw.js').then(function () { return navigator.serviceWorker.ready; }).then(function () { return wait(20); })\n"
+      ".then(function () { return new Promise(function (resolve) { var w = new Worker('/w.js'); w.onmessage = function (e) { resolve(e.data); }; w.onerror = function (e) { resolve('worker error ' + e.message); }; }); })\n"
+      ".then(function (t) { log(t); done(); }).catch(fail);";
+  TestAllocator a;
+  {
+    FakeEnvironment env(a);
+    serve(env, "/sw.js", "application/javascript", sw);
+    serve(env, "/w.js", "application/javascript", worker);
+    const char* js = "Content-Type: text/javascript\r\n";
+    env.net.answers["GET https://cdn.other/old-ok.js"] = {200, js, "self.got = 'from the network';"};
+    env.net.answers["GET https://cdn.other/old-text.js"] = {200, "Content-Type: text/plain\r\n", "self.got = 'text';"};
+    env.net.answers["GET https://cdn.other/old-missing.js"] = {404, js, "self.got = 'missing';"};
+    // (what an older build kept: opaque, with no status or type of their own - as BrowserStore loads them)
+    CHECK(env.caches.open("https://app.example", "legacy"));
+    for (const char* name : {"old-ok", "old-text", "old-missing", "old-down"}) {
+      CacheStore::Entry e(a);
+      const std::string host = std::string(name) == "old-down" ? "https://down.other/" : "https://cdn.other/";
+      e.method.assign("GET");
+      e.url.assign(StringView((host + name + ".js").c_str()));
+      e.status = 0;
+      e.response_type.assign("opaque");
+      e.body.assign(StringView((std::string("self.got = 'cached ") + name + "';").c_str()));
+      e.unverified = true;
+      CHECK(env.caches.restore("https://app.example", "legacy", static_cast<CacheStore::Entry&&>(e)));
+    }
+    MediaEnvironment media;
+    Page p(a, env, "https://app.example/dir/page.html", media, true);
+    p.load(("<html><body><script>" + page + "</script></body></html>").c_str());
+    HtmlDocument doc(a);
+    for (int round = 0; round < 600 && page_log(p).empty(); ++round) {
+      p.render(&doc);
+      p.run_due_timers(static_cast<double>(env.clock));
+      settle_page(p, env, 1);
+    }
+    const std::string got = page_log(p);
+    const char* want = "old-ok.js cached old-ok old-text.js NetworkError old-missing.js NetworkError old-down.js NetworkError old-ok.js cached old-ok";
+    if (got != want) printf("   unverified imports logged: %s\n", got.c_str());
+    CHECK(got == want);
+    // the network was asked once for each (the second import of old-ok.js found it verified), and what it said is kept in the entries
+    int asked_ok = 0, asked_down = 0;
+    for (const std::string& sent : env.net.sent) {
+      asked_ok += sent.rfind("GET https://cdn.other/old-ok.js\n", 0) == 0;
+      asked_down += sent.rfind("GET https://down.other/old-down.js\n", 0) == 0;
+    }
+    CHECK(asked_ok == 1 && asked_down == 1);
+    const char* want_entries[][3] = {{"old-ok", "200", "text/javascript"}, {"old-text", "200", "text/plain"}, {"old-missing", "404", "text/javascript"}, {"old-down", "0", ""}};
+    for (uint32_t i = 0; i < 4; ++i) {
+      CacheStore::Entry e(a);
+      CHECK(env.caches.read("https://app.example", "legacy", i, &e, true));
+      const bool down = i == 3;
+      if (!(e.url.view().ends_with(StringView((std::string(want_entries[i][0]) + ".js").c_str())) && e.unverified == down &&
+            e.unsafe_status == static_cast<uint32_t>(atoi(want_entries[i][1])) && e.unsafe_content_type.view().equals(want_entries[i][2])))
+        printf("   entry %u: %s unverified %d status %u type %s\n", i, e.url.c_str(), e.unverified, e.unsafe_status, e.unsafe_content_type.c_str());
+      CHECK(e.unverified == down && e.unsafe_status == static_cast<uint32_t>(atoi(want_entries[i][1])) && e.unsafe_content_type.view().equals(want_entries[i][2]));
+    }
   }
   CHECK(a.live == 0);
 }
@@ -12374,6 +12591,7 @@ int main(int argc, char** argv) {
   RUN(test_service_workers);
   RUN(test_service_worker_pictures);
   RUN(test_service_worker_opaque_imports);
+  RUN(test_service_worker_unverified_imports);
   RUN(test_webrtc);
   RUN(test_messaging);
   RUN(test_history_api);
@@ -12389,6 +12607,7 @@ int main(int argc, char** argv) {
   RUN(test_crossorigin_scripts_and_styles);
   RUN(test_internal_names_hidden);
   RUN(test_hidden_properties);
+  RUN(test_hidden_boundaries);
   RUN(test_inline_script_lines);
   RUN(test_worker_import_muting);
   RUN(test_script_error_muting);

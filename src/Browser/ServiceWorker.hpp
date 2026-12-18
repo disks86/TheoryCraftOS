@@ -168,6 +168,7 @@ class ServiceWorkerHub final : public IServiceWorkerPersistence {
     // An opaque answer: the status and Content-Type it really had, carried with its body out of the scripts' reach (NetResponse::unsafe_status).
     uint32_t unsafe_status = 0;
     String unsafe_content_type;
+    bool unsafe_unverified = false;   // (neither is known: an entry an older build kept, CacheStore::Entry::unverified)
   };
   void worker_answer(uint32_t worker, uint32_t token, FetchAnswer&& answer);
   // importScripts(): the source at `url` (from what the worker had when it was installed, else the network). False if it cannot be had.

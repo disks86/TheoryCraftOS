@@ -1060,7 +1060,7 @@ NATIVE(array_unshift) {
   if (!vm.array_set_length(a, old + argc)) return true;
   vm.barrier(a);
   for (uint32_t i = old; i > 0; --i) a->items[i - 1 + argc] = a->items[i - 1];
-  for (uint32_t i = 0; i < argc; ++i) a->items[i] = args[i];
+  for (uint32_t i = 0; i < argc; ++i) a->items[i] = vm.plain(args[i]);   // (an element is never a hidden slot: see Vm::plain)
   *result = num_value(a->length);
   return store_back(vm, self, a, old, true);
 }
@@ -1133,7 +1133,7 @@ NATIVE(array_splice) {
     for (uint32_t i = static_cast<uint32_t>(start + count); i < old; ++i) a->items[i + inserted - static_cast<uint32_t>(count)] = a->items[i];
     a->length = new_length;
   }
-  for (uint32_t i = 0; i < inserted; ++i) a->items[static_cast<uint32_t>(start) + i] = args[2 + i];
+  for (uint32_t i = 0; i < inserted; ++i) a->items[static_cast<uint32_t>(start) + i] = vm.plain(args[2 + i]);
   *result = Value::make_object(removed);
   return store_back(vm, self, a, old, true);
 }
@@ -1248,7 +1248,8 @@ NATIVE(array_fill) {
   from = relative(from, a->length);
   to = relative(to, a->length);
   vm.barrier(a);
-  for (int64_t i = from; i < to; ++i) a->items[i] = arg_at(args, argc, 0);
+  const Value fill = vm.plain(arg_at(args, argc, 0));
+  for (int64_t i = from; i < to; ++i) a->items[i] = fill;
   *result = self;
   return store_back(vm, self, a, a->length, false);
 }
@@ -2980,7 +2981,7 @@ bool json_revive(Vm& vm, const Value& reviver, const Value& holder, JsString* ke
         if (i >= o->length) break;
         vm.barrier(o);
         if (revived.is_undefined()) o->items[i] = Value();
-        else o->items[i] = revived;
+        else o->items[i] = vm.plain(revived);
       }
     } else {
       JsObject* keys = vm.own_keys(o);

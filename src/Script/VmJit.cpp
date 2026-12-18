@@ -327,6 +327,8 @@ void Translator::set_elem(uint32_t pc, uint32_t& h) {
   b_.branch_if(IrCond::Ne, b_.load_ptr(IrMem::U64, o, l.obj_env), c(0), slow);
   b_.branch_if(IrCond::Ne, b_.load_ptr(IrMem::U8, o, l.obj_frozen), c(0), slow);
   b_.branch_if(IrCond::Eq, b_.load_ptr(IrMem::U8, o, l.obj_gen), c(kGenOld), slow);   // (old and not remembered: the helper stores with the barrier)
+  // (in the library's code a string may be a hidden key, which no element keeps: the helper stores it as Vm::plain() makes it)
+  if (code_.library) b_.branch_if(IrCond::Eq, load_tag(value), c(tag_word(Tag::String)), slow);
   const uint32_t x = load_payload(key);
   const uint32_t idx = b_.unary(IrOp::F2I, x);
   b_.branch_if(IrCond::Eq, b_.fsetcond(IrCond::Eq, b_.unary(IrOp::I2F, idx), x), c(0), slow);

@@ -62,11 +62,12 @@ class OpaqueBodies {
   explicit OpaqueBodies(allocators::IAllocator& a) : allocator_(a), kept_(a) {}
   // Keeps a copy of `body`, with the status and Content-Type the answer really had (NetResponse::unsafe_status: an import checks them): the number script
   // holds for it (0 if memory ran out or it is larger than kMaxBytes).
-  [[nodiscard]] uint32_t keep(ConstByteView body, uint32_t unsafe_status, StringView unsafe_content_type);
+  // `unverified`: neither is known (a cache entry kept by a build before they were: CacheStore::Entry::unverified).
+  [[nodiscard]] uint32_t keep(ConstByteView body, uint32_t unsafe_status, StringView unsafe_content_type, bool unverified = false);
   // The body kept for `id`; null if there is none (any more).
   const ByteBuffer* find(uint32_t id) const;
   // The status and Content-Type kept with it; false if there is none.
-  [[nodiscard]] bool unsafe_of(uint32_t id, uint32_t* status, String* content_type) const;
+  [[nodiscard]] bool unsafe_of(uint32_t id, uint32_t* status, String* content_type, bool* unverified) const;
 
  private:
   struct Kept {
@@ -74,6 +75,7 @@ class OpaqueBodies {
     UniquePointer<ByteBuffer> body;
     uint32_t unsafe_status = 0;
     UniquePointer<String> unsafe_content_type;
+    bool unverified = false;
   };
   allocators::IAllocator& allocator_;
   List<Kept> kept_;   // (oldest first)

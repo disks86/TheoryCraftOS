@@ -286,6 +286,7 @@ bool Page::start_engine() {
       }
       bindings_->set_ready_state(loading_ ? "loading" : "complete");
       bindings_->set_hidden(hidden_);
+      if (hidden_probe_) engine_->vm().define_native(engine_->vm().global(), "hiddenOf", hidden_of, 1);
       engine_->vm().settle();   // (more than half of what the preludes allocate is garbage by now)
       return true;
     }
@@ -369,7 +370,7 @@ CacheStore& Page::cache_store() {
 
 // The answer for a request of this document, from the service worker in charge of it if there is one; Pass when nobody answered.
 bool Page::http_request(const FetchOptions& options, NetResponse* response) {
-  if (sw_client_ != 0) {
+  if (sw_client_ != 0 && !options.skip_service_worker) {
     if (ServiceWorkerHub* hub = env_.service_workers()) {
       switch (hub->intercept(sw_client_, options, StringView(), false, response)) {
         case ServiceWorkerHub::Intercept::Responded: return true;
@@ -623,6 +624,14 @@ void Page::internal_names(String* out) {
     out->append(internals->props[i].key->view());
     out->append("\n");
   }
+}
+
+// hiddenOf(v) for tests (Page::add_hidden_probe): whether `v` is one of the library's hidden keys, which no value a page holds may be (script::Vm::plain).
+bool Page::hidden_of(script::Vm& vm, const script::Value& self, const script::Value* args, uint32_t argc, script::Value* result) {
+  (void)vm;
+  (void)self;
+  *result = script::Value::make_bool(argc > 0 && args[0].is_string() && args[0].as_string()->hidden);
+  return true;
 }
 
 void Page::hidden_key_names(String* out) {

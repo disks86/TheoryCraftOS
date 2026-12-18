@@ -156,7 +156,7 @@ int main() {
         CHECK(caches.read("https://example.com", "pages", 1, &e, true) && e.url.view().equals("https://example.com/b?x=1") && e.status == 201 && e.redirected && e.body.size() == 8 &&
               e.body[2] == static_cast<char>(0xFF) && e.body[0] == '\0' && e.response_type.view().equals("basic") && e.request_headers.view().equals("Accept: */*\r\n"));
         CHECK(caches.read("https://example.com", "pages", 0, &e, true) && e.body.view().equals("alpha") && !e.redirected && e.unsafe_status == 0 && e.unsafe_content_type.empty());
-        CHECK(caches.read("https://other.example:8443", "pages", 1, &e, true) && e.response_type.view().equals("opaque") && e.status == 0 && e.unsafe_status == 404 &&
+        CHECK(caches.read("https://other.example:8443", "pages", 1, &e, true) && e.response_type.view().equals("opaque") && e.status == 0 && e.unsafe_status == 404 && !e.unverified &&
               e.unsafe_content_type.view().equals("text/plain; charset=utf-8") && e.body.view().equals("hidden"));
         CHECK(workers.list.count() == 1 && workers.list[0].scope.view().equals("https://example.com/app/") && workers.list[0].source.view().starts_with("self.addEventListener") &&
               workers.list[0].imports.view().equals("https://example.com/lib.js\n9\nvar x = 1;") && workers.list[0].preload_enabled && workers.list[0].preload_header.view().equals("custom"));
@@ -201,16 +201,26 @@ int main() {
       uint32_t nc = 9, ni = 9, ne = 9, nr = 9;
       CHECK(store.load(cookies, local, caches, workers, kNow, &nc, &ni, &ne, &nr) && ne == 1);
       CacheStore::Entry e(a);
-      CHECK(caches.read("https://example.com", "old", 0, &e, true) && e.response_type.view().equals("opaque") && e.unsafe_status == 0 && e.body.view().equals("old"));
-      e.unsafe_status = 200;   // (and saved again, with them)
-      e.unsafe_content_type.assign("text/javascript");
-      bool over = false;
-      CHECK(caches.write("https://example.com", "old", 0, static_cast<CacheStore::Entry&&>(e), &over));
+      // (marked unverified: the first import it answers asks the network)
+      CHECK(caches.read("https://example.com", "old", 0, &e, true) && e.response_type.view().equals("opaque") && e.unsafe_status == 0 && e.unverified && e.body.view().equals("old"));
+      {   // saved again before anything asked: still unverified when loaded
+        CHECK(store.save(cookies, local, caches, workers, kNow));
+        CacheStore still(a);
+        CHECK(store.load(cookies, local, still, workers, kNow, &nc, &ni, &ne, &nr) && ne == 1);
+        CacheStore::Entry s(a);
+        CHECK(still.read("https://example.com", "old", 0, &s, true) && s.unverified && s.unsafe_status == 0);
+      }
+      // what the network said is kept for the entries of that address, of that origin only, and once
+      CHECK(!caches.verify("https://other.example", "https://cdn.other/old.js", 200, "text/javascript"));
+      CHECK(!caches.verify("https://example.com", "https://cdn.other/else.js", 200, "text/javascript"));
+      CHECK(caches.verify("https://example.com", "https://cdn.other/old.js", 200, "text/javascript"));
+      CHECK(!caches.verify("https://example.com", "https://cdn.other/old.js", 404, "text/plain"));   // (verified: not asked again)
+      CHECK(caches.read("https://example.com", "old", 0, &e, true) && !e.unverified && e.unsafe_status == 200 && e.unsafe_content_type.view().equals("text/javascript"));
       CHECK(store.save(cookies, local, caches, workers, kNow));
       CacheStore again(a);
       CHECK(store.load(cookies, local, again, workers, kNow, &nc, &ni, &ne, &nr) && ne == 1);
       CacheStore::Entry back(a);
-      CHECK(again.read("https://example.com", "old", 0, &back, true) && back.unsafe_status == 200 && back.unsafe_content_type.view().equals("text/javascript"));
+      CHECK(again.read("https://example.com", "old", 0, &back, true) && !back.unverified && back.unsafe_status == 200 && back.unsafe_content_type.view().equals("text/javascript"));
     }
     {   // an empty jar and no storage: everything is gone from the table
       database::local::LocalDatabase database(a, &files, "/AppStore/System/system.db");

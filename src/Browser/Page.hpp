@@ -458,6 +458,9 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   void internal_names(String* out);
   // The names of the hidden keys the library has used so far (Vm::hidden_key), one per line: for tests that check no page can reach them.
   void hidden_key_names(String* out);
+  // For tests: gives the page's global object hiddenOf(v), true when `v` is one of those hidden keys - which no value a page's script holds may ever be.
+  // Call before the engine starts (before load()).
+  void add_hidden_probe() { hidden_probe_ = true; }
   // Runs the timers that are waiting without waiting for them to be due (at most `max`; up to the last setTimeout, intervals alone are not run ahead); true if
   // any could run. has_timers(): is one waiting?
   bool run_timers_ahead(uint32_t max);
@@ -747,6 +750,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   uint64_t rendered_version_ = 0;
   bool caret_visible_ = true, caret_dirty_ = false;   // the blink phase, and whether it changed since the last render
   bool loading_ = true, engine_failed_ = false, running_deferred_ = false;
+  bool hidden_probe_ = false;   // (add_hidden_probe)
+  static bool hidden_of(script::Vm& vm, const script::Value& self, const script::Value* args, uint32_t argc, script::Value* result);
   bool scroll_asked_ = false;
   paint::ScrollOffset scroll_request_;   // ... for this
   String referrer_;

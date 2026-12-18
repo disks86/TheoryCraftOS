@@ -119,7 +119,7 @@ NATIVE(cache_entry) {
   vm.define_named(o, "headers", str_value(vm, e.headers.view()));
   if (e.response_type.view().equals("opaque")) {   // (another origin's bytes: script gets the number of the body the bindings keep for it, never the body)
     vm.define_named(o, "body", str_value(vm, StringView()));
-    vm.define_named(o, "opaqueBody", num_value(Vm::to_boolean(arg_at(args, argc, 2)) ? impl(vm).opaque_bodies.keep(e.body.view().bytes(), e.unsafe_status, e.unsafe_content_type.view()) : 0));
+    vm.define_named(o, "opaqueBody", num_value(Vm::to_boolean(arg_at(args, argc, 2)) ? impl(vm).opaque_bodies.keep(e.body.view().bytes(), e.unsafe_status, e.unsafe_content_type.view(), e.unverified) : 0));
   } else {
     vm.define_named(o, "body", str_value(vm, e.body.view()));
   }
@@ -152,7 +152,7 @@ NATIVE(cache_write) {
     const uint32_t id = kept >= 1 && kept <= UINT32_MAX ? static_cast<uint32_t>(kept) : 0;
     const ByteBuffer* body = impl(vm).opaque_bodies.find(id);
     if (!e.body.assign(body ? StringView(body->view()) : StringView())) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
-    if (body && !impl(vm).opaque_bodies.unsafe_of(id, &e.unsafe_status, &e.unsafe_content_type)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");   // (kept with it)
+    if (body && !impl(vm).opaque_bodies.unsafe_of(id, &e.unsafe_status, &e.unsafe_content_type, &e.unverified)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");   // (kept with it)
   }
   const String origin = origin_of(vm);
   bool over = false;
@@ -525,7 +525,7 @@ NATIVE(sws_answer) {
     const uint32_t id = kept >= 1 && kept <= UINT32_MAX ? static_cast<uint32_t>(kept) : 0;
     const ByteBuffer* body = impl(vm).opaque_bodies.find(id);
     if (!answer.body.assign(body ? StringView(body->view()) : StringView())) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
-    if (body && !impl(vm).opaque_bodies.unsafe_of(id, &answer.unsafe_status, &answer.unsafe_content_type)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+    if (body && !impl(vm).opaque_bodies.unsafe_of(id, &answer.unsafe_status, &answer.unsafe_content_type, &answer.unsafe_unverified)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
   }
   hub->worker_answer(worker, static_cast<uint32_t>(token), util::move(answer));
   return true;

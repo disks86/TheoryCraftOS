@@ -19,6 +19,7 @@
 // The window: location, history, storage, matchMedia, getComputedStyle, animation frames, scrolling, the dialogs, navigator, screen, performance, base64 and URI
 // coding, console extras, and the observers pages create (which never report).
 #include <initializer_list>
+#include "Browser/CacheStore.hpp"
 #include "Browser/DomBindingsInternal.hpp"
 #include "Browser/Url.hpp"
 #include "Browser/WebUrl.hpp"
@@ -499,6 +500,8 @@ NATIVE(node_clips_native) {   // (IntersectionObserver: does an ancestor's box c
 // script": no-cors, credentials included, destination script), or null for a network error: a failed request, a status that is not 2xx, or a type that is not
 // JavaScript. Of another origin the answer is opaque, and those checks look at what it really was (NetResponse::unsafe_status), wherever it came from: the
 // network, a service worker that fetched it, or the Cache API it was kept in. Its text goes only to the prelude, which runs it with its errors muted.
+// An opaque answer out of a cache entry that a build before kept without them (NetResponse::unsafe_unverified) is checked against the network once, past the
+// service worker: what that says is kept in the entry (CacheStore::verify) and checked; when the network cannot be had, it is a network error as before.
 NATIVE(worker_import_source) {
   (void)self;
   DomBindings::Impl& c = impl(vm);
@@ -514,9 +517,22 @@ NATIVE(worker_import_source) {
   *result = Value::make_null();
   if (!c.host.http_request(options, &response)) return true;
   c.host.http_answered(response);
-  const uint32_t status = response.opaque ? response.unsafe_status : response.status;   // (0 for an opaque answer kept before its status was: refused)
+  uint32_t status = response.opaque ? response.unsafe_status : response.status;
   StringView type = response.unsafe_content_type.view();
   if (!response.opaque && !header_value(response.headers.view(), "Content-Type", &type)) type = StringView();
+  NetResponse fresh(vm.allocator());
+  if (response.opaque && response.unsafe_unverified) {
+    FetchOptions again = options;
+    again.skip_service_worker = true;
+    if (!c.host.http_request(again, &fresh)) return true;   // (no network: refused, as an answer with no known status is)
+    c.host.http_answered(fresh);
+    status = fresh.opaque ? fresh.unsafe_status : fresh.status;
+    type = fresh.opaque ? fresh.unsafe_content_type.view() : StringView();
+    if (!fresh.opaque && !header_value(fresh.headers.view(), "Content-Type", &type)) type = StringView();
+    String origin(vm.allocator());
+    c.host.page_origin(&origin);
+    (void)c.host.cache_store().verify(origin.view(), address.view(), status, type);   // (kept, so this is asked once; false if the worker kept it elsewhere)
+  }
   if (status < 200 || status > 299 || (!type.empty() && !is_script_type(type))) return true;
   JsObject* pair = vm.new_array(2);
   *result = Value::make_object(pair);
@@ -1089,6 +1105,14 @@ NATIVE(fs_supported) {
   return true;
 }
 // __fs_request(element): true if the window went fullscreen with that element.
+// __is_element(v): whether `v` is an element of a document (its wrapper, not an object made to look like one): the brand check of Element's operations
+// written in script.
+NATIVE(is_element) {
+  (void)self;
+  dom::Node* n = node_of(arg_at(args, argc, 0));
+  *result = bool_value(n && n->is_element());
+  return true;
+}
 NATIVE(fs_request) {
   (void)self;
   dom::Node* n = node_of(arg_at(args, argc, 0));
@@ -1470,6 +1494,7 @@ bool install_window(DomBindings::Impl& c) {
   vm.define_native(g, "__close_window", close_window, 0);
   vm.define_native(g, "__fs_supported", fs_supported, 0);
   vm.define_native(g, "__fs_request", fs_request, 1);
+  vm.define_native(g, "__is_element", is_element, 1);
   vm.define_native(g, "__fs_exit", fs_exit, 0);
   vm.define_native(g, "__host_get", host_get, 2);
   vm.define_native(g, "__host_set", host_set, 3);
