@@ -102,6 +102,7 @@ constexpr uint32_t kDxbcTailBegin = 0x7F0, kDxbcTailEnd = 0x7F1;
 // How many sources each takes (after the destination, before the site).
 constexpr uint8_t kWaveSources[kWaveLast - kWaveFirst + 1] = {0, 0, 0, 1, 1, 1, 1, 2, 1, 1, 1, 1, 1, 2, 1, 1, 2, 2, 1, 1};
 constexpr uint32_t kMaxImmediateBuffer = 512, kMaxConstantBuffers = 14;
+static_assert(kMaxConstantBuffers == graphics::kMaxBoundConstantBuffers, "a bound_mask bit for each constant buffer slot");
 
 struct Operand {
   uint32_t type = 0;
@@ -732,8 +733,8 @@ class Flattener {
 
 }  // namespace
 
-NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteView bytes, UniquePointer<D3d9Program>* out, uint32_t constant_base) {
-  if (constant_base > kMaxConstantRegisters) [[unlikely]] return status::kInvalidParameter;
+NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteView bytes, UniquePointer<D3d9Program>* out, uint32_t constant_base, uint32_t bound_mask) {
+  if (constant_base > kMaxConstantRegisters || (bound_mask >> graphics::kMaxBoundConstantBuffers) != 0) [[unlikely]] return status::kInvalidParameter;
   using Instr = Instruction;
   // A DXIL container (a DXIL part among the chunks) is translated to the tokens of the same shader first.
   if (bytes.size() >= 32 && bytes.size() <= (1u << 20)) {
@@ -751,7 +752,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
           ByteReader t(tag);
           fourcc = t.le32();
         }
-        if (fourcc == 0x4C495844) return compile_dxil(allocator, bytes, out, constant_base);   // 'DXIL'
+        if (fourcc == 0x4C495844) return compile_dxil(allocator, bytes, out, constant_base, bound_mask);   // 'DXIL'
       }
     }
   }
@@ -809,12 +810,13 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
   for (int32_t& r : sampler_register) r = -1;
   uint32_t cb_size[kMaxConstantBuffers] = {};    // by slot (b#): the size declared, in vec4s; 0: not declared
   uint32_t immediate_buffer_size = 0;            // vec4s of the declared immediate constant buffer
-  // The register of cb<slot>[0] in the program's constant block: the declared buffers one after the other in slot order.
+  // The register of cb<slot>[0] in the program's constant block: the declared buffers one after the other in slot order (those of bound_mask are buffers of their own, not in it).
   auto cb_base = [&](uint32_t slot) {
     uint32_t base = constant_base;
-    for (uint32_t k = 0; k < slot; ++k) base += cb_size[k];
+    for (uint32_t k = 0; k < slot; ++k) base += (bound_mask >> k & 1) ? 0u : cb_size[k];
     return base;
   };
+  auto cb_limit = [&](uint32_t slot) { return (bound_mask >> slot & 1) ? kMaxBoundConstantRegisters : kMaxConstantRegisters; };
   const bool vertex = program_type == 1, pixel = program_type == 0;
   const bool compute = program_type == 5;
   const bool geometry = program_type == 2, hull = program_type == 3, domain = program_type == 4;
@@ -1105,6 +1107,13 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
         }
         const uint32_t size = cb_size[slot];
         if (size == 0 || (!o.relative && element >= size) || element > size) [[unlikely]] return dxbc_refused(__LINE__);
+        if (bound_mask >> slot & 1) {
+          // (a bound constant buffer: element `element` of the stage's cb<slot>, read from its storage slot; with a relative address it stays below the declared size)
+          s->type = kBoundConst, s->number = static_cast<uint16_t>(element), s->buffer = static_cast<uint16_t>(graphics::constant_buffer_slot(program->stage_, slot));
+          s->relative_limit = static_cast<uint16_t>(size);
+          if (o.relative) s->relative = true, s->relative_temp = static_cast<int16_t>(o.relative_temp), s->relative_component = o.relative_component;
+          return status::kSuccess;
+        }
         const uint32_t base = cb_base(slot);
         s->type = kConst, s->number = static_cast<uint16_t>(base + element);
         if (o.relative) {
@@ -1690,13 +1699,13 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
           const uint32_t size = p.le32(), space = p.le32();
           (void)size;
           if (!p.ok() || o.type != kOpConstantBuffer || o.dims != 3) [[unlikely]] return status::kInvalidParameter;
-          if (o.index[0] >= 8 || o.index[1] != o.index[2] || o.index[1] >= kMaxConstantBuffers || space != 0 || size == 0 || size > kMaxConstantRegisters) [[unlikely]] return dxbc_refused(__LINE__);
+          if (o.index[0] >= 8 || o.index[1] != o.index[2] || o.index[1] >= kMaxConstantBuffers || space != 0 || size == 0 || size > cb_limit(o.index[1])) [[unlikely]] return dxbc_refused(__LINE__);
           cb_register[o.index[0]] = static_cast<int32_t>(o.index[1]);
           cb_size[o.index[1]] = size;
           continue;
         }
         if (o.type != kOpConstantBuffer || o.dims != 2) [[unlikely]] return status::kInvalidParameter;
-        if (o.index[0] >= kMaxConstantBuffers || o.index[1] == 0 || o.index[1] > kMaxConstantRegisters) [[unlikely]] return dxbc_refused(__LINE__);
+        if (o.index[0] >= kMaxConstantBuffers || o.index[1] == 0 || o.index[1] > cb_limit(o.index[0])) [[unlikely]] return dxbc_refused(__LINE__);
         cb_size[o.index[0]] = o.index[1];
         continue;
       }
@@ -2595,9 +2604,17 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
   if (open_ifs.count() || loops.count() || tail_block) [[unlikely]] return status::kInvalidParameter;
   {
     uint32_t total = 0;
-    for (uint32_t size : cb_size) total += size;
+    for (uint32_t k = 0; k < kMaxConstantBuffers; ++k) {
+      if (!(bound_mask >> k & 1)) {
+        total += cb_size[k];
+        continue;
+      }
+      program->bound_constant_rows_[k] = static_cast<uint16_t>(cb_size[k]);   // (0: declared bound, but the shader has no such buffer)
+      if (cb_size[k]) program->bound_constant_buffers_ |= 1u << k;
+    }
     if (total > kMaxConstantRegisters - constant_base) [[unlikely]] return dxbc_refused(__LINE__);
     if (total) program->constant_registers_ = constant_base + total;
+    if (bound_mask) program->extra_features3_ |= graphics::kFeature3BoundConstantBuffers;   // (the stream binds them: a device without the feature cannot)
     program->color_outputs_ = color_outputs;
   }
   // (a pixel shader that reads SV_SampleIndex or SV_Coverage, writes SV_Coverage or evaluates an input at a sample works with samples by number: its TGSI text turns Direct3D's numbers

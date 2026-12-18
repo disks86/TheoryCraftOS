@@ -24,7 +24,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <array>
 #include <atomic>
+#include <functional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -6920,7 +6922,8 @@ void test_d3d12_binding() {
   CHECK(e.kernel.write_descriptor(kPid, views, 6, srv) == status::kSuccess && e.kernel.write_descriptor(kPid, views, 7, cbv) == status::kSuccess);
   CHECK(e.fill(rt, 0));
   CHECK(draw_cb([&](CommandWriter& w) { w.set_root_signature(table_cb_sig); w.set_descriptor_heaps({views}); w.set_root_table(0, 6); }) == status::kSuccess && e.pixel(rt, 4, 4) == 0xFFC08040);
-  // The constant buffer: the size rules, and it never reaches the device.
+  // The constant buffer: the size rules, and the root descriptors read it on the CPU - it reaches the device only when a stream binds it as a bound constant buffer, or (this
+  // adapter has kFeature3BoundConstantBuffers) when it is made resident; the draws still read the CPU's copy, the same contents.
   AllocationDesc od;
   od.flags = kAllocConstantBuffer, od.size = 20;
   Handle none = 0;
@@ -6930,7 +6933,10 @@ void test_d3d12_binding() {
   AllocationInfo info;
   CHECK(e.kernel.query_allocation(kPid, cb, &info) == status::kSuccess && !info.resident);
   Handle device_list[1] = {cb};
-  CHECK(e.kernel.make_resident(kPid, e.dev, ArrayView<const Handle>(device_list, 1)) == status::kInvalidParameter);
+  CHECK(e.kernel.make_resident(kPid, e.dev, ArrayView<const Handle>(device_list, 1)) == status::kSuccess);
+  CHECK(e.kernel.query_allocation(kPid, cb, &info) == status::kSuccess && info.resident);
+  CHECK(e.fill(rt, 0));
+  CHECK(draw_cb([&](CommandWriter& w) { w.set_root_signature(table_cb_sig); w.set_descriptor_heaps({views}); w.set_root_table(0, 6); }) == status::kSuccess && e.pixel(rt, 4, 4) == 0xFFC08040);
   // Destroying a device takes the signatures and heaps with it.
   CHECK(e.kernel.destroy_root_signature(kPid, sig) == status::kSuccess && e.kernel.destroy_root_signature(kPid, sig) == status::kInvalidHandle);
   CHECK(e.kernel.destroy_descriptor_heap(kPid, small) == status::kSuccess && e.kernel.destroy_descriptor_heap(kPid, small) == status::kInvalidHandle);
@@ -10713,6 +10719,430 @@ void test_dxbc_constant_buffers() {
   CHECK(allocator.live == 0);
 }
 
+// --- Bound constant buffers (kFeature3BoundConstantBuffers) ---------------------------------------------------------------------------------------------------------------------
+// A shader's cb<n> named in ShaderDesc::bound_constant_buffers is read from a buffer the stream binds (BindConstantBuffer), not from the push constants: constant and relative
+// indices, zeros past what is bound and from a slot with nothing, the push constants beside them, several stages, rebinding between draws, the refusals, and the escape's part.
+
+void test_bound_constant_buffers() {
+  HostAllocator allocator;
+  using graphics::ShaderStage;
+  // The interpreter: cb0[1] in the push constants, cb1[8] and cb2[4096] bound.
+  {
+    auto program_for = [&](const std::function<void(DxbcAsm&)>& body, uint32_t mask, NtStatus* status_out = nullptr) {
+      DxbcAsm a = dx_pixel_shader();
+      a.constant_buffer = 1;
+      a.raw({0x04000059, 0x208E46, 1, 8});      // dcl_constant_buffer cb1[8]
+      a.raw({0x04000059, 0x208E46, 2, 4096});   // dcl_constant_buffer cb2[4096] (64 KiB: only as a bound buffer)
+      body(a);
+      a.ins(62, {});
+      UniquePointer<D3d9Program> p;
+      const NtStatus st = D3d9Program::compile_dxbc(allocator, view_of(a.build()), &p, 0, mask);
+      if (status_out) *status_out = st;
+      return p;
+    };
+    // (a 64 KiB view for cb2, and 8 rows for cb1: row i is (i, 10 i, 100 i, 1000 i), cb2's row i (i, -i, 2 i, 0.5))
+    std::vector<uint8_t> cb1_bytes, cb2_bytes;
+    for (uint32_t i = 0; i < 8; ++i)
+      for (float f : {float(i), 10.0f * i, 100.0f * i, 1000.0f * i}) DxbcAsm::put(cb1_bytes, __builtin_bit_cast(uint32_t, f));
+    for (uint32_t i = 0; i < 4096; ++i)
+      for (float f : {float(i), -float(i), 2.0f * i, 0.5f}) DxbcAsm::put(cb2_bytes, __builtin_bit_cast(uint32_t, f));
+    std::vector<ByteView> views(graphics::kMaxStorageBuffers);
+    views[graphics::constant_buffer_slot(ShaderStage::Fragment, 1)] = ByteView(cb1_bytes.data(), cb1_bytes.size());
+    views[graphics::constant_buffer_slot(ShaderStage::Fragment, 2)] = ByteView(cb2_bytes.data(), cb2_bytes.size());
+    const float push[4] = {0.5f, 0.25f, 0.125f, 2.0f};
+    uint8_t constants[graphics::kMaxPushConstantBytes] = {};
+    memcpy(constants, push, 16);
+    auto run = [&](const D3d9Program& p, ArrayView<const ByteView> storage) {
+      graphics::FragmentContext context;
+      context.storage = storage.data();
+      graphics::Vec4 varyings[graphics::kMaxVaryings] = {}, c[graphics::kMaxColorTargets] = {};
+      p.run_fragment_ex(varyings, context, constants, nullptr, c);
+      return c[0];
+    };
+    auto same = [](const graphics::Vec4& c, float x, float y, float z, float w) { return near_value(c.x, x) && near_value(c.y, y) && near_value(c.z, z) && near_value(c.w, w); };
+    const ArrayView<const ByteView> all(views.data(), views.size());
+    // Constant indices, with the push constants beside them: o0 = cb0[0] + cb1[3] + cb2[4095].
+    {
+      NtStatus st = 0;
+      UniquePointer<D3d9Program> p = program_for([](DxbcAsm& a) {
+        a.ins(0, {dx_dst(kOpTemp, 0, 0xF), dx_cb(0, 0), dx_cb(1, 3)});
+        a.ins(0, {dx_dst(kOpOut, 0, 0xF), dx_src(kOpTemp, 0), dx_cb(2, 4095)});
+      }, 0x6, &st);
+      CHECK(st == status::kSuccess && p);
+      if (p) {
+        CHECK(p->constant_bytes() == 16);   // (only cb0 is in the block)
+        CHECK(p->bound_constant_buffers() == 0x6 && p->bound_constant_rows(1) == 8 && p->bound_constant_rows(2) == 4096 && p->bound_constant_rows(0) == 0);
+        CHECK(p->required_features3() & graphics::kFeature3BoundConstantBuffers);
+        CHECK(same(run(*p, all), 0.5f + 3 + 4095, 0.25f + 30 - 4095, 0.125f + 300 + 8190, 2.0f + 3000 + 0.5f));
+        // Past the end of what is bound (cb1 bound with its first 3 rows, cb2 with the first 4095): zero; a slot with nothing bound: zero.
+        std::vector<ByteView> part = views;
+        part[graphics::constant_buffer_slot(ShaderStage::Fragment, 1)] = ByteView(cb1_bytes.data(), 48);
+        part[graphics::constant_buffer_slot(ShaderStage::Fragment, 2)] = ByteView(cb2_bytes.data(), 4095 * 16);
+        CHECK(same(run(*p, ArrayView<const ByteView>(part.data(), part.size())), 0.5f, 0.25f, 0.125f, 2.0f));
+        part[graphics::constant_buffer_slot(ShaderStage::Fragment, 1)] = ByteView();
+        part[graphics::constant_buffer_slot(ShaderStage::Fragment, 2)] = ByteView(cb2_bytes.data(), cb2_bytes.size());
+        CHECK(same(run(*p, ArrayView<const ByteView>(part.data(), part.size())), 0.5f + 4095, 0.25f - 4095, 0.125f + 8190, 2.5f));
+        // Another stage's slot of the same number is not this one's.
+        std::vector<ByteView> vertex_only(graphics::kMaxStorageBuffers);
+        vertex_only[graphics::constant_buffer_slot(ShaderStage::Vertex, 1)] = ByteView(cb1_bytes.data(), cb1_bytes.size());
+        vertex_only[graphics::constant_buffer_slot(ShaderStage::Vertex, 2)] = ByteView(cb2_bytes.data(), cb2_bytes.size());
+        CHECK(same(run(*p, ArrayView<const ByteView>(vertex_only.data(), vertex_only.size())), 0.5f, 0.25f, 0.125f, 2.0f));
+        // No storage at all: zero.
+        graphics::FragmentContext bare;
+        graphics::Vec4 varyings[graphics::kMaxVaryings] = {}, c[graphics::kMaxColorTargets] = {};
+        p->run_fragment_ex(varyings, bare, constants, nullptr, c);
+        CHECK(same(c[0], 0.5f, 0.25f, 0.125f, 2.0f));
+        // The TGSI text: CONST[2] and CONST[3] are the bound buffers, declared with their sizes; CONST[0] the push constants.
+        String text(allocator);
+        graphics::TgsiBindings bindings;
+        CHECK(p->emit_tgsi(&text, graphics::kBaseVaryings, &bindings) == status::kSuccess);
+        CHECK(text.view().find("DCL CONST[0..0]") != StringView::npos && text.view().find("DCL CONST[2][0..7]") != StringView::npos && text.view().find("DCL CONST[3][0..4095]") != StringView::npos);
+        CHECK(text.view().find("CONST[2][3]") != StringView::npos && text.view().find("CONST[3][4095]") != StringView::npos && text.view().find("CONST[0]") != StringView::npos);
+        CHECK(bindings.constant_buffers == 0x6 && bindings.constant_buffer_base == graphics::constant_buffer_slot(ShaderStage::Fragment, 0) && bindings.constant_rows[1] == 8 &&
+              bindings.constant_rows[2] == 4096 && bindings.storage_count == 0);
+        // (no Direct3D 9 tokens for SVGA3D: a bound buffer is not a c# register)
+        List<uint32_t> tokens(allocator);
+        CHECK(p->emit_d3d9_tokens(&tokens) != status::kSuccess);
+      }
+    }
+    // Relative indices: o0 = cb1[r0.x + 1] for r0.x in and out of the declared range (8 rows) and of what is bound.
+    for (int32_t index : {2, 0, -1, 6, 7, 100, -50}) {
+      UniquePointer<D3d9Program> p = program_for([&](DxbcAsm& a) {
+        a.ins(54, {dx_dst(kOpTemp, 0, 1), dx_scalar_imm(static_cast<uint32_t>(index))});
+        a.ins(54, {dx_dst(kOpOut, 0, 0xF), dx_cb_relative(1, 1, 0, 0)});
+      }, 0x6);
+      CHECK(p);
+      if (!p) continue;
+      const int element = 1 + index;
+      const bool inside = element >= 0 && element < 8;
+      const graphics::Vec4 c = run(*p, all);
+      const bool ok = inside ? same(c, float(element), 10.0f * element, 100.0f * element, 1000.0f * element) : same(c, 0, 0, 0, 0);
+      if (!ok) printf("  bound cb1[r0.x + 1] with r0.x = %d: got %g %g %g %g\n", index, c.x, c.y, c.z, c.w);
+      CHECK(ok);
+      String text(allocator);
+      CHECK(p->emit_tgsi(&text) == status::kSuccess && text.view().find("CONST[2][ADDR[0].x+1]") != StringView::npos && text.view().find("UARL") != StringView::npos);
+    }
+    // Sizes: 4096 rows only bound; 4097 never; a mask past cb13 is refused; without the mask cb1 and cb2 are laid into the push constants again.
+    {
+      NtStatus st = 0;
+      program_for([](DxbcAsm& a) { a.ins(54, {dx_dst(kOpOut, 0, 0xF), dx_cb(1, 0)}); }, 0x2, &st);   // (cb2 of 4096 rows in the block)
+      CHECK(st == status::kNotSupported);
+      program_for([](DxbcAsm& a) { a.ins(54, {dx_dst(kOpOut, 0, 0xF), dx_cb(1, 0)}); }, 1u << 14, &st);
+      CHECK(st == status::kInvalidParameter);
+      DxbcAsm big = dx_pixel_shader();
+      big.raw({0x04000059, 0x208E46, 1, 4097});
+      big.ins(54, {dx_dst(kOpOut, 0, 0xF), dx_cb(1, 0)});
+      big.ins(62, {});
+      UniquePointer<D3d9Program> p;
+      CHECK(D3d9Program::compile_dxbc(allocator, view_of(big.build()), &p, 0, 0x2) == status::kNotSupported);
+      DxbcAsm past = dx_pixel_shader();
+      past.raw({0x04000059, 0x208E46, 1, 4});
+      past.ins(54, {dx_dst(kOpOut, 0, 0xF), dx_cb(1, 4)});   // (cb1[4] of a cb1[4])
+      past.ins(62, {});
+      CHECK(D3d9Program::compile_dxbc(allocator, view_of(past.build()), &p, 0, 0x2) == status::kNotSupported);
+      // (a mask naming a slot the shader does not declare: nothing bound there, the push constants as before)
+      DxbcAsm plain = dx_pixel_shader();
+      plain.constant_buffer = 2;
+      plain.ins(54, {dx_dst(kOpOut, 0, 0xF), dx_cb(0, 1)});
+      plain.ins(62, {});
+      CHECK(D3d9Program::compile_dxbc(allocator, view_of(plain.build()), &p, 0, 0x8) == status::kSuccess && p && p->constant_bytes() == 32 && p->bound_constant_buffers() == 0);
+      // (cb0 bound and cb1 in the block: cb1 starts at the block's first register)
+      DxbcAsm second = dx_pixel_shader();
+      second.constant_buffer = 2;
+      second.raw({0x04000059, 0x208E46, 1, 1});
+      second.ins(0, {dx_dst(kOpOut, 0, 0xF), dx_cb(0, 1), dx_cb(1, 0)});
+      second.ins(62, {});
+      CHECK(D3d9Program::compile_dxbc(allocator, view_of(second.build()), &p, 0, 0x1) == status::kSuccess && p && p->constant_bytes() == 16);
+      if (p) {
+        std::vector<ByteView> v(graphics::kMaxStorageBuffers);
+        v[graphics::constant_buffer_slot(ShaderStage::Fragment, 0)] = ByteView(cb1_bytes.data(), cb1_bytes.size());
+        CHECK(same(run(*p, ArrayView<const ByteView>(v.data(), v.size())), 0.5f + 1, 0.25f + 10, 0.125f + 100, 2.0f + 1000));
+      }
+    }
+    // Truncated and bit-flipped containers with a mask: refused or compiled, never a crash; whatever compiles runs.
+    {
+      DxbcAsm a = dx_pixel_shader();
+      a.constant_buffer = 1;
+      a.raw({0x04000059, 0x208E46, 1, 8});
+      a.ins(54, {dx_dst(kOpTemp, 0, 1), dx_scalar_imm(3)});
+      a.ins(0, {dx_dst(kOpOut, 0, 0xF), dx_cb(0, 0), dx_cb_relative(1, 1, 0, 0)});
+      a.ins(62, {});
+      const std::vector<uint8_t> base = a.build();
+      uint32_t seed = 4242;
+      unsigned compiled = 0;
+      for (size_t cut = 0; cut < base.size(); cut += 4) {
+        UniquePointer<D3d9Program> p;
+        if (D3d9Program::compile_dxbc(allocator, ConstByteView(base.data(), cut), &p, 0, 0x2) == status::kSuccess) ++compiled;
+      }
+      for (int i = 0; i < 3000; ++i) {
+        std::vector<uint8_t> t = base;
+        seed = seed * 1664525u + 1013904223u;
+        t[(seed >> 8) % t.size()] ^= static_cast<uint8_t>(1u << ((seed >> 3) % 8));
+        UniquePointer<D3d9Program> p;
+        if (D3d9Program::compile_dxbc(allocator, view_of(t), &p, 0, 0x2) != status::kSuccess) continue;
+        ++compiled;
+        run(*p, all);
+        String text(allocator);
+        p->emit_tgsi(&text);
+      }
+      CHECK(compiled > 0);
+    }
+  }
+
+  // Through the kernel, on the CPU renderer: a vertex shader whose cb0 is bound (its colour added to the vertex's) and a pixel shader with cb0 in the push constants and cb1, cb2 bound.
+  DxbcAsm vs(true);
+  vs.inputs = {{"POSITION", 0, 0}, {"COLOR", 0, 1}};
+  vs.outputs = {{"SV_Position", 0, 0}, {"COLOR", 0, 1}};
+  vs.constant_buffer = 2;
+  vs.ins(54, {dx_dst(kOpOut, 0, 0xF), dx_src(kOpInput, 0)});
+  vs.ins(0, {dx_dst(kOpOut, 1, 0xF), dx_src(kOpInput, 1), dx_cb(0, 1)});   // add o1, v1, cb0[1]
+  vs.ins(62, {});
+  DxbcAsm ps(false);
+  ps.inputs = {{"COLOR", 0, 0}};
+  ps.outputs = {{"SV_Target", 0, 0}};
+  ps.constant_buffer = 1;
+  ps.raw({0x04000059, 0x208E46, 1, 8});
+  ps.raw({0x04000059, 0x208E46, 2, 2});
+  ps.ins(104, {{1}});
+  ps.ins(0, {dx_dst(kOpTemp, 0, 0xF), dx_src(kOpInput, 0), dx_cb(0, 0)});   // add r0, v0, cb0[0]
+  ps.ins(0, {dx_dst(kOpTemp, 0, 0xF), dx_src(kOpTemp, 0), dx_cb(1, 3)});    // add r0, r0, cb1[3]
+  ps.ins(0, {dx_dst(kOpOut, 0, 0xF), dx_src(kOpTemp, 0), dx_cb(2, 1)});     // add o0, r0, cb2[1]
+  ps.ins(62, {});
+  const std::vector<uint8_t> vs_code = vs.build(), ps_code = ps.build();
+  {
+    Env e;
+    Handle vsh = 0, psh = 0, pipe = 0;
+    ShaderDesc sd;
+    sd.kind = ShaderKind::Dxbc, sd.stage = ShaderStage::Vertex, sd.code = view_of(vs_code), sd.bound_constant_buffers = 0x1;
+    CHECK(e.kernel.create_shader(kPid, e.dev, sd, &vsh) == status::kSuccess);
+    sd.stage = ShaderStage::Fragment, sd.code = view_of(ps_code), sd.bound_constant_buffers = 0x6;
+    CHECK(e.kernel.create_shader(kPid, e.dev, sd, &psh) == status::kSuccess);
+    // (a mask is a DXBC shader's alone, and names cb0 .. cb13)
+    Handle refused = 0;
+    CHECK(e.kernel.create_shader(kPid, e.dev, {ShaderKind::ColoredVertex, ShaderStage::Vertex, {}, 0, 0x1}, &refused) == status::kInvalidParameter);
+    sd.bound_constant_buffers = 1u << 14;
+    CHECK(e.kernel.create_shader(kPid, e.dev, sd, &refused) == status::kInvalidParameter);
+    PipelineDesc pd;
+    pd.vertex_shader = vsh, pd.fragment_shader = psh, pd.vertex_stride = 28, pd.attribute_count = 2, pd.varying_count = 3;
+    pd.attributes[0] = {0, graphics::VertexFormat::Float3, 0};
+    pd.attributes[1] = {1, graphics::VertexFormat::Float4, 12};
+    pd.cull_mode = graphics::CullMode::None;
+    CHECK(e.kernel.create_pipeline(kPid, e.dev, pd, &pipe) == status::kSuccess);
+    Handle target = e.alloc(kTarget, Format::A8R8G8B8, 8, 8), vb = e.buffer(kAllocVertexBuffer, 3 * 28);
+    const float tri[21] = {-1, -1, 0.5f, 0, 0, 0, 1, 3, -1, 0.5f, 0, 0, 0, 1, -1, 3, 0.5f, 0, 0, 0, 1};
+    CHECK(e.write(vb, floats(tri, 21)));
+    // The pixel shader's buffer: cb1 at 0 (row 3 adds blue 0.5) and at 256 (row 3 adds blue 1), cb2 at 512 (row 1 adds red 0.25). The vertex shader's: a vertex buffer
+    // allocation (any buffer the device has may be bound), row 1 adds red 0.25.
+    Handle pcb = e.buffer(kAllocConstantBuffer, 1024), vcb = e.buffer(kAllocVertexBuffer, 256);
+    std::vector<uint8_t> pbytes(1024, 0), vbytes(256, 0);
+    auto put_row = [](std::vector<uint8_t>& b, uint32_t at, std::array<float, 4> row) { memcpy(b.data() + at, row.data(), 16); };
+    put_row(pbytes, 3 * 16, {0, 0, 0.5f, 0});
+    put_row(pbytes, 256 + 3 * 16, {0, 0, 1, 0});
+    put_row(pbytes, 512 + 16, {0.25f, 0, 0, 0});
+    put_row(vbytes, 16, {0.25f, 0, 0, 0});
+    CHECK(e.write(pcb, view_of(pbytes)) && e.write(vcb, view_of(vbytes)));
+    const float push[4] = {0, 0.25f, 0, 0};   // (the pixel shader's cb0[0]: green 0.25)
+    auto stream = [&](const std::function<void(CommandWriter&)>& bind, const std::function<void(CommandWriter&)>& between = nullptr) {
+      CommandWriter w(e.allocator);
+      bind(w);
+      w.begin_pass(0, kNoAllocation, kPassClearColor, {0, 0, 0, 1}, 1, 0);
+      w.bind_pipeline(pipe);
+      w.bind_vertex_buffer(1);
+      w.push_constants(floats(push, 4));
+      if (between) {
+        w.set_scissor({0, 0, 4, 8});
+        w.draw(3);
+        between(w);
+        w.set_scissor({4, 0, 4, 8});
+      }
+      w.draw(3);
+      w.end_pass();
+      return e.render(w, {target, vb, pcb, vcb});
+    };
+    auto bind_all = [](CommandWriter& w) {
+      w.bind_constant_buffer(ShaderStage::Vertex, 0, 3, 0, 32);
+      w.bind_constant_buffer(ShaderStage::Fragment, 1, 2, 0, 128);
+      w.bind_constant_buffer(ShaderStage::Fragment, 2, 2, 512, 32);
+    };
+    auto pixel_is = [&](uint32_t x, uint32_t y, uint32_t r, uint32_t g, uint32_t b) {
+      const uint32_t p = e.pixel(target, x, y);
+      const bool ok = close8(p >> 16 & 0xFF, r) && close8(p >> 8 & 0xFF, g) && close8(p & 0xFF, b) && (p >> 24) == 0xFF;
+      if (!ok) printf("  bound constants: pixel (%u, %u) is %08x, wanted r %u g %u b %u\n", x, y, p, r, g, b);
+      return ok;
+    };
+    // Every contribution: red 0.25 + 0.25, green 0.25, blue 0.5.
+    CHECK(stream(bind_all) == status::kSuccess);
+    CHECK(pixel_is(2, 2, 128, 64, 128) && pixel_is(6, 6, 128, 64, 128));
+    // Bound inside the pass, and rebound between two draws: the left half reads cb1 at 0, the right half at 256.
+    CHECK(stream([](CommandWriter&) {}, [&](CommandWriter& w) { w.bind_constant_buffer(ShaderStage::Fragment, 1, 2, 256, 64); }) == status::kSuccess);
+    CHECK(pixel_is(1, 3, 0, 64, 0) && pixel_is(6, 3, 0, 64, 255));   // (the left draw had nothing bound: zeros; the vertex stage nothing either)
+    CHECK(stream(bind_all, [&](CommandWriter& w) { w.bind_constant_buffer(ShaderStage::Fragment, 1, 2, 256, 64); }) == status::kSuccess);
+    CHECK(pixel_is(1, 3, 128, 64, 128) && pixel_is(6, 3, 128, 64, 255));
+    // Unbound between draws: the vertex stage's cb0 and the pixel stage's cb2 read zeros on the right.
+    CHECK(stream(bind_all, [&](CommandWriter& w) {
+            w.bind_constant_buffer(ShaderStage::Vertex, 0, kNoAllocation);
+            w.bind_constant_buffer(ShaderStage::Fragment, 2, kNoAllocation);
+          }) == status::kSuccess);
+    CHECK(pixel_is(1, 3, 128, 64, 128) && pixel_is(6, 3, 0, 64, 128));
+    // Past the end of what is bound: cb1 with its first three rows reads zero at row 3.
+    CHECK(stream([&](CommandWriter& w) { bind_all(w), w.bind_constant_buffer(ShaderStage::Fragment, 1, 2, 0, 48); }) == status::kSuccess);
+    CHECK(pixel_is(3, 3, 128, 64, 0));
+    // The buffer's contents written by the CPU between streams reach the next one; and a copy into it inside a stream reaches the draws after it.
+    put_row(pbytes, 3 * 16, {0, 0, 0.25f, 0});
+    CHECK(e.write(pcb, view_of(pbytes)));
+    CHECK(stream(bind_all) == status::kSuccess);
+    CHECK(pixel_is(3, 3, 128, 64, 64));
+    {
+      Handle src = e.buffer(kAllocConstantBuffer, 256);
+      std::vector<uint8_t> sbytes(256, 0);
+      put_row(sbytes, 3 * 16, {0, 0, 0.75f, 0});
+      CHECK(e.write(src, view_of(sbytes)));
+      CommandWriter w(e.allocator);
+      bind_all(w);
+      w.begin_pass(0, kNoAllocation, kPassClearColor, {0, 0, 0, 1}, 1, 0);
+      w.bind_pipeline(pipe);
+      w.bind_vertex_buffer(1);
+      w.push_constants(floats(push, 4));
+      w.set_scissor({0, 0, 4, 8});
+      w.draw(3);
+      w.end_pass();
+      w.copy_buffer(2, 0, 4, 0, 256);
+      w.begin_pass(0, kNoAllocation, 0, {0, 0, 0, 1}, 1, 0);
+      w.bind_pipeline(pipe);
+      w.bind_vertex_buffer(1);
+      w.push_constants(floats(push, 4));
+      w.set_scissor({4, 0, 4, 8});
+      w.draw(3);
+      w.end_pass();
+      CHECK(e.render(w, {target, vb, pcb, vcb, src}) == status::kSuccess);
+      CHECK(pixel_is(1, 3, 128, 64, 64) && pixel_is(6, 3, 128, 64, 191));
+    }
+    // Refusals: the offset (a multiple of 256), the size (a multiple of 16, 1 .. 65536, inside the buffer), the stage and slot, the allocation (a buffer the device has), kNoAllocation
+    // with a range.
+    Handle heap = 0, query = 0;
+    {
+      AllocationDesc hd;
+      hd.flags = kAllocHeap, hd.size = 65536;
+      CHECK(e.kernel.create_allocation(kPid, e.dev, hd, &heap) == status::kSuccess);
+      hd.flags = kAllocQueryResult, hd.size = 256;
+      CHECK(e.kernel.create_allocation(kPid, e.dev, hd, &query) == status::kSuccess);
+    }
+    Handle big = e.buffer(kAllocConstantBuffer, 65536 + 256);
+    auto bind_only = [&](const std::function<void(CommandWriter&)>& f) {
+      CommandWriter w(e.allocator);
+      f(w);
+      return e.render(w, {target, vb, pcb, vcb, heap, query, big});
+    };
+    CHECK(bind_only([](CommandWriter& w) { w.bind_constant_buffer(ShaderStage::Fragment, 1, 2, 0, 1024); }) == status::kSuccess);
+    CHECK(bind_only([](CommandWriter& w) { w.bind_constant_buffer(ShaderStage::Compute, 13, 6, 256, 65536); }) == status::kSuccess);
+    CHECK(bind_only([](CommandWriter& w) { w.bind_constant_buffer(ShaderStage::Fragment, 1, 2, 16, 64); }) == status::kInvalidParameter);
+    CHECK(bind_only([](CommandWriter& w) { w.bind_constant_buffer(ShaderStage::Fragment, 1, 2, 0, 0); }) == status::kInvalidParameter);
+    CHECK(bind_only([](CommandWriter& w) { w.bind_constant_buffer(ShaderStage::Fragment, 1, 2, 0, 24); }) == status::kInvalidParameter);
+    CHECK(bind_only([](CommandWriter& w) { w.bind_constant_buffer(ShaderStage::Fragment, 1, 6, 0, 65536 + 16); }) == status::kInvalidParameter);
+    CHECK(bind_only([](CommandWriter& w) { w.bind_constant_buffer(ShaderStage::Fragment, 1, 2, 768, 512); }) == status::kInvalidParameter);
+    CHECK(bind_only([](CommandWriter& w) { w.bind_constant_buffer(ShaderStage::Fragment, 1, 2, 1280, 16); }) == status::kInvalidParameter);
+    CHECK(bind_only([](CommandWriter& w) { w.bind_constant_buffer(static_cast<ShaderStage>(6), 1, 2, 0, 64); }) == status::kInvalidParameter);
+    CHECK(bind_only([](CommandWriter& w) { w.bind_constant_buffer(ShaderStage::Fragment, 14, 2, 0, 64); }) == status::kInvalidParameter);
+    CHECK(bind_only([](CommandWriter& w) { w.bind_constant_buffer(ShaderStage::Fragment, 1, 0, 0, 64); }) == status::kInvalidParameter);   // (an image)
+    CHECK(bind_only([](CommandWriter& w) { w.bind_constant_buffer(ShaderStage::Fragment, 1, 4, 0, 64); }) == status::kInvalidParameter);   // (a heap)
+    CHECK(bind_only([](CommandWriter& w) { w.bind_constant_buffer(ShaderStage::Fragment, 1, 5, 0, 64); }) == status::kInvalidParameter);   // (query results)
+    CHECK(bind_only([](CommandWriter& w) { w.bind_constant_buffer(ShaderStage::Fragment, 1, 9, 0, 64); }) == status::kInvalidParameter);   // (not in the list)
+    CHECK(bind_only([](CommandWriter& w) { w.bind_constant_buffer(ShaderStage::Fragment, 1, kNoAllocation, 0, 64); }) == status::kInvalidParameter);
+    // (BindUav does not reach the constant buffers' storage slots)
+    CHECK(bind_only([](CommandWriter& w) { w.bind_uav(graphics::kConstantBufferSlotBase, 2, 0, 64); }) == status::kInvalidParameter);
+    // Truncated, long and bit-flipped packets: refused or run, never a crash.
+    {
+      const uint32_t words[6] = {static_cast<uint32_t>(Op::BindConstantBuffer) | (6u << 16), 1, 1, 2, 256, 64};
+      for (uint32_t size = 1; size <= 7; ++size) {
+        ByteBuffer b(e.allocator);
+        b.put32(static_cast<uint32_t>(Op::BindConstantBuffer) | (size << 16));
+        for (uint32_t k = 1; k < size; ++k) b.put32(k < 6 ? words[k] : 0);
+        const Handle list[] = {target, vb, pcb, vcb};
+        const NtStatus st = e.kernel.render(kPid, e.ctx, b.view(), ArrayView<const Handle>(list, 4));
+        CHECK(size == 6 ? st == status::kSuccess : st == status::kInvalidParameter);
+      }
+      uint32_t seed = 99;
+      for (int i = 0; i < 2000; ++i) {
+        uint32_t flipped[6];
+        memcpy(flipped, words, sizeof flipped);
+        seed = seed * 1664525u + 1013904223u;
+        flipped[(seed >> 8) % 6] ^= 1u << ((seed >> 3) % 32);
+        ByteBuffer b(e.allocator);
+        for (uint32_t wd : flipped) b.put32(wd);
+        const Handle list[] = {target, vb, pcb, vcb};
+        const NtStatus st = e.kernel.render(kPid, e.ctx, b.view(), ArrayView<const Handle>(list, 4));
+        CHECK(st == status::kSuccess || st == status::kInvalidParameter);
+      }
+    }
+    // A constant buffer allocation is made resident on this adapter (it has the feature).
+    CHECK(e.kernel.make_resident(kPid, e.dev, ArrayView<const Handle>(&pcb, 1)) == status::kSuccess);
+    // The escape's part: the mask after the code.
+    {
+      ByteBuffer req(e.allocator);
+      uint8_t reply[16];
+      uint32_t reply_size = 0;
+      auto request = [&](uint32_t kind, std::initializer_list<uint32_t> tail) {
+        req.clear();
+        req.put32(static_cast<uint32_t>(EscapeOp::CreateShader)), req.put32(kind), req.put32(static_cast<uint32_t>(ShaderStage::Fragment)), req.put32(static_cast<uint32_t>(ps_code.size()));
+        for (uint8_t b : ps_code) req.put8(b);
+        for (uint32_t w : tail) req.put32(w);
+        return e.kernel.escape(kPid, e.dev, req.view(), ByteView(reply, sizeof reply), &reply_size);
+      };
+      const uint32_t dxbc = static_cast<uint32_t>(ShaderKind::Dxbc);
+      CHECK(request(dxbc, {kShaderBoundConstantsTag, 0x6}) == status::kSuccess && reply_size == 4);
+      CHECK(request(dxbc, {}) == status::kSuccess);   // (without it cb1 and cb2 are in the push constants with cb0: 11 rows)
+      CHECK(request(dxbc, {kShaderBoundConstantsTag}) == status::kInvalidParameter);
+      CHECK(request(dxbc, {kShaderBoundConstantsTag, 0}) == status::kInvalidParameter);
+      CHECK(request(dxbc, {kShaderBoundConstantsTag, 1u << 14}) == status::kInvalidParameter);
+      CHECK(request(dxbc, {kShaderBoundConstantsTag, 0x6, kShaderBoundConstantsTag, 0x6}) == status::kInvalidParameter);
+      CHECK(request(dxbc, {kShaderBoundConstantsTag ^ 1, 0x6}) == status::kInvalidParameter);
+      CHECK(request(static_cast<uint32_t>(ShaderKind::D3d9Bytecode), {kShaderBoundConstantsTag, 0x6}) == status::kInvalidParameter);
+      // (a flipped bit in the two words: refused or made, never a crash)
+      uint32_t seed = 7;
+      for (int i = 0; i < 256; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        uint32_t tag = kShaderBoundConstantsTag, mask = 0x6;
+        ((seed >> 8) & 1 ? tag : mask) ^= 1u << ((seed >> 3) % 32);
+        const NtStatus st = request(dxbc, {tag, mask});
+        CHECK(st == status::kSuccess || st == status::kInvalidParameter || st == status::kNotSupported);
+      }
+    }
+  }
+  // An adapter without the feature: the shader with a mask is refused, BindConstantBuffer too, and a constant buffer allocation stays the CPU's (never resident).
+  {
+    FakeScreen screen(8, 6);
+    graphics::SoftwareDevice software(allocator, &screen);
+    SpyDevice spy(software);
+    spy.feature3_mask = ~static_cast<uint32_t>(graphics::kFeature3BoundConstantBuffers);
+    {
+      Kernel kernel(allocator);
+      AdapterConfig c;
+      c.display = &screen;
+      kernel.add_adapter(spy, c);
+      Handle adapter = 0, dev = 0, ctx = 0, h = 0;
+      CHECK(kernel.open_process(kPid) == status::kSuccess && kernel.open_adapter_from_index(kPid, 0, &adapter) == status::kSuccess && kernel.create_device(kPid, adapter, &dev) == status::kSuccess &&
+            kernel.create_context(kPid, dev, ContextPriority::Normal, &ctx) == status::kSuccess);
+      AdapterCaps caps;
+      CHECK(kernel.query_adapter_caps(kPid, adapter, &caps) == status::kSuccess && !(caps.features3 & graphics::kFeature3BoundConstantBuffers));
+      ShaderDesc sd;
+      sd.kind = ShaderKind::Dxbc, sd.stage = ShaderStage::Vertex, sd.code = view_of(vs_code), sd.bound_constant_buffers = 0x1;
+      CHECK(kernel.create_shader(kPid, dev, sd, &h) == status::kNotSupported);
+      sd.bound_constant_buffers = 0;
+      CHECK(kernel.create_shader(kPid, dev, sd, &h) == status::kSuccess);   // (cb0 in the push constants, as before)
+      AllocationDesc ad;
+      ad.flags = kAllocConstantBuffer, ad.size = 256;
+      Handle cb = 0;
+      CHECK(kernel.create_allocation(kPid, dev, ad, &cb) == status::kSuccess);
+      CHECK(kernel.make_resident(kPid, dev, ArrayView<const Handle>(&cb, 1)) == status::kInvalidParameter);
+      CommandWriter w(allocator);
+      w.bind_constant_buffer(ShaderStage::Vertex, 0, 0, 0, 256);
+      CHECK(kernel.render(kPid, ctx, w.view(), ArrayView<const Handle>(&cb, 1)) == status::kInvalidParameter);
+      kernel.close_process(kPid);
+    }
+  }
+  CHECK(allocator.live == 0);
+}
+
 // --- Direct3D 10 integer and bitwise instructions --------------------------------------------------------------------------------------------------------------------------
 
 Tokens dx_imm_bits(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { return {0x4002u, a, b, c, d}; }
@@ -13661,6 +14091,7 @@ int main() {
   test_dxbc_real();
   test_packed_varyings();
   test_dxbc_constant_buffers();
+  test_bound_constant_buffers();
   test_dxbc_integers();
   test_dxbc_loops();
   test_topologies();

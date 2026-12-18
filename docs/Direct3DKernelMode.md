@@ -56,7 +56,7 @@ backing: their contents are lost on eviction, and they cannot be locked. Formats
 ## The command stream
 
 Packets of little-endian words, `op | size << 16` then the payload (full layout in `CommandStream.hpp`): `BeginPass`, `EndPass`, `BindPipeline`, `BindVertexBuffer`,
-`BindIndexBuffer`, `PushConstants`, `BindTexture`, `SetViewport`, `SetScissor`, `Draw`, `DrawIndexed`, `CopyRegion`, `GenerateMipmaps`, `BeginQuery`, `EndQuery`, `BindUav`, `Dispatch`, `ResolveRegion`. Allocations are named by index into
+`BindIndexBuffer`, `PushConstants`, `BindTexture`, `SetViewport`, `SetScissor`, `Draw`, `DrawIndexed`, `CopyRegion`, `GenerateMipmaps`, `BeginQuery`, `EndQuery`, `BindUav`, `BindConstantBuffer` (see "Bound constant buffers"), `Dispatch`, `ResolveRegion`. Allocations are named by index into
 the allocation list passed with the stream, pipelines by handle. `render()` copies the stream, **validates all of it** (packet sizes, indices, flags, finite floats, pass /
 pipeline / buffer / texture state, ranges of draws against buffer sizes, a pass never draws into a bound texture, copies inside the images) and queues it; nothing is queued if
 it is wrong. When it runs, index values are checked against the vertex buffer (the buffer can change after the stream was checked); a failure there loses the context. A device that bounds the vertex reads itself (`kFeature3BoundedVertexReads`: Venus on a host with Vulkan's `robustBufferAccess`, where a read past a buffer's end stays in that buffer or gives zero) is not given this check: reading every index of every draw was the largest single cost of running a stream. A draw's root tables bind a texture unit again only when its binding differs, word for word, from the one the unit has in the command buffer (`lower_texture`): most units of a draw repeat the draw before it. The allocation's state and a pass drawing where the unit reads are still checked each time.
@@ -170,7 +170,8 @@ The kernel-mode driver is the D3DKMT layer, which Direct3D 9, 10, 11 and 12 all 
 - **Constant buffers:** `cb0..cb13`, any size up to 256 vec4s in all. The push-constant block is the declared buffers laid end to end in slot order (the user-mode driver sees the
   same `dcl_constant_buffer`s, so it builds the block), `cb[n][r1.x + 3]` indexes by an integer register (past the end of the buffer reads zero), and the immediate constant buffer
   (`icb[...]`, up to 512 vec4s) is part of the program. A device says how many bytes of constants it takes (`DeviceInfo::max_push_constant_bytes`: 4096 for the software device, 128
-  for the others); a shader that reads more is refused on a device that takes less (`kNotSupported`).
+  for the others); a shader that reads more is refused on a device that takes less (`kNotSupported`). On a device with `kFeature3BoundConstantBuffers` a shader may instead have any
+  of its `cb0..cb13` as **bound constant buffers** of up to 64 KiB each, buffers the stream binds - see "Bound constant buffers" below.
 - **Topologies:** `SetTopology` in the command stream selects triangle list, strip or fan (restart index 0xFFFF / 0xFFFFFFFF in strips); a strip or fan is expanded to a list of
   triangles by the kernel with an index buffer made for the draw, so every device draws them.
 - **Formats:** R8G8B8A8 / B8G8R8A8 colour (`A8B8G8R8` / `A8R8G8B8`), D32 and D24S8 depth - what the D3D10 swap chain and back buffers use.
@@ -919,7 +920,7 @@ virgl, in more detail than above: the declaration goes with the last vertex-proc
 `src/Kernel/Dxgkrnl/D3d12.hpp` / `.cpp`. This is the *binding model* of Direct3D 12 on the existing devices; the command-list model, DXIL and resource heaps are not done (below).
 
 - **Root signatures**: `Kernel::create_root_signature(pid, device, blob, &handle)` parses what `D3D12SerializeRootSignature` writes (versions 1.0, 1.1 and 1.2) or the `RTS0` chunk of a DXBC container: up to 16 parameters (a descriptor table of up to 8 ranges of SRV / UAV / CBV / sampler with offsets, "append" and an unbounded last range; 32-bit root constants; root CBV / SRV / UAV descriptors), 8 static samplers, 64 DWORDs in all. A table is of views or of samplers, never both. The parser is bounds-checked and has truncation and bit-flip tests.
-- **Descriptor heaps**: `create_descriptor_heap(type, count <= 4096)` (views or samplers), `write_descriptor` (what `CreateShaderResourceView` and friends say: a texture, a buffer range as unordered access or constant buffer view, a sampler; the allocation is held by the heap), `copy_descriptors` (memmove semantics). A `kAllocConstantBuffer` allocation (16-byte multiples, system memory only, never resident) is what a constant buffer view names: the CPU reads it when a draw needs it.
+- **Descriptor heaps**: `create_descriptor_heap(type, count <= 4096)` (views or samplers), `write_descriptor` (what `CreateShaderResourceView` and friends say: a texture, a buffer range as unordered access or constant buffer view, a sampler; the allocation is held by the heap), `copy_descriptors` (memmove semantics). A `kAllocConstantBuffer` allocation (16-byte multiples) is what a constant buffer view names: the CPU reads it when a draw needs it (on an adapter with `kFeature3BoundConstantBuffers` it may also be made resident and bound with `BindConstantBuffer`; the root descriptors still read the CPU's copy, which the GPU never writes).
 - **Stream ops** (`CommandStream.hpp`): `SetRootSignature`, `SetDescriptorHeaps` (one of each type), `SetRootConstants`, `SetRootDescriptor` (CBV / UAV; a buffer SRV is refused: no device has buffer shader resources), `SetRootTable`, `ResourceBarrier`. Root signature and heaps are named by handle and collected at queue time like pipelines (`Submission::signatures` / `heaps`).
 - **Lowering**: at each draw and dispatch the runner turns the root arguments into the bindings the devices have, through the same code as the plain ops, so the checks are the same: `b0` (root constants, a root CBV, or the CBV at b0 of a table) becomes the push constants (one constant buffer; any other register or a non-zero space is refused), `t<n>` every texture unit the shaders read it through, each with the sampler of its pair (a sampler table, a static sampler, else `s0`, else the defaults: see "Depth buffers read as textures, comparisons, texture and sampler pairs"), `u<n>` storage slot *n*. A descriptor that was never written leaves its unit unbound; every allocation a descriptor names has to be in the stream's allocation list (D3D12's residency list), else the draw is refused.
 - **Resource states**: an allocation made with `kAllocTrackState` (any other flags as usual) has a state (`AllocationDesc::initial_state`, D3D12's bits: `state::kRenderTarget` ...). `ResourceBarrier` moves it (a transition names the state it expects; the same state twice, a writing state combined with another, and a state that does not exist are refused; split barriers begin/end; unordered access barriers need an allocation in that state; aliasing barriers are no-ops), and a pass target, a vertex / index / constant buffer, a bound texture, an unordered access view, a stream output buffer, a copy and a resolve each need the matching state (the common state is promoted for reads and copies, as D3D12 does). The states a stream leaves are kept for the next stream; a stream that is refused changes nothing. Allocations without the flag are not checked.
@@ -1367,6 +1368,42 @@ Where each stands, and what it would take:
 - **Intel Gen9**: the vertex stage runs on the CPU and the pixel stage is one of three fixed EU kernels. Programmable shaders need an EU compiler and a simulator that runs
   EU code; raising the limits without them would promise what cannot be drawn.
 - **Raspberry Pi V3D**: fixed programs and a small straight-line compiler; the device is not in the render nodes, so nothing reaches it.
+
+### Bound constant buffers (kFeature3BoundConstantBuffers)
+
+The push-constant block holds every constant buffer of a pipeline's shaders end to end: at most 960 vec4s for all stages together, and 128 bytes on most hardware adapters. That is
+far from Direct3D 11's fourteen 64 KiB constant buffers a stage, or OpenGL 3.3's twelve 16 KiB uniform blocks a stage. A device with `graphics::kFeature3BoundConstantBuffers`
+(bit 27 of `DeviceFeature3`) reads constant buffers from buffers instead, slot by slot:
+
+- **The shader opts in.** `ShaderDesc::bound_constant_buffers` (the escape `CreateShader`'s tagged part after the code: `kShaderBoundConstantsTag` 'CBB1', then the mask) names the
+  DXBC shader's constant buffers that are bound buffers (bit n: `cb<n>`, n below 14). Those may be declared up to 4096 vec4s (64 KiB) each and are not in the push-constant block;
+  the others are laid end to end in it as before, without the bound ones, so a d3d11.dll, d3d12.dll or Vulkan driver that does not set the mask is unchanged. A mask on an adapter
+  without the feature is refused (`kNotSupported`), a mask on a shader of another kind or past `cb13` too (`kInvalidParameter`). DXIL goes through the same path.
+- **The stream binds them.** `BindConstantBuffer stage, slot, allocation_index, offset, size` (op 64) makes `size` bytes from `offset` of a buffer allocation `cb<slot>` of
+  `stage` (`graphics::ShaderStage`: 0 vertex, 1 pixel, 2 compute, 3 geometry, 4 hull, 5 domain), inside a pass or outside, for the draws and dispatches that follow; `kNoAllocation`
+  with 0, 0 unbinds it. The offset is a multiple of 256 (Direct3D 11.1's constant buffer offsets, `GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT`), the size a multiple of 16 of at most 65536,
+  inside the buffer. The buffer is a `kAllocConstantBuffer` allocation - on an adapter with the feature it gets a device buffer (`graphics::kBufferConstant`) when bound, and is
+  never written by the GPU, so the CPU's copy stays right for Direct3D 12's root descriptors - or any vertex, index, unordered access or stream output buffer (OpenGL binds any
+  buffer object as a uniform buffer); not a heap, query results or staging memory. The stream starts with nothing bound; a command buffer begun in the middle of a stream (a
+  flush for the CPU, a slice) has the bindings made again, each buffer brought up to date first.
+- **What a shader reads.** Element `i` of a bound `cb<n>` (constant or relative index) is the i-th vec4 of what is bound. Past the end of what is bound, past the declared size, or
+  in a slot with nothing bound it reads zero (Direct3D's rule).
+- **CPU renderer.** A bound constant buffer is the read-only storage slot `graphics::constant_buffer_slot(stage, n)` (`kConstantBufferSlotBase` - after the counters, 256 - plus
+  stage * 14 + n; `kMaxStorageBuffers` is 340), which every stage's context already carries: `CommandRecorder::bind_constant_buffer` records a storage binding of that slot, and the
+  interpreter's `kBoundConst` source reads it. `BindUav` does not reach these slots, and the TGSI bindings never number them as `BUFFER`s.
+- **virgl.** The TGSI text declares `DCL CONST[n + 1][0..rows - 1]` for each bound `cb<n>` and reads `CONST[n + 1][i]` / `CONST[n + 1][ADDR[0].x + i]` (`CONST[0]` stays the
+  push constants); `TgsiBindings::constant_buffers` says which, and the device binds each with `SET_UNIFORM_BUFFER` (virgl command 27, uniform buffer n + 1 of the stage, the
+  resource made with `VIRGL_BIND_CONSTANT_BUFFER`) before the draw or dispatch, a 64 KiB buffer of zeros where nothing is bound. The device reports the feature when the host
+  has 14 uniform blocks a stage besides the default one (`virgl_caps_v1::max_uniform_blocks` >= 15). Open points: the host's GL decides what a relative index past the declared
+  size, or a binding smaller than the declared block, reads (the interpreter's zero is Direct3D's; Mesa's drivers clamp uniform buffer reads to the buffer), and the host's
+  `GL_MAX_UNIFORM_BLOCK_SIZE` is taken to be 64 KiB, as on Mesa and the desktop drivers - virgl's caps do not say it, so a host with 16 KiB would refuse larger declarations.
+- **Venus does not have it yet.** Its TGSI to SPIR-V translator takes constant buffer 0 only (a uniform block at one binding of the push constants' descriptor set); bound
+  buffers need a uniform-buffer descriptor for each stage and slot in the pipeline layout and the descriptor writes in `VenusSubmit`. Until then the Venus device does not report the
+  bit and such shaders are refused there; the other hardware adapters (SVGA3D, Intel Gen9, the Raspberry Pi, AMD and NVIDIA's) do not report it either.
+- **Tests.** `DxgkrnlTest` `test_bound_constant_buffers` (the interpreter with constant and relative indices, zeros past the end and with nothing bound, 64 KiB buffers, the
+  TGSI text and bindings; through the kernel a vertex and a pixel shader with bound and push constants together, rebinding and unbinding between draws, a copy into the buffer
+  inside a stream, every refusal, truncated and bit-flipped packets and escapes, an adapter without the feature), and the conformance scene "Direct3D 11 bound constant buffer,
+  indexed (DXBC)", which draws ps_cbuf.dxbc with its cb0 bound on virgl against the CPU renderer.
 
 ### Feature levels 11_1 and up
 

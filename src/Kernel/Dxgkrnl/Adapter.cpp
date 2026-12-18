@@ -476,7 +476,7 @@ class Adapter::StreamRunner {
         rebind_unit(u, texture_sampler_[u]);
         mm_.touch(*texture_alloc_[u]);   // (the command buffer has it without having asked for it: in_recorded)
       }
-    return status::kSuccess;
+    return rebind_constant_buffers();
   }
   // Whether the commands recorded and not yet run may use `a`'s device object: it was asked for (VidMm::make_resident, which every command that records a use
   // calls) or bound again since the command buffer began. Another stream's asking counts too, which only makes this say yes more often.
@@ -734,6 +734,7 @@ class Adapter::StreamRunner {
       case Op::BeginQuery: return begin_query(p);
       case Op::EndQuery: return end_query(p);
       case Op::BindUav: return bind_uav(p);
+      case Op::BindConstantBuffer: return bind_constant_buffer(p);
       case Op::SetStreamOutput: return set_stream_output(p);
       case Op::ResolveRegion: return resolve(p);
       case Op::SetRootSignature: return set_root_signature(p);
@@ -1074,7 +1075,7 @@ class Adapter::StreamRunner {
     const uint32_t slot = p.le32(), index = p.le32(), offset = p.le32(), size = p.le32();
     const bool view = !graphics::storage_slot_writable(slot);   // (a shader resource view of a buffer: read-only, also by the shaders of a draw, and it may change between draws)
     const bool draws_write = (adapter_.caps_.features & (graphics::kFeatureFragmentStores | graphics::kFeatureVertexStores | graphics::kFeatureGeometryStores | graphics::kFeatureTessellationStores)) != 0;   // (pixel shaders write the unordered access ones: they are bound between draws too)
-    if (!exact(p) || slot >= graphics::kMaxStorageBuffers || (in_pass_ && !view && !draws_write) || !(adapter_.caps_.features & (graphics::kFeatureCompute | (view ? graphics::kFeatureStorageInDraws : graphics::kFeatureFragmentStores | graphics::kFeatureVertexStores | graphics::kFeatureGeometryStores | graphics::kFeatureTessellationStores)))) return kBad;
+    if (!exact(p) || slot >= graphics::kConstantBufferSlotBase || (in_pass_ && !view && !draws_write) || !(adapter_.caps_.features & (graphics::kFeatureCompute | (view ? graphics::kFeatureStorageInDraws : graphics::kFeatureFragmentStores | graphics::kFeatureVertexStores | graphics::kFeatureGeometryStores | graphics::kFeatureTessellationStores)))) return kBad;
     Allocation* a = alloc(index);
     const bool read_only = view;   // (the slots after the u# ones are shader resource views of buffers; after those the counters of the u# ones, written)
     if (!a || !(a->desc().flags & kAllocUnorderedAccess) || !use(a, read_only ? state::kNonPixelShaderResource | state::kPixelShaderResource : state::kUnorderedAccess) || size == 0 || offset % 4 || size % 4 || offset > a->desc().size || size > a->desc().size - offset) return kBad;
@@ -1085,6 +1086,48 @@ class Adapter::StreamRunner {
     if (s == status::kSuccess) s = ensure_cb();
     if (s != status::kSuccess) [[unlikely]] return s;
     cb_->bind_storage_buffer(slot, a->buffer(), offset, size);
+    return status::kSuccess;
+  }
+
+  // BindConstantBuffer: constant buffer `slot` of a stage (the bound constant buffers of its shaders, ShaderDesc::bound_constant_buffers) is `size` bytes of a buffer from `offset`, or
+  // nothing (kNoAllocation). Inside a pass or outside; the buffer is only read, so it is made resident as it is.
+  NtStatus bind_constant_buffer(ByteReader& p) {
+    const uint32_t stage = p.le32(), slot = p.le32(), index = p.le32(), offset = p.le32(), size = p.le32();
+    if (!exact(p) || stage >= graphics::kShaderStageCount || slot >= graphics::kMaxBoundConstantBuffers || !(adapter_.caps_.features3 & graphics::kFeature3BoundConstantBuffers)) [[unlikely]] return kBad;
+    const graphics::ShaderStage shader_stage = static_cast<graphics::ShaderStage>(stage);
+    BoundConstants& bound = bound_constants_[stage][slot];
+    if (index == kNoAllocation) {
+      if (offset || size) [[unlikely]] return kBad;
+      if (!exec_) return status::kSuccess;
+      bound = BoundConstants();
+      const NtStatus s = ensure_cb();
+      if (s != status::kSuccess) [[unlikely]] return s;
+      cb_->bind_constant_buffer(shader_stage, slot, nullptr, 0, 0);
+      return status::kSuccess;
+    }
+    Allocation* a = alloc(index);
+    // (a buffer the device has: a constant buffer allocation - resident on an adapter with the feature -, or a vertex, index, storage or stream output buffer; not a heap, query results or staging)
+    if (!a || !a->is_buffer() || !a->can_be_resident() || !use(a, state::kVertexAndConstantBuffer)) [[unlikely]] return kBad;
+    if (size == 0 || size % 16 || size > graphics::kMaxBoundConstantBytes || offset % graphics::kConstantBufferOffsetAlignment || offset > a->desc().size || size > a->desc().size - offset) [[unlikely]] return kBad;
+    if (!exec_) return status::kSuccess;
+    bound = BoundConstants{a, offset, size};
+    NtStatus s = resident(*a);
+    if (s == status::kSuccess) s = ensure_cb();
+    if (s != status::kSuccess) [[unlikely]] return s;
+    cb_->bind_constant_buffer(shader_stage, slot, a->buffer(), offset, size);
+    return status::kSuccess;
+  }
+  // (a command buffer begun in the middle of the stream - after a flush for the CPU, a slice's end - has none of the bound constant buffers: they are bound again, each brought up to
+  // date first - a copy the CPU made into it after the flush -; the stream's allocations are pinned from its begin to its end)
+  NtStatus rebind_constant_buffers() {
+    for (uint32_t stage = 0; stage < graphics::kShaderStageCount; ++stage)
+      for (uint32_t slot = 0; slot < graphics::kMaxBoundConstantBuffers; ++slot) {
+        const BoundConstants& b = bound_constants_[stage][slot];
+        if (!b.allocation) continue;
+        const NtStatus s = resident(*b.allocation);
+        if (s != status::kSuccess) [[unlikely]] return s;
+        cb_->bind_constant_buffer(static_cast<graphics::ShaderStage>(stage), slot, b.allocation->buffer(), b.offset, b.size);
+      }
     return status::kSuccess;
   }
 
@@ -3540,6 +3583,11 @@ class Adapter::StreamRunner {
   bool bound_compute_ = false;   // the pipeline bound last is compute_ (whose textures a table set now is for)
   bool so_bound_[graphics::kMaxStreamOutputBuffers] = {};
   Allocation* so_alloc_[graphics::kMaxStreamOutputBuffers] = {};
+  struct BoundConstants {
+    Allocation* allocation = nullptr;   // (nullptr: nothing bound)
+    uint32_t offset = 0, size = 0;
+  };
+  BoundConstants bound_constants_[graphics::kShaderStageCount][graphics::kMaxBoundConstantBuffers];   // (BindConstantBuffer's, while running)
   bool uav_bound_[graphics::kMaxStorageBuffers] = {};
   Allocation* uav_alloc_[graphics::kMaxStorageBuffers] = {};
   bool image_bound_[graphics::kMaxImageSlots] = {};
@@ -3803,6 +3851,9 @@ NtStatus Adapter::create_shader(const ShaderDesc& desc, SharedPointer<ShaderObje
   if (!shader) [[unlikely]] return status::kNoMemory;
   graphics::ShaderModuleDesc md;
   NtStatus no_functions = status::kSuccess;   // why a D3d9Bytecode shader has no native function, if it has none
+  // (bound constant buffers: a DXBC shader's, of the slots there are, on an adapter that binds them)
+  if (desc.bound_constant_buffers && (desc.kind != ShaderKind::Dxbc || (desc.bound_constant_buffers >> graphics::kMaxBoundConstantBuffers) != 0)) [[unlikely]] return status::kInvalidParameter;
+  if (desc.bound_constant_buffers && !(caps_.features3 & graphics::kFeature3BoundConstantBuffers)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
   switch (desc.kind) {
     case ShaderKind::ColoredVertex: md = graphics::colored_vertex_shader(); break;
     case ShaderKind::ColoredFragment: md = graphics::colored_fragment_shader(); break;
@@ -3834,7 +3885,7 @@ NtStatus Adapter::create_shader(const ShaderDesc& desc, SharedPointer<ShaderObje
     case ShaderKind::D3d9Bytecode:
     case ShaderKind::Dxbc: {
       UniquePointer<D3d9Program> program;
-      const NtStatus s = desc.kind == ShaderKind::Dxbc ? D3d9Program::compile_dxbc(allocator_, desc.code, &program, desc.constant_base) : D3d9Program::compile(allocator_, desc.code, &program);
+      const NtStatus s = desc.kind == ShaderKind::Dxbc ? D3d9Program::compile_dxbc(allocator_, desc.code, &program, desc.constant_base, desc.bound_constant_buffers) : D3d9Program::compile(allocator_, desc.code, &program);
       if (s != status::kSuccess) [[unlikely]] return pipeline_refused(s, desc.kind == ShaderKind::Dxbc && s == status::kNotSupported ? kDxbcLineBase + dxbc_refused_line() : __LINE__);   // (the program's code: D3d9Dxbc says where)
       if (program->constant_bytes() > caps_.max_push_constant_bytes) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
       if (program->attributes_used() > caps_.max_vertex_attributes) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);      // (a vertex input the device does not have)

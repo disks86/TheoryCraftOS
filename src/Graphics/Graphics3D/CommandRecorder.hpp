@@ -383,6 +383,15 @@ class CommandRecorder : public ICommandBuffer {
     c.offset = offset;
     c.count = static_cast<uint32_t>(size > 0xFFFFFFFFu ? 0xFFFFFFFFu : size);
   }
+  // (a bound constant buffer is the storage slot of its stage and number: replayed as a BindStorageBuffer, whose buffer may be null there - the slot unbound)
+  void bind_constant_buffer(ShaderStage stage, uint32_t slot, IBuffer* buffer, uint64_t offset, uint64_t size) override {
+    if (static_cast<uint32_t>(stage) >= kShaderStageCount || slot >= kMaxBoundConstantBuffers || offset % kConstantBufferOffsetAlignment || size % 16 || size > kMaxBoundConstantBytes ||
+        (!buffer && (offset || size))) [[unlikely]] {
+      ok_ = false;
+      return;
+    }
+    bind_storage_buffer(constant_buffer_slot(stage, slot), buffer, offset, size);
+  }
   void bind_storage_image(uint32_t slot, IImage* image, const StorageImageView& view) override {
     if (slot >= kMaxStorageImages) {
       ok_ = false;

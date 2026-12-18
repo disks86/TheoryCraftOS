@@ -92,6 +92,7 @@ enum BufferUsage : uint32_t {
   // With kBufferStorage: only the GPU reads what is in it. It is written with IBuffer::write() alone; map() may be empty, and what it holds at first is undefined. A device whose GPU
   // has memory of its own keeps such a buffer there, where the shaders read it many times as fast; the others ignore this.
   kBufferGpuOnly = 1u << 4,
+  kBufferConstant = 1u << 5,   // kFeature3BoundConstantBuffers: a shader stage's constant buffer (bind_constant_buffer; virgl's uniform buffer)
 };
 
 constexpr uint64_t kBufferTileBytes = 65536;   // a tile of a tiled buffer (IBuffer::set_residency): Direct3D's 64 KiB
@@ -833,9 +834,21 @@ constexpr uint32_t kMaxSrvBuffers = 128;                          // t0 .. t127 
 // The hidden counters of u0 .. u63 (append and consume buffers, counter views: imm_atomic_alloc / imm_atomic_consume): one 32-bit word each, a storage buffer bound like the others in
 // slot kCounterSlotBase + n (read and written by the shaders that have the counter of u<n>).
 constexpr uint32_t kCounterSlotBase = kMaxUavBuffers + kMaxSrvBuffers;
-constexpr uint32_t kMaxStorageBuffers = kCounterSlotBase + kMaxUavBuffers;
-// Whether storage slot `slot` is written by shaders (an unordered access view or a counter) or only read (a shader resource view of a buffer).
-constexpr bool storage_slot_writable(uint32_t slot) { return slot < kMaxUavBuffers || (slot >= kCounterSlotBase && slot < kMaxStorageBuffers); }
+// The bound constant buffers (kFeature3BoundConstantBuffers, ICommandBuffer::bind_constant_buffer): cb0 .. cb13 of each of the six stages, read-only storage buffers in the slots after
+// the counters - stage s's cb<n> in slot constant_buffer_slot(s, n) -, so that a stage's shader reads them as it reads its other storage buffers. Each is at most
+// kMaxBoundConstantBytes (Direct3D 11's 4096 vec4s, the 64 KiB of GL_MAX_UNIFORM_BLOCK_SIZE on desktop hosts), starts at a multiple of kConstantBufferOffsetAlignment in its buffer
+// (Direct3D 11.1's 256 bytes, GL_UNIFORM_BUFFER_OFFSET_ALIGNMENT) and is a whole number of vec4s.
+constexpr uint32_t kMaxBoundConstantBuffers = 14;
+constexpr uint32_t kShaderStageCount = 6;
+constexpr uint32_t kMaxBoundConstantBytes = 65536;
+constexpr uint32_t kConstantBufferOffsetAlignment = 256;
+constexpr uint32_t kConstantBufferSlotBase = kCounterSlotBase + kMaxUavBuffers;
+constexpr uint32_t kMaxStorageBuffers = kConstantBufferSlotBase + kShaderStageCount * kMaxBoundConstantBuffers;
+// The storage slot of constant buffer `n` (below kMaxBoundConstantBuffers) of `stage`.
+constexpr uint32_t constant_buffer_slot(ShaderStage stage, uint32_t n) { return kConstantBufferSlotBase + static_cast<uint32_t>(stage) * kMaxBoundConstantBuffers + n; }
+constexpr bool constant_buffer_slot_of(uint32_t slot) { return slot >= kConstantBufferSlotBase && slot < kMaxStorageBuffers; }
+// Whether storage slot `slot` is written by shaders (an unordered access view or a counter) or only read (a shader resource view of a buffer, a bound constant buffer).
+constexpr bool storage_slot_writable(uint32_t slot) { return slot < kMaxUavBuffers || (slot >= kCounterSlotBase && slot < kConstantBufferSlotBase); }
 // A set of slot numbers (bit n: slot n), for the slot spaces above 32.
 template <uint32_t N>
 struct SlotMask {
@@ -888,11 +901,16 @@ enum class EuProgram : uint8_t { None, ColoredVertex, ColoredFragment, TexturedV
 // what is bound to IMAGE[k], IMGOFS<k> / IMGLEN<k> for the first element and the element count of a view of a buffer bound there, TBOFS<k> / TBLEN<k> for the elements the device's view of
 // SVIEW[kTgsiTexelViewBase + k] starts before the view's first (0 when the host's view starts there) and the view's element count: the device writes the numbers in their places.
 constexpr uint32_t kTgsiMaxBuffers = 32, kTgsiMaxImages = 32, kTgsiMaxTexelViews = 16, kTgsiTexelViewBase = kMaxTextureUnits;
+// The bound constant buffers (kFeature3BoundConstantBuffers): bit n of constant_buffers says the text declares CONST[n + 1][0 .. constant_rows[n] - 1], the stage's cb<n>, which the device
+// binds from storage slot constant_buffer_base + n (constant_buffer_slot of the module's stage; virgl's SET_UNIFORM_BUFFER of index n + 1). CONST[0] stays the push constants.
 struct TgsiBindings {
   uint16_t storage[kTgsiMaxBuffers] = {};
   uint16_t images[kTgsiMaxImages] = {};
   uint16_t texels[kTgsiMaxTexelViews] = {};
   uint32_t storage_count = 0, image_count = 0, texel_count = 0;
+  uint16_t constant_buffers = 0;
+  uint16_t constant_buffer_base = 0;
+  uint16_t constant_rows[kMaxBoundConstantBuffers] = {};
 };
 
 struct ShaderModuleDesc {
@@ -1383,6 +1401,13 @@ class ICommandBuffer {
   virtual void bind_storage_buffer(uint32_t slot, IBuffer* buffer, uint64_t offset, uint64_t size) {
     (void)slot, (void)buffer, (void)offset, (void)size;
   }
+  // Bound constant buffers (kFeature3BoundConstantBuffers), inside a render pass or outside: makes `size` bytes of `buffer` from `offset` constant buffer `slot` (below
+  // kMaxBoundConstantBuffers) of `stage` for the draws and dispatches that follow; nullptr unbinds it. `offset` is a multiple of kConstantBufferOffsetAlignment, `size` a multiple of 16 of at
+  // most kMaxBoundConstantBytes. A shader reads 0 past the end of what is bound, and everywhere in a slot with nothing bound. The command buffers that keep the storage slots
+  // (CommandRecorder) record it as bind_storage_buffer of constant_buffer_slot(stage, slot); a device without the feature ignores it.
+  virtual void bind_constant_buffer(ShaderStage stage, uint32_t slot, IBuffer* buffer, uint64_t offset, uint64_t size) {
+    (void)stage, (void)slot, (void)buffer, (void)offset, (void)size;
+  }
   virtual void dispatch(uint32_t groups_x, uint32_t groups_y, uint32_t groups_z) { (void)groups_x, (void)groups_y, (void)groups_z; }
   // Storage images (kFeature2StorageImages; inside a pass kFeature2StorageImagesInDraws, for pixel shaders): makes `view` of `image` (a kImageStorage image; nullptr unbinds) slot
   // 0 .. kMaxStorageImages - 1 for the dispatches and draws that follow. What the shaders write is in the image after the submit. A device without the feature ignores it.
@@ -1568,6 +1593,9 @@ enum DeviceFeature3 : uint32_t {
   // buffer, and nothing else (Vulkan's robustBufferAccess; Direct3D reads zeros there). Whoever records for a device without it must look at the index values of
   // every indexed draw before it runs, since such a device follows an index wherever it points.
   kFeature3BoundedVertexReads = 1u << 26,
+  // Bound constant buffers (ICommandBuffer::bind_constant_buffer, kBufferConstant): a shader's cb0 .. cb13 of up to kMaxBoundConstantBytes each, read from buffers in place of the
+  // push constants (Direct3D 11's fourteen 64 KiB constant buffers a stage, OpenGL's uniform blocks). TgsiBindings::constant_buffers says which a TGSI text declares.
+  kFeature3BoundConstantBuffers = 1u << 27,
   // With kFeature2ShadingRate: the device's coarse pixels stop at 2x2 - the 2x4, 4x2 and 4x4 rates are made 2x2 (Direct3D's AdditionalShadingRatesSupported FALSE; the
   // Venus device on hosts such as RADV whose fragment sizes end there). Without it a device that has the feature takes every rate.
   kFeature3CoarsePixels2x2Only = 1u << 23,

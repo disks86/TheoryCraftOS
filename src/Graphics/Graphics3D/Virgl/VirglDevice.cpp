@@ -217,6 +217,7 @@ class VirglBuffer final : public IBuffer {
     if (usage & kBufferIndex) bind_ |= virgl::kBindIndexBuffer;
     if (usage & kBufferStorage) bind_ |= virgl::kBindShaderBuffer;
     if (usage & kBufferStreamOutput) bind_ |= virgl::kBindStreamOutput;
+    if (usage & kBufferConstant) bind_ |= virgl::kBindConstantBuffer;
     // The host takes a buffer with exactly one use (anything else is "Invalid texture bind flags"), but the use only picks the GL target the buffer object is first bound
     // to: any buffer object can then be bound as vertex, index, storage or stream output buffer. A buffer of several uses (every Direct3D 12 buffer is one) is made as a
     // vertex buffer, or as the first use it has.
@@ -1776,11 +1777,21 @@ bool VirglDevice::wait_for_gpu() {
 VirglDevice::~VirglDevice() {
   for (uint32_t i = 0; i < sampler_state_count_; ++i) destroy_object(sampler_states_[i].handle);
   if (zero_vertex_buffer_) destroy_buffer(zero_vertex_buffer_);
+  if (zero_constant_buffer_) destroy_buffer(zero_constant_buffer_);
   while (spare_query_count_) {
     const SpareQuery& q = spare_queries_[--spare_query_count_];
     destroy_object(q.object);
     destroy(gpu_.allocator(), static_cast<VirglBuffer*>(q.buffer));
   }
+}
+
+// (Called from submit, one at a time.) A buffer of zeros as large as a bound constant buffer may be: what a stage's constant buffer with nothing bound reads (Direct3D's zeros).
+IBuffer* VirglDevice::zero_constant_buffer() {
+  if (!zero_constant_buffer_) {
+    zero_constant_buffer_ = create_buffer(kMaxBoundConstantBytes, kBufferConstant);
+    if (zero_constant_buffer_) zero_constant_buffer_->unmap();
+  }
+  return zero_constant_buffer_;
 }
 
 // (Called from submit, one at a time.) The attributes of a slot lie within the first 2048 bytes of an element plus the widest format (16 bytes) - the kernel's kMaxVertexStride -,
@@ -2616,6 +2627,27 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
         stream.put(s.buffer ? s.buffer->id() : 0);
       }
     }
+    // The bound constant buffers its text declares (CONST[n + 1]: the host's uniform buffer n + 1 of the stage); one with nothing bound reads a buffer of zeros of the device's.
+    for (uint32_t n = 0; n < kMaxBoundConstantBuffers; ++n) {
+      if (!(b.constant_buffers >> n & 1)) continue;
+      const uint32_t slot = b.constant_buffer_base + n;
+      if (!constant_buffer_slot_of(slot)) [[unlikely]] return submit_failed(__LINE__);
+      const StorageBinding& c = storage[slot];
+      VirglBuffer* buffer = c.buffer;
+      uint64_t offset = c.offset, size = c.size;
+      if (!buffer) {
+        buffer = static_cast<VirglBuffer*>(zero_constant_buffer());
+        if (!buffer) [[unlikely]] return submit_failed(__LINE__);
+        offset = 0, size = uint64_t{b.constant_rows[n]} * 16;
+      }
+      use(buffer);
+      stream.command(virgl::kSetUniformBuffer, 0, 5);
+      stream.put(stage);
+      stream.put(n + 1);
+      stream.put(static_cast<uint32_t>(offset));
+      stream.put(static_cast<uint32_t>(size));
+      stream.put(buffer->id());
+    }
     if (b.image_count) {
       stream.command(virgl::kSetShaderImages, 0, 2 + 5 * b.image_count);
       stream.put(stage);
@@ -2994,7 +3026,8 @@ bool VirglDevice::submit(ICommandBuffer* commands) {
         break;
       }
       case RecordedCommand::Type::BindStorageBuffer:
-        if (cmd.unit >= kMaxStorageBuffers || !cmd.buffer) [[unlikely]] return submit_failed(__LINE__);   // (the bindings may change between draws)
+        // (the bindings may change between draws; a bound constant buffer's slot may be left with nothing: bind_stage then gives it zeros)
+        if (cmd.unit >= kMaxStorageBuffers || (!cmd.buffer && !constant_buffer_slot_of(cmd.unit))) [[unlikely]] return submit_failed(__LINE__);
         storage[cmd.unit] = {static_cast<VirglBuffer*>(cmd.buffer), cmd.offset, cmd.count};
         use(storage[cmd.unit].buffer);
         draw_bindings_dirty = compute_bindings_dirty = true;

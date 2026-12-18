@@ -586,6 +586,21 @@ void D3d9Program::execute(State& s, uint64_t begin, uint64_t end) const {
         v = (index < 0 || !in_range) ? Q{{0, 0, 0, 0}} : constant(static_cast<uint32_t>(index > 0x7FFF ? 0x7FFF : index));
         break;
       }
+      case kBoundConst: {
+        // (a bound constant buffer: the storage slot of the stage's cb<n>; past what is bound, past the declared size, or with nothing bound, zero - Direct3D's rule)
+        int64_t index = int64_t{src.number} + offset;
+        if (src.relative) {
+          if (src.relative_temp >= 0) index += __builtin_bit_cast(int32_t, s.r[src.relative_temp].f[src.relative_component]);
+          else index += static_cast<int64_t>(floor_(s.a0.f[src.relative_component]));
+        }
+        ConstByteView element;
+        if (index >= 0 && index < src.relative_limit && s.storage && src.buffer < graphics::kMaxStorageBuffers &&
+            ConstByteView(s.storage[src.buffer]).try_subview(static_cast<uint64_t>(index) * 16, 16, &element)) {
+          ByteReader in(element);
+          for (float& c : v.f) c = from_bits(in.le32());
+        }
+        break;
+      }
       default: break;
     }
     Q r = {{v.f[src.swizzle[0]], v.f[src.swizzle[1]], v.f[src.swizzle[2]], v.f[src.swizzle[3]]}};
@@ -2196,7 +2211,7 @@ NtStatus D3d9Binding::bind(UniquePointer<D3d9Program> program, graphics::ShaderM
   if (kind_ == 0) desc->vertex_function = decltype(kTrampolines)::vertex[slot];
   else if (kind_ == 1) desc->fragment_function = decltype(kTrampolines)::fragment[slot];
   else desc->textured_fragment_function = decltype(kTrampolines)::textured[slot];
-  if (program->uses_system_values() || program->required_features()) {
+  if (program->uses_system_values() || program->required_features() || program->bound_constant_buffers()) {   // (bound constant buffers: read through the context's storage views)
     // (a second function for the devices that pass system values and answer texel access)
     const D3d9Program** table_ex = kind_ == 0 ? g_vertex_ex : g_fragment_ex;
     uint32_t slot_ex = 0;

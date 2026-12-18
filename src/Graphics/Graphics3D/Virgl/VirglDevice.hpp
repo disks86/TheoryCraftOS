@@ -60,7 +60,9 @@ class VirglDevice final : public IGraphicsDevice {
                                            : kFeature3InterpolationModes) |
             // (a slot with no buffer reads a buffer of zeros of the device's at stride 0, and strides of 0 are the host's glBindVertexBuffer(s) ones: GL 4.3's vertex attribute
             // bindings, which virglrenderer uses where the host has them - as it has compute -; its older glVertexAttribPointer path takes 0 as "tightly packed")
-            (gpu_.virgl_has_compute() ? kFeature3NullVertexBuffers | kFeature3ZeroStride : 0u)};
+            (gpu_.virgl_has_compute() ? kFeature3NullVertexBuffers | kFeature3ZeroStride : 0u) |
+            // (bound constant buffers: the host's uniform buffers 1 .. 14 of each stage - GL 3.1's uniform blocks, 64 KiB each on the desktop GL hosts -, bound with SET_UNIFORM_BUFFER)
+            (gpu_.virgl_max_uniform_blocks() >= kMaxBoundConstantBuffers + 1 ? kFeature3BoundConstantBuffers : 0u)};
   }
   // What the host's GL has (GL 3.3, which the TGSI it is given needs, at least): 16 texture units in each stage (GL_MAX_TEXTURE_IMAGE_UNITS, GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS), 16
   // vertex attributes (GL_MAX_VERTEX_ATTRIBS); varyings: the vertex shader's outputs are 16 vectors in GL 4 (GL_MAX_VERTEX_OUTPUT_COMPONENTS 64), 15 in GL 3.3 (GL_MAX_VARYING_COMPONENTS
@@ -123,6 +125,7 @@ class VirglDevice final : public IGraphicsDevice {
   uint32_t sampler_state(const SamplerDesc& sampler);
   // A vertex buffer of zeros (kFeature3NullVertexBuffers: what a slot with no buffer reads, at stride 0), made on first use; nullptr if the host will not make one.
   IBuffer* zero_vertex_buffer();
+  IBuffer* zero_constant_buffer();
 
  private:
   bool clock_interrupted_ = false;   // (until a disjoint query has said so)
@@ -166,6 +169,7 @@ class VirglDevice final : public IGraphicsDevice {
   SamplerState sampler_states_[kSamplerStates];
   uint32_t sampler_state_count_ = 0;
   IBuffer* zero_vertex_buffer_ = nullptr;
+  IBuffer* zero_constant_buffer_ = nullptr;
 };
 
 }  // namespace graphics
