@@ -2541,7 +2541,7 @@ void draw_triangle(const DrawState& s, const ClipVertex& a, const ClipVertex& b,
   const uint32_t varyings = s.pipeline->desc().varying_count;
   s.select_layer(a.layer);
   s.select_viewport(a.viewport);
-  constexpr uint32_t kMaxPolygon = 6;   // (a triangle cut by two planes has at most five corners)
+  constexpr uint32_t kMaxPolygon = 3 + 2 + kMaxClipDistances;   // (each plane - near, far and the clip distances - adds at most one corner to the triangle's three)
   ClipVertex polys[2][kMaxPolygon];
   {
     const ClipVertex corners[3] = {a, b, c};

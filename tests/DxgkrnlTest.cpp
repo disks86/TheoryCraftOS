@@ -14677,6 +14677,22 @@ void test_clip_distances() {
   // Through a geometry shader: its outputs' distances.
   draw(make(vs_x, ps, 1, gs), Topology::TriangleList, quad, 6);
   CHECK(matches(image(), whole, right));
+  // Eight clip distances that cut one triangle larger than the target down to an octagon: |x|, |y| <= 0.75, |x + y|, |x - y| <= 1. The clipped polygon has eight corners, more
+  // than the near and far planes alone can make.
+  {
+    auto octagon_vertex = [](float x, float y) {
+      return V{x, y, 0.5f, (x + 1) / 2, (y + 1) / 2, 0.25f, 1, {x + 0.75f, 0.75f - x, y + 0.75f, 0.75f - y}, {1 - x - y, 1 + x + y, 1 - x + y, 1 + x - y}};
+    };
+    const V big[3] = {octagon_vertex(-1, -1), octagon_vertex(3, -1), octagon_vertex(-1, 3)};
+    draw(make(distance_vs({{2, 0, 2, 0xF, 2}, {2, 1, 3, 0xF, 3}}), ps, 1), Topology::TriangleList, big, 3);
+    CHECK(matches(image(), whole, [](uint32_t x, uint32_t y) {
+      const float cx = (x + 0.5f) / 8 - 1, cy = 1 - (y + 0.5f) / 8;
+      const float d[8] = {cx + 0.75f, 0.75f - cx, cy + 0.75f, 0.75f - cy, 1 - cx - cy, 1 + cx + cy, 1 - cx + cy, 1 + cx - cy};
+      float least = d[0];
+      for (const float v : d) least = v < least ? v : least;
+      return least > 1e-4f ? 1 : least < -1e-4f ? 0 : 2;
+    }));
+  }
   // Lines: one along row 8, cut at the middle; points: those with x below zero are dropped.
   {
     const V line[2] = {vertex(-1, -1.0f / 16), vertex(1, -1.0f / 16)};
