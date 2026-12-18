@@ -131,8 +131,11 @@ Not there: dates in other notations than year, month, day, whatever the language
 - The browser keeps each handler (`__handler_get`/`__handler_set`, the accessors made by `handlerProperty` and `handlerAccessors`). Reading the property of an element
   whose attribute is set gives the function compiled from it, at the first read or the first event, with the element, its form and the document in its scope (`evt` is the
   argument in SVG elements). Setting the property or the attribute replaces it; a value that is not an object is `null`. A compile error is reported once and gives `null`.
-- The handler runs at the place among the listeners where it was first set, and keeps it when replaced; removing it gives the place up. Returning `false` cancels the event.
-  `window.onerror` is called with the message, the file, the line, the column and the error, and `true` cancels it; `onbeforeunload` cancels with any value.
+- The handler runs at the place among the listeners where it was first set, and keeps it when replaced; removing it gives the place up. A handler from markup was
+  set when the parser met it, before any script's listener: the first listener added after it marks its place first (`keep_markup_handler_first`). Returning `false`
+  cancels the event.
+  `window.onerror` is called with the message, the file, the line, the column and the error, and `true` cancels it: the error is then not reported in the console (nor
+  is one that a listener of `error` cancels with `preventDefault()`); `onbeforeunload` cancels with any value.
 - The handlers of the window that `<body>` and `<frameset>` reflect (`onload`, `onerror`, `onresize`, ...) are the window's. Elements of documents without a window
   (`DOMParser`, `createHTMLDocument`) get no handlers from their attributes.
 

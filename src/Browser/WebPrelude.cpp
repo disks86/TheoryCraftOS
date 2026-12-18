@@ -365,7 +365,8 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
   // ---------------------------------------------------------------------------------------------------------------------------- Blob, File
   function bytesOf(part) {
     if (part instanceof Blob) return part.__bytes;
-    if (isObject(part) && typeof part.length === 'number' && typeof part.byteLength === 'number') return __bytes_to_string(part);
+    if (part instanceof ArrayBuffer) return __bytes_to_string(new Uint8Array(part));
+    if (ArrayBuffer.isView(part)) return __bytes_to_string(new Uint8Array(part.buffer, part.byteOffset, part.byteLength));   // (the bytes of any view: a Uint16Array's two each)
     return __text_bytes(String(part));
   }
   function Blob(parts, options) {
@@ -406,6 +407,12 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
   method(File.prototype, 'constructor', File);
   hide(g, 'Blob', Blob);
   hide(g, 'File', File);
+  // canvas.toBlob(): its callback gets the file (bytes, one character each) as a Blob from a task of its own, or null
+  hide(g, '__canvas_blob', function (callback, bytes, type) {
+    var blob = null;
+    if (bytes !== null) { blob = new Blob([], { type: type }); blob.__bytes = bytes; blob.size = bytes.length; }
+    setTimeout(function () { callback.call(undefined, blob); }, 0);
+  });
 
   var blobUrls = {}, blobCounter = 0;
   URL.createObjectURL = function (blob) {

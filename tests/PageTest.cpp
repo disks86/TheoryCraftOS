@@ -1160,6 +1160,11 @@ static void test_event_handler_properties() {
            "handled Error: late | handled TypeError: in listener | after"));
   CHECK(is("<html><body><script>addEventListener('error', function (e) { e.preventDefault() })</script><script>null.x</script><script>console.log('on')</script></body></html>", "on"));
   CHECK(is("<html><body><script>window.onerror = function () { return false }</script><script>throw new Error('told')</script></body></html>", "script error: Error: told"));
+  // a handler from markup was set before any listener: replaced by a script or by its attribute, it keeps that first place; taken away and set again, it is last
+  CHECK(is("<html><body><button id=b onclick=\"log2.push('attribute')\"></button><script>var log2 = []; b.addEventListener('click', () => log2.push('listener')); b.click();"
+           "b.onclick = function () { log2.push('replaced') }; b.click(); b.setAttribute('onclick', \"log2.push('again')\"); b.click();"
+           "b.onclick = null; b.setAttribute('onclick', \"log2.push('last')\"); b.click(); console.log(log2.join())</script></body></html>",
+           "attribute,listener,replaced,listener,again,listener,listener,last"));
   CHECK(js("", "document.body.onerror = function () { }; console.log(window.onerror === document.body.onerror, document.body.onclick === window.onclick); document.body.onclick = function () { }; console.log(window.onclick === null)", "true true | true"));
   // the document's handlers
   CHECK(js("<p id=p>x</p>", "var log = []; document.onclick = function (e) { log.push('doc ' + (this === document)) }; document.getElementById('p').click(); document.onclick = 7; console.log(log.join(), document.onclick)", "doc true null"));
@@ -4865,6 +4870,16 @@ static bool async_is(const char* script, const char* expected, const std::functi
     return false;
   }
   return true;
+}
+
+static void test_canvas_to_blob() {
+  // toBlob(): a Blob of the file, given to the callback from a task of its own; null for a canvas without pixels
+  CHECK(async_is("const c = document.createElement('canvas'); c.width = 3; c.height = 2; const x = c.getContext('2d'); x.fillStyle = 'red'; x.fillRect(0, 0, 3, 2); let sync = true;"
+                 "c.toBlob(function (b) { console.log(sync, b instanceof Blob, b.type, b.size > 50, this === window); b.arrayBuffer().then(a => console.log(Array.from(new Uint8Array(a).slice(1, 4)).join())) });"
+                 "sync = false; c.toBlob(b => console.log('jpeg', b.type, URL.createObjectURL(b).startsWith('blob:')), 'image/jpeg', 0.5); c.toBlob(b => console.log('other', b.type), 'image/x-none');"
+                 "const z = document.createElement('canvas'); z.width = 0; z.toBlob(b => console.log('empty', b));"
+                 "try { c.toBlob() } catch (e) { console.log(e.name) } console.log(new Blob([new ArrayBuffer(3), new Uint8Array([1, 2]), new Uint16Array([1]), new DataView(new ArrayBuffer(4), 1, 2), 'é']).size)",
+                 "TypeError | 11 | false true image/png true true | 80,78,71 | jpeg image/jpeg true | other image/png | empty null"));
 }
 
 static void test_shadow_rendering() {
@@ -11519,6 +11534,7 @@ int main(int argc, char** argv) {
   RUN(test_canvas_fonts);
   RUN(test_picture_paint);
   RUN(test_canvas_scripts);
+  RUN(test_canvas_to_blob);
   RUN(test_webgl);
   RUN(test_webgpu);
   RUN(test_webgpu_mapping);

@@ -94,6 +94,9 @@ JsObject* event_target_object(Vm& vm, const Value& self) {
   return nullptr;
 }
 
+// A handler from markup that has no place among the listeners yet takes the first one, before a listener is added after it (it was set when the parser met it).
+void keep_markup_handler_first(DomBindings::Impl& c, JsObject* target, StringView type, JsObject* list);
+
 NATIVE(add_event_listener) {
   JsObject* target = event_target_object(vm, self);
   String type(vm.allocator());
@@ -127,6 +130,7 @@ NATIVE(add_event_listener) {
     JsObject* e = list->items[i].as_object();
     if (vm.strict_equals(e->items[0], fn) && Vm::to_boolean(e->items[1]) == capture) return true;
   }
+  keep_markup_handler_first(impl(vm), target, type.view(), list);
   JsObject* entry = vm.new_array(4);
   vm.array_push(entry, fn);
   vm.array_push(entry, bool_value(capture));
@@ -443,6 +447,31 @@ JsObject* hidden_object(Vm& vm, JsObject* target, const char* key, bool create) 
 JsObject* handler_slot(DomBindings::Impl& c) {
   Value v;
   return c.vm.get_plain(c.vm.global(), c.vm.intern("__handler_slot"), &v) && v.is_object() ? v.as_object() : nullptr;
+}
+
+void keep_markup_handler_first(DomBindings::Impl& c, JsObject* target, StringView type, JsObject* list) {
+  Vm& vm = c.vm;
+  JsObject* slot = handler_slot(c);
+  if (!slot) [[unlikely]] return;
+  for (uint32_t i = 0; i < list->length; ++i) {
+    JsObject* e = list->items[i].as_object();
+    if (e && e->length > 0 && e->items[0].is_object() && e->items[0].as_object() == slot) return;   // (it has its place)
+  }
+  String name(vm.allocator());
+  handler_name(type, &name);
+  HandlerPlace place;
+  if (!handler_place(c, target, name.view(), &place) || place.target != target || !place.element || !dom::has_attribute(place.element, name.view())) return;
+  Value set;
+  if (JsObject* state = hidden_object(vm, target, "__h", false); state && vm.get_plain(state, vm.intern(name.view()), &set)) return;   // (a script's value: placed then)
+  JsObject* entry = vm.new_array(4);
+  if (!entry) [[unlikely]] return;
+  vm.array_push(entry, Value::make_object(slot));
+  vm.array_push(entry, bool_value(false));
+  vm.array_push(entry, bool_value(false));
+  vm.array_push(entry, bool_value(false));
+  if (!vm.array_push(list, Value())) [[unlikely]] return;
+  for (uint32_t k = list->length - 1; k > 0; --k) list->items[k] = list->items[k - 1];
+  list->items[0] = Value::make_object(entry);
 }
 
 // The listener list of a type (nullptr: none, and `create` is false).

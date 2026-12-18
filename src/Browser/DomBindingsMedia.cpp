@@ -1860,7 +1860,14 @@ NATIVE(canvas_get_context) {
   return true;
 }
 
-bool canvas_data_url(Vm& vm, dom::Node* n, StringView type, double quality, String* out) {
+// The canvas's pixels as a file of `type` (PNG when it is not one this browser writes) in `bytes`, and its media type in `mime`. False if the canvas has
+// no pixels (a width or height of 0) or memory ran out.
+bool canvas_encode(Vm& vm, dom::Node* n, StringView type, double quality, ByteBuffer* bytes, const char** mime_out) {
+  for (const char* side : {"width", "height"}) {   // (a size of 0 is valid, and leaves no pixels; attribute_size takes it for the default)
+    StringView v;
+    uint64_t value = 1;
+    if (dom::get_attribute(n, side, &v) && v.trimmed().parse_uint(&value) && value == 0) return false;
+  }
   flush_gl(impl(vm), n->serial);
   PageObjects& objects = objs(vm);
   PageObjects::Lock lock(objects);
@@ -1881,23 +1888,29 @@ bool canvas_data_url(Vm& vm, dom::Node* n, StringView type, double quality, Stri
       frame[uint64_t{y} * src.width + x] = p;
     }
   image.set_has_alpha(!jpeg);
-  ByteBuffer bytes(vm.allocator());
   const char* mime = "image/png";
   bool ok;
   if (jpeg) {
     mime = "image/jpeg";
     const uint32_t q = quality >= 0 && quality <= 1 ? static_cast<uint32_t>(quality * 100) : 92;
-    ok = media::encode_jpeg(image, q < 1 ? 1 : q, &bytes);
+    ok = media::encode_jpeg(image, q < 1 ? 1 : q, bytes);
   } else if (type.equals_ignore_case("image/webp")) {
     mime = "image/webp";
-    ok = media::encode_webp(image, &bytes);
+    ok = media::encode_webp(image, bytes);
   } else if (type.equals_ignore_case("image/bmp")) {
     mime = "image/bmp";
-    ok = media::encode_bmp(image, &bytes);
+    ok = media::encode_bmp(image, bytes);
   } else {
-    ok = media::encode_png(image, 6, &bytes);
+    ok = media::encode_png(image, 6, bytes);
   }
-  if (!ok) return false;
+  *mime_out = mime;
+  return ok;
+}
+
+bool canvas_data_url(Vm& vm, dom::Node* n, StringView type, double quality, String* out) {
+  ByteBuffer bytes(vm.allocator());
+  const char* mime = nullptr;
+  if (!canvas_encode(vm, n, type, quality, &bytes, &mime)) return false;
   out->assign("data:");
   out->append(mime);
   out->append(";base64,");
@@ -1922,26 +1935,31 @@ NATIVE(canvas_to_data_url) {
   return true;
 }
 
-NATIVE(canvas_to_blob) {   // there are no Blobs: the callback gets an object that says how big the picture is and what it is
+// toBlob(callback, type, quality) (HTML): the pixels are written into a file now, and the callback gets a Blob of it (null when the canvas has no pixels,
+// or memory ran out) from a task of its own, after the script that asked has ended (__canvas_blob in the prelude queues it).
+NATIVE(canvas_to_blob) {
   dom::Node* n = this_node(vm, self);
   if (!n) return false;
+  if (!n->is_tag("canvas")) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   const Value callback = arg_at(args, argc, 0);
-  if (!Vm::is_callable(callback)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "The callback provided as parameter 1 is not a function.");
+  if (!Vm::is_callable(callback)) [[unlikely]]
+    return vm.throw_error(ErrorKind::TypeError, "Failed to execute 'toBlob' on 'HTMLCanvasElement': The callback provided as parameter 1 is not a function.");
   String type(vm.allocator());
   if (argc > 1 && !args[1].is_nullish() && !arg_text(vm, args[1], &type)) return false;
-  String url(vm.allocator());
-  Value blob = Value::make_null();
-  if (canvas_data_url(vm, n, type.view(), argc > 2 && args[2].is_number() ? args[2].u.number : -1, &url)) {
-    JsObject* b = vm.new_plain();
-    const uint64_t semi = url.view().find(';');
-    vm.define_named(b, "type", str_value(vm, url.view().substr(5, semi - 5)));
-    vm.define_named(b, "size", num_value(static_cast<double>((url.size() - semi - 8) / 4 * 3)));
-    vm.define_named(b, "dataURL", str_value(vm, url.view()));
-    blob = Value::make_object(b);
+  ByteBuffer bytes(vm.allocator());
+  const char* mime = nullptr;
+  Value given[3] = {callback, Value::make_null(), str_value(vm, "")};
+  if (canvas_encode(vm, n, type.view(), argc > 2 && args[2].is_number() ? args[2].u.number : -1, &bytes, &mime)) {
+    JsString* file = vm.new_binary_string(StringView(bytes.view()));   // (bytes: one character each)
+    if (!file) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+    given[1] = Value::make_string(file);
+    given[2] = str_value(vm, mime);
   }
+  Value hook;
+  if (!vm.get_named(Value::make_object(vm.global()), "__canvas_blob", &hook) || !Vm::is_callable(hook)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "toBlob is not available");
   Value ignored;
-  (void)result;
-  return vm.call(callback, Value(), &blob, 1, &ignored);
+  *result = Value();
+  return vm.call(hook, Value(), given, 3, &ignored);
 }
 
 NATIVE(offscreen_canvas_constructor) {

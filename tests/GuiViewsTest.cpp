@@ -10241,6 +10241,9 @@ struct FakeLoader final : browser::IPageLoader {
              "document.getElementById('btn').addEventListener('click', function(e) { e.preventDefault(); document.getElementById('out').textContent = 'clicked'; });"
              "setTimeout(function() { document.getElementById('out').textContent += ' timer'; }, 50);</script></body></html>";
     }
+    if (address.equals("http://late.test/"))   // (a picture's load event comes while the page is drawn; what it changes is drawn without a timer to wake it)
+      html = "<title>Late</title><p id=out>waiting</p><script>setTimeout(function() { var i = new Image(); i.onload = function() { document.getElementById('out').textContent = 'loaded ' + i.width; };"
+             "i.src = 'data:image/svg+xml,' + encodeURIComponent(\"<svg xmlns='http://www.w3.org/2000/svg' width='7' height='3'/>\"); }, 50);</script>";
     if (address.equals("http://scroll.test/")) html = "<title>Scroll</title><div style='height:3000px'></div><p>end</p>";
     if (address.equals("http://boxes.test/")) html = "<title>Boxes</title><style>body{margin:0}</style><div style='width:200px;height:200px;overflow:auto'><div style='height:900px'></div></div><div style='height:2000px'></div>";
     if (address.equals("http://frames.test/"))
@@ -10423,6 +10426,12 @@ static void test_web_browser() {
       b.set_dark(false);
       CHECK(b.title().equals("light - Web Browser"));
       CHECK(b.live_page() && b.live_page()->scripting());
+    }
+    {   // what a picture's load event changes is drawn, with no timer left to wake the page
+      CHECK(b.navigate("http://late.test/") && run_contains(b, "waiting"));
+      b.tick(1000 * 1000);
+      for (uint64_t ms = 1100; ms < 3000; ms += 300) b.tick(ms * 1000);
+      CHECK(run_contains(b, "loaded 7") && !run_contains(b, "waiting"));
     }
 
     // Files on the system's own volumes: pages (links resolve against the folder), plain text, and files that are not there.
