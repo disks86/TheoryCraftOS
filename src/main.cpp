@@ -3131,9 +3131,10 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
           e.text("; window ").dec(gfx.window_offset >> 20).text("+").dec(gfx.window_bytes >> 20).text(" of ").dec(gfx.carve_out_bytes >> 20).text(" MiB");
         }
         // The memory hub, as the firmware left it and afterwards (a fault the PSP's reads caused shows here).
-        auto hub = [](Entry& h, const char* when, const hardware::AmdMmhubState& m) {
+        auto hub = [](Entry& h, const char* when, const hardware::AmdVmHubState& m) {
           h.text(when).text(": L1 ").hex(m.l1_tlb_cntl).text(" L2 ").hex(m.l2_cntl).text(" ctx0 ").hex(m.context0_cntl).text(" aperture ").hex(m.aperture_low);
           h.text("-").hex(m.aperture_high).text(" fault ").hex(m.fault_status).text(" at ").hex(m.fault_addr_hi).text(":").hex(m.fault_addr_lo);
+          h.text(" engine 17 ack ").hex(m.invalidate_ack);
         };
         if (r.step != hardware::AmdGfx11Device::Step::None && r.step != hardware::AmdGfx11Device::Step::Blocks) {
           Entry m(Level::Info, "GPU");
@@ -3144,6 +3145,44 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
           hub(h, "memory hub before", r.hub_before);
           Entry h2(Level::Info, "GPU");
           hub(h2, "memory hub after", r.hub_after);
+        }
+        // The graphics hub and the kernel's rings: each ring test, what its target held, and where the engine's pointers ended.
+        if (r.step >= hardware::AmdGfx11Device::Step::GraphicsHub) {
+          Entry g(Level::Info, "GPU");
+          hub(g, "graphics hub before", r.gfxhub_before);
+          Entry g2(Level::Info, "GPU");
+          hub(g2, "graphics hub after", r.gfxhub_after);
+          auto ring = [&](const char* name, const hardware::AmdGfx11Rings::Status& s, bool reached, bool passed) {
+            Entry rl(passed ? Level::Ok : Level::Warning, "GPU");
+            rl.text(name);
+            if (!reached) {
+              rl.text(": not started");
+              return;
+            }
+            rl.text(passed ? ": ring test passed in " : ": ring test failed after ").dec(s.microseconds).text(" us (target ").hex(s.value).text(")");
+            rl.text("; read pointer ").dec(s.rptr).text(" (written back ").dec(s.written_back).text("), write pointer ").dec(s.wptr);
+            rl.text(", GRBM_STATUS ").hex(s.grbm_status).text(", CP_STAT ").hex(s.cp_stat).text(", SDMA status ").hex(s.sdma_status);
+            using Kick = hardware::AmdGfx11Rings::Status::Kick;
+            rl.text("; moved by ").text(s.kick == Kick::Register ? "the register" : s.kick == Kick::Doorbell ? "the doorbell" : "nothing");
+          };
+          // The command processor's state (amdgpu's gfx_v11_0 hang dump), whether or not the test passed.
+          auto cp = [&](const hardware::AmdGfx11Rings::Status& s) {
+            Entry d(Level::Info, "GPU");
+            d.text("CP: started ").hex(s.cp_stat_started).text(" PFP ip ").hex(s.pfp_ip).text("/").hex(s.pfp_ip_later).text(" ME ip ").hex(s.me_ip);
+            d.text(" stalled ").hex(s.stalled1).text(" ").hex(s.stalled2).text(" ").hex(s.stalled3).text(" busy ").hex(s.busy);
+            d.text(" CPF ").hex(s.cpf_status).text(" ").hex(s.cpf_busy).text(" error ").hex(s.gfx_error).text(" UTCL1 ").hex(s.cpf_utcl1);
+            d.text(" poll ").hex(s.poll_cntl).text(" headers ").hex(s.pfp_header).text(" ").hex(s.me_header).text(" doorbell ").hex(s.doorbell_control);
+            Entry d2(Level::Info, "GPU");
+            d2.text("CP before the rings: CP_STAT ").hex(s.cp_stat_before).text(" CP_ME_CNTL ").hex(s.me_cntl_before).text("; ring 1 read pointer ").dec(s.ring1_rptr);
+          };
+          using Step = hardware::AmdGfx11Device::Step;
+          Entry bases(Level::Info, "GPU");
+          bases.text("graphics register bases ").hex(r.gc_base0).text(", ").hex(r.gc_base1).text("; clear state ").dec(hardware::AmdGfx11Rings::clear_state_dwords()).text(" dwords");
+          ring("gfx ring 0", r.gfx, r.step >= Step::GfxTest, r.step > Step::GfxTest);
+          if (r.step >= Step::GfxTest) cp(r.gfx);
+          ring("SDMA 0 ring", r.sdma, r.sdma_tested, r.sdma_tested && r.sdma.value == hardware::AmdGfx11Rings::kTestValue);
+          Entry db(Level::Info, "GPU");
+          db.text(r.doorbells ? "doorbell page mapped; NBIO doorbell aperture " : "no doorbell page; NBIO doorbell aperture ").hex(r.nbio_doorbell_before).text(" -> ").hex(r.nbio_doorbell_after);
         }
       }
     }

@@ -265,6 +265,10 @@ SystemVideoCodecs::AmdGfx11Start SystemVideoCodecs::start_amd_gfx11(filesystem::
   vram.fb_start = mc;
   vram.fb_end = mc + out.carve_out_bytes - 1;
   vram.system_base = physical;
+  // The doorbell BAR (BAR 2): its first page holds the kernel rings' doorbells.
+  const uint64_t bar2 = pci_.memory_bar(amd_vcn_device_.address, 2);
+  MmioRegion doorbells;
+  if (bar2 && mmio_->map_uncached(bar2, 4096, &doorbells)) amd_gfx11_->device.set_doorbells(doorbells);
   out.report = amd_gfx11_->device.start(gfx, toc.view(), vram);
   if (out.report.step != AmdGfx11Device::Step::Done) {
     amd_gfx11_->device.stop();   // the PSP's ring down again; the engine is left to the firmware
