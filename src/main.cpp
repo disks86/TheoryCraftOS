@@ -1568,9 +1568,11 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   // (on a thread with a real stack, like the OpenGL scenes below: the CPU renderer runs the scenes' shader programs, tens of KiB deep, and this function's own frame
   // leaves little of the firmware's boot stack. Past its end is the firmware's pool: a scene wrote over its protocol list, and the next firmware call faulted.)
   // (one adapter's scenes against the reference adapter's, a line each; also for the Strix Halo engine's adapter, made later in the boot)
-  auto dxg_conformance = [&](uint32_t i, uint32_t reference) {
+  // (the scenes the adapter got wrong; kNotRun when it was not tested)
+  constexpr uint32_t kNotRun = ~0u;
+  auto dxg_conformance = [&](uint32_t i, uint32_t reference) -> uint32_t {
       dxgk::Adapter* a = dxg_kernel.adapter(i);
-      if (!a || !a->caps().accelerated) return;
+      if (!a || !a->caps().accelerated) return kNotRun;
       Entry(Level::Info, "Direct3D").text("conformance on ").text(a->caps().name);
       const uint32_t bad = dxgk::run_conformance(shared_allocator, dxg_kernel, i, reference, [](void*, const dxgk::SceneResult& r) {
         const bool wrong = r.verdict == dxgk::SceneVerdict::Differs || r.verdict == dxgk::SceneVerdict::Broken;
@@ -1584,6 +1586,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
         }
       }, nullptr);
       Entry(bad ? Level::Warning : Level::Ok, "Direct3D").dec(bad).text(" conformance scene(s) wrong");
+      return bad;
   };
   if (dxg_adapters > 1) kernel::run_on_large_stack([&] {
     for (uint32_t i = 0; i + 1 < dxg_adapters; ++i) dxg_conformance(i, dxg_adapters - 1);
@@ -3326,7 +3329,19 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
             uint32_t index = dxg_adapters++;
             while (dxg_kernel.adapter(index + 1)) ++index;   // (the one just added: the last; dxg_adapters counts the same ones)
             Entry(Level::Ok, "GPU").text("3D: the graphics engine is a Direct3D adapter (each draw is a round trip to the GPU)");
-            kernel::run_on_large_stack([&] { dxg_conformance(index, reference); });
+            uint32_t wrong = kNotRun;
+            kernel::run_on_large_stack([&] { wrong = dxg_conformance(index, reference); });
+            // The engine becomes the default adapter (the first one listed: what a program gets when it names none) when it drew every scene it
+            // takes as the CPU renderer does, and the screen goes with it while the first adapter is the CPU renderer on the firmware's
+            // framebuffer, which is this APU's display engine showing it. Not when the first one is another GPU's driver: that one drives
+            // its own outputs.
+            dxgk::Adapter* first = dxg_kernel.adapter(0);
+            const bool screen = first && first->display() && !first->caps().accelerated;
+            if (wrong == 0 && (!screen || gfx11_node->set_gfx11_display(first->display())) && dxg_kernel.make_default_adapter(index, screen)) {
+              Entry(Level::Ok, "GPU").text("3D: the graphics engine is the default Direct3D adapter").text(screen ? ", and it presents to the screen" : "");
+            } else {
+              Entry(Level::Warning, "GPU").text("3D: the graphics engine is not the default adapter (").text(wrong == 0 ? "the kernel refused the change" : "a conformance scene was wrong").text(")");
+            }
           } else {
             Entry(Level::Warning, "GPU").text("3D: the graphics engine failed the Direct3D self-test, step ").text(gfx11_why.step).text(gfx11_why.picture_wrong ? " (the picture was wrong)" : "");
             gfx11_node = UniquePointer<graphics::RenderNode>();

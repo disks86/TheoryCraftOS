@@ -2158,6 +2158,45 @@ void test_present_tap() {
   k.close_process(kPid);
 }
 
+// make_default_adapter: the chosen adapter is listed first and numbered 0, the others keep their order behind it; with take_display it takes the
+// first one's screen; never while a process has the kernel open, nor for an index past the last.
+void test_default_adapter() {
+  HostAllocator a;
+  FakeScreen screen(4, 4);
+  graphics::SoftwareDevice dev0(a, &screen), dev1(a, &screen), dev2(a, &screen);
+  Kernel k(a);
+  AdapterConfig shown;
+  shown.display = &screen;
+  CHECK(k.add_adapter(dev0, shown) == 0 && k.add_adapter(dev1, AdapterConfig()) == 1 && k.add_adapter(dev2, AdapterConfig()) == 2);
+  Adapter* first = k.adapter(0);
+  Adapter* second = k.adapter(1);
+  Adapter* third = k.adapter(2);
+  const Luid luid0 = first->luid(), luid2 = third->luid();
+  CHECK(!k.make_default_adapter(3, true));                                   // past the last
+  CHECK(k.make_default_adapter(2, true));
+  CHECK(k.adapter(0) == third && k.adapter(1) == first && k.adapter(2) == second && k.adapter_count() == 3);
+  CHECK(third->index() == 0 && first->index() == 1 && second->index() == 2);
+  CHECK(third->luid() == luid2 && first->luid() == luid0);                   // the LUIDs stay
+  CHECK(third->display() == &screen && first->display() == nullptr && second->display() == nullptr);
+  // what a program enumerates: the new first one first, its number 0
+  CHECK(k.open_process(kPid) == status::kSuccess);
+  AdapterEntry list[3];
+  uint32_t total = 0;
+  CHECK(k.enum_adapters(kPid, ArrayView<AdapterEntry>(list, 3), &total) == status::kSuccess && total == 3);
+  CHECK(list[0].luid == luid2 && list[0].index == 0 && list[1].luid == luid0 && list[1].index == 1);
+  Handle h = 0;
+  CHECK(k.open_adapter_from_index(kPid, 0, &h) == status::kSuccess);
+  // not while a process has the kernel open
+  CHECK(!k.make_default_adapter(1, false) && k.adapter(0) == third);
+  k.close_process(kPid);
+  // without take_display the screen stays where it is; the first one again: nothing moves
+  CHECK(k.make_default_adapter(2, false) && k.adapter(0) == second && k.adapter(1) == third && k.adapter(2) == first);
+  CHECK(second->display() == nullptr && third->display() == &screen && second->index() == 0 && first->index() == 2);
+  CHECK(k.make_default_adapter(0, true) && k.adapter(0) == second && second->display() == nullptr && third->display() == &screen);
+  // an adapter with a screen of its own keeps it, and the first one keeps its own
+  CHECK(k.make_default_adapter(1, true) && k.adapter(0) == third && third->display() == &screen && second->display() == nullptr);
+}
+
 void test_sharing_and_teardown() {
   HostAllocator a;
   FakeScreen screen(4, 4);
@@ -13627,6 +13666,7 @@ int main() {
   }
   test_handle_table();
   test_adapters_and_processes();
+  test_default_adapter();
   test_allocation_checks();
   test_system_limit();
   test_clear_and_formats();

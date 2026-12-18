@@ -32,6 +32,12 @@
 
 namespace graphics {
 
+bool RenderNode::set_gfx11_display(hardware::IGraphicsProcessingUnit* display) {
+  if (!gfx11_device_) [[unlikely]] return false;
+  gfx11_device_->set_display(display);
+  return true;
+}
+
 void RenderNode::build_accelerated(hardware::VirtioGpu* virtio, hardware::VmwareSvgaGpu* svga, hardware::IntelGpu* intel, hardware::AmdVegaM* vega, hardware::AmdGfx11Rings* gfx11,
                                    allocators::IAllocator& allocator, bool allow_acceleration, bool allow_intel_render) {
   if (!allow_acceleration) {

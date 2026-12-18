@@ -279,6 +279,24 @@ void Kernel::set_present_tap(IPresentTap* tap) {
   for (UniquePointer<Adapter>& a : adapters_.view()) a->set_present_tap(tap);
 }
 
+bool Kernel::make_default_adapter(uint32_t index, bool take_display) {
+  Entry g(*this);
+  if (index >= adapters_.count()) [[unlikely]] return false;
+  if (processes_.count() != 0) [[unlikely]] return false;
+  if (take_display && index != 0 && !adapters_[index]->display()) {
+    adapters_[index]->set_display(adapters_[0]->display());
+    adapters_[0]->set_display(nullptr);
+  }
+  // (each step moves the adapter one place forward; the one it passes goes one back)
+  for (uint32_t i = index; i > 0; --i) {
+    UniquePointer<Adapter> moving = util::move(adapters_[i]);
+    adapters_[i] = util::move(adapters_[i - 1]);
+    adapters_[i - 1] = util::move(moving);
+  }
+  for (uint32_t i = 0; i <= index; ++i) adapters_[i]->set_index(i);
+  return true;
+}
+
 uint32_t Kernel::adapter_count() {
   Entry g(*this);
   return static_cast<uint32_t>(adapters_.count());

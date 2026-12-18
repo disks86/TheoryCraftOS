@@ -68,6 +68,8 @@ class RenderNode {
   const char* software_reason() const { return reason_; }
   IGraphicsDevice& software_device() { return software_; }
   hardware::IGraphicsProcessingUnit* gpu() { return gpu_; }
+  // The screen the Strix Halo engine's device presents on (Gfx11GraphicsDevice::set_display); false if the node has no such device.
+  [[nodiscard]] bool set_gfx11_display(hardware::IGraphicsProcessingUnit* display);
 
  private:
   // Look for a 3D engine on the GPU and use it if it works (sets the device, or the reason there is none); and give it back (RenderNodeAccel.cpp).
