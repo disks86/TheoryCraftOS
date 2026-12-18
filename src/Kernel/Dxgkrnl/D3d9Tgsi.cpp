@@ -81,7 +81,8 @@ class TgsiEmitter {
   const uint32_t kMs = kLayer + 5, kMs2 = kLayer + 6;               // the multisampled reads' own (sample positions, the host's numbering of samples)
   const uint32_t kShadingRate = kLayer + 7;                         // ... and a vertex or geometry shader's SV_ShadingRate (the integer in x; kFeature2ShadingRate)
   const uint32_t kPointSize = kLayer + 8;                           // ... and a vertex, geometry or domain shader's point size (x; kFeature3PointSize)
-  const uint32_t kTempCount = kLayer + 9;
+  const uint32_t kDistanceReg = kLayer + 9;                         // ... and the output registers that hold clip or cull distances alone (two: D3d9Program::distance_registers_)
+  const uint32_t kTempCount = kLayer + 11;
   static constexpr uint32_t kViewIdSv = 7;                          // SV[7]: VIEWINDEX in every stage (kFeature2ViewInstancing)
   uint32_t color_register(uint32_t target) const { return target == 0 ? kColor : kColorExtra + target - 1; }
   // The first output after the position and the varyings: the position as the shader wrote it (one a stream), or a hull shader's tessellation factors. (With the device's four
@@ -94,6 +95,108 @@ class TgsiEmitter {
   // (graphics::ShaderModuleDesc::sampler_constants).
   uint32_t psize_output() const { return rate_output() + (writes_rate_ ? 1 : 0); }
   bool writes_psize_ = false;
+  // Clip and cull distances (graphics::ShaderIo::distance's packing: CLIPDIST[0] .xyzw are 0 .. 3, CLIPDIST[1] 4 .. 7, the clip distances first - NUM_CLIPDIST_ENABLED, then
+  // NUM_CULLDIST_ENABLED cull distances): the outputs after the point size's place (a hull shader's per control point after its factors), and the inputs a pixel shader reads
+  // (interpolated) or a geometry, hull or domain shader reads of its input vertices.
+  uint32_t distance_count() const { return uint32_t{p_.clip_out_} + p_.cull_out_; }
+  uint32_t distance_output() const { return hull_ ? extra() + 2 : psize_output() + (writes_psize_ ? 1 : 0); }
+  uint32_t distance_input(uint32_t j) const { return geometry_ ? varyings_ + 2 + j : (hull_ || domain_) ? varyings_ + 1 + j : 16 + kSysValueCount + j; }
+  bool distance_in_used_[2] = {};
+  // The temporary output register `reg` of the program is in.
+  String distance_source(uint32_t k) {
+    const D3d9Program::DistanceComponent& d = p_.distance_out_[k];
+    const int8_t slot = p_.distance_out_slot_[k];
+    static const char* const kSplat[4] = {".xxxx", ".yyyy", ".zzzz", ".wwww"};
+    return temp(slot >= 0 ? kVarying + static_cast<uint32_t>(slot) : kDistanceReg + (d.reg == p_.distance_registers_[0] ? 0u : 1u), kSplat[d.component & 3]);
+  }
+  // Writes the distances the program put in its registers to the CLIPDIST outputs (of the control point `cp` for a hull shader).
+  void write_distances() {
+    for (uint32_t k = 0; k < distance_count() && k < graphics::kMaxClipDistances; ++k) {
+      String out = str();
+      add(out, "OUT[");
+      if (hull_) {
+        add_uint(out, current_cp_);
+        add(out, "][");
+      }
+      add_uint(out, distance_output() + k / 4);
+      add(out, "].");
+      add(out, StringView(&"xyzw"[k & 3], 1));
+      const String value = distance_source(k);
+      line("MOV", &out, &value);
+    }
+  }
+  // The declarations of the distance outputs and their counts.
+  void declare_distances(String* out) {
+    if (!distance_count()) return;
+    if (p_.clip_out_) {
+      add(*out, "PROPERTY NUM_CLIPDIST_ENABLED ");
+      add_uint(*out, p_.clip_out_);
+      add(*out, "\n");
+    }
+    if (p_.cull_out_) {
+      add(*out, "PROPERTY NUM_CULLDIST_ENABLED ");
+      add_uint(*out, p_.cull_out_);
+      add(*out, "\n");
+    }
+    for (uint32_t j = 0; j * 4 < distance_count(); ++j) {
+      add(*out, hull_ ? "DCL OUT[][" : "DCL OUT[");
+      add_uint(*out, distance_output() + j);
+      add(*out, "], CLIPDIST[");
+      add_uint(*out, j);
+      add(*out, "]\n");
+    }
+  }
+  void declare_distance_inputs(String* out) {
+    for (uint32_t j = 0; j < 2; ++j) {
+      if (!distance_in_used_[j]) continue;
+      add(*out, geometry_ || hull_ || domain_ ? "DCL IN[][" : "DCL IN[");
+      add_uint(*out, distance_input(j));
+      add(*out, "], CLIPDIST[");
+      add_uint(*out, j);
+      add(*out, geometry_ || hull_ || domain_ ? "]\n" : "], PERSPECTIVE\n");
+    }
+  }
+  // An input register some of whose components are distances: `base` (the register as the other inputs are read, or empty for one of distances alone) copied into scratch register
+  // `slot` with those components put in from the CLIPDIST inputs; the scratch register's name.
+  String distance_operand(const Instr::Src& s, const String& base, uint32_t slot) {
+    const String scratch = temp(kScratch + (slot & 3));
+    if (base.size()) {
+      line("MOV", &scratch, &base);
+    } else {
+      const String z = zero();
+      line("MOV", &scratch, &z);
+    }
+    static const char* const kSplat[4] = {".xxxx", ".yyyy", ".zzzz", ".wwww"};
+    for (uint32_t k = 0; k < p_.distance_in_count_ && k < graphics::kMaxClipDistances; ++k) {
+      const D3d9Program::DistanceComponent& d = p_.distance_in_[k];
+      if (d.reg != s.number) continue;
+      const uint32_t j = (d.index >> 2) & 1;
+      distance_in_used_[j] = true;
+      String in = str();
+      add(in, "IN[");
+      if (geometry_ || hull_ || domain_) {
+        add_uint(in, s.vertex_from_id ? current_cp_ : s.vertex);
+        add(in, "][");
+      }
+      add_uint(in, distance_input(j));
+      add(in, "]");
+      add(in, kSplat[d.index & 3]);
+      String target = temp(kScratch + (slot & 3), "");
+      add(target, ".");
+      add(target, StringView(&"xyzw"[d.component & 3], 1));
+      line("MOV", &target, &in);
+    }
+    String name = str();
+    add(name, "TEMP[");
+    add_uint(name, kScratch + (slot & 3));
+    add(name, "]");
+    return name;
+  }
+  bool reads_distances(uint32_t reg) const {
+    for (uint32_t k = 0; k < p_.distance_in_count_ && k < graphics::kMaxClipDistances; ++k)
+      if (p_.distance_in_[k].reg == reg) return true;
+    return false;
+  }
   void write_point_size() {
     const String size = temp(kPointSize, ".x"), size_x = temp(kPointSize, ".xxxx");
     String low = str(), high = str(), out = str();
@@ -548,6 +651,11 @@ String TgsiEmitter::operand(const Instr::Src& s, uint32_t offset, uint32_t slot,
       add(base, "]");
       break;
     case kInput:
+      if (s.slot == kSlotDistance) break;   // (a register of distances alone: distance_operand below)
+      if (s.at_vertex && reads_distances(s.number)) {   // (GetAttributeAtVertex of a distance: not in the text)
+        unsupported_ = true;
+        break;
+      }
       if (s.at_vertex && (!barycentrics() || vertex_ || geometry_ || hull_ || domain_ || compute_ || s.slot < 0 || s.slot >= 16 || s.vertex > 2)) {
         // (GetAttributeAtVertex: a pixel shader's per-vertex input, on a device with kFeature2Barycentrics; virgl's TGSI has none)
         unsupported_ = true;
@@ -762,6 +870,8 @@ String TgsiEmitter::operand(const Instr::Src& s, uint32_t offset, uint32_t slot,
     }
     default: unsupported_ = true; break;
   }
+  if (s.type == kInput && p_.distance_in_count_ && reads_distances(s.number)) base = distance_operand(s, base, slot);
+  else if (s.type == kInput && s.slot == kSlotDistance) unsupported_ = true;
   String swz = str();
   add(swz, ".");
   for (uint32_t i = 0; i < 4; ++i) {
@@ -851,6 +961,7 @@ String TgsiEmitter::destination(const Instr::Dst& d) {
         if (!(vertex_ || geometry_ || domain_)) unsupported_ = true;
         return temp(kPointSize, "");
       }
+      if (d.slot == kSlotDistance) return temp(kDistanceReg + (d.number == p_.distance_registers_[0] ? 0u : 1u), "");
       return temp(d.slot == kSlotLayer ? kLayer : d.slot == kSlotViewport ? kViewportIndex : d.slot == kSlotShadingRate ? kShadingRate : kPosition, "");
     case kAttrOut:
     case kTexCrdOut:
@@ -1377,6 +1488,7 @@ bool TgsiEmitter::instruction_body(const Instr& ins) {
         line("MOV", &rate, &value);
       }
       if (writes_psize_) write_point_size();   // (the point size: the output after those)
+      write_distances();                       // (and the clip and cull distances)
       line("EMIT", &stream);
       return true;
     }
@@ -2310,6 +2422,26 @@ void TgsiEmitter::write_control_point_outputs() {
     const String v = temp(kVarying + i);
     line("MOV", &target, &v);
   }
+  if (!p_.hs_pass_through_) {
+    write_distances();
+    return;
+  }
+  // (no control point phase: the input control point's distances as they came, packed the same - the signatures are the same)
+  for (uint32_t j = 0; j * 4 < distance_count() && j < 2; ++j) {
+    distance_in_used_[j] = true;
+    String target = str(), in = str();
+    add(target, "OUT[");
+    add_uint(target, current_cp_);
+    add(target, "][");
+    add_uint(target, distance_output() + j);
+    add(target, "]");
+    add(in, "IN[");
+    add_uint(in, current_cp_);
+    add(in, "][");
+    add_uint(in, distance_input(j));
+    add(in, "]");
+    line("MOV", &target, &in);
+  }
 }
 
 void TgsiEmitter::assemble(String* out) {
@@ -2378,6 +2510,8 @@ void TgsiEmitter::assemble(String* out) {
       add_uint(*out, psize_output());
       add(*out, "], PSIZE\n");
     }
+    declare_distances(out);
+    declare_distance_inputs(out);
   }
   if (hull_ || domain_) {
     if (hull_) {
@@ -2430,6 +2564,8 @@ void TgsiEmitter::assemble(String* out) {
         add(*out, "], PSIZE\n");
       }
     }
+    declare_distances(out);
+    declare_distance_inputs(out);
   }
   if (!geometry_ && !hull_ && !domain_) add(*out, compute_ ? "COMP\n" : vertex_ ? "VERT\n" : p_.color_outputs_ > 1 ? "FRAG\n" : "FRAG\nPROPERTY FS_COLOR0_WRITES_ALL_CBUFS 1\n");
   if (geometry_ || hull_ || domain_) {
@@ -2475,6 +2611,7 @@ void TgsiEmitter::assemble(String* out) {
       add_uint(*out, psize_output());
       add(*out, "], PSIZE\n");
     }
+    declare_distances(out);
   } else {
     // (each input interpolated as the shader declared it - graphics::ShaderModuleDesc::interpolation -: perspective-correct, noperspective or flat, at the centre, the centroid or
     // the sample)
@@ -2531,6 +2668,7 @@ void TgsiEmitter::assemble(String* out) {
       add_uint(*out, 16 + kSysPointCoord);
       add(*out, "], PCOORD, LINEAR\n");
     }
+    declare_distance_inputs(out);
     add(*out, "DCL OUT[0], COLOR\n");
     for (uint32_t i = 1; i < p_.color_outputs_; ++i) {
       add(*out, "DCL OUT[");
@@ -2677,6 +2815,7 @@ if (vertex_ || domain_) {
       line("MOV", &rate, &value);
     }
     if (writes_psize_) write_point_size();
+    write_distances();
 } else if (!compute_) {
     for (uint32_t i = 0; i < p_.color_outputs_; ++i) {
       String o = str();
@@ -2960,6 +3099,10 @@ NtStatus TgsiEmitter::run(String* out) {
       line("MOV", &pos, &z);
       for (uint32_t i = 0; i < varyings_; ++i) {
         const String v = temp(kVarying + i);
+        line("MOV", &v, &z);
+      }
+      for (uint32_t i = 0; i < 2; ++i) {
+        const String v = temp(kDistanceReg + i);
         line("MOV", &v, &z);
       }
       String as_id = str();

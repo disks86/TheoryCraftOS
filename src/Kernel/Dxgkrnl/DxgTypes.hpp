@@ -203,7 +203,7 @@ enum AllocationFlags : uint32_t {
   kAllocStaging = 1u << 6,
   kAllocShared = 1u << 7,        // may be shared with other processes (Kernel::share_allocation)
   kAllocUnorderedAccess = 1u << 9,   // a buffer compute shaders read and write (BindUav; the adapter's kFeatureCompute); may also be a vertex or index buffer
-  kAllocStreamOutput = 1u << 10,   // a buffer a geometry shader's stream output is written to (SetStreamOutput; the adapter's kFeatureStreamOutput): read by locking it
+  kAllocStreamOutput = 1u << 10,   // a buffer stream output is written to (of the geometry, domain or vertex shader) (SetStreamOutput; the adapter's kFeatureStreamOutput): read by locking it
   kAllocConstantBuffer = 1u << 11,   // a buffer of constants (Direct3D 12 root constant buffer views and descriptors): read by the CPU when a draw needs it; on an adapter with
                                      // graphics::kFeature3BoundConstantBuffers also a device buffer (kBufferConstant) the stream's BindConstantBuffer makes resident, never written by the GPU
   kAllocHeap = 1u << 13,             // Direct3D 12 resource heap: memory other allocations are placed in (AllocationDesc::heap / heap_offset); system memory only, never resident, no other flags but kAllocShared-free
@@ -350,6 +350,7 @@ struct AdapterCaps {
   // What allocations of each format numbered from 64 may be (graphics::FormatCap bits: VidMm::format_caps), index format - kFirstExtraFormat.
   uint32_t format_caps[kLastExtraFormat - kFirstExtraFormat + 1] = {};
   uint32_t features3 = 0;            // graphics::DeviceFeature3 bits
+  uint32_t features4 = 0;            // graphics::DeviceFeature4 bits (cull distances)
   char name[64] = {};
 };
 
@@ -454,8 +455,9 @@ struct PipelineDesc {
   bool independent_blend = false;    // needs kFeatureIndependentBlend: target n (1..3) blends with target_blend[n - 1], target 0 with `blend` (see graphics::GraphicsPipelineDesc)
   graphics::BlendState target_blend[graphics::kMaxColorTargets - 1];
   bool multisample = false;          // needs kFeatureMultisample: coverage per sample in a pass of multisampled images (see graphics::GraphicsPipelineDesc::multisample)
-  // Stream output (the adapter's kFeatureStreamOutput, with a geometry shader): see graphics::StreamOutputEntry. The entries of one buffer are all of one stream. `rasterized_stream` is the
-  // stream that is drawn (-1: none).
+  // Stream output (the adapter's kFeatureStreamOutput) of the last stage before the rasterizer - the geometry shader, else the domain shader, else the vertex shader: see
+  // graphics::StreamOutputEntry. The entries of one buffer are all of one stream (stream 0 without a geometry shader). `rasterized_stream` is the stream that is drawn (-1: none; 0 or -1
+  // without a geometry shader).
   uint32_t stream_output_count = 0;
   graphics::StreamOutputEntry stream_output[graphics::kMaxStreamOutputEntries];
   uint32_t stream_output_stride[graphics::kMaxStreamOutputBuffers] = {};

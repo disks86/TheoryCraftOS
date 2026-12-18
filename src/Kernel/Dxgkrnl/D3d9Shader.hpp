@@ -133,6 +133,14 @@ class D3d9Program {
   // Whether it writes the point size (graphics::ShaderIo::point_size, kFeature3PointSize): Direct3D 9's oPts / a PSIZE output, a DXBC output of kDxbcNamePointSize.
   bool writes_point_size() const { return writes_point_size_; }
   bool writes_viewport() const { return writes_viewport_; }
+  // Clip and cull distances (SV_ClipDistance / SV_CullDistance, graphics::ShaderIo::distance, packed as graphics::kMaxClipDistances says: the clip distances first, each kind in the
+  // order of its semantic index and then its components in the register): how many of each the program writes (a vertex, hull, domain or geometry shader), and whether it reads any
+  // (a pixel shader - interpolated, graphics::FragmentContext::vertex_distances -, or a geometry, hull or domain shader's input vertices).
+  uint32_t clip_distance_count() const { return clip_out_; }
+  uint32_t cull_distance_count() const { return cull_out_; }
+  bool reads_distances() const { return distance_in_count_ != 0; }
+  // The graphics::DeviceFeature4 bits the program needs (cull distances).
+  uint32_t required_features4() const { return extra_features4_; }
   // The graphics::DeviceFeature2 bits the program needs (storage images; the layer output).
   uint32_t required_features2() const;
   uint32_t required_features3() const { return extra_features3_; }   // graphics::DeviceFeature3 bits the program needs
@@ -259,6 +267,24 @@ class D3d9Program {
   bool writes_images_ = false;
   bool writes_layer_ = false, writes_viewport_ = false, layer_before_geometry_ = false;
   bool writes_point_size_ = false;
+  // Where the clip and cull distances are (compile_dxbc, from the signatures): distance `index` (packed) is component `component` of register `reg`; the outputs in the order of the
+  // packing, distance_out_slot_ the varying slot of the register (>= 0) or kSlotDistance for one of distance_registers_ (the registers that hold nothing else: State::distance_reg).
+  struct DistanceComponent {
+    uint8_t reg = 0, component = 0, index = 0;
+  };
+  DistanceComponent distance_out_[graphics::kMaxClipDistances] = {};
+  int8_t distance_out_slot_[graphics::kMaxClipDistances] = {};
+  uint8_t clip_out_ = 0, cull_out_ = 0;
+  uint8_t distance_registers_[2] = {0xFF, 0xFF};
+  DistanceComponent distance_in_[graphics::kMaxClipDistances] = {};
+  uint8_t distance_in_count_ = 0;
+  uint32_t extra_features4_ = 0;
+  // The distances of a run's outputs (graphics::ShaderIo::distance; zero past the ones written).
+  void distances_out(const State& s, float* out) const;
+  // Puts into `value` (input register `reg` as read) the components of it that are distances, from `distances` (the input vertex's packed ones; null: zero) - or, for a pixel shader,
+  // interpolated from the primitive's vertices by the perspective-correct barycentrics.
+  void distances_in(uint32_t reg, const float* distances, float* value) const;
+  void distances_in_fragment(uint32_t reg, const graphics::FragmentContext& context, float* value) const;
   // The graphics::DeviceFeature2 bits of what the front end met besides (SV_Barycentrics and GetAttributeAtVertex: kFeature2Barycentrics; SV_ShadingRate read or written:
   // kFeature2ShadingRate; SV_ViewID needs none: without view instancing it is 0).
   uint32_t extra_features2_ = 0;

@@ -3673,6 +3673,7 @@ Adapter::Adapter(allocators::IAllocator& allocator, graphics::IGraphicsDevice& d
   caps_.blend_constant = info.blend_constant;
   caps_.features2 = info.features2;
   caps_.features3 = info.features3;
+  caps_.features4 = info.features4;
   for (uint32_t f = kFirstExtraFormat; f <= kLastExtraFormat; ++f) caps_.format_caps[f - kFirstExtraFormat] = vidmm_.format_caps(static_cast<Format>(f));
   caps_.device_kind = static_cast<uint32_t>(info.kind);
   // The vendor the name says (the names are those of the devices in src/Graphics/Graphics3D); the virtual GPUs have their hypervisor's.
@@ -3900,6 +3901,7 @@ NtStatus Adapter::create_shader(const ShaderDesc& desc, SharedPointer<ShaderObje
       if (program->required_features() & ~caps_.features) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);   // (system values, texel access: the device must have them)   // (more constants than this device is given)
       if (program->required_features2() & ~caps_.features2) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);   // (storage images, the layer output)
       if (program->required_features3() & ~caps_.features3) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+      if (program->required_features4() & ~caps_.features4) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);   // (cull distances)
       // A GPU device (virgl) takes the shader as TGSI text; the others run it through the interpreter's native function. Both are given: each device uses what it understands.
       // A shader the text cannot say (see D3d9Tgsi.cpp) is still fine for the interpreter.
       const graphics::ShaderStage stage = program->stage();
@@ -3985,6 +3987,8 @@ NtStatus Adapter::create_shader(const ShaderDesc& desc, SharedPointer<ShaderObje
       shader->image_mask_ = program->image_mask();
       for (uint32_t u = 0; u < graphics::kMaxImageSlots; ++u) shader->image_dims_[u] = program->image_dim(u), shader->image_returns_[u] = program->image_return(u);
       shader->writes_layer_ = program->writes_layer();
+      shader->clip_distances_ = static_cast<uint8_t>(program->clip_distance_count());
+      shader->cull_distances_ = static_cast<uint8_t>(program->cull_distance_count());
       const NtStatus b = shader->d3d9_.bind(util::move(program), &md);
       if (b != status::kSuccess && !md.tgsi) return b;
       no_functions = b;   // (out of trampolines is no matter to a device that takes the text)
@@ -4176,6 +4180,17 @@ NtStatus Adapter::create_pipeline(const PipelineDesc& d, const SharedPointer<Sha
   for (uint32_t e = 0; e < d.stream_output_count; ++e) pd.stream_output[e] = d.stream_output[e];
   for (uint32_t b = 0; b < graphics::kMaxStreamOutputBuffers; ++b) pd.stream_output_stride[b] = d.stream_output_stride[b];
   pd.rasterized_stream = d.rasterized_stream;
+  {
+    // The clip and cull distances: the last stage before the rasterizer's (graphics::kMaxClipDistances' packing - the clip distances first; the shader checked the features). A distance
+    // the earlier stages write goes no further than the next stage, which reads it as an input.
+    const ShaderObject* last = geometry ? geometry.get() : domain ? domain.get() : vertex.get();
+    const uint32_t clip = last->clip_distances_, cull = last->cull_distances_;
+    if (clip + cull > graphics::kMaxClipDistances) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
+    if (clip && !(caps_.features & graphics::kFeatureClipDistances)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+    if (cull && !(caps_.features4 & graphics::kFeature4CullDistances)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+    pd.clip_distances = static_cast<uint8_t>((1u << clip) - 1);
+    pd.cull_distances = static_cast<uint8_t>(((1u << cull) - 1) << clip);
+  }
   pd.geometry_shader = geometry ? geometry->module() : nullptr;
   pd.hull_shader = hull ? hull->module() : nullptr;
   pd.domain_shader = domain ? domain->module() : nullptr;

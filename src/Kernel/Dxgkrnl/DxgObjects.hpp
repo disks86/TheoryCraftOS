@@ -114,6 +114,8 @@ class ShaderObject {
   D3d9Program::ImageDim image_dims_[graphics::kMaxImageSlots] = {};
   D3d9Program::ImageReturn image_returns_[graphics::kMaxImageSlots] = {};
   bool writes_layer_ = false;
+  // The clip and cull distances the shader writes (SV_ClipDistance, SV_CullDistance: D3d9Program::clip_distance_count): the pipeline's last stage before the rasterizer gives them to it.
+  uint8_t clip_distances_ = 0, cull_distances_ = 0;
   D3d9Binding d3d9_;              // Direct3D 9 bytecode being interpreted (the module's function finds the program through it)
 };
 

@@ -61,6 +61,7 @@ class Rig {
   bool has(uint32_t feature) const { return (caps_.features & feature) == feature; }
   bool has2(uint32_t feature) const { return (caps_.features2 & feature) == feature; }
   bool has3(uint32_t feature) const { return (caps_.features3 & feature) == feature; }
+  bool has4(uint32_t feature) const { return (caps_.features4 & feature) == feature; }
 
   bool step(const char* name, NtStatus s) {
     if (s != status::kSuccess && status_ == status::kSuccess) status_ = s, where_ = name;
@@ -3752,6 +3753,100 @@ const uint32_t kVsTokensPointSize[] = {0xFFFE0200, 0x05000051, 0xA00F0000, 0x408
 // (a place of the target in pixels, y down)
 Vertex at_pixel(float px, float py, float r, float g, float b, float a = 1) { return Vertex{px / (kSize / 2) - 1, 1 - py / (kSize / 2), 0.5f, r, g, b, a}; }
 
+// Clip and cull distances (vs_clip.dxbc, Microsoft's compiler, all four in o2: SV_ClipDistance0 x, SV_ClipDistance1 yz, SV_CullDistance0 w): a quad cut on the left (x < -0.6), at the
+// top (y > 0.5) and along a slanted line on the right, shown by ps_clip_show.dxbc with its blue the first clip distance as the pixel shader reads it (interpolated); below it a
+// triangle whose alphas are all below a half (culled: not drawn) and one with one alpha above (drawn whole).
+void scene_clip_distances(Rig& rig, ArrayView<uint32_t> out) {
+  namespace b = conformance_blobs;
+  if (!rig.has(graphics::kFeatureClipDistances) || !rig.has4(graphics::kFeature4CullDistances)) return void(rig.step("clip and cull distances", status::kNotSupported));
+  const Vertex v[12] = {{-0.95f, -0.1f, 0.5f, 1, 0, 0, 1}, {0.95f, -0.1f, 0.5f, 0, 1, 0, 1}, {-0.95f, 0.95f, 0.5f, 1, 1, 0, 1},
+                        {0.95f, -0.1f, 0.5f, 0, 1, 0, 1}, {0.95f, 0.95f, 0.5f, 0, 0, 1, 1}, {-0.95f, 0.95f, 0.5f, 1, 1, 0, 1},
+                        {-0.5f, -0.9f, 0.5f, 1, 1, 1, 0.2f}, {-0.1f, -0.9f, 0.5f, 1, 1, 1, 0.2f}, {-0.3f, -0.4f, 0.5f, 1, 1, 1, 0.2f},     // (culled)
+                        {0.0f, -0.9f, 0.5f, 1, 0, 1, 0.2f}, {0.5f, -0.9f, 0.5f, 0, 1, 1, 0.2f}, {0.25f, -0.4f, 0.5f, 1, 1, 1, 0.9f}};    // (drawn)
+  const Handle vs = rig.vertex_shader(bytes_of(b::k_vs_clip, sizeof b::k_vs_clip)), ps = rig.pixel_shader(bytes_of(b::k_ps_clip_show, sizeof b::k_ps_clip_show));
+  PipelineDesc pd = colour_pipeline_desc(vs, ps);
+  pd.varying_count = 2;
+  const Handle pipe = rig.pipeline(pd);
+  const Handle vb = rig.buffer(kAllocVertexBuffer, bytes_of(v, sizeof v));
+  const Handle target = rig.image(kAllocRenderTarget, Format::A8R8G8B8, kSize, kSize);
+  CommandWriter w(rig.allocator());
+  begin(w, 0, kNoAllocation, {0, 0, 0, 1});
+  w.bind_pipeline(pipe);
+  w.bind_vertex_buffer(1);
+  w.push_constants(bytes_of(kIdentity, sizeof kIdentity));
+  w.draw(12);
+  w.end_pass();
+  rig.render(w, {target, vb});
+  rig.read(target, out);
+}
+
+// Stream output of the vertex shader with the primitives drawn as well (rasterized stream 0, no geometry shader): a strip of five vertices and a fan of four, each captured by a
+// pipeline whose first vertex leads (Direct3D's) and one whose last does (OpenGL's provoking vertex). The top half is the drawing; below it each captured record is a 3 x 3 square
+// of its colour, a row for each capture in the order of the records (the order of the vertices in each triangle shows as the order of the colours).
+void scene_stream_output_without_geometry(Rig& rig, ArrayView<uint32_t> out) {
+  namespace b = conformance_blobs;
+  if (!rig.has(graphics::kFeatureStreamOutput) || !rig.has3(graphics::kFeature3ProvokingVertexLast)) return void(rig.step("stream output without a geometry shader", status::kNotSupported));
+  const float colours[5][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1, 1, 0}, {0, 1, 1}};
+  Vertex v[9];
+  for (uint32_t n = 0; n < 5; ++n) v[n] = at_pixel(1 + 3.5f * static_cast<float>(n), n & 1 ? 14.0f : 1.0f, colours[n][0], colours[n][1], colours[n][2]);   // strip
+  const float fan[4][2] = {{18, 1}, {18, 14}, {31, 14}, {31, 1}};
+  for (uint32_t n = 0; n < 4; ++n) v[5 + n] = at_pixel(fan[n][0], fan[n][1], colours[n][0], colours[n][1], colours[n][2]);
+  const Handle vs = rig.vertex_shader(bytes_of(b::k_vs, sizeof b::k_vs)), ps = rig.pixel_shader(bytes_of(b::k_ps_color, sizeof b::k_ps_color));
+  PipelineDesc pd = colour_pipeline_desc(vs, ps);
+  pd.varying_count = 3;
+  pd.stream_output_count = 2;
+  pd.stream_output[0] = {0, 0, 0, 4, 0}, pd.stream_output[1] = {0, 1, 0, 4, 0};
+  pd.stream_output_stride[0] = 32;
+  pd.rasterized_stream = 0;
+  const Handle first = rig.pipeline(pd);
+  pd.provoking_last = true;
+  const Handle last = rig.pipeline(pd);
+  const Handle vb = rig.buffer(kAllocVertexBuffer, bytes_of(v, sizeof v));
+  const Handle target = rig.image(kAllocRenderTarget, Format::A8R8G8B8, kSize, kSize);
+  AllocationDesc od;
+  od.flags = kAllocStreamOutput, od.size = 9 * 32;
+  Handle captured[4];
+  for (Handle& h : captured) h = rig.create(od);
+  CommandWriter w(rig.allocator());
+  begin(w, 0, kNoAllocation, {0, 0, 0, 1});
+  w.bind_vertex_buffer(1);
+  w.push_constants(bytes_of(kIdentity, sizeof kIdentity));
+  for (uint32_t k = 0; k < 4; ++k) {
+    w.set_stream_output(0, 2 + k, 0);
+    w.bind_pipeline(k & 1 ? last : first);
+    w.set_topology(k < 2 ? Topology::TriangleStrip : Topology::TriangleFan);
+    w.draw(k < 2 ? 5 : 4, k < 2 ? 0 : 5);
+  }
+  w.end_pass();
+  rig.render(w, {target, vb, captured[0], captured[1], captured[2], captured[3]});
+  Vertex squares[4 * 9 * 6];
+  uint32_t n = 0;
+  for (uint32_t k = 0; k < 4; ++k) {
+    uint32_t words[9 * 8] = {};
+    const uint32_t records = k < 2 ? 9 : 6;
+    rig.read_words(captured[k], ArrayView<uint32_t>(words, records * 8));
+    for (uint32_t r = 0; r < records; ++r) {
+      const float red = __builtin_bit_cast(float, words[8 * r + 4]), green = __builtin_bit_cast(float, words[8 * r + 5]), blue = __builtin_bit_cast(float, words[8 * r + 6]);
+      const float x = 1 + 3.0f * static_cast<float>(r), y = 17 + 3.5f * static_cast<float>(k);
+      Vertex* q = squares + n;
+      q[0] = at_pixel(x, y, red, green, blue), q[1] = at_pixel(x + 3, y, red, green, blue), q[2] = at_pixel(x, y + 3, red, green, blue);
+      q[3] = q[2], q[4] = q[1], q[5] = at_pixel(x + 3, y + 3, red, green, blue);
+      n += 6;
+    }
+  }
+  const Handle flat = d3d9_pipeline(rig, false, false);
+  const Handle svb = rig.buffer(kAllocVertexBuffer, bytes_of(squares, sizeof(Vertex) * n));
+  CommandWriter w2(rig.allocator());
+  w2.begin_pass(0, kNoAllocation, 0, {0, 0, 0, 1}, 1.0f, 0);   // (kept: the drawing of the first pass)
+  w2.bind_pipeline(flat);
+  w2.bind_vertex_buffer(1);
+  w2.push_constants(bytes_of(kIdentity, sizeof kIdentity));
+  w2.draw(n);
+  w2.end_pass();
+  rig.render(w2, {target, svb});
+  rig.read(target, out);
+}
+
 // Flat varyings from Direct3D's leading vertex (the left half) and OpenGL's provoking vertex, the last (the right half): a strip of two triangles, a fan of two, a line, a strip of
 // two lines - the colours of the vertices red, green, blue and white.
 void scene_provoking_vertex(Rig& rig, ArrayView<uint32_t> out) {
@@ -3945,6 +4040,8 @@ const Entry kScenes[] = {
     {"Direct3D 11 stream output of two streams (DXBC)", scene_stream_output},
     {"Direct3D 11 stream output appending, statistics and timestamps (DXBC)", scene_stream_output_append},
     {"Direct3D 11 stream output of vertex and domain shaders (DXBC)", scene_stream_output_stages},
+    {"Direct3D 11 stream output of the vertex shader's strips and fans, drawn too (DXBC)", scene_stream_output_without_geometry},
+    {"Direct3D 11 clip and cull distances, read by the pixel shader (DXBC)", scene_clip_distances},
     {"Direct3D 11 stream output drawing the second stream (DXBC)", scene_stream_output_draw_stream1},
     {"Direct3D 11 tessellation, triangle domain (DXBC)", scene_tess_triangle, false, 6},
     {"Direct3D 11 tessellation, quad domain (DXBC)", scene_tess_quad, false, 6},

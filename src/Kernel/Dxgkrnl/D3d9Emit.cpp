@@ -520,6 +520,7 @@ NtStatus D3d9Writer::run(List<uint32_t>* out) {
 
 NtStatus D3d9Program::emit_d3d9_tokens(List<uint32_t>* out) const {
   if (uses_feedback_) [[unlikely]] return status::kNotSupported;   // (Direct3D 9 tokens have no residency feedback or per-lookup clamp)
+  if (clip_out_ || cull_out_ || distance_in_count_) [[unlikely]] return status::kNotSupported;   // (nor clip and cull distances: the SVGA3D host's user clip planes are not the shader's)
   D3d9Writer writer(*this, allocator_);
   return writer.run(out);
 }

@@ -248,6 +248,8 @@ DeviceInfo VenusDevice::info() const {
   i.features3 |= kFeature3InterpolationModes;
   if (i.sample_counts && c.sample_rate_shading)
     i.features3 |= kFeature3MultisampleLoads | kFeature3MultisampleArrays | kFeature3MultisampleDepthLoads | kFeature3SampleShading | kFeature3EvaluateAttributes | kFeature3Coverage;
+  // (gl_CullDistance, TgsiSpirv's CullDistance member after the clip distances; Vulkan's maxCombinedClipAndCullDistances is 8 at least with both features)
+  if (c.shader_cull_distance) i.features4 |= kFeature4CullDistances;
   i.limits.texture_units = kMaxTextureUnits;
   i.limits.vertex_attributes = kMaxVertexAttributes;
   i.limits.varyings = 15;            // (as virgl's: the Direct3D layer's text keeps one more output, the position as written, after them)

@@ -125,6 +125,9 @@ constexpr int8_t kSlotNone = -1, kSlotPosition = -2, kSlotLayer = -3;   // (kSlo
 constexpr int8_t kSlotViewport = -4;   // (SV_ViewportArrayIndex, the same way)
 constexpr int8_t kSlotShadingRate = -5;   // (SV_ShadingRate of a vertex or geometry shader, the same way)
 constexpr int8_t kSlotPointSize = -6;     // (the point size of a vertex, geometry or domain shader - Direct3D 9's oPts or PSIZE, DXBC's kDxbcNamePointSize -, a kRastOut register: x)
+// (a register that holds clip or cull distances and nothing that goes between the stages as a varying: an output a kRastOut register of its own - D3d9Program::distance_registers_ -,
+// an input read only for its distances; see D3d9Program::DistanceComponent)
+constexpr int8_t kSlotDistance = -7;
 
 }  // namespace d3d9
 

@@ -193,6 +193,54 @@ void merge_slot(int8_t* at, int8_t slot) {
   else if (slot >= 0 && (*at < 0 || slot < *at)) *at = slot;
 }
 
+// The clip and cull distances a signature has (SV_ClipDistance - D3D_NAME_CLIP_DISTANCE, 2 - and SV_CullDistance - D3D_NAME_CULL_DISTANCE, 3 -, of stream 0), packed as
+// graphics::kMaxClipDistances says: the clip distances first, then the cull distances, each kind in the order of the semantic index and, within an element, of the components of its
+// mask. (Both stages of a link see the same elements - Direct3D links the registers -, so both pack them the same.) kInvalidParameter for more than eight in all or in more than two
+// registers (D3D11_CLIP_OR_CULL_DISTANCE_COUNT / _ELEMENT_COUNT).
+struct DistancePacking {
+  struct Entry {
+    uint8_t reg, component;
+  };
+  Entry entry[graphics::kMaxClipDistances] = {};
+  uint32_t clip = 0, cull = 0;
+  uint8_t registers[2] = {0xFF, 0xFF};
+};
+bool is_clip_element(const SigElement& e) { return e.system_value == 2 || names_equal(e.name, "SV_CLIPDISTANCE"); }
+bool is_cull_element(const SigElement& e) { return e.system_value == 3 || names_equal(e.name, "SV_CULLDISTANCE"); }
+NtStatus pack_distances(const SigElement* elements, uint32_t count, DistancePacking* out) {
+  uint32_t n = 0;
+  for (uint32_t kind = 0; kind < 2; ++kind) {
+    // (the elements of this kind by semantic index: a few at most, so a selection of the next lowest index each time)
+    uint32_t last = 0;
+    bool first = true;
+    for (;;) {
+      const SigElement* next = nullptr;
+      for (uint32_t i = 0; i < count; ++i) {
+        const SigElement& e = elements[i];
+        if (e.stream != 0 || !(kind == 0 ? is_clip_element(e) : is_cull_element(e))) continue;
+        if (!first && e.index <= last) continue;
+        if (!next || e.index < next->index) next = &e;
+      }
+      if (!next) break;
+      first = false, last = next->index;
+      if (next->reg >= kRegisters || next->mask == 0) [[unlikely]] return status::kInvalidParameter;
+      for (uint8_t c = 0; c < 4; ++c) {
+        if (!(next->mask >> c & 1)) continue;
+        if (n >= graphics::kMaxClipDistances) [[unlikely]] return status::kInvalidParameter;
+        out->entry[n++] = {static_cast<uint8_t>(next->reg), c};
+        (kind == 0 ? out->clip : out->cull) += 1;
+      }
+      const uint8_t reg = static_cast<uint8_t>(next->reg);
+      if (out->registers[0] != reg && out->registers[1] != reg) {
+        if (out->registers[0] == 0xFF) out->registers[0] = reg;
+        else if (out->registers[1] == 0xFF) out->registers[1] = reg;
+        else [[unlikely]] return status::kInvalidParameter;
+      }
+    }
+  }
+  return status::kSuccess;
+}
+
 // The words of the DXBC operand at word `at` of `w` (no further than `end`); 0 when it does not fit there or is not one.
 uint32_t dxbc_operand_words(ArrayView<const uint32_t> w, uint32_t at, uint32_t end, uint32_t depth = 0) {
   if (end > w.size() || at >= end || depth > 4) return 0;
@@ -855,6 +903,21 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
     if (!read_signature(isgn, isgn_size, elements, &count)) [[unlikely]] return status::kInvalidParameter;
     for (uint32_t i = 0; i < count; ++i)
       if (elements[i].reg < kRegisters) merge_slot(&in_slot[elements[i].reg], signature_slot(elements[i], geometry || patch_stage));   // (a geometry, hull or domain shader's inputs include the position)
+    if (!vertex && !compute) {
+      // (clip and cull distances read by a pixel shader - interpolated - or of the input vertices of a geometry, hull or domain shader: the components of their registers are taken from
+      // the distances; a register with nothing else is read for them alone)
+      DistancePacking packing;
+      const NtStatus packed = pack_distances(elements, count, &packing);
+      if (packed != status::kSuccess) [[unlikely]] return packed;
+      for (uint32_t k = 0; k < packing.clip + packing.cull; ++k) {
+        const uint8_t reg = packing.entry[k].reg;
+        if (in_slot[reg] == kSlotNone) in_slot[reg] = kSlotDistance;
+        else if (in_slot[reg] < 0 && in_slot[reg] != kSlotDistance) [[unlikely]] return dxbc_refused(__LINE__);   // (in the position's register)
+        program->distance_in_[k] = {reg, packing.entry[k].component, static_cast<uint8_t>(k)};
+      }
+      program->distance_in_count_ = static_cast<uint8_t>(packing.clip + packing.cull);
+      if (packing.cull) program->extra_features4_ |= graphics::kFeature4CullDistances;
+    }
   }
   if (vertex || geometry || patch_stage) {
     if (vertex)
@@ -882,6 +945,29 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
     if (layer_register >= 0 && layer_register == viewport_register) {
       program->viewport_shares_layer_ = true;
       for (auto& slots : stream_slot) slots[layer_register] = kSlotLayer;
+    }
+    {
+      // The clip and cull distances it writes (stream 0's): a register that holds nothing else is a kRastOut register of its own (State::distance_reg), the others are varyings whose
+      // components the distances are taken from as well.
+      DistancePacking packing;
+      const NtStatus packed = pack_distances(elements, count, &packing);
+      if (packed != status::kSuccess) [[unlikely]] return packed;
+      for (uint32_t k = 0; k < packing.clip + packing.cull; ++k) {
+        const uint8_t reg = packing.entry[k].reg;
+        const int8_t slot = stream_slot[0][reg];
+        if (slot == kSlotNone || slot == kSlotDistance) {
+          for (auto& slots : stream_slot) slots[reg] = kSlotDistance;
+        } else if (slot < 0) [[unlikely]] {
+          return dxbc_refused(__LINE__);   // (in the register of the position, the layer, the point size ...)
+        }
+        program->distance_out_[k] = {reg, packing.entry[k].component, static_cast<uint8_t>(k)};
+      }
+      program->clip_out_ = static_cast<uint8_t>(packing.clip), program->cull_out_ = static_cast<uint8_t>(packing.cull);
+      program->distance_registers_[0] = 0xFF, program->distance_registers_[1] = 0xFF;
+      uint32_t own = 0;
+      for (const uint8_t reg : packing.registers)
+        if (reg != 0xFF && stream_slot[0][reg] == kSlotDistance) program->distance_registers_[own++] = reg;
+      if (packing.cull) program->extra_features4_ |= graphics::kFeature4CullDistances;
     }
     for (uint32_t r = 0; r < kRegisters; ++r)   // (a register of several streams: the first stream's until the instructions say which)
       if (first_stream[r] >= 0) out_slot[r] = stream_slot[first_stream[r]][r];
@@ -1043,7 +1129,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
       case kOpInput: {
         if (!vertex && !geometry && !patch_stage && !compute && o.type == kOpInput && o.dims == 2) {
           // v[vertex][register] of a pixel shader: the input as vertex 0, 1 or 2 of the primitive made it (GetAttributeAtVertex, from the DXIL translator)
-          if (o.index[0] >= 3 || o.index[1] >= kRegisters || in_slot[o.index[1]] < 0) [[unlikely]] return dxbc_refused(__LINE__);
+          if (o.index[0] >= 3 || o.index[1] >= kRegisters || (in_slot[o.index[1]] < 0 && in_slot[o.index[1]] != kSlotDistance)) [[unlikely]] return dxbc_refused(__LINE__);
           s->type = kInput, s->number = static_cast<uint16_t>(o.index[1]), s->slot = in_slot[o.index[1]], s->vertex = static_cast<uint8_t>(o.index[0]);
           s->at_vertex = true;
           program->uses_system_values_ = true;
@@ -1066,7 +1152,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
           program->uses_system_values_ = true;
           return status::kSuccess;
         }
-        if (o.dims != 1 || o.index[0] >= kRegisters || in_slot[o.index[0]] < 0) [[unlikely]] return dxbc_refused(__LINE__);
+        if (o.dims != 1 || o.index[0] >= kRegisters || (in_slot[o.index[0]] < 0 && in_slot[o.index[0]] != kSlotDistance)) [[unlikely]] return dxbc_refused(__LINE__);
         s->type = kInput, s->number = static_cast<uint16_t>(o.index[0]), s->slot = in_slot[o.index[0]];
         return status::kSuccess;
       }
@@ -1191,6 +1277,11 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
           d->number = static_cast<uint16_t>(o.index[0]);
           program->writes_point_size_ = true;
           program->extra_features3_ |= graphics::kFeature3PointSize;
+          return status::kSuccess;
+        }
+        if (slot == kSlotDistance) {   // (a register of clip and cull distances alone)
+          d->type = kRastOut, d->slot = slot;
+          d->number = static_cast<uint16_t>(o.index[0]);
           return status::kSuccess;
         }
         if (slot == kSlotShadingRate) {
@@ -1860,6 +1951,11 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
           else if (!vertex && name == 7) sys = kSysPrimitiveId;    // SV_PrimitiveID
           else if (!vertex && name == 24) sys = kSysShadingRate, program->extra_features2_ |= graphics::kFeature2ShadingRate;   // SV_ShadingRate
           else if (pixel && name == kDxbcNamePointCoord) sys = kSysPointCoord, program->extra_features3_ |= graphics::kFeature3PointSize;   // (the place in the point)
+          else if (pixel && (name == 2 || name == 3)) {
+            // SV_ClipDistance / SV_CullDistance: the input signature says which components of the register they are (distance_in_; read interpolated)
+            if (in_slot[o.index[0]] != kSlotDistance && program->distance_in_count_ == 0) [[unlikely]] return status::kInvalidParameter;
+            continue;
+          }
           else if (vertex && name == 6) sys = kSysVertexId;        // SV_VertexID
           else if (vertex && name == 8) sys = kSysInstanceId;      // SV_InstanceID
           if (sys < 0) [[unlikely]] return dxbc_refused(__LINE__);
@@ -2667,7 +2763,7 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
           const int8_t slot = stream_slot[stream_after][ins.dst.number];
           if (slot == kSlotNone) continue;   // (a register the stream has no element for: left as the first meaning had it)
           ins.dst.slot = slot;
-          ins.dst.type = slot == kSlotPosition || slot == kSlotLayer || slot == kSlotViewport || slot == kSlotShadingRate || slot == kSlotPointSize ? kRastOut : kAttrOut;
+          ins.dst.type = slot == kSlotPosition || slot == kSlotLayer || slot == kSlotViewport || slot == kSlotShadingRate || slot == kSlotPointSize || slot == kSlotDistance ? kRastOut : kAttrOut;
         }
       }
     }
@@ -2707,6 +2803,12 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
   // the others) takes no texture units: a pipeline gets the units its shaders read.
   if (!program->uses_textures_) program->texture_unit_mask_ = 0;
   program->count_temps();
+  // (where each distance written is: the varying slot of its register, or the register of its own)
+  for (uint32_t k = 0; k < uint32_t{program->clip_out_} + program->cull_out_; ++k) {
+    const int8_t slot = out_slot[program->distance_out_[k].reg];
+    if (slot != kSlotDistance && (slot < 0 || slot >= static_cast<int8_t>(graphics::kMaxVaryings))) [[unlikely]] return dxbc_refused(__LINE__);
+    program->distance_out_slot_[k] = slot;
+  }
   *out = util::move(program);
   return status::kSuccess;
 }

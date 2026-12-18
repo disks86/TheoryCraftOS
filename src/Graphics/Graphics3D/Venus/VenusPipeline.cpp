@@ -466,7 +466,7 @@ bool options_key(const tgsi::CompileOptions& o, ByteBuffer* key) {
   put(o.attribute_one_w);
   for (tgsi::ValueType t : o.color_type) put(static_cast<uint32_t>(t));
   for (tgsi::ImageFormat f : o.image_format) put(static_cast<uint32_t>(f));
-  put(o.write_point_size), put(o.ignore_text_point_size), put(__builtin_bit_cast(uint32_t, o.point_size)), put(o.point_coord_lower_left), put(o.clip_distances), put(o.clip_mask), put(o.dual_source), put(o.color_targets), put(o.patch_base), put(o.patch_vertices), put(o.shared_bytes);
+  put(o.write_point_size), put(o.ignore_text_point_size), put(__builtin_bit_cast(uint32_t, o.point_size)), put(o.point_coord_lower_left), put(o.clip_distances), put(o.cull_distances), put(o.clip_mask), put(o.dual_source), put(o.color_targets), put(o.patch_base), put(o.patch_vertices), put(o.shared_bytes);
   put(o.stream_output_count);
   for (uint32_t e = 0; e < o.stream_output_count && o.stream_output; ++e) {
     const tgsi::StreamOutputEntry& so = o.stream_output[e];
@@ -543,6 +543,21 @@ bool VenusPipeline::make(Variant& v) {
     for (const tgsi::Declaration& d : modules[s]->program().declarations)
       if (d.two_dimensional && d.semantic == tgsi::Semantic::Generic && d.semantic_index + (d.last - d.first) + 1 > patch_base) patch_base = d.semantic_index + (d.last - d.first) + 1;
   }
+  // the clip and cull distances: gl_PerVertex's arrays are the same in every stage, as long as the most any stage's text says (a fragment shader that reads
+  // them says nothing: it takes the pipeline's)
+  tgsi::DistanceCounts distances;
+  if (!compute_) {
+    for (uint32_t s = 0; s < count; ++s) {
+      const tgsi::DistanceCounts n = tgsi::distance_counts(modules[s]->program());
+      distances.clip = n.clip > distances.clip ? n.clip : distances.clip;
+      distances.cull = n.cull > distances.cull ? n.cull : distances.cull;
+    }
+    if (desc_.clip_distances && !distances.clip) distances.clip = kMaxClipDistances;   // (a clip mask whose text says no count: TGSI's eight)
+    // (without the device's support none: the compiler then refuses a text that writes or counts them, rather than dropping them)
+    if (!ctx.caps().shader_clip_distance) distances.clip = 0;
+    if (!ctx.caps().shader_cull_distance) distances.cull = 0;
+    if (desc_.cull_distances && !distances.cull) [[unlikely]] return false;   // (cull distances the device or the text does not have: kFeature4CullDistances)
+  }
   VkShaderModule shader_modules[5] = {};
   VkPipelineShaderStageCreateInfo stages[5] = {};
   bool ok = true;
@@ -576,8 +591,9 @@ bool VenusPipeline::make(Variant& v) {
           o.attribute_one_w |= static_cast<uint16_t>(1u << a.location);
       }
       for (uint32_t t = 0; t < kMaxColorTargets; ++t) o.color_type[t] = format_value_type(v.key.color_format[t]);
-      o.clip_distances = desc_.clip_distances && ctx.caps().shader_clip_distance ? 8 : 0;
-      o.clip_mask = desc_.clip_distances;
+      o.clip_distances = distances.clip, o.cull_distances = distances.cull;
+      // (only the last stage before the rasterizer clips: an earlier one hands its distances to the next stage as it wrote them)
+      o.clip_mask = s == last_vertex_stage ? desc_.clip_distances : 0xFF;
       o.dual_source = desc_.blend.uses_dual_source();
       o.color_targets = desc_.color_target_count ? desc_.color_target_count : 1;
       o.patch_base = patch_base;

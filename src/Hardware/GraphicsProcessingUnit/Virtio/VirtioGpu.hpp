@@ -106,6 +106,8 @@ class VirtioGpu : public FramebufferGpu, public IMonitorSource {
   // Tessellation is core in OpenGL 4.0 / GLSL 4.00.
   bool virgl_has_tessellation() const { return has_3d_ && virgl_glsl_level_ >= 400; }
   bool virgl_has_geometry() const { return has_3d_ && virgl_glsl_level_ >= 150; }
+  // gl_CullDistance (ARB_cull_distance, core in GL 4.5): virglrenderer says glsl_level 10 times the host's GL version, so 450 and above have it.
+  bool virgl_has_cull_distance() const { return has_3d_ && virgl_glsl_level_ >= 450; }
   bool virgl_has_compute() const { return has_3d_ && virgl_glsl_level_ >= 430; }
   uint32_t context_id() const { return kContextId; }
   uint32_t allocate_resource_id() { return __atomic_fetch_add(&next_resource_, 1u, __ATOMIC_RELAXED); }   // (the 3D device makes resources from several threads)

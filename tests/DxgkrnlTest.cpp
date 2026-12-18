@@ -3009,9 +3009,11 @@ struct DxbcAsm {
     const char* name;
     uint32_t index, reg;
     uint32_t sv = 0;   // (the system value name: 0 none, kDxbcNamePointSize, ...)
+    uint32_t mask = 0x0F;   // (the components the element has)
   };
   std::vector<Element> inputs, outputs;
   uint32_t version_major = 4;
+  uint32_t program_type = ~0u;    // (D3D10_SB_TOKENIZED_PROGRAM_TYPE: 0 pixel, 1 vertex, 2 geometry; by default the one `vertex` says)
   uint32_t constant_buffer = 8;   // size of the cb0 the program declares, in vec4s (0: none)
 
   DxbcAsm& ins(uint32_t opcode, std::initializer_list<Tokens> operands, uint32_t bits = 0) {
@@ -3034,7 +3036,7 @@ struct DxbcAsm {
     uint32_t name_at = 8 + 24 * static_cast<uint32_t>(elements.size());
     std::vector<uint8_t> names;
     for (const Element& e : elements) {
-      put(out, name_at + static_cast<uint32_t>(names.size())), put(out, e.index), put(out, e.sv), put(out, 3), put(out, e.reg), put(out, 0x0F0F);
+      put(out, name_at + static_cast<uint32_t>(names.size())), put(out, e.index), put(out, e.sv), put(out, 3), put(out, e.reg), put(out, e.mask | 0x0F00);
       for (const char* c = e.name; *c; ++c) names.push_back(static_cast<uint8_t>(*c));
       names.push_back(0);
     }
@@ -3047,7 +3049,7 @@ struct DxbcAsm {
     // (cb0 declared with `constant_buffer` vec4s, as the compiler does)
     const uint32_t declaration[4] = {0x04000059, 0x208E46, 0, constant_buffer};
     const size_t extra = constant_buffer ? 4 : 0;
-    put(shader, ((vertex ? 1u : 0u) << 16) | (version_major << 4)), put(shader, static_cast<uint32_t>(code.size() + extra + 2));
+    put(shader, ((program_type != ~0u ? program_type : vertex ? 1u : 0u) << 16) | (version_major << 4)), put(shader, static_cast<uint32_t>(code.size() + extra + 2));
     if (constant_buffer)
       for (uint32_t w : declaration) put(shader, w);
     for (uint32_t w : code) put(shader, w);
@@ -14436,6 +14438,476 @@ void test_msaa_shaders_kernel() {
   CHECK(kernel.create_allocation(kPid, dev, ad, &refused) == status::kNotSupported);
 }
 
+// --- Clip and cull distances (SV_ClipDistance, SV_CullDistance) -------------------------------------------------------------------------------------------------------------------
+
+// The software renderer with some of its features taken away (DeviceInfo::features / features4): what the kernel refuses without them.
+class FeatureMaskDevice final : public graphics::IGraphicsDevice {
+ public:
+  FeatureMaskDevice(graphics::IGraphicsDevice& inner, uint32_t drop, uint32_t drop4) : inner_(inner), drop_(drop), drop4_(drop4) {}
+  graphics::DeviceInfo info() const override {
+    graphics::DeviceInfo i = inner_.info();
+    i.features &= ~drop_;
+    i.features4 &= ~drop4_;
+    return i;
+  }
+  graphics::IBuffer* create_buffer(uint64_t size, uint32_t usage) override { return inner_.create_buffer(size, usage); }
+  void destroy_buffer(graphics::IBuffer* b) override { inner_.destroy_buffer(b); }
+  graphics::IImage* create_image(const graphics::ImageDesc& d) override { return inner_.create_image(d); }
+  void destroy_image(graphics::IImage* i) override { inner_.destroy_image(i); }
+  graphics::IShaderModule* create_shader_module(const graphics::ShaderModuleDesc& d) override { return inner_.create_shader_module(d); }
+  void destroy_shader_module(graphics::IShaderModule* m) override { inner_.destroy_shader_module(m); }
+  graphics::IPipeline* create_graphics_pipeline(const graphics::GraphicsPipelineDesc& d) override { return inner_.create_graphics_pipeline(d); }
+  graphics::IPipeline* create_compute_pipeline(const graphics::IShaderModule* s) override { return inner_.create_compute_pipeline(s); }
+  void destroy_pipeline(graphics::IPipeline* p) override { inner_.destroy_pipeline(p); }
+  graphics::ICommandBuffer* create_command_buffer() override { return inner_.create_command_buffer(); }
+  void destroy_command_buffer(graphics::ICommandBuffer* c) override { inner_.destroy_command_buffer(c); }
+  bool submit(graphics::ICommandBuffer* c) override { return inner_.submit(c); }
+  bool present(graphics::IImage* i) override { return inner_.present(i); }
+
+ private:
+  graphics::IGraphicsDevice& inner_;
+  uint32_t drop_, drop4_;
+};
+
+// One distance element of a test shader's output signature: SV_ClipDistance (sv 2) or SV_CullDistance (sv 3) number `index` in register `reg`, components `mask`; the vertex shader
+// copies those components of its input v<source> into it.
+struct DistanceElement {
+  uint32_t sv, index, reg, mask, source;
+};
+
+// A vertex shader of the distance tests: v0.xyz the position, v1 the colour (COLOR0 in o1), v2 and v3 where the distances come from, and the distance elements; with `texcoord`
+// TEXCOORD0 in o2.xy too (beside a distance in o2.z, as the compiler packs them).
+std::vector<uint8_t> distance_vs(const std::vector<DistanceElement>& distances, bool texcoord = false) {
+  DxbcAsm a(true);
+  a.constant_buffer = 0;
+  a.inputs = {{"POSITION", 0, 0, 0, 7}, {"COLOR", 0, 1}, {"TEXCOORD", 0, 2}, {"TEXCOORD", 1, 3}};
+  a.outputs = {{"SV_Position", 0, 0, 1}, {"COLOR", 0, 1}};
+  if (texcoord) a.outputs.push_back({"TEXCOORD", 0, 2, 0, 3});
+  for (const DistanceElement& d : distances) a.outputs.push_back({d.sv == 2 ? "SV_ClipDistance" : "SV_CullDistance", d.index, d.reg, d.sv, d.mask});
+  a.ins(95, {dx_dst(1, 0, 7)}).ins(95, {dx_dst(1, 1, 0xF)}).ins(95, {dx_dst(1, 2, 0xF)}).ins(95, {dx_dst(1, 3, 0xF)});
+  a.ins(103, {dx_dst(2, 0, 0xF), {1}}).ins(101, {dx_dst(2, 1, 0xF)});
+  if (texcoord) a.ins(101, {dx_dst(2, 2, 3)});
+  for (const DistanceElement& d : distances) a.ins(103, {dx_dst(2, d.reg, d.mask), {d.sv}});
+  a.ins(54, {dx_dst(2, 0, 7), dx_src(1, 0)}).ins(54, {dx_dst(2, 0, 8), dx_imm(1, 1, 1, 1)}).ins(54, {dx_dst(2, 1, 0xF), dx_src(1, 1)});
+  if (texcoord) a.ins(54, {dx_dst(2, 2, 3), dx_imm(0.25f, 0.75f, 0, 0)});
+  for (const DistanceElement& d : distances) a.ins(54, {dx_dst(2, d.reg, d.mask), dx_src(1, d.source)});
+  a.ins(62, {});
+  return a.build();
+}
+
+// A pixel shader that writes the interpolated colour (COLOR0 in v1).
+std::vector<uint8_t> distance_color_ps() {
+  DxbcAsm a(false);
+  a.constant_buffer = 0;
+  a.inputs = {{"COLOR", 0, 1}};
+  a.outputs = {{"SV_Target", 0, 0}};
+  a.ins(98, {dx_dst(1, 1, 0xF)}, 2u << 11).ins(101, {dx_dst(2, 0, 0xF)}).ins(54, {dx_dst(2, 0, 0xF), dx_src(1, 1)}).ins(62, {});
+  return a.build();
+}
+
+// A geometry shader that passes a triangle through: the position, the colour and the clip distance in o2.x (from the input vertices' v[n][2].x).
+std::vector<uint8_t> distance_gs() {
+  DxbcAsm a(false);
+  a.program_type = 2;
+  a.constant_buffer = 0;
+  a.inputs = {{"SV_Position", 0, 0, 1}, {"COLOR", 0, 1}, {"SV_ClipDistance", 0, 2, 2, 1}};
+  a.outputs = {{"SV_Position", 0, 0, 1}, {"COLOR", 0, 1}, {"SV_ClipDistance", 0, 2, 2, 1}};
+  auto in2 = [](uint32_t vertex, uint32_t reg, uint32_t mask) { return Tokens{2u | (mask << 4) | (1u << 12) | (2u << 20), vertex, reg}; };
+  auto src2 = [](uint32_t vertex, uint32_t reg) { return Tokens{2u | (1u << 2) | (0xE4u << 4) | (1u << 12) | (2u << 20), vertex, reg}; };
+  a.ins(93, {}, 3u << 11).ins(92, {}, 5u << 11).ins(94, {{3}});
+  a.ins(97, {in2(3, 0, 0xF), {1}}).ins(95, {in2(3, 1, 0xF)}).ins(97, {in2(3, 2, 1), {2}});
+  a.ins(103, {dx_dst(2, 0, 0xF), {1}}).ins(101, {dx_dst(2, 1, 0xF)}).ins(103, {dx_dst(2, 2, 1), {2}});
+  for (uint32_t v = 0; v < 3; ++v) a.ins(54, {dx_dst(2, 0, 0xF), src2(v, 0)}).ins(54, {dx_dst(2, 1, 0xF), src2(v, 1)}).ins(54, {dx_dst(2, 2, 1), src2(v, 2)}).ins(19, {});
+  a.ins(62, {});
+  return a.build();
+}
+
+void test_clip_distances() {
+  Env e;
+  const DistanceElement kClipX = {2, 0, 2, 1, 2};   // SV_ClipDistance0 in o2.x, from v2.x
+  // The programs: how many distances of each kind, where, and what they need.
+  const std::vector<uint8_t> vs_plain = distance_vs({}), vs_x = distance_vs({kClipX}), vs_xy = distance_vs({{2, 0, 2, 3, 2}}),
+                             vs_two = distance_vs({kClipX, {2, 1, 3, 8, 3}}), vs_packed = distance_vs({{2, 0, 2, 4, 2}}, true), vs_cull = distance_vs({{3, 0, 2, 1, 2}}),
+                             vs_clip_cull = distance_vs({kClipX, {3, 0, 2, 2, 2}}), ps_color = distance_color_ps(), gs_pass = distance_gs();
+  {
+    NtStatus st = status::kSuccess;
+    UniquePointer<D3d9Program> p = compile_dxbc(e.allocator, vs_x, &st);
+    CHECK(st == status::kSuccess && p && p->clip_distance_count() == 1 && p->cull_distance_count() == 0 && (p->required_features() & graphics::kFeatureClipDistances) && p->required_features4() == 0);
+    UniquePointer<D3d9Program> q = compile_dxbc(e.allocator, vs_two, &st);
+    CHECK(st == status::kSuccess && q && q->clip_distance_count() == 2);
+    UniquePointer<D3d9Program> r = compile_dxbc(e.allocator, vs_clip_cull, &st);
+    CHECK(st == status::kSuccess && r && r->clip_distance_count() == 1 && r->cull_distance_count() == 1 && (r->required_features4() & graphics::kFeature4CullDistances));
+    UniquePointer<D3d9Program> plain = compile_dxbc(e.allocator, vs_plain, &st);
+    CHECK(st == status::kSuccess && plain && plain->clip_distance_count() == 0 && !(plain->required_features() & graphics::kFeatureClipDistances));
+    // (the interpreter's outputs: the distances packed, the clip distances first, whatever registers and components they are in)
+    graphics::Vec4 in[4] = {{0.5f, 0.25f, 0.5f, 1}, {1, 0, 0, 1}, {0.75f, -0.5f, 2, 3}, {4, 5, 6, -7}};
+    graphics::ShaderIo io = {};
+    if (q) q->run_vertex(in, nullptr, &io);
+    CHECK(io.distance[0] == 0.75f && io.distance[1] == -7.0f && io.distance[2] == 0.0f);
+    graphics::ShaderIo io2 = {};
+    if (r) r->run_vertex(in, nullptr, &io2);
+    CHECK(io2.distance[0] == 0.75f && io2.distance[1] == -0.5f);
+    UniquePointer<D3d9Program> packed = compile_dxbc(e.allocator, vs_packed, &st);
+    graphics::ShaderIo io3 = {};
+    if (packed) packed->run_vertex(in, nullptr, &io3);
+    CHECK(st == status::kSuccess && packed && packed->clip_distance_count() == 1 && io3.distance[0] == 2.0f && io3.varying[2].x == 0.25f && io3.varying[2].y == 0.75f);
+    // (the TGSI text: CLIPDIST outputs and how many of each kind)
+    String t1(e.allocator), t2(e.allocator), t3(e.allocator);
+    CHECK(p && p->emit_tgsi(&t1) == status::kSuccess && r && r->emit_tgsi(&t2) == status::kSuccess && packed && packed->emit_tgsi(&t3) == status::kSuccess);
+    const std::string x1(t1.data(), t1.size()), x2(t2.data(), t2.size()), x3(t3.data(), t3.size());
+    CHECK(x1.find("PROPERTY NUM_CLIPDIST_ENABLED 1") != std::string::npos && x1.find("], CLIPDIST[0]") != std::string::npos && x1.find("NUM_CULLDIST") == std::string::npos);
+    CHECK(x2.find("PROPERTY NUM_CLIPDIST_ENABLED 1") != std::string::npos && x2.find("PROPERTY NUM_CULLDIST_ENABLED 1") != std::string::npos);
+    CHECK(x3.find("PROPERTY NUM_CLIPDIST_ENABLED 1") != std::string::npos && x3.find("].x, TEMP[") != std::string::npos);
+    // (not the Direct3D 9 tokens of the SVGA3D device, which has no distances)
+    List<uint32_t> tokens(e.allocator);
+    CHECK(p && p->emit_d3d9_tokens(&tokens) == status::kNotSupported);
+    // Too many: nine distances (two registers of clip distances and a cull distance), or distances in three registers.
+    CHECK(!compile_dxbc(e.allocator, distance_vs({{2, 0, 2, 0xF, 2}, {2, 1, 3, 0xF, 3}, {3, 0, 4, 1, 2}}), &st) && st == status::kInvalidParameter);
+    CHECK(!compile_dxbc(e.allocator, distance_vs({kClipX, {2, 1, 3, 1, 3}, {2, 2, 4, 1, 2}}), &st) && st == status::kInvalidParameter);
+    // Microsoft's compiler (vs_clip.hlsl): SV_ClipDistance0 in o2.x, SV_ClipDistance1 in o2.yz, SV_CullDistance0 in o2.w; the pixel shader reads them from v2.
+    namespace b = conformance_blobs;
+    UniquePointer<D3d9Program> real_vs = compile_dxbc(e.allocator, std::vector<uint8_t>(b::k_vs_clip, b::k_vs_clip + sizeof b::k_vs_clip), &st);
+    CHECK(st == status::kSuccess && real_vs && real_vs->clip_distance_count() == 3 && real_vs->cull_distance_count() == 1);
+    UniquePointer<D3d9Program> real_ps = compile_dxbc(e.allocator, std::vector<uint8_t>(b::k_ps_clip_show, b::k_ps_clip_show + sizeof b::k_ps_clip_show), &st);
+    if (st != status::kSuccess) printf("  clip distances: ps_clip_show refused %x (line %u)\n", static_cast<unsigned>(st), dxbc_refused_line());
+    CHECK(st == status::kSuccess && real_ps && real_ps->reads_distances());
+    if (real_vs) {
+      graphics::Vec4 at[2] = {{0.25f, -0.5f, 0.5f, 1}, {1, 1, 1, 0.75f}};
+      uint8_t identity[64] = {};
+      for (uint32_t k = 0; k < 4; ++k) {
+        const float one = 1.0f;
+        memcpy(identity + 20 * k, &one, 4);
+      }
+      graphics::ShaderIo out = {};
+      real_vs->run_vertex(at, identity, &out);
+      // (x + 0.6, 0.5 - y, 1.2 - x - 0.5 y, then the cull distance alpha - 0.5)
+      CHECK(fabsf(out.distance[0] - 0.85f) < 1e-5f && fabsf(out.distance[1] - 1.0f) < 1e-5f && fabsf(out.distance[2] - 1.2f) < 1e-5f && fabsf(out.distance[3] - 0.25f) < 1e-5f);
+    }
+    // (eight in two registers are fine)
+    UniquePointer<D3d9Program> eight = compile_dxbc(e.allocator, distance_vs({{2, 0, 2, 0xF, 2}, {3, 0, 3, 0xF, 3}}), &st);
+    CHECK(st == status::kSuccess && eight && eight->clip_distance_count() == 4 && eight->cull_distance_count() == 4);
+  }
+
+  auto shader = [&](Kernel& k, Handle device, const std::vector<uint8_t>& code, graphics::ShaderStage stage, Handle* out) {
+    ShaderDesc sd;
+    sd.kind = ShaderKind::Dxbc, sd.stage = stage, sd.code = ConstByteView(code.data(), code.size());
+    return k.create_shader(kPid, device, sd, out);
+  };
+  Handle ps = 0, gs = 0;
+  CHECK(shader(e.kernel, e.dev, ps_color, graphics::ShaderStage::Fragment, &ps) == status::kSuccess);
+  CHECK(shader(e.kernel, e.dev, gs_pass, graphics::ShaderStage::Geometry, &gs) == status::kSuccess);
+  auto make = [&](const std::vector<uint8_t>& vs_code, Handle fragment, uint32_t varyings, Handle geometry = 0) {
+    Handle vs = 0, pipe = 0;
+    CHECK(shader(e.kernel, e.dev, vs_code, graphics::ShaderStage::Vertex, &vs) == status::kSuccess);
+    PipelineDesc pd;
+    pd.vertex_shader = vs, pd.fragment_shader = fragment, pd.geometry_shader = geometry, pd.vertex_stride = 60, pd.attribute_count = 4, pd.varying_count = varyings;
+    pd.attributes[0] = {0, graphics::VertexFormat::Float3, 0};
+    pd.attributes[1] = {1, graphics::VertexFormat::Float4, 12};
+    pd.attributes[2] = {2, graphics::VertexFormat::Float4, 28};
+    pd.attributes[3] = {3, graphics::VertexFormat::Float4, 44};
+    pd.cull_mode = graphics::CullMode::None;
+    const NtStatus st = e.kernel.create_pipeline(kPid, e.dev, pd, &pipe);
+    if (st != status::kSuccess) printf("  clip distances: pipeline refused %x\n", static_cast<unsigned>(st));
+    CHECK(st == status::kSuccess);
+    return pipe;
+  };
+  struct V {
+    float x, y, z, r, g, b, a, d[4], f[4];
+  };
+  // (the distances of a vertex from its place: v2 = (x, y, x + y, 0.5 - x), v3 = (1, 1, 1, y))
+  auto vertex = [](float x, float y) { return V{x, y, 0.5f, (x + 1) / 2, (y + 1) / 2, 0.25f, 1, {x, y, x + y, 0.5f - x}, {1, 1, 1, y}}; };
+  const Handle rt = e.alloc(kTarget, Format::A8R8G8B8, 16, 16), vb = e.buffer(kAllocVertexBuffer, 16 * sizeof(V));
+  auto draw = [&](Handle pipe, Topology topology, const V* v, uint32_t count) {
+    CHECK(e.write(vb, ConstByteView(reinterpret_cast<const uint8_t*>(v), uint64_t{count} * sizeof(V))));
+    CommandWriter w(e.allocator);
+    w.begin_pass(0, kNoAllocation, kPassClearColor, {0, 0, 0, 1}, 1.0f, 0);
+    w.bind_pipeline(pipe);
+    w.bind_vertex_buffer(1);
+    w.set_topology(topology);
+    w.draw(count);
+    w.end_pass();
+    CHECK(e.render(w, {rt, vb}) == status::kSuccess);
+  };
+  using Image = std::array<uint32_t, 256>;
+  auto image = [&] {
+    Image out;
+    for (uint32_t y = 0; y < 16; ++y)
+      for (uint32_t x = 0; x < 16; ++x) out[y * 16 + x] = e.pixel(rt, x, y) & 0xFFFFFFu;
+    return out;
+  };
+  auto near_rgb = [](uint32_t a, uint32_t b) {
+    for (uint32_t shift = 0; shift < 24; shift += 8) {
+      const int d = static_cast<int>((a >> shift) & 0xFF) - static_cast<int>((b >> shift) & 0xFF);
+      if (d < -2 || d > 2) return false;
+    }
+    return true;
+  };
+  // (a picture against the whole one: `keep` says which pixels are drawn - 1, those as in the whole picture, whose varyings are interpolated the same at the new vertices of the cut -,
+  // and which are black - 0; 2 either, a pixel whose centre is on the cut)
+  auto matches = [&](const Image& got, const Image& whole, auto keep) {
+    uint32_t wrong = 0;
+    for (uint32_t y = 0; y < 16; ++y)
+      for (uint32_t x = 0; x < 16; ++x) {
+        const uint32_t g = got[y * 16 + x];
+        const int k = keep(x, y);
+        wrong += k == 2 ? !(g == 0 || near_rgb(g, whole[y * 16 + x])) : k ? !near_rgb(g, whole[y * 16 + x]) : g != 0;
+      }
+    if (wrong) printf("  clip distances: %u pixels wrong\n", wrong);
+    return wrong == 0;
+  };
+  // The whole target in two triangles.
+  const V quad[6] = {vertex(-1, -1), vertex(1, -1), vertex(-1, 1), vertex(1, -1), vertex(1, 1), vertex(-1, 1)};
+  draw(make(vs_plain, ps, 1), Topology::TriangleList, quad, 6);
+  const Image whole = image();
+  CHECK(whole[0] != 0 && whole[255] != 0);
+  // (pixel centres: x + 0.5 in pixels is (x + 0.5) / 8 - 1 in the view, so columns 8 .. 15 have x > 0; rows 0 .. 7 have y > 0, the view's +Y being up)
+  auto right = [](uint32_t x, uint32_t) { return x >= 8 ? 1 : 0; };
+  auto top_right = [](uint32_t x, uint32_t y) { return x >= 8 && y < 8 ? 1 : 0; };
+  // One clip distance (x): the left half cut away, along the middle of the triangles.
+  draw(make(vs_x, ps, 1), Topology::TriangleList, quad, 6);
+  CHECK(matches(image(), whole, right));
+  // Two in one register (x, y) and two in two registers (o2.x, o3.w): the top right quarter.
+  draw(make(vs_xy, ps, 1), Topology::TriangleList, quad, 6);
+  CHECK(matches(image(), whole, top_right));
+  draw(make(vs_two, ps, 1), Topology::TriangleList, quad, 6);
+  CHECK(matches(image(), whole, top_right));
+  // In a component of a register that holds a varying too (o2.z beside TEXCOORD0 in o2.xy): x + y, the upper right triangle (above the diagonal from bottom left to top right).
+  draw(make(vs_packed, ps, 3), Topology::TriangleList, quad, 6);
+  CHECK(matches(image(), whole, [](uint32_t x, uint32_t y) { return x == y ? 2 : x > y ? 1 : 0; }));   // (x + y is (x - y) / 8 at a pixel centre)
+  // Through a geometry shader: its outputs' distances.
+  draw(make(vs_x, ps, 1, gs), Topology::TriangleList, quad, 6);
+  CHECK(matches(image(), whole, right));
+  // Lines: one along row 8, cut at the middle; points: those with x below zero are dropped.
+  {
+    const V line[2] = {vertex(-1, -1.0f / 16), vertex(1, -1.0f / 16)};
+    const Handle lines = make(vs_x, ps, 1);
+    draw(lines, Topology::LineList, line, 2);
+    uint32_t left = 0, right_lit = 0;
+    for (uint32_t x = 0; x < 16; ++x) (x < 8 ? left : right_lit) += (e.pixel(rt, x, 8) & 0xFFFFFFu) != 0;
+    CHECK(left == 0 && right_lit >= 7);
+    const V points[2] = {vertex(-0.5f + 1.0f / 16, 1.0f / 16), vertex(0.5f + 1.0f / 16, 1.0f / 16)};
+    draw(lines, Topology::PointList, points, 2);
+    CHECK((e.pixel(rt, 4, 7) & 0xFFFFFFu) == 0 && (e.pixel(rt, 12, 7) & 0xFFFFFFu) != 0);
+  }
+  // Cull distances: a triangle is dropped only when the distance is below zero at all three vertices; the others are drawn whole (not cut). 0.5 - x: the left triangle has 1.5,
+  // -0.5 and 1.5, drawn; a triangle right of x = 0.5 is dropped.
+  {
+    const Handle cull = make(vs_cull, ps, 1);
+    draw(cull, Topology::TriangleList, quad, 6);
+    CHECK(matches(image(), whole, [](uint32_t, uint32_t) { return 1; }));   // (x: each triangle has a vertex at x = 1, so none is dropped)
+    const V far_right[3] = {vertex(0.75f, -1), vertex(1, -1), vertex(1, 1)};
+    const Handle cull_w = make(distance_vs({{3, 0, 2, 8, 2}}), ps, 1);   // (0.5 - x in v2.w)
+    draw(cull_w, Topology::TriangleList, far_right, 3);
+    uint32_t lit = 0;
+    for (uint32_t i = 0; i < 256; ++i) lit += image()[i] != 0;
+    CHECK(lit == 0);
+    draw(cull_w, Topology::TriangleList, quad, 6);   // (the first triangle: 1.5, -0.5, 1.5; the second: -0.5, -0.5, 1.5 - both drawn whole)
+    CHECK(matches(image(), whole, [](uint32_t, uint32_t) { return 1; }));
+    // a clip distance and a cull distance together: the cull distance (y, in o2.y) at the top right triangle is -1, 1, 1 - drawn, cut by x
+    draw(make(vs_clip_cull, ps, 1), Topology::TriangleList, quad, 6);
+    CHECK(matches(image(), whole, right));
+  }
+  // A pixel shader that reads SV_ClipDistance (v2.xy): interpolated as the varyings are. The distances are the colour's red and green ((x + 1) / 2, (y + 1) / 2), never below zero.
+  {
+    DxbcAsm a(false);
+    a.constant_buffer = 0;
+    a.inputs = {{"SV_ClipDistance", 0, 2, 2, 3}};
+    a.outputs = {{"SV_Target", 0, 0}};
+    a.ins(100, {dx_dst(1, 2, 3), {2}}, 2u << 11).ins(101, {dx_dst(2, 0, 0xF)});
+    a.ins(54, {dx_dst(2, 0, 3), dx_src(1, 2)}).ins(54, {dx_dst(2, 0, 0xC), dx_imm(0, 0, 0, 1)}).ins(62, {});
+    const std::vector<uint8_t> ps_reads = a.build();
+    NtStatus st = status::kSuccess;
+    UniquePointer<D3d9Program> p = compile_dxbc(e.allocator, ps_reads, &st);
+    if (st != status::kSuccess) printf("  clip distances: pixel shader refused %x (line %u)\n", static_cast<unsigned>(st), dxbc_refused_line());
+    CHECK(st == status::kSuccess && p && p->reads_distances() && (p->required_features() & graphics::kFeatureClipDistances));
+    String text(e.allocator);
+    CHECK(p && p->emit_tgsi(&text) == status::kSuccess);
+    const std::string t(text.data(), text.size());
+    CHECK(t.find("], CLIPDIST[0], PERSPECTIVE") != std::string::npos);
+    Handle reads = 0;
+    CHECK(shader(e.kernel, e.dev, ps_reads, graphics::ShaderStage::Fragment, &reads) == status::kSuccess);
+    const Handle pipe = make(distance_vs({{2, 0, 2, 3, 1}}), reads, 1);   // (the colour's r and g as the two distances)
+    draw(pipe, Topology::TriangleList, quad, 6);
+    for (uint32_t x : {1u, 6u, 13u}) {
+      const uint32_t c = e.pixel(rt, x, 5) & 0xFFFFFFu;
+      const float want = ((x + 0.5f) / 8) / 2;   // ((x_view + 1) / 2)
+      const int red = static_cast<int>((c >> 16) & 0xFF), green = static_cast<int>((c >> 8) & 0xFF);
+      const int want_red = static_cast<int>(want * 255 + 0.5f), want_green = static_cast<int>((2 - 5.5f / 8) / 2 * 255 + 0.5f);   // (row 5: y_view = 1 - 5.5 / 8)
+      CHECK(red - want_red >= -2 && red - want_red <= 2 && green - want_green >= -2 && green - want_green <= 2);
+    }
+  }
+  // Without the features: no clip distances (kFeatureClipDistances) - the shaders that write or read them are refused -, or no cull distances (kFeature4CullDistances).
+  {
+    for (uint32_t round = 0; round < 2; ++round) {
+      HostAllocator allocator;
+      FakeScreen screen(8, 6);
+      graphics::SoftwareDevice software(allocator, &screen);
+      FeatureMaskDevice masked(software, round == 0 ? graphics::kFeatureClipDistances : 0u, round == 1 ? graphics::kFeature4CullDistances : 0u);
+      Kernel kernel(allocator);
+      AdapterConfig config;
+      config.display = &screen;
+      Handle adapter = 0, dev = 0;
+      CHECK(kernel.add_adapter(masked, config) == 0);
+      CHECK(kernel.open_process(kPid) == status::kSuccess && kernel.open_adapter_from_index(kPid, 0, &adapter) == status::kSuccess && kernel.create_device(kPid, adapter, &dev) == status::kSuccess);
+      AdapterCaps caps;
+      CHECK(kernel.query_adapter_caps(kPid, adapter, &caps) == status::kSuccess);
+      CHECK(round == 0 ? !(caps.features & graphics::kFeatureClipDistances) && (caps.features4 & graphics::kFeature4CullDistances) : (caps.features & graphics::kFeatureClipDistances) && !(caps.features4 & graphics::kFeature4CullDistances));
+      Handle h = 0;
+      CHECK(shader(kernel, dev, vs_plain, graphics::ShaderStage::Vertex, &h) == status::kSuccess);
+      CHECK((shader(kernel, dev, vs_x, graphics::ShaderStage::Vertex, &h) == status::kSuccess) == (round == 1));
+      CHECK(shader(kernel, dev, vs_cull, graphics::ShaderStage::Vertex, &h) == status::kNotSupported);   // (a cull distance needs both)
+      CHECK((shader(kernel, dev, gs_pass, graphics::ShaderStage::Geometry, &h) == status::kSuccess) == (round == 1));
+    }
+  }
+  // The software renderer says it has both.
+  AdapterCaps caps;
+  CHECK(e.kernel.query_adapter_caps(kPid, e.adapter, &caps) == status::kSuccess && (caps.features & graphics::kFeatureClipDistances) && (caps.features4 & graphics::kFeature4CullDistances));
+}
+
+// Stream output without a geometry shader: from the vertex shader, its strips and fans as lists in the order of their provoking vertices, with and without rasterization; the domain
+// shader's with rasterization; the counts of a buffer too small.
+void test_stream_output_without_geometry() {
+  Env e;
+  namespace b = conformance_blobs;
+  auto shader = [&](graphics::ShaderStage stage, const uint8_t* code, uint32_t size, Handle* out) {
+    ShaderDesc sd;
+    sd.kind = ShaderKind::Dxbc, sd.stage = stage, sd.code = ConstByteView(code, size);
+    return e.kernel.create_shader(kPid, e.dev, sd, out);
+  };
+  Handle vs = 0, hs = 0, ds = 0, ps = 0;
+  CHECK(shader(graphics::ShaderStage::Vertex, b::k_vs, sizeof b::k_vs, &vs) == status::kSuccess && shader(graphics::ShaderStage::Fragment, b::k_ps_color, sizeof b::k_ps_color, &ps) == status::kSuccess);
+  CHECK(shader(graphics::ShaderStage::Hull, b::k_hs_tri, sizeof b::k_hs_tri, &hs) == status::kSuccess && shader(graphics::ShaderStage::Domain, b::k_ds_dent, sizeof b::k_ds_dent, &ds) == status::kSuccess);
+  const graphics::StreamOutputEntry position[1] = {{0, 0, 0, 4, 0}};
+  auto make = [&](Handle hull, Handle domain, int32_t rasterized, bool provoking_last) {
+    PipelineDesc pd;
+    pd.vertex_shader = vs, pd.fragment_shader = ps, pd.hull_shader = hull, pd.domain_shader = domain, pd.vertex_stride = 28, pd.attribute_count = 2, pd.varying_count = 3;
+    pd.attributes[0] = {0, graphics::VertexFormat::Float3, 0};
+    pd.attributes[1] = {1, graphics::VertexFormat::Float4, 12};
+    pd.cull_mode = graphics::CullMode::None;
+    pd.stream_output_count = 1;
+    pd.stream_output[0] = position[0];
+    pd.stream_output_stride[0] = 16;
+    pd.rasterized_stream = rasterized;
+    pd.provoking_last = provoking_last;
+    Handle out = 0;
+    const NtStatus st = e.kernel.create_pipeline(kPid, e.dev, pd, &out);
+    CHECK(st == status::kSuccess);
+    return out;
+  };
+  const float identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+  // (five vertices whose x is their number, so a record says which vertex it is: x = -0.8 + 0.4 n)
+  float v[5 * 7];
+  for (uint32_t n = 0; n < 5; ++n) {
+    const float at[7] = {-0.8f + 0.4f * static_cast<float>(n), n & 1 ? -0.8f : 0.8f, 0.5f, 1, 1, 1, 1};
+    for (uint32_t k = 0; k < 7; ++k) v[7 * n + k] = at[k];
+  }
+  Handle vb = e.buffer(kAllocVertexBuffer, sizeof v), target = e.alloc(kTarget, Format::A8R8G8B8, 32, 32), results = e.buffer(kAllocQueryResult, 32);
+  CHECK(e.write(vb, floats(v, 5 * 7)));
+  AllocationDesc od;
+  od.flags = kAllocStreamOutput, od.size = 16 * 16;
+  Handle so = 0;
+  CHECK(e.kernel.create_allocation(kPid, e.dev, od, &so) == status::kSuccess);
+  const uint32_t kWritten = static_cast<uint32_t>(graphics::QueryKind::SoPrimitivesWritten), kNeeded = static_cast<uint32_t>(graphics::QueryKind::SoPrimitivesNeeded);
+  // Draws `count` vertices; the vertex number of each record (-1 for one that is not a vertex's), how many the query counted and the pixels drawn.
+  auto run = [&](Handle pipe, Topology topology, uint32_t count, uint32_t query, uint32_t end, std::vector<int>* order, uint64_t* counted, uint32_t* lit) {
+    float clear[64];
+    for (float& c : clear) c = 9.0f;
+    CHECK(e.write(so, floats(clear, 64)));
+    CommandWriter w(e.allocator);
+    w.begin_pass(0, kNoAllocation, kPassClearColor, {0, 0, 0, 1}, 1, 0);
+    w.set_stream_output(0, 2, 0, end);
+    w.bind_pipeline(pipe);
+    w.bind_vertex_buffer(1);
+    w.push_constants(floats(identity, 16));
+    w.set_topology(topology);
+    w.begin_query(3, 0, query);
+    w.draw(count);
+    w.end_query();
+    w.end_pass();
+    CHECK(e.render(w, {target, vb, so, results}) == status::kSuccess);
+    *counted = query_count(e, results, 0);
+    LockResult lock;
+    CHECK(e.kernel.lock(kPid, so, kLockReadOnly, 0, &lock) == status::kSuccess);
+    ByteReader in(ConstByteView(lock.data.data(), lock.data.size()));
+    order->clear();
+    for (uint32_t r = 0; r < 16; ++r) {
+      const float x = __builtin_bit_cast(float, in.le32());
+      in.skip(12);
+      if (x == 9.0f) break;
+      const float n = (x + 0.8f) / 0.4f;
+      const int k = static_cast<int>(n + 0.5f);
+      order->push_back(fabsf(n - static_cast<float>(k)) < 1e-3f ? k : -1);
+    }
+    e.kernel.unlock(kPid, so);
+    *lit = 0;
+    for (uint32_t y = 0; y < 32; ++y)
+      for (uint32_t x = 0; x < 32; ++x) *lit += (e.pixel(target, x, y) & 0xFFFFFFu) != 0;
+  };
+  const Handle quiet = make(0, 0, -1, false), drawn = make(0, 0, 0, false), drawn_last = make(0, 0, 0, true);
+  std::vector<int> order;
+  uint64_t counted = 0;
+  uint32_t lit = 0;
+  // A strip of five: three triangles, the odd one turned over so that its first vertex leads (Direct3D: 1, 3, 2), or so that its last does (OpenGL's provoking vertex: 2, 1, 3).
+  run(quiet, Topology::TriangleStrip, 5, kWritten, kStreamOutputNoEnd, &order, &counted, &lit);
+  CHECK((order == std::vector<int>{0, 1, 2, 1, 3, 2, 2, 3, 4}) && counted == 3 && lit == 0);
+  run(drawn, Topology::TriangleStrip, 5, kWritten, kStreamOutputNoEnd, &order, &counted, &lit);
+  CHECK((order == std::vector<int>{0, 1, 2, 1, 3, 2, 2, 3, 4}) && counted == 3 && lit > 100);   // (rasterized as well)
+  run(drawn_last, Topology::TriangleStrip, 5, kWritten, kStreamOutputNoEnd, &order, &counted, &lit);
+  CHECK((order == std::vector<int>{0, 1, 2, 2, 1, 3, 2, 3, 4}) && counted == 3 && lit > 100);
+  // A fan of four: two triangles about vertex 0 (first 1, 2, 0 and 2, 3, 0; with the last vertex leading 0, 1, 2 and 0, 2, 3).
+  run(drawn, Topology::TriangleFan, 4, kWritten, kStreamOutputNoEnd, &order, &counted, &lit);
+  CHECK((order == std::vector<int>{1, 2, 0, 2, 3, 0}) && counted == 2 && lit > 0);
+  run(drawn_last, Topology::TriangleFan, 4, kWritten, kStreamOutputNoEnd, &order, &counted, &lit);
+  CHECK((order == std::vector<int>{0, 1, 2, 0, 2, 3}) && counted == 2 && lit > 0);
+  // A line strip of four: three lines, each from a vertex to the next; points, one record each.
+  run(drawn, Topology::LineStrip, 4, kWritten, kStreamOutputNoEnd, &order, &counted, &lit);
+  CHECK((order == std::vector<int>{0, 1, 1, 2, 2, 3}) && counted == 3 && lit > 0);
+  run(quiet, Topology::PointList, 5, kWritten, kStreamOutputNoEnd, &order, &counted, &lit);
+  CHECK((order == std::vector<int>{0, 1, 2, 3, 4}) && counted == 5 && lit == 0);
+  // A buffer with room for one triangle of the strip's three: one written, three needed, the rest not written; the drawing is whole.
+  run(drawn, Topology::TriangleStrip, 5, kWritten, 3 * 16 + 8, &order, &counted, &lit);
+  CHECK((order == std::vector<int>{0, 1, 2}) && counted == 1 && lit > 100);
+  run(drawn, Topology::TriangleStrip, 5, kNeeded, 3 * 16 + 8, &order, &counted, &lit);
+  CHECK(counted == 3);
+  // The domain shader's, rasterized: as many triangles written as needed, every record a vertex of the patch's triangle (z of the dent aside), and pixels drawn.
+  {
+    const Handle tess = make(hs, ds, 0, false);
+    od.size = 64 * 3 * 16;
+    Handle big = 0;
+    CHECK(e.kernel.create_allocation(kPid, e.dev, od, &big) == status::kSuccess);
+    uint64_t written = 0, needed = 0;
+    for (uint32_t round = 0; round < 2; ++round) {
+      CommandWriter w(e.allocator);
+      w.begin_pass(0, kNoAllocation, kPassClearColor, {0, 0, 0, 1}, 1, 0);
+      w.set_stream_output(0, 2, 0);
+      w.bind_pipeline(tess);
+      w.bind_vertex_buffer(1);
+      w.push_constants(floats(identity, 16));
+      w.set_topology(patch_list(3));
+      w.begin_query(3, 0, round ? kNeeded : kWritten);
+      w.draw(3);
+      w.end_query();
+      w.end_pass();
+      CHECK(e.render(w, {target, vb, big, results}) == status::kSuccess);
+      (round ? needed : written) = query_count(e, results, 0);
+    }
+    CHECK(written >= 4 && written == needed);
+    uint32_t pixels = 0;
+    for (uint32_t y = 0; y < 32; ++y)
+      for (uint32_t x = 0; x < 32; ++x) pixels += (e.pixel(target, x, y) & 0xFFFFFFu) != 0;
+    CHECK(pixels > 20);
+    e.kernel.destroy_allocation(kPid, big);
+  }
+  // (stream 1 is a geometry shader's only)
+  PipelineDesc bad;
+  bad.vertex_shader = vs, bad.fragment_shader = ps, bad.vertex_stride = 28, bad.attribute_count = 2, bad.varying_count = 3;
+  bad.attributes[0] = {0, graphics::VertexFormat::Float3, 0};
+  bad.attributes[1] = {1, graphics::VertexFormat::Float4, 12};
+  bad.stream_output_count = 1, bad.stream_output[0] = position[0], bad.stream_output_stride[0] = 16, bad.rasterized_stream = 1;
+  Handle refused = 0;
+  CHECK(e.kernel.create_pipeline(kPid, e.dev, bad, &refused) == status::kInvalidParameter);
+}
+
 int main() {
   // DXGK_SLICES=1: the whole suite with every command stream run in as many slices as it has places to stop (set_stream_slicing), so that each test also
   // checks that a stream which stops and goes on draws what it draws in one piece.
@@ -14528,6 +15000,8 @@ int main() {
   test_conformance();
   test_fixed_state_gaps();
   test_gl_rasterizer_state();
+  test_clip_distances();
+  test_stream_output_without_geometry();
   test_occlusion_queries();
   test_texture_kinds();
   test_mipmapped_layers();

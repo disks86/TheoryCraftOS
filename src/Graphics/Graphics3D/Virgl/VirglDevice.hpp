@@ -66,7 +66,9 @@ class VirglDevice final : public IGraphicsDevice {
             // virglrenderer fills both as the front - kFeature3SeparateFillModes is not offered)
             kFeature3ProvokingVertexLast | kFeature3PointSize | kFeature3PolygonModes |
             // (bound constant buffers: the host's uniform buffers 1 .. 14 of each stage - GL 3.1's uniform blocks, 64 KiB each on the desktop GL hosts -, bound with SET_UNIFORM_BUFFER)
-            (gpu_.virgl_max_uniform_blocks() >= kMaxBoundConstantBuffers + 1 ? kFeature3BoundConstantBuffers : 0u)};
+            (gpu_.virgl_max_uniform_blocks() >= kMaxBoundConstantBuffers + 1 ? kFeature3BoundConstantBuffers : 0u),
+            // (cull distances: gl_CullDistance, GL 4.5 core - the TGSI's NUM_CULLDIST_ENABLED, which virglrenderer writes as gl_CullDistance on such a host)
+            gpu_.virgl_has_cull_distance() ? kFeature4CullDistances : 0u};
   }
   // What the host's GL has (GL 3.3, which the TGSI it is given needs, at least): 16 texture units in each stage (GL_MAX_TEXTURE_IMAGE_UNITS, GL_MAX_VERTEX_TEXTURE_IMAGE_UNITS), 16
   // vertex attributes (GL_MAX_VERTEX_ATTRIBS); varyings: the vertex shader's outputs are 16 vectors in GL 4 (GL_MAX_VERTEX_OUTPUT_COMPONENTS 64), 15 in GL 3.3 (GL_MAX_VARYING_COMPONENTS

@@ -50,6 +50,10 @@ namespace graphics {
 // checks the pipelines and bindings it is given against those, never against the capacities.
 constexpr uint32_t kMaxVertexAttributes = 16;
 constexpr uint32_t kMaxVaryings = 16;           // values passed from the vertex to the fragment shader
+// Clip and cull distances (kFeatureClipDistances, kFeature4CullDistances): what the last stage before the rasterizer writes, eight floats at most in all (Direct3D 11's
+// D3D11_CLIP_OR_CULL_DISTANCE_COUNT, in at most two registers: D3D11_CLIP_OR_CULL_DISTANCE_ELEMENT_COUNT), packed as TGSI packs them in CLIPDIST[0] and CLIPDIST[1] - the clip
+// distances first, the cull distances after them (ShaderIo::distance, GraphicsPipelineDesc::clip_distances / cull_distances).
+constexpr uint32_t kMaxClipDistances = 8;
 constexpr uint32_t kMaxVertexBuffers = 8;       // vertex buffers (input slots) bound at once
 // The most a command buffer may carry as shader constants; what a device really takes is DeviceInfo::max_push_constant_bytes (most take 128: eight vec4s). 960 vec4s:
 // with the rows the device fills after them (kSamplerCompareRegister .. kRasterizerRegister) a shader's constants stay under 1024 vec4s, what every GL 4 host
@@ -599,6 +603,10 @@ struct ShaderIo {
   // The point's size in pixels (kFeature3PointSize; Direct3D 9's PSIZE, OpenGL's gl_PointSize, the DXBC signature's kDxbcNamePointSize): written by the last stage before the rasterizer
   // when its module says so (ShaderModuleDesc::writes_point_size). Used only by a pipeline with GraphicsPipelineDesc::points.enable, for its points.
   float point_size = 0.0f;
+  // The clip and cull distances (SV_ClipDistance / SV_CullDistance, gl_ClipDistance / gl_CullDistance), packed as kMaxClipDistances says: of the last stage before the rasterizer, those
+  // GraphicsPipelineDesc::clip_distances names cut the primitives and those cull_distances names cull them; of an earlier stage they are handed to the next one (a geometry shader's
+  // GeometryInputData::distance, a hull shader's HullInputData::distance, a domain shader's control points), as a varying would be.
+  float distance[kMaxClipDistances] = {};
 };
 
 // --- Storage images (DeviceInfo::features2 kFeature2StorageImages) -----------
@@ -757,6 +765,9 @@ struct FragmentContext {
   // The fragment's place in the point being drawn (kFeature3PointSize, a pipeline with points.enable: OpenGL's gl_PointCoord, the DXBC kDxbcNamePointCoord input): x from 0 at the point's
   // left edge to 1 at its right, y from 0 at its top to 1 at its bottom (PointState::lower_left: from 0 at the bottom), at the pixel's centre. (0, 0) for the other primitives.
   float point_x = 0.0f, point_y = 0.0f;
+  // The clip and cull distances (ShaderIo::distance) of the primitive's three vertices, in the order of vertex_varyings, as their last stage before the rasterizer wrote them: a fragment
+  // shader that reads SV_ClipDistance / SV_CullDistance interpolates them by `barycentrics` (they are perspective-correct varyings). Null where the device gives none.
+  const float* vertex_distances[3] = {};
 };
 using VertexShaderFnEx = void (*)(const Vec4* attributes, const uint8_t* constants, const VertexContext& context, ShaderIo* out);
 using FragmentShaderFnEx = bool (*)(const Vec4* varyings, const FragmentContext& context, const uint8_t* constants, const ITextureSet& textures, Vec4* color);
@@ -768,11 +779,13 @@ enum class GeometryPrimitive : uint8_t { Point, Line, Triangle, LineAdjacency, T
 constexpr uint32_t kMaxGeometryInputVertices = 6;
 enum class GeometryTopology : uint8_t { PointList, LineStrip, TriangleStrip };
 constexpr uint32_t kMaxGeometryVertices = 64;   // the most a module's maximum may be
-// Stream output (kFeatureStreamOutput): a geometry shader's vertices are written to buffers as well as (or instead of) being drawn. A geometry shader may have up to kMaxGeometryStreams
+// Stream output (kFeatureStreamOutput): the vertices of the last stage before the rasterizer - the geometry shader, else the domain shader, else the vertex shader - are written to buffers
+// as well as (or instead of) being drawn. A geometry shader may have up to kMaxGeometryStreams
 // output streams (with more than one, each stream is a list of points); each entry of a pipeline's declaration takes `component_count` components from `start_component` of one output of the
 // vertices of `stream` - output 0 the position (as the shader wrote it, +Y up), output n (1 .. kMaxVaryings) varying n - 1 - and puts them, one after the other with the entries before it
 // for the same buffer, in each record of that buffer (a record is `stride` bytes, the components 32-bit floats). A strip is written as a list: a triangle strip as triangles, with the
-// vertices of every second one swapped as for drawing, a line strip as lines; a primitive that does not fit in a buffer is not written (nor is any after it).
+// vertices of every second one swapped as for drawing, a line strip as lines (without a geometry shader the kernel hands the device lists: strips and fans in the order of their provoking
+// vertex, see Adapter.cpp draw_expanded); a primitive that does not fit in a buffer is not written (nor is any after it).
 constexpr uint32_t kMaxGeometryStreams = 4, kMaxStreamOutputEntries = 16, kMaxStreamOutputBuffers = 4;
 constexpr uint64_t kStreamOutputAppend = ~uint64_t{0};   // bind_stream_output's offset for "where the buffer's last stream output ended"
 constexpr uint64_t kStreamOutputNoEnd = ~uint64_t{0};    // bind_stream_output's end for "the buffer's end"
@@ -785,6 +798,7 @@ struct GeometryInputData {
   const ITextureSet* textures = nullptr;    // the textures bound for the draw (kFeatureTexelAccess): read at a level the shader names, as a vertex shader does
   Vec4 position[kMaxGeometryInputVertices];
   Vec4 varying[kMaxGeometryInputVertices][kMaxVaryings];
+  float distance[kMaxGeometryInputVertices][kMaxClipDistances] = {};   // each vertex's ShaderIo::distance (gl_in[].gl_ClipDistance)
   uint32_t primitive_id = 0;   // the number of the primitive in the draw
   uint32_t instance_id = 0;    // SV_GSInstanceID: which of the shader's instances this run is (it runs geometry_instances times for each primitive)
   uint32_t view_id = 0;        // SV_ViewID (kFeature2ViewInstancing)
@@ -818,6 +832,7 @@ struct HullInputData {
   uint32_t view_id = 0;        // SV_ViewID (kFeature2ViewInstancing)
   Vec4 position[kMaxPatchControlPoints];
   Vec4 varying[kMaxPatchControlPoints][kMaxVaryings];
+  float distance[kMaxPatchControlPoints][kMaxClipDistances] = {};   // each control point's ShaderIo::distance
 };
 struct HullOutputData {
   const ByteView* storage = nullptr;                // (the domain shader's views of buffers: the draw's)
@@ -1198,7 +1213,8 @@ struct GraphicsPipelineDesc {
   bool alpha_to_coverage = false;
   // kFeatureGeometryShaders: a geometry shader module run between the vertex and fragment shaders (nullptr: none). What it takes must be what the draws make (triangles, lines or points).
   const IShaderModule* geometry_shader = nullptr;
-  // kFeatureStreamOutput, with a geometry shader: where the vertices it emits are also written (see StreamOutputEntry), and which stream is drawn (-1: none).
+  // kFeatureStreamOutput: where the vertices of the last stage before the rasterizer (the geometry shader's emits, else the domain or vertex shader's) are also written (see
+  // StreamOutputEntry), and which stream is drawn (-1: none; without a geometry shader 0 or -1).
   uint32_t stream_output_count = 0;
   StreamOutputEntry stream_output[kMaxStreamOutputEntries] = {};
   uint32_t stream_output_stride[kMaxStreamOutputBuffers] = {};
@@ -1218,9 +1234,14 @@ struct GraphicsPipelineDesc {
   bool independent_blend = false;
   BlendState target_blend[kMaxColorTargets - 1];
   uint32_t color_target_count = 1;                    // kFeatureMultipleTargets: how many colour outputs the fragment shader writes (the render pass must have at least as many images); blend state applies to each
-  // kFeatureClipDistances: which clip distances the last stage before the rasterizer writes (TGSI: CLIPDIST[0] .x .. .w are 0 .. 3, CLIPDIST[1] 4 .. 7) cut the primitives:
-  // bit i, distance i (what is below zero is cut away).
+  // kFeatureClipDistances: which clip distances the last stage before the rasterizer writes (ShaderIo::distance; TGSI: CLIPDIST[0] .x .. .w are 0 .. 3, CLIPDIST[1] 4 .. 7) cut the
+  // primitives: bit i, distance i. A triangle or line is cut where the distance, interpolated linearly in clip space along its edges, is 0, and what is below zero is dropped (every
+  // varying, the depth and the other distances interpolated at the new corners); a point whose distance is below zero is dropped.
   uint8_t clip_distances = 0;
+  // kFeature4CullDistances: which of the distances are cull distances (bit i, distance i; none of clip_distances' bits): a primitive all of whose vertices have one of them below zero
+  // is not drawn (OpenGL's gl_CullDistance, Direct3D's SV_CullDistance; a NaN is not below zero). A TGSI text says how many with NUM_CULLDIST_ENABLED, after its
+  // NUM_CLIPDIST_ENABLED clip distances.
+  uint8_t cull_distances = 0;
   // kFeature2ConservativeRaster: a triangle covers every pixel (and every sample of it) whose square its area overlaps, not only those whose centre or samples it contains - Direct3D's
   // conservative rasterization, tier 1 (the attributes and depth are those of the triangle's plane at the pixel's centre, extrapolated where the centre is outside; degenerate triangles are
   // culled). Lines and points are drawn as without it.
@@ -1467,7 +1488,7 @@ class ICommandBuffer {
   // Timestamp (kFeatureTimestampQueries): the time the query ends, in nanoseconds of a clock that never goes back (the software rasterizer's is a count that goes up by 1000 for each timestamp, unless the
   // kernel gives it a clock). TimestampFrequency (kFeatureTimestampQueries) is the ticks a second of the timestamps (1000000000: they are nanoseconds) and TimestampDisjoint 1 if the clock was
   // interrupted (a frequency change, a reset) while the query was open, else 0: a device that cannot tell says 0. Neither needs a draw. SoPrimitivesWritten / SoPrimitivesNeeded (kFeatureStatisticsQueries with kFeatureStreamOutput), of the output stream `stream`: the primitives the draws between begin and
-  // end wrote to stream output buffers, and those the geometry shader made for that stream, whether or not they fit. PipelineStatistics has kPipelineStatisticCount values (PipelineStatistic):
+  // end wrote to stream output buffers, and those the last stage before the rasterizer made for that stream, whether or not they fit. PipelineStatistics has kPipelineStatisticCount values (PipelineStatistic):
   // the vertices and primitives assembled, the vertex shader runs, the geometry shader runs (once for each primitive and instance it takes) and the primitives it made (on every stream), the
   // primitives given to the clipper and those that came out of it (not wholly outside the view volume), the fragment shader runs, the hull shader runs (one a patch), the domain shader runs and
   // the compute shader threads the dispatches ran.
@@ -1540,7 +1561,7 @@ enum DeviceFeature : uint32_t {
   kFeatureTextureKinds = 1u << 8,      // ImageDesc::kind other than Texture2D, layer_count / write_layer_pixels / read_layer_pixels, ITextureSet::sample_volume
   kFeatureOcclusionQueries = 1u << 7,  // ICommandBuffer::begin_occlusion_query / end_occlusion_query / occlusion_result
   kFeatureMultipleTargets = 1u << 5,   // RenderPassBegin::extra_colors and GraphicsPipelineDesc::color_target_count
-  kFeatureClipDistances = 1u << 28,    // GraphicsPipelineDesc::clip_distances (TGSI shaders' CLIPDIST outputs)
+  kFeatureClipDistances = 1u << 28,    // GraphicsPipelineDesc::clip_distances (ShaderIo::distance; TGSI shaders' CLIPDIST outputs), read back by fragment shaders (FragmentContext::vertex_distances)
   kFeatureVertexFormats = 1u << 29,    // VertexFormat values other than Float1 .. Float4
   kFeatureCompressedFormats = 1u << 30,   // Format::Bc1Unorm .. Bc3Srgb sampled images (any kind, mip levels): IImage::write_compressed; without it the memory manager decodes them
   kFeatureAddressModes = 1u << 31,     // AddressMode::MirrorRepeat, ClampToBorder and MirrorOnce, SamplerDesc::border
@@ -1649,6 +1670,12 @@ enum DeviceFeature3 : uint32_t {
   kFeature3PointSize = 1u << 30,
   kFeature3PolygonModes = 1u << 31,
 };
+// The fourth word of features (DeviceInfo::features4), for what DeviceFeature3 has no room left for. Carried as AdapterCaps::features4 and the user-mode KmtCaps::features4.
+enum DeviceFeature4 : uint32_t {
+  // Cull distances (GraphicsPipelineDesc::cull_distances: Direct3D's SV_CullDistance, OpenGL's gl_CullDistance, Vulkan's shaderCullDistance), beside the clip distances of
+  // kFeatureClipDistances, eight of both at most (kMaxClipDistances).
+  kFeature4CullDistances = 1u << 0,
+};
 // The sizes of the CPU renderer's waves (D3D12_FEATURE_DATA_D3D12_OPTIONS1 WaveLaneCountMin / Max): a pixel shader's quad, a compute shader's 32 lanes.
 constexpr uint32_t kWaveLanesPixel = 4, kWaveLanesCompute = 32, kWaveLanesOther = 4;
 
@@ -1670,6 +1697,7 @@ struct DeviceInfo {
   bool blend_constant = false;              // with kFeatureBlendState: the BlendFactor Constant* factors and BlendState::constant
   uint32_t features2 = 0;                   // DeviceFeature2 bits
   uint32_t features3 = 0;                   // DeviceFeature3 bits
+  uint32_t features4 = 0;                   // DeviceFeature4 bits
   // A multisampled image's samples are numbered as Direct3D's standard pattern (Vulkan's standard sample locations). virgl's host numbers 4x samples otherwise,
   // and the Direct3D layer's TGSI turns the index around for it unless this is set.
   bool d3d_sample_order = false;
