@@ -173,8 +173,7 @@ const char kWebGpuPrelude[] = R"JSPRELUDE((function (g) {
   def(GPU.prototype, 'getPreferredCanvasFormat', function () { return 'bgra8unorm'; });
   getter(GPU.prototype, 'wgslLanguageFeatures', function () { return new Set(['readonly_and_readwrite_storage_textures', 'packed_4x8_integer_dot_product', 'unrestricted_pointer_parameters', 'pointer_composite_access']); });
   if (g.navigator) Object.defineProperty(g.navigator, 'gpu', { value: gpu, configurable: true, enumerable: true });
-  g.__gpu_object = gpu;
-  Object.defineProperty(g, '__gpu_object', { enumerable: false });   // (the host's own: not among the properties a page lists)
+  __gpu_object = gpu;
 
   // ------------------------------------------------------------------------------------------------------------------------------------ the device
   var createDevice = function (adapter, desc) {
@@ -625,7 +624,7 @@ const char kWebGpuPrelude[] = R"JSPRELUDE((function (g) {
   def(Q, 'onSubmittedWorkDone', function () { return Promise.resolve(); });
 
   // ------------------------------------------------------------------------------------------------------------------------------------ the canvas context
-  g.__make_gpu_context = function (kind, attrs) {
+  __make_gpu_context = function (kind, attrs) {
     var canvas = this;
     var ctx = Object.create(GPUCanvasContext.prototype);
     def(ctx, 'canvas', canvas);
@@ -633,7 +632,17 @@ const char kWebGpuPrelude[] = R"JSPRELUDE((function (g) {
     hide(ctx, '__w', 0); hide(ctx, '__h', 0);
     return ctx;
   };
-  Object.defineProperty(g, '__make_gpu_context', { enumerable: false });   // (the host's own: not among the properties a page lists)
+  // OffscreenCanvas.transferToImageBitmap() of a WebGPU canvas (WebGPU, "replace the drawing buffer"): the bitmap takes the current texture - presented
+  // into the canvas now if that has not happened yet - and the texture is destroyed; the next getCurrentTexture() gives a new one, transparent black.
+  // Without a current texture (none asked for since the last hand-over) the bitmap is transparent black.
+  // True: the canvas's bitmap now holds the texture (it is handed over); false: the bitmap is to be transparent black.
+  __gpu_hand_over = (function (c) {
+    if (!c || !c.__dev || !c.__tex) return false;
+    var drawn = c.__used ? __gpu_present(c.__dev.__id, c.__tex.__id, c.canvas, c.__alpha === 'premultiplied') : true;   // (presented: the bitmap has it)
+    op(c.__dev, 'destroyTexture', c.__tex.__id);
+    c.__tex = null; c.__used = false; c.__presented = false;
+    return !!drawn;
+  });
   var CC = GPUCanvasContext.prototype;
   def(CC, 'configure', function (config) {
     if (!config || !config.device) throw new TypeError("Failed to execute 'configure' on 'GPUCanvasContext': device is required.");

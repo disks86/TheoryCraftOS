@@ -641,7 +641,7 @@ NATIVE(worker_blob) {
 // __run_hook(name, ...arguments): calls the global function `name` (a timer task that DomBindings::schedule_hook makes).
 NATIVE(run_hook) {
   Value fn;
-  if (argc == 0 || !args[0].is_string() || !vm.get_named(Value::make_object(vm.global()), args[0].as_string()->view(), &fn) || !Vm::is_callable(fn)) return true;
+  if (argc == 0 || !args[0].is_string() || !vm.get_host_value(args[0].as_string()->view(), &fn) || !Vm::is_callable(fn)) return true;
   return vm.call(fn, Value(), args + 1, argc - 1, result);
 }
 

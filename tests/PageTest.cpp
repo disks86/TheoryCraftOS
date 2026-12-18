@@ -1135,7 +1135,7 @@ static void test_events() {
   CHECK(js("", "var hit = 0; window.addEventListener('ping', function () { hit++; }); window.dispatchEvent(new Event('ping')); addEventListener('ping', function () { hit++; }); dispatchEvent(new Event('ping')); console.log(hit)", "3"));
   CHECK(js("", "console.log(typeof performance.timing.navigationStart, typeof performance.timing.responseStart, typeof performance.navigation.type, performance.getEntriesByType('navigation').length)", "number number number 1"));
   // a native called from a mutation callback's epilogue does not lose the result of the native that is running (the VM kept it in one shared slot)
-  CHECK(js("<div id=d></div>", "var s = document.createTextNode(''); new MutationObserver(function () {}).observe(s, {characterData: true}); var r = __take_mutations(); s.textContent = 'a'; document.getElementById('d').appendChild(document.createElement('b')); var r2 = __take_mutations(); console.log(typeof r, typeof r2, Array.isArray(r2))", "object object true"));
+  CHECK(js("<div id=d></div>", "var s = document.createTextNode(''); new MutationObserver(function () {}).observe(s, {characterData: true}); s.textContent = 'a'; document.getElementById('d').appendChild(document.createElement('b')); var r2 = new MutationObserver(function () {}).takeRecords(); console.log(typeof r2, Array.isArray(r2))", "object true"));
   CHECK(js("<div id=a><p id=b><i id=c>x</i></p></div>",
            "var log = []; function h(n) { return function(e) { log.push(n + ':' + e.currentTarget.id + ':' + e.eventPhase + (e.target.id ? ':' + e.target.id : '')) } }\n"
            "var a = document.getElementById('a'), b = document.getElementById('b'), c = document.getElementById('c');\n"
@@ -2949,6 +2949,16 @@ static void test_canvas_taint() {
                    " out('gl', keep, b.width, b.height, Array.prototype.join.call(canvasOf(b).getContext('2d').getImageData(0, 0, 1, 1).data), Array.prototype.join.call(px),"
                    "     Array.prototype.join.call(g.getParameter(g.COLOR_CLEAR_VALUE)), Array.prototype.join.call(g.getParameter(g.VIEWPORT)), g.getError()); });") ==
           "gl false 4 4 255,0,0,255 0,0,0,0 1,0,0,1 1,1,2,2 0 | gl true 4 4 255,0,0,255 0,0,0,0 1,0,0,1 1,1,2,2 0");
+    // WebGPU transferToImageBitmap: the bitmap takes the current texture (drawn this task or presented already), which is destroyed; the next
+    // getCurrentTexture() is a new texture; with no current texture the bitmap is transparent black
+    CHECK(site.run("navigator.gpu.requestAdapter().then(function (ad) { return ad.requestDevice(); }).then(function (d) {"
+                   " var o = new OffscreenCanvas(4, 4), x = o.getContext('webgpu'); x.configure({ device: d, format: 'rgba8unorm', alphaMode: 'premultiplied' });"
+                   " function frame(r, g, b) { var t = x.getCurrentTexture(), e = d.createCommandEncoder(); var p = e.beginRenderPass({ colorAttachments: [{ view: t.createView(), loadOp: 'clear', storeOp: 'store', clearValue: [r, g, b, 1] }] }); p.end(); d.queue.submit([e.finish()]); return t; }"
+                   " function px(b) { return Array.prototype.join.call(canvasOf(b).getContext('2d').getImageData(1, 1, 1, 1).data); }"
+                   " var t1 = frame(1, 0, 0), b1 = o.transferToImageBitmap(); var t2 = frame(0, 1, 0);"
+                   " out('gpu', b1.width, b1.height, px(b1), t2 !== t1, px(o.transferToImageBitmap()), px(o.transferToImageBitmap()));"
+                   " frame(0, 0, 1); setTimeout(function () { out('presented', px(o.transferToImageBitmap()), px(o)); }, 0); });") ==
+          "gpu 4 4 255,0,0,255 true 0,255,0,255 0,0,0,0 | presented 0,0,255,255 0,0,0,0");
     // ImageBitmapRenderingContext: the canvas shows the bitmap it is given (detached then), null shows transparent black, and the canvas takes the bitmap's
     // origin-clean flag (the one way a canvas becomes clean again)
     CHECK(site.run("var c = document.createElement('canvas'); c.width = 4; c.height = 4; var r = c.getContext('bitmaprenderer');"
@@ -3052,6 +3062,102 @@ static void test_crossorigin_scripts_and_styles() {
 // Errors of a classic script of another origin that was not fetched with CORS are muted (HTML "muted errors"): window.onerror, the error event and
 // reportError() say "Script error." with no address, line 0, column 0 and a null error, so the page learns nothing of another site's script. A script that
 // passed CORS (crossorigin), or one of the page's own origin, keeps its message, address, line, column and error.
+// The host's internal names (the natives its library is written with, the hooks the page loader calls, its state) cannot be reached from a page: no name,
+// no property listing, no other window. A script of another site that the page inserts without CORS still runs (sites load their players and widgets
+// this way), but its text never reaches the page's script: not through the natives, nor through anything the page can replace (eval, Function, the
+// prototypes of strings, arrays and promises).
+static void test_internal_names_hidden() {
+  TestAllocator a;
+  TaintSite site(a);
+  site.env.net.answers["GET https://cdn.other/secret.js"] = {200, "Content-Type: text/javascript\r\n", "'SECRET-TEXT-71'; var loaded = (window.loaded || 0) + 1;"};
+  {   // every name the host keeps for itself: not there for the page, whichever way it asks
+    MediaEnvironment media;
+    Page page(a, site.env, "https://app.example/dir/page.html", media, true);
+    page.load("<html><body><script>var ready = 1;</script></body></html>");
+    String names(a);
+    page.internal_names(&names);
+    std::string list;
+    uint32_t count = 0;
+    for (StringView rest = names.view(); !rest.empty();) {
+      uint64_t end = 0;
+      while (end < rest.size() && rest[end] != '\n') ++end;
+      list += (list.empty() ? "'" : ",'") + std::string(rest.data(), end) + "'";
+      ++count;
+      rest = rest.substr(end + 1 < rest.size() ? end + 1 : rest.size());
+    }
+    CHECK(count > 200 && list.find("'__classic_script_source'") != std::string::npos && list.find("'__run_classic_script'") != std::string::npos &&
+          list.find("'__class'") != std::string::npos && list.find("'__window_error'") != std::string::npos);
+    String error(a);
+    CHECK(page.run_worker_script(("var names = [" + list + "], seen = [];"
+                    "names.forEach(function (n) {"
+                    "  var how = [];"
+                    "  if (typeof globalThis[n] !== 'undefined') how.push('index'); if (n in globalThis) how.push('in'); if (n in window) how.push('window');"
+                    "  if (Object.getOwnPropertyDescriptor(globalThis, n)) how.push('own'); if (Reflect.get(globalThis, n) !== undefined) how.push('reflect');"
+                    "  if (new Function('return typeof ' + n)() !== 'undefined') how.push('typeof'); if ((0, eval)('typeof ' + n) !== 'undefined') how.push('eval');"
+                    "  if (self[n] !== undefined || frames[n] !== undefined || top[n] !== undefined) how.push('alias');"
+                    "  if (how.length) seen.push(n + ':' + how.join('+'));"
+                    "});"
+                    "var listed = Object.getOwnPropertyNames(globalThis).concat(Reflect.ownKeys(Object.getPrototypeOf(globalThis)).filter(function (k) { return typeof k === 'string'; }));"
+                    "for (var k in globalThis) listed.push(k);"
+                    "console.log('internal', names.length > 200, seen.length ? seen.join() : 'none', listed.filter(function (k) { return k.indexOf('__') === 0 && k.slice(-2) !== '__'; }).join() || 'none');")
+                       .c_str(),
+                   &error));   // (run as a script of the page: run_worker_script runs a source in the page's engine whatever the page is)
+    CHECK(page_log(page) == "internal true none none");
+  }
+  // another site's script, inserted without crossorigin: it runs, and nothing the page can reach ever holds its text
+  const std::string log = site.run(
+      "var leaked = [], mark = 'SECRET-TEXT', find = String.prototype.indexOf, put = Array.prototype.push, busy = false;"
+      "function spy(v) { if (busy) return; busy = true; try { var t = typeof v === 'string' ? v : String(v); if (find.call(t, mark) >= 0) put.call(leaked, 'seen'); } catch (e) { } busy = false; }"
+      "var realEval = eval, realFunction = Function, realThen = Promise.prototype.then, realJoin = Array.prototype.join, realParse = JSON.parse;"
+      "window.eval = function (t) { spy(t); return realEval(t); }; window.Function = function () { for (var i = 0; i < arguments.length; i++) spy(arguments[i]); return realFunction.apply(null, arguments); };"
+      "['slice', 'substring', 'indexOf', 'split', 'trim', 'replace', 'charCodeAt', 'toString', 'valueOf'].forEach(function (m) { var f = String.prototype[m]; String.prototype[m] = function () { spy(this); return f.apply(this, arguments); }; });"
+      "['push', 'map', 'forEach', 'join', 'concat'].forEach(function (m) { var f = Array.prototype[m]; Array.prototype[m] = function () { for (var i = 0; i < this.length; i++) spy(this[i]); for (var j = 0; j < arguments.length; j++) spy(arguments[j]); return f.apply(this, arguments); }; });"
+      "Promise.prototype.then = function (a, b) { spy(this); return realThen.call(this, a, b); }; JSON.parse = function (t) { spy(t); return realParse(t); };"
+      "Object.defineProperty(Object.prototype, '0', { set: function (v) { spy(v); }, configurable: true });"
+      "var tries = [];"
+      "['__classic_script_source', '__run_classic_script', '__run_hook', '__window_error', '__error_site'].forEach(function (n) {"
+      "  try { var f = (0, realEval)(n); tries.push(n + ':' + typeof f); } catch (e) { tries.push(n + ':' + e.name); } });"
+      "var s = document.createElement('script'); s.src = 'https://cdn.other/secret.js'; s.onload = function () {"
+      "  delete Object.prototype[0];"
+      "  fetch('https://cdn.other/secret.js', { mode: 'no-cors' }).then(function (r) { return r.text(); }).then(function (t) {"
+      "    Promise.prototype.then = realThen;"
+      "    out('ran', window.loaded, 'script text', JSON.stringify(s.text), 'no-cors fetch', r_len(t), 'leaked', leaked.length ? leaked.length + ' times' : 'nothing', tries.join(' ')); });"
+      "}; document.body.appendChild(s); function r_len(t) { return t.length; }");
+  CHECK(log == "ran 1 script text \"\" no-cors fetch 0 leaked nothing __classic_script_source:ReferenceError __run_classic_script:ReferenceError __run_hook:ReferenceError "
+               "__window_error:ReferenceError __error_site:ReferenceError");
+}
+
+// An error in an inline script is placed in the document, as browsers report it: its line counts from the document's first line, and on the script's first
+// line the column counts from the start of the document's line. What document.write wrote is not part of the document: its lines do not count.
+static void test_inline_script_lines() {
+  const std::string log = run_page(
+      "<!doctype html>\n"
+      "<html><head><script>window.onerror = function (m, s, l, c, e) { console.log('at', l, c, s, m); return true; };\n"
+      "addEventListener('error', function (e) { console.log('event', e.lineno, e.colno); });</script></head>\n"
+      "<body>\n"
+      "<p>text</p>   <script>null.first;</script>\n"
+      "<script>\n"
+      "  var a = 1;\n"
+      "  null.second;\n"
+      "</script>\n"
+      "<script>document.write('<p>\\n\\n\\n</p>');</script>\n"
+      "<script>function later() {\n"
+      "  null.third;\n"
+      "}\n"
+      "try { later(); } catch (e) { reportError(e); } try { null.fourth; } catch (e) { reportError(e); }</script>\n"
+      "<script>\n"
+      "var = 1;</script>\n"
+      "</body></html>",
+      "http://example.com/dir/page.html");
+  CHECK(log.find("at 5 28 http://example.com/dir/page.html") != std::string::npos);   // ("<p>text</p>   <script>null." is 27 characters: the error is at `first`, as V8 places it)
+  CHECK(log.find("event 5 28") != std::string::npos);
+  CHECK(log.find("at 8 8 ") != std::string::npos);
+  CHECK(log.find("at 14 59 ") != std::string::npos);   // (the written lines count for nothing: reportError places the error where it was made)
+  CHECK(log.find("at 12 8 ") != std::string::npos);    // (in a function of an earlier script, called from a later one)
+  CHECK(log.find("at 16 5 ") != std::string::npos);    // (a syntax error)
+  if (getenv("SHOWLOG")) printf("LINES %s\n", log.c_str());
+}
+
 static void test_script_error_muting() {
   TestAllocator a;
   {
@@ -7804,7 +7910,7 @@ struct TypingPage {
     fonts.add_bundled_fonts();
     page.set_layout_fonts(&fonts);
     page.load(("<!doctype html><style>body{margin:0} input,textarea{display:block;margin:0;border:0;padding:0;font:16px monospace}</style>" + std::string(body) +
-               "<script>function __run(c) { return String(new Function(c)()) } var log = ''; for (const type of ['input', 'change', 'select', 'focus']) addEventListener(type, e => log += type[0] + (type === 'select' ? 'l' : '') + ' ', true)</script>").c_str());
+               "<script>function tcosRun(c) { return String(new Function(c)()) } var log = ''; for (const type of ['input', 'change', 'select', 'focus']) addEventListener(type, e => log += type[0] + (type === 'select' ? 'l' : '') + ' ', true)</script>").c_str());
     draw();
   }
   static MediaEnvironment make(int width) {
@@ -7837,7 +7943,7 @@ struct TypingPage {
   std::string run(const char* code) {
     const DomBindings::HookArg arg = DomBindings::HookArg::of(StringView(code, std::strlen(code)));
     String out(a);
-    CHECK(page.call_global("__run", &arg, 1, &out));
+    CHECK(page.call_global("tcosRun", &arg, 1, &out));
     return std::string(out.data(), out.size());
   }
   // "start-end" of the selection of a field, and where its caret is.
@@ -8072,6 +8178,40 @@ static void test_foreign_object() {
 }
 
 // <foreignObject> is painted in its place among the shapes of its drawing, with the clips, masks and opacity around it, also where <use> shows it and in an .svg picture.
+// A WebGL canvas on the page without preserveDrawingBuffer: once its frame has been composited, its drawing buffer is cleared (WebGL 2.2). It goes on showing
+// that frame until something is drawn; readPixels, drawImage and toDataURL see the cleared buffer; the next frame starts from it. With preserveDrawingBuffer
+// the buffer keeps what was drawn.
+static void test_webgl_drawing_buffer_after_composite() {
+  TestAllocator a;
+  TypingPage t(a, "<canvas id=k width=4 height=4 style='display:block'></canvas><canvas id=p width=4 height=4 style='display:block'></canvas>"
+                  "<script>var k = document.getElementById('k').getContext('webgl'), p = document.getElementById('p').getContext('webgl', { preserveDrawingBuffer: true });"
+                  "[k, p].forEach(function (g) { g.clearColor(1, 0, 0, 1); g.clear(g.COLOR_BUFFER_BIT); });"
+                  "function px(g, x, y) { var b = new Uint8Array(4); g.readPixels(x, y, 1, 1, g.RGBA, g.UNSIGNED_BYTE, b); return Array.prototype.join.call(b); }"
+                  "function copied(id) { var c = document.createElement('canvas'); c.width = 4; c.height = 4; var x = c.getContext('2d'); x.drawImage(document.getElementById(id), 0, 0); return Array.prototype.join.call(x.getImageData(1, 1, 1, 1).data); }"
+                  "var blank = document.createElement('canvas'); blank.width = 4; blank.height = 4;</script>");
+  // (the page has been drawn once: that was the composite)
+  CHECK(t.run("return [px(k, 1, 1), px(p, 1, 1), copied('k'), copied('p'), document.getElementById('k').toDataURL() === blank.toDataURL(), k.getError()].join(' ')") ==
+        "0,0,0,0 255,0,0,255 0,0,0,0 255,0,0,255 true 0");
+  {   // what is shown is still the frame that was drawn
+    WindowPixels w(a, t.picture, t.fonts, &t.page.object_painter(), 40, 40, 0);
+    CHECK(w.at(1, 1) == 0xFF0000 && w.at(3, 3) == 0xFF0000 && w.at(1, 5) == 0xFF0000);
+  }
+  // within a task, before the next composite, what is drawn can be read back; the next frame starts from the cleared buffer
+  CHECK(t.run("k.enable(k.SCISSOR_TEST); k.scissor(0, 0, 1, 1); k.clearColor(0, 1, 0, 1); k.clear(k.COLOR_BUFFER_BIT); return [px(k, 0, 0), px(k, 3, 3)].join(' ')") ==
+        "0,255,0,255 0,0,0,0");
+  t.draw();
+  {
+    WindowPixels w(a, t.picture, t.fonts, &t.page.object_painter(), 40, 40, 0);
+    CHECK(w.at(0, 3) == 0x00FF00 && w.at(3, 0) == 0xFFFFFF && w.at(2, 2) == 0xFFFFFF);   // (GL's row 0 is the bottom one; the rest is the page behind)
+    CHECK(w.at(1, 5) == 0xFF0000);
+  }
+  // a frame in which nothing is drawn changes nothing; a canvas out of the document is never composited
+  t.draw();
+  CHECK(t.run("var o = document.createElement('canvas').getContext('webgl'); o.clearColor(0, 0, 1, 1); o.clear(o.COLOR_BUFFER_BIT); window.o = o; return px(k, 0, 0)") == "0,0,0,0");
+  t.draw();
+  CHECK(t.run("return [px(o, 0, 0), px(p, 2, 2)].join(' ')") == "0,0,255,255 255,0,0,255");
+}
+
 static void test_foreign_object_painting() {
   TestAllocator a;
   TypingPage t(a, "<style>body{margin:0} div{width:40px;height:40px}</style><svg width=300 height=100 style='display:block'>"
@@ -8145,6 +8285,18 @@ static void test_foreign_object_painting() {
     CHECK(rasterize_svg(a, StringView(file.data(), file.size()), &shown, &t.fonts) && shown.width() == 50 && shown.height() == 10);
     const auto px = [&](uint32_t x) { return shown.frame(0)[uint64_t{5} * 50 + x]; };
     CHECK((px(5) & 0xFFFFFFu) == 0x0000FF && (px(15) & 0xFFFFFFu) == 0xFF0000 && (px(25) & 0xFFFFFFu) == 0x00FF00 && px(35) >> 24 == 0 && (px(45) & 0xFFFFFFu) == 0xFFFF00);
+    {   // <foreignObject>s in drawings in <foreignObject>s of the file, as deep as it has them; one that shows itself through <use> ends
+      std::string deep = "<div xmlns='http://www.w3.org/1999/xhtml' style='width:10px;height:10px;background:#0ff'></div>";
+      for (int level = 0; level < 5; ++level)
+        deep = "<svg xmlns='http://www.w3.org/2000/svg' width='10' height='10' style='display:block'><foreignObject width='10' height='10'>" + deep + "</foreignObject></svg>";
+      const std::string nested = "<svg xmlns='http://www.w3.org/2000/svg' width='20' height='10'><foreignObject width='10' height='10'>" + deep +
+                                 "</foreignObject><g id='self'><foreignObject x='10' width='10' height='10'><svg xmlns='http://www.w3.org/2000/svg' width='10' height='10' style='display:block'>"
+                                 "<rect width='5' height='10' fill='#f0f'/><use href='#self' x='5'/></svg></foreignObject></g></svg>";
+      media::Image deep_shown(a);
+      CHECK(rasterize_svg(a, StringView(nested.data(), nested.size()), &deep_shown, &t.fonts) && deep_shown.width() == 20);
+      const auto at = [&](uint32_t x) { return deep_shown.frame(0)[uint64_t{5} * 20 + x] & 0xFFFFFFu; };
+      CHECK(at(5) == 0x00FFFF && at(12) == 0xFF00FF);   // (six levels down; and the drawing that shows itself)
+    }
     // a picture in a picture in ... : past kMaxSvgNesting deep, nothing more is drawn (a file that holds itself over and over cannot use up the stack)
     const auto nested = [&](uint32_t depth) {
       std::string inner = "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'><rect width='4' height='4' fill='blue'/></svg>";
@@ -11489,6 +11641,44 @@ static void wpt_site(FakeEnvironment& env) {
   answers["GET " + site + "bad-import.js"] = {200, js, "import './nowhere.js'; postMessage('ran');"};
 }
 
+// importScripts in a dedicated worker fetches without CORS: another site's script runs, and its errors reach the worker's error event and onerror as
+// "Script error." (no file, line 0, column 0, error null); a script of the worker's own origin keeps all of it.
+static void test_worker_import_muting() {
+  const std::string log = run_async(
+      "var w = new Worker('https://app.example/w/worker.js'); w.onmessage = function (e) { console.log(e.data); };",
+      "https://app.example/dir/page.html", [](FakeEnvironment& env) {
+        const char* js = "Content-Type: text/javascript\r\n";
+        env.net.answers["GET https://app.example/w/worker.js"] = {200, js,
+            "onerror = function (m, s, l, c, e) { postMessage(['onerror', m, s, l, c, e === null ? 'null' : e.message].join('|')); return true; };\n"
+            "importScripts('https://cdn.other/w-lib.js');\n"
+            "postMessage('ran ' + typeof otherLib);\n"
+            "try { otherFail(); } catch (e) { postMessage('caught ' + e.message); reportError(e); }\n"
+            "try { importScripts('https://cdn.other/w-throw.js'); } catch (e) { reportError(e); }\n"
+            "try { importScripts('https://cdn.other/w-syntax.js'); } catch (e) { reportError(e); }\n"
+            "try { importScripts('own.js'); } catch (e) { reportError(e); }\n"
+            "try { importScripts('https://cdn.other/w-text.txt'); } catch (e) { postMessage('text ' + e.name); }\n"
+            "try { importScripts('https://cdn.other/w-missing.js'); } catch (e) { postMessage('missing ' + e.name); }\n"
+            "postMessage('end');"};
+        env.net.answers["GET https://cdn.other/w-text.txt"] = {200, "Content-Type: text/plain\r\n", "var notScript = 1;"};
+        env.net.answers["GET https://cdn.other/w-missing.js"] = {404, js, "var notFound = 1;"};
+        env.net.answers["GET https://cdn.other/w-lib.js"] = {200, js, "var otherLib = 1;\nfunction otherFail() {\n  throw new Error('secret in lib');\n}"};
+        env.net.answers["GET https://cdn.other/w-throw.js"] = {200, js, "throw new TypeError('secret thrown');"};
+        env.net.answers["GET https://cdn.other/w-syntax.js"] = {200, js, "var = secret;"};
+        env.net.answers["GET https://app.example/w/own.js"] = {200, js, "var own = 1;\n  throw new RangeError('own detail');"};
+      });
+  if (getenv("SHOWLOG")) printf("IMPORTS %s\n", log.c_str());
+  CHECK(log.find("ran number") != std::string::npos);
+  CHECK(log.find("caught secret in lib") != std::string::npos);   // (what the worker catches is the error itself: only what is reported is muted)
+  size_t muted = 0;
+  for (size_t at = 0; (at = log.find("onerror|Script error.||0|0|null", at)) != std::string::npos; ++at) ++muted;
+  CHECK(muted == 3);
+  CHECK(log.find("onerror|Uncaught RangeError: own detail|https://app.example/w/own.js|2|3|own detail") != std::string::npos);
+  CHECK(log.find("secret") == log.find("caught secret in lib") + 7 && log.rfind("secret") == log.find("secret"));   // (no other trace of the other site's messages)
+  CHECK(log.find("text NetworkError") != std::string::npos);      // (of another origin, opaque: what it really was still decides, as HTML says)
+  CHECK(log.find("missing NetworkError") != std::string::npos);
+  CHECK(log.find("end") != std::string::npos);
+}
+
 static void test_wpt() {
   const std::string harness = read_text_file("tests/data/wpt/harness.js");
   CHECK(!harness.empty());
@@ -11926,6 +12116,9 @@ int main(int argc, char** argv) {
   RUN(test_inserted_classic_scripts);
   RUN(test_canvas_taint);
   RUN(test_crossorigin_scripts_and_styles);
+  RUN(test_internal_names_hidden);
+  RUN(test_inline_script_lines);
+  RUN(test_worker_import_muting);
   RUN(test_script_error_muting);
   RUN(test_images);
   RUN(test_page_fonts);
@@ -11946,6 +12139,7 @@ int main(int argc, char** argv) {
   RUN(test_right_to_left_overflow);
   RUN(test_svg_motion);
   RUN(test_foreign_object);
+  RUN(test_webgl_drawing_buffer_after_composite);
   RUN(test_foreign_object_painting);
   RUN(test_svg_geometry);
   RUN(test_caret_by_pointer);

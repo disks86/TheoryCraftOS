@@ -393,11 +393,26 @@ bool SvgFileParts::lay_out() {
   paint::DisplayList list(allocator_);
   if (!paint::build_display_list(tree, paint_options, &list)) [[unlikely]] return false;
   if (!pictures_.paint(list, *fonts_, &objects, *doc)) [[unlikely]] return false;
+  shown_ = &pictures_;
   if (!objects.drew_parts()) return true;
-  // a drawing in the HTML has <foreignObject>s of its own: painted again, with the pictures of those from the first painting (one level deeper each time)
-  objects.set_parts(&pictures_);
-  if (!again_.paint(list, *fonts_, &objects, *doc)) [[unlikely]] return false;
-  shown_ = &again_;
+  // A drawing in the HTML has <foreignObject>s of its own: painted again, with the pictures of those from the painting before (one level deeper each
+  // time), until no picture changes. At most once per level of nesting in the file, as the page does (Page::render): a file that shows itself through
+  // <use> cannot keep it going. The two sets of pictures take turns: one is read while the other is painted.
+  const uint32_t rounds = PartPictures::nesting(list, *doc) + 1;
+  PartPictures* before = &pictures_;
+  PartPictures* next = &again_;
+  uint64_t was = pictures_.fingerprint();
+  for (uint32_t round = 1; round < rounds; ++round) {
+    objects.set_parts(before);
+    if (!next->paint(list, *fonts_, &objects, *doc)) [[unlikely]] return false;
+    shown_ = next;
+    const uint64_t now = next->fingerprint();
+    if (now == was) break;
+    was = now;
+    PartPictures* const spare = before;
+    before = next;
+    next = spare;
+  }
   return true;
 }
 

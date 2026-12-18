@@ -45,6 +45,7 @@ class ServiceWorkerHub final : public IServiceWorkerPersistence {
   struct Import {
     explicit Import(allocators::IAllocator& a) : url(a), source(a) {}
     String url, source;
+    bool muted = false;   // of another origin (imports are fetched without CORS): its errors are "Script error." to the worker
   };
 
   explicit ServiceWorkerHub(allocators::IAllocator& allocator);
@@ -167,7 +168,7 @@ class ServiceWorkerHub final : public IServiceWorkerPersistence {
   };
   void worker_answer(uint32_t worker, uint32_t token, FetchAnswer&& answer);
   // importScripts(): the source at `url` (from what the worker had when it was installed, else the network). False if it cannot be had.
-  bool worker_import(uint32_t worker, StringView url, String* source);
+  bool worker_import(uint32_t worker, StringView url, String* source, bool* muted);
   void worker_registration(uint32_t worker, String* json);
   void worker_update(uint32_t worker, String* json);
   bool worker_unregister(uint32_t worker);

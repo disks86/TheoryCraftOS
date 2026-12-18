@@ -3198,7 +3198,7 @@ NATIVE(date_ctor) {
   vm.define(d, vm.intern("__date"), Value::make_bool(true), kWritable);
   JsString* proto_name = vm.intern("__date_proto");
   Value proto;
-  vm.get(Value::make_object(vm.global()), proto_name, &proto);
+  vm.get(Value::make_object(vm.internals()), proto_name, &proto);
   if (proto.is_object()) d->proto = proto.as_object();
   *result = Value::make_object(d);
   return true;

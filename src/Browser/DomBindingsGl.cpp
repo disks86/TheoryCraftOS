@@ -30,10 +30,14 @@ namespace browser {
 namespace bind {
 
 struct GlEntry {
-  explicit GlEntry(allocators::IAllocator& a) : staging(a) {}
+  explicit GlEntry(allocators::IAllocator& a) : staging(a), blank(a) {}
   UniquePointer<webgl::GlContext> ctx;
   uint32_t serial = 0;
   List<uint32_t> staging;
+  List<uint32_t> blank;     // (gl_cleared_pixels: the cleared buffer's pixels, made when asked for)
+  bool preserve = false;    // preserveDrawingBuffer
+  bool drawn = false;       // something was presented since the last composite
+  bool cleared = false;     // the buffer was cleared after a composite, and nothing has been drawn since (the bitmap still shows the frame before)
 };
 
 struct GlState {
@@ -64,8 +68,10 @@ void present_entry(Vm& vm, GlEntry& e) {
   }
   const bool first = e.staging.count() == need;
   gpu::TouchBox box;
-  if (!gl.present(e.staging.view().data(), gl.width(), &box, false)) return;
+  if (!gl.present(e.staging.view().data(), gl.width(), &box, false)) return;   // (nothing drawn: what is shown stays)
   (void)first;
+  e.drawn = true;
+  e.cleared = false;
   PageObjects& objects = objs(vm);
   PageObjects::Lock lock(objects);
   CanvasBitmap* bm = objects.canvas(e.serial, gl.width(), gl.height());
@@ -230,6 +236,7 @@ NATIVE(gl_create) {
   UniquePointer<GlEntry> e = UniquePointer<GlEntry>::make(vm.allocator(), vm.allocator());
   if (!e) { *result = num_value(0); return true; }
   e->serial = n->serial;
+  e->preserve = at.preserve;
   e->ctx = UniquePointer<webgl::GlContext>::make(vm.allocator(), vm.allocator(), a.flag(1), w, h, at);
   if (!e->ctx || !e->ctx->valid()) { *result = num_value(0); return true; }
   c.gl->items.push_back(static_cast<UniquePointer<GlEntry>&&>(e));
@@ -733,6 +740,41 @@ void reset_gl_drawing_buffer(DomBindings::Impl& c, uint32_t serial) {
   if (!c.gl) return;
   for (const UniquePointer<GlEntry>& e : c.gl->items.view())
     if (e->serial == serial) e->ctx->reset_drawing_buffer();
+}
+
+void composite_gl(DomBindings::Impl& c) {
+  if (!c.gl) return;
+  for (const UniquePointer<GlEntry>& e : c.gl->items.view()) {
+    if (e->preserve || e->ctx->lost()) continue;
+    present_entry(c.vm, *e);   // (what was drawn in the task that ended is in the frame)
+    if (!e->drawn) continue;
+    const dom::Node* canvas = c.doc.by_serial(e->serial);
+    if (!canvas || !dom::is_connected(canvas)) continue;   // (an OffscreenCanvas, or a canvas out of the document, is never composited)
+    e->ctx->reset_drawing_buffer(false);
+    e->drawn = false;
+    e->cleared = true;
+  }
+}
+
+bool gl_cleared_pixels(DomBindings::Impl& c, uint32_t serial, ImageSource* out) {
+  if (!c.gl) return false;
+  for (const UniquePointer<GlEntry>& e : c.gl->items.view()) {
+    if (e->serial != serial || !e->cleared) continue;
+    const uint32_t w = e->ctx->width(), h = e->ctx->height();
+    const uint64_t need = uint64_t{w} * h;
+    const uint32_t value = e->ctx->attributes().alpha ? 0u : 0xFF000000u;
+    if (e->blank.count() != need || (need != 0 && e->blank[0] != value)) {
+      e->blank.clear();
+      if (!e->blank.reserve(need)) [[unlikely]] return false;
+      for (uint64_t i = 0; i < need; ++i) e->blank.push_back(value);
+    }
+    out->pixels = ArrayView<const uint32_t>(e->blank.view().data(), need);
+    out->width = w;
+    out->height = h;
+    out->pitch = w;
+    return true;
+  }
+  return false;
 }
 
 bool install_gl(DomBindings::Impl& c) {

@@ -111,12 +111,13 @@ Vm::Vm(allocators::IAllocator& allocator, IHost* host)
   iterator_proto_ = new_object(object_proto_);
   sentinel_ = new_object(object_proto_);
   global_ = new_object(object_proto_);
+  internals_ = new_object(nullptr);
   promise_proto_ = new_object(object_proto_);
   micro_ = new_array();
   rejections_ = new_array();
   error_protos_[0] = error_proto_;
   for (int i = 1; i < 5; ++i) error_protos_[i] = new_object(error_proto_);
-  ok_ = empty_ && global_ && error_protos_[4] && install_builtins(*this);
+  ok_ = empty_ && global_ && internals_ && error_protos_[4] && install_builtins(*this);
   if (!ok_) halted_ = true;
   jit_ = UniquePointer<VmJit>::make(allocator_, *this);
 }
@@ -770,7 +771,7 @@ JsObject* Vm::new_object(JsObject* proto) {
 
 JsObject* Vm::new_bigint(bool negative, StringView digits) {
   Value proto;
-  get_plain(global_, intern("__bigint_proto"), &proto);
+  get_plain(internals_, intern("__bigint_proto"), &proto);
   JsObject* b = new_object(proto.is_object() ? proto.as_object() : object_proto_);
   b->okind = ObjKind::BigInt;
   uint64_t skip = 0;
@@ -1606,7 +1607,7 @@ void Vm::mark_roots() {
   mark(promise_proto_);
   mark(micro_);
   mark(rejections_);
-  for (JsObject* o : {global_, object_proto_, function_proto_, array_proto_, string_proto_, number_proto_, boolean_proto_, symbol_proto_, error_proto_, iterator_proto_, sentinel_}) mark(o);
+  for (JsObject* o : {global_, internals_, object_proto_, function_proto_, array_proto_, string_proto_, number_proto_, boolean_proto_, symbol_proto_, error_proto_, iterator_proto_, sentinel_}) mark(o);
   for (int i = 0; i < 5; ++i) mark(error_protos_[i]);
   mark(eval_function_);
   mark(pending_eval_.env);
@@ -2042,7 +2043,7 @@ bool Vm::get_own(JsObject* o, JsString* key, Value* out) {
       JsObject* proto = new_plain();
       if (o->code->is_generator) {   // the objects a generator function makes inherit from the generator prototype
         Value generator_proto;
-        if (get_plain(global_, intern("__generator_proto"), &generator_proto) && generator_proto.is_object()) {
+        if (get_plain(internals_, intern("__generator_proto"), &generator_proto) && generator_proto.is_object()) {
           barrier(proto);
           proto->proto = generator_proto.as_object();
         }
@@ -2489,8 +2490,7 @@ JsObject* Vm::own_symbols(JsObject* o) {
 // The own property names of an ordinary object, in the order the language gives: integer indices ascending, then the rest as they were added.
 namespace {
 // The properties Map, Set and the weak collections mark an object with (__oid, __ws<n>, __wm<n>): not the page's, so not among the names it gets to see.
-// The same goes for what the host keeps on the global object for its own library (hidden properties called __something: the hooks the page loader
-// calls, the natives the library is written with): Object.getOwnPropertyNames(window) lists what a page can use, as in any browser.
+// (What the host keeps for its own library is not on the global object at all: see internals().)
 bool is_identity_key(StringView k) {
   if (k.equals("__oid") || k.equals("__listing") || k.equals("__shape") || k.equals("__values")) return true;
   if ((!k.starts_with("__ws") && !k.starts_with("__wm")) || k.size() == 4) return false;
@@ -2522,7 +2522,7 @@ void Vm::push_property_keys(JsObject* names, JsObject* o, bool enumerable) {
   for (uint64_t a = 0; a < indexed.count(); ++a) array_push(names, Value::make_string(o->props[indexed[a]].key));
   for (uint32_t i = 0; i < o->prop_count; ++i) {
     uint32_t n;
-    if (!o->props[i].key->symbol && ((o->props[i].flags & kEnumerable) != 0) == enumerable && !canonical_index(o->props[i].key->view(), &n) && (enumerable || (!is_identity_key(o->props[i].key->view()) && !(o == global_ && o->props[i].key->view().starts_with("__")))))
+    if (!o->props[i].key->symbol && ((o->props[i].flags & kEnumerable) != 0) == enumerable && !canonical_index(o->props[i].key->view(), &n) && (enumerable || !is_identity_key(o->props[i].key->view())))
       array_push(names, Value::make_string(o->props[i].key));
   }
 }
@@ -3359,6 +3359,12 @@ bool Vm::has_global(JsString* name) {
   return found;
 }
 
+bool Vm::lookup_internal(JsString* name, Value* out) {
+  // (one the host has not made here - a worker has no drawing natives - is undefined, as it was when the library read it off the global object)
+  if (!get_own(internals_, name, out)) *out = Value();
+  return true;
+}
+
 bool Vm::lookup_global(JsString* name, Value* out) {
   if (has_global(name)) return get(Value::make_object(global_), name, out);   // (read the way `window.name` is: a getter on the window is called)
   String message(allocator_);
@@ -3757,12 +3763,17 @@ reload:
       }
       case Opc::GetGlobal: {
         Value v;
-        CHECK(lookup_global(code->constants[static_cast<uint32_t>(in.a)].as_string(), &v));
+        CHECK(in.b == kInternalName ? lookup_internal(code->constants[static_cast<uint32_t>(in.a)].as_string(), &v)
+                                    : lookup_global(code->constants[static_cast<uint32_t>(in.a)].as_string(), &v));
         PUSH(v);
         break;
       }
       case Opc::SetGlobal: {
         JsString* name = code->constants[static_cast<uint32_t>(in.a)].as_string();
+        if (in.b == kInternalName) {   // (the host's own: always there to be written)
+          define(internals_, name, stack_[sp_ - 1], kWritable);
+          break;
+        }
         if (global_->host && global_->host->set) {
           const HostClass::Set r = host_set(global_, name, stack_[sp_ - 1]);
           if (r == HostClass::Set::Threw) THROW_PENDING();
@@ -3785,6 +3796,11 @@ reload:
       case Opc::TypeofGlobal: {
         JsString* name = code->constants[static_cast<uint32_t>(in.a)].as_string();
         Value v;
+        if (in.b == kInternalName) {
+          const bool own = get_own(internals_, name, &v);
+          PUSH(Value::make_string(intern(own ? type_of(v) : StringView("undefined"))));
+          break;
+        }
         const bool found = has_global(name);
         if (found) CHECK(get(Value::make_object(global_), name, &v));
         PUSH(Value::make_string(intern(found ? type_of(v) : StringView("undefined"))));
@@ -3793,7 +3809,8 @@ reload:
       case Opc::DeclareGlobal: {
         JsString* name = code->constants[static_cast<uint32_t>(in.a)].as_string();
         Value ignored;
-        if (!get_own(global_, name, &ignored)) define(global_, name, Value(), kDefaultFlags);
+        JsObject* where = in.b == kInternalName ? internals_ : global_;
+        if (!get_own(where, name, &ignored)) define(where, name, Value(), kDefaultFlags);
         break;
       }
       case Opc::GetProp: {

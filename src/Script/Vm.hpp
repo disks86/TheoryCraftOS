@@ -196,6 +196,13 @@ class Vm {
   // True if the script function that is running (the one that called the native) is the host's own.
   bool in_library_code() const { return frames_.count() > 0 && frames_[frames_.count() - 1].code->library; }
   bool get_named(const Value& base, StringView name, Value* out) { return get(base, intern(name), out); }
+  // The host's own names (see internals()): a literal "__name" asked of the global object is looked up in the internals instead. A name that is not a
+  // literal (one a page could have chosen: an id, an attribute) is never redirected.
+  template <uint64_t N>
+  bool get_named(const Value& base, const char (&name)[N], Value* out) {
+    const StringView n(name, N - 1);
+    return get(base.is_object() && base.as_object() == global_ && is_internal_name(n) ? Value::make_object(internals_) : base, intern(n), out);
+  }
   // Property of an object itself (no prototype chain): false if it has none.
   bool get_own(JsObject* object, JsString* key, Value* out);
   bool has_property(JsObject* object, JsString* key);
@@ -208,6 +215,29 @@ class Vm {
   void define_accessor(JsObject* object, JsString* key, const Value& getter, const Value& setter, uint8_t flags = kEnumerable);
   void define_named(JsObject* object, StringView name, const Value& value, uint8_t flags = kDefaultFlags) { define(object, intern(name), value, flags); }
   void define_native(JsObject* object, StringView name, NativeFn fn, uint32_t arity);
+  template <uint64_t N>
+  void define_named(JsObject* object, const char (&name)[N], const Value& value, uint8_t flags = kDefaultFlags) {
+    define(host_object(object, StringView(name, N - 1)), intern(StringView(name, N - 1)), value, flags);
+  }
+  template <uint64_t N>
+  void define_native(JsObject* object, const char (&name)[N], NativeFn fn, uint32_t arity) {
+    define_native(host_object(object, StringView(name, N - 1)), StringView(name, N - 1), fn, arity);
+  }
+  // The host's internals: the natives and hooks its own library (the preludes, the standard library in script) is written with, the state it keeps, and
+  // the helpers the parser calls in the code it writes (classes, templates, destructuring, modules). They are not on the global object, so a page cannot
+  // reach them by any name (typeof, in, getOwnPropertyNames, globalThis[...]): only code compiled as library code, and the calls the parser makes itself,
+  // read and write them (GetGlobal / SetGlobal / TypeofGlobal / DeclareGlobal with b == kInternalName). Names: "__x", not ending in "__" (those are
+  // the page's own: __proto__, __defineGetter__ ...).
+  JsObject* internals() { return internals_; }
+  static bool is_internal_name(StringView n) { return n.size() > 2 && n[0] == '_' && n[1] == '_' && !(n.size() >= 4 && n[n.size() - 1] == '_' && n[n.size() - 2] == '_'); }
+  // The object a literal name is defined on from C++: the internals for an internal name asked of the global object.
+  JsObject* host_object(JsObject* object, StringView name) { return object == global_ && is_internal_name(name) ? internals_ : object; }
+  static constexpr uint8_t kInternalName = 1;
+  // A function or value the host asks for by a name it was given (a hook, a timer task): an internal name in the internals, any other on the global object.
+  bool get_host_value(StringView name, Value* out) {
+    if (is_internal_name(name)) return get_own(internals_, intern(name), out);
+    return get(Value::make_object(global_), intern(name), out);
+  }
   // Direct eval: the instruction before the Call of `eval(...)` leaves here where it was called from, and the eval function takes it (take_pending_eval).
   struct PendingEval {
     FunctionCode* code = nullptr;
@@ -515,6 +545,7 @@ class Vm {
   bool spread_into(JsObject* array, const Value& iterable);
   bool has_global(JsString* name);
   bool lookup_global(JsString* name, Value* out);
+  bool lookup_internal(JsString* name, Value* out);   // (see internals())
   bool push(const Value& v);
   // async functions
   struct Coroutine;
@@ -623,6 +654,7 @@ class Vm {
   void* sweep_user_ = nullptr;
   Value extra_root_;    // a value the collector must keep while native code that is not in a frame holds it (see Engine::call_guarded)
   Value iter_return_;   // the value an iterator finished with (done: true, value: ...): what `yield*` evaluates to
+  JsObject* internals_ = nullptr;   // (see internals())
   JsObject *global_ = nullptr, *object_proto_ = nullptr, *array_proto_ = nullptr, *function_proto_ = nullptr, *string_proto_ = nullptr, *number_proto_ = nullptr,
            *boolean_proto_ = nullptr, *symbol_proto_ = nullptr, *error_proto_ = nullptr, *iterator_proto_ = nullptr, *sentinel_ = nullptr;
   JsObject* error_protos_[5] = {};

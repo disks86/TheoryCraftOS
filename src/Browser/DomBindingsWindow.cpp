@@ -495,6 +495,37 @@ NATIVE(node_clips_native) {   // (IntersectionObserver: does an ancestor's box c
   return true;
 }
 
+// __worker_import_source(address): [text, CORS-same-origin] of a script that a classic worker's importScripts() asks for (HTML, "fetch a classic worker-imported
+// script": no-cors, credentials included, destination script), or null for a network error: a failed request, a status that is not 2xx, or a type that is not
+// JavaScript. Of another origin the answer is opaque, and those checks look at what it really was (NetResponse::unsafe_status); its text goes only to the
+// prelude, which runs it with its errors muted. (An opaque answer a service worker handed over carries no status or type: its body is taken as it is.)
+NATIVE(worker_import_source) {
+  (void)self;
+  DomBindings::Impl& c = impl(vm);
+  String address(vm.allocator());
+  if (!arg_text(vm, arg_at(args, argc, 0), &address)) return false;
+  FetchOptions options;
+  options.url = address.view();
+  options.mode = FetchOptions::Mode::NoCors;
+  options.credentials = FetchOptions::Credentials::Include;
+  options.page_address = c.host.address();
+  options.now_ms = vm.host() ? vm.host()->now_ms() : 0;
+  NetResponse response(vm.allocator());
+  *result = Value::make_null();
+  if (!c.host.http_request(options, &response)) return true;
+  c.host.http_answered(response);
+  const bool handed_over = response.opaque && response.unsafe_status == 0;
+  const uint32_t status = response.opaque ? response.unsafe_status : response.status;
+  StringView type = response.unsafe_content_type.view();
+  if (!response.opaque && !header_value(response.headers.view(), "Content-Type", &type)) type = StringView();
+  if (!handed_over && (status < 200 || status > 299 || (!type.empty() && !is_script_type(type)))) return true;
+  JsObject* pair = vm.new_array(2);
+  *result = Value::make_object(pair);
+  vm.array_push(pair, str_value(vm, StringView(response.body.view())));
+  vm.array_push(pair, bool_value(element_answer_clean(response)));
+  return true;
+}
+
 // __classic_script_source(address): [text, CORS-same-origin] of a classic script element's src, fetched without CORS like the parser's scripts; null if it
 // failed.
 NATIVE(classic_script_source) {
@@ -828,7 +859,7 @@ NATIVE(console_time) {
   String key(vm.allocator());
   key.append("__time_");
   key.append(label.view());
-  vm.define(vm.global(), vm.intern(key.view()), num_value(vm.clock_ms()), 0);
+  vm.define(vm.internals(), vm.intern(key.view()), num_value(vm.clock_ms()), 0);   // (the host's own: see Vm::internals())
   return true;
 }
 
@@ -839,14 +870,14 @@ bool console_time_report(Vm& vm, const Value* args, uint32_t argc, bool end) {
   key.append("__time_");
   key.append(label.view());
   Value start;
-  if (!vm.get_plain(vm.global(), vm.intern(key.view()), &start) || !start.is_number()) return true;
+  if (!vm.get_plain(vm.internals(), vm.intern(key.view()), &start) || !start.is_number()) return true;
   String text(vm.allocator());
   text.append(label.view());
   text.append(": ");
   text.append_uint(static_cast<uint64_t>(vm.clock_ms() - start.u.number));
   text.append("ms");
   if (vm.host()) vm.host()->console(0, text.view());
-  if (end) vm.delete_property(vm.global(), vm.intern(key.view()));
+  if (end) vm.delete_property(vm.internals(), vm.intern(key.view()));
   return true;
 }
 NATIVE(console_time_end) { return console_time_report(vm, args, argc, true); }
@@ -859,8 +890,8 @@ NATIVE(console_count) {
   key.append("__count_");
   key.append(label.view());
   Value n;
-  const double next = (vm.get_plain(vm.global(), vm.intern(key.view()), &n) && n.is_number() ? n.u.number : 0) + 1;
-  vm.define(vm.global(), vm.intern(key.view()), num_value(next), 0);
+  const double next = (vm.get_plain(vm.internals(), vm.intern(key.view()), &n) && n.is_number() ? n.u.number : 0) + 1;
+  vm.define(vm.internals(), vm.intern(key.view()), num_value(next), 0);
   String text(vm.allocator());
   text.append(label.view());
   text.append(": ");
@@ -1425,6 +1456,7 @@ bool install_window(DomBindings::Impl& c) {
   vm.define_native(g, "__bounds", node_page_bounds, 1);
   vm.define_native(g, "__clips", node_clips_native, 1);
   vm.define_native(g, "__classic_script_source", classic_script_source, 1);
+  vm.define_native(g, "__worker_import_source", worker_import_source, 1);
   vm.define_native(g, "__run_classic_script", run_classic_script, 3);
   vm.define_native(g, "__error_site", error_site, 1);
   vm.define_native(g, "__layout_ready", layout_ready_native, 0);

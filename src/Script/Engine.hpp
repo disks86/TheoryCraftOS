@@ -29,6 +29,7 @@
 // Globals persist from one run() to the next, so the scripts of a page share them. A script is stopped (with an error) when it runs more than the
 // instruction budget or uses more than the memory limit; the engine is then usable again for the next script.
 #pragma once
+#include "Script/Ast.hpp"
 #include "Script/Vm.hpp"
 
 namespace script {
@@ -45,7 +46,7 @@ class Engine {
   // Compiles and runs a script. False with *error ("TypeError: x is not a function", "SyntaxError: ... (line 3)") if it could not be compiled or
   // threw. `result` (may be null) gets the value of the last expression statement as text.
   // `script` (Vm::add_script) is the script the code belongs to, for the place of its errors (0: none).
-  bool run(StringView source, String* error, String* result = nullptr, uint32_t script = 0);
+  bool run(StringView source, String* error, String* result = nullptr, uint32_t script = 0, SourceOrigin origin = SourceOrigin());
   // After a run() that failed: did the script not compile (true), or did it throw as it ran (false)?
   bool compile_failed() const { return compile_failed_; }
   // The same for library code that the host runs before the page's scripts: the document is not looked at afterwards (reading its title would build parts of it).
@@ -68,7 +69,7 @@ class Engine {
   uint32_t fire_event(StringView type, String* error);
 
  private:
-  bool run_here(StringView source, String* error, String* result, Value* value = nullptr, bool sync = true, bool library = false, uint32_t script = 0);
+  bool run_here(StringView source, String* error, String* result, Value* value = nullptr, bool sync = true, bool library = false, uint32_t script = 0, SourceOrigin origin = SourceOrigin());
   uint32_t run_timers_here(double now_ms, bool ahead, uint32_t max, String* error);
   uint32_t fire_event_here(StringView type, String* error);
   void sync_document();

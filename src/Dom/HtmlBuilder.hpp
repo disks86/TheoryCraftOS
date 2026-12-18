@@ -41,6 +41,13 @@ class IScriptRunner {
   virtual bool defer(Node* script, uint32_t index) { (void)script; (void)index; return false; }
   // Runs one script (`script` is its element, already in the tree). What it wrote with document.write is appended to *written.
   virtual void run(Node* script, StringView source, String* written) = 0;
+  // The same for an inline script whose text starts at `line` (from 1) and `column` (from 0, in UTF-16 units) of the document, so that its errors are placed
+  // in the document as browsers place them. The default runs it as run() does.
+  virtual void run_inline(Node* script, StringView source, String* written, uint32_t line, uint32_t column) {
+    (void)line;
+    (void)column;
+    run(script, source, written);
+  }
 
  protected:
   IScriptRunner() = default;

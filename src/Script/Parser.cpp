@@ -95,6 +95,13 @@ class Parser {
   };
 
   Parser(StringView source, Arena& arena, String* error) : src_(source), arena_(arena), error_(error), scratch_(arena.allocator()) {}
+  // The script starts at `origin` in its file (see SourceOrigin).
+  void set_origin(SourceOrigin origin) {
+    line_ = origin.line == 0 ? 1 : origin.line;
+    first_column_ = origin.column;
+    first_line_end_ = 0;
+    while (first_line_end_ < src_.size() && src_[first_line_end_] != '\n') ++first_line_end_;
+  }
   // Where the syntax error is (after program() failed).
   uint32_t fail_line() const { return fail_line_; }
   uint32_t fail_column() const { return fail_column_; }
@@ -137,7 +144,7 @@ class Parser {
       const ExportEntry& e = exports_[i];
       Node* call = nullptr;
       if (e.kind == ExportEntry::Star) {
-        call = new_call(new_ident("__export_star"), {new_ident("__exports"), deps_index(e.request)});
+        call = new_call(new_ident("%__export_star"), {new_ident("%exports"), deps_index(e.request)});
       } else {
         Node* value = nullptr;
         if (e.kind == ExportEntry::Local) value = new_ident(e.local);
@@ -153,7 +160,7 @@ class Parser {
         if (!getter || !value) return nullptr;
         getter->flags = kFlagArrow | kFlagExprBody;
         getter->a = value;
-        call = new_call(new_ident("__export_get"), {new_ident("__exports"), new_string(e.exported), getter});
+        call = new_call(new_ident("%__export_get"), {new_ident("%exports"), new_string(e.exported), getter});
       }
       if (!call) return nullptr;
       Node* st = new_statement(call);
@@ -168,7 +175,7 @@ class Parser {
     fn->flags = kFlagAsync | kFlagStrict;   // (module code is strict)
     fn->a = body;
     Node** params = &fn->list;
-    for (const char* name : {"__deps", "__exports", "import.meta"}) {
+    for (const char* name : {"%deps", "%exports", "import.meta"}) {
       Node* p = new_ident(name);
       if (!p) return nullptr;
       *params = p;
@@ -332,7 +339,7 @@ class Parser {
       const uint32_t width = (c & 0xC0u) == 0x80u ? 0u : c >= 0xF0u ? 2u : 1u;   // (continuation bytes add nothing; outside the BMP a pair of units)
       column_ = c == '\n' ? 0u : column_ + width;
     }
-    return column_ + 1;
+    return column_ + 1 + (at <= first_line_end_ ? first_column_ : 0u);   // (the first line goes on from where the script starts in its file)
   }
 
   void next() {
@@ -699,7 +706,7 @@ class Parser {
     Node* number = make(NodeKind::Number);
     if (!index || !number) [[unlikely]] return nullptr;
     number->number = request;
-    index->a = new_ident("__deps");
+    index->a = new_ident("%deps");
     index->b = number;
     return index->a ? index : nullptr;
   }
@@ -1199,7 +1206,7 @@ class Parser {
     if (!a || !operand) return nullptr;
     if (in_async_generator_) {
       a->op = Op::Yield;
-      a->a = new_call(new_ident("__aw"), {operand});
+      a->a = new_call(new_ident("%__aw"), {operand});
       return a->a ? a : nullptr;
     }
     a->op = Op::Await;
@@ -1222,7 +1229,7 @@ class Parser {
     if (!block_node || !for_node || !body || !guard || !stop || !done || !awaited) return nullptr;
     guard->a = done;
     guard->b = stop;
-    Node* make_iterator = new_var(iterator, new_call(new_ident("__async_iter"), {loop->b}));
+    Node* make_iterator = new_var(iterator, new_call(new_ident("%__async_iter"), {loop->b}));
     Node* read_step = new_var(step, awaited);
     if (!make_iterator || !read_step) return nullptr;
     read_step->var_kind = VarKind::Const;
@@ -1410,7 +1417,7 @@ class Parser {
     inner->flags = kFlagGenerator | kFlagExpression;
     inner->a = f->a;
     Node* apply = new_call(new_member(inner, "apply"), {self, new_ident("arguments")});
-    Node* wrapped = apply ? new_call(new_ident("__async_gen"), {apply}) : nullptr;
+    Node* wrapped = apply ? new_call(new_ident("%__async_gen"), {apply}) : nullptr;
     if (!wrapped) return false;
     ret->a = wrapped;
     body->list = ret;
@@ -1811,7 +1818,7 @@ class Parser {
       Node* operand = unary();
       if (!operand) return nullptr;
       y->op = Op::Yield;
-      y->a = new_call(new_ident("__aw"), {operand});
+      y->a = new_call(new_ident("%__aw"), {operand});
       return y->a ? y : nullptr;
     }
     if (op != Op::None) {
@@ -1971,7 +1978,7 @@ class Parser {
           else ++wanted;
         }
         Node* count = number_node(has_rest ? -1 : static_cast<double>(wanted));
-        Node* call = new_call(new_ident("__to_array"), {value, count});
+        Node* call = new_call(new_ident("%__to_array"), {value, count});
         if (!call || !bind_temp(t, call, statements, sink)) return false;
         uint32_t index = 0;
         for (Node* e = pattern->list; e; e = e->next, ++index) {
@@ -1998,14 +2005,14 @@ class Parser {
       }
       case NodeKind::ObjectLit: {
         const StringView t = temp_name("%t");
-        Node* call = new_call(new_ident("__req_object"), {value});
+        Node* call = new_call(new_ident("%__req_object"), {value});
         if (!call || !bind_temp(t, call, statements, sink)) return false;
         Node* keys = make(NodeKind::ArrayLit);   // the names taken so far, for a rest element
         Node** key_tail = &keys->list;
         if (!keys) [[unlikely]] return false;
         for (Node* p = pattern->list; p; p = p->next) {
           if (p->kind == NodeKind::Spread) {
-            Node* rest = new_call(new_ident("__rest"), {new_ident(t), keys});
+            Node* rest = new_call(new_ident("%__rest"), {new_ident(t), keys});
             return rest && destructure(p->a, rest, statements, sink);
           }
           Node* source;
@@ -2240,7 +2247,7 @@ class Parser {
         m->value = f;
         if (is_constructor) {
           if (!class_super_.empty()) {   // __this_pending(this) first: `this` is not usable until super(...) is called
-            Node* pending = new_statement(new_call(new_ident("__this_pending"), {make(NodeKind::This)}));
+            Node* pending = new_statement(new_call(new_ident("%__this_pending"), {make(NodeKind::This)}));
             if (!pending) return nullptr;
             pending->next = f->a->list;
             f->a->list = pending;
@@ -2286,7 +2293,7 @@ class Parser {
         if (!spread->a || !self) return nullptr;
         ctor->list = rest;
         ctor->flags |= kFlagRest;
-        body->list = new_statement(new_call(new_ident("__super_init"), {new_ident("%S"), self, spread}));
+        body->list = new_statement(new_call(new_ident("%__super_init"), {new_ident("%S"), self, spread}));
         if (!body->list) return nullptr;
       }
     }
@@ -2297,7 +2304,7 @@ class Parser {
       Node* target = make(NodeKind::Ident);
       if (!target) [[unlikely]] return nullptr;
       target->text = "new.target";
-      Node* check = new_statement(new_call(new_ident("__class_check"), {target, new_string(cname)}));
+      Node* check = new_statement(new_call(new_ident("%__class_check"), {target, new_string(cname)}));
       if (!check) return nullptr;
       check->next = ctor->a->list;
       ctor->a->list = check;
@@ -2314,7 +2321,7 @@ class Parser {
       Node* statement;
       if (m->is_private) {
         Node* self2 = make(NodeKind::This);
-        statement = new_statement(new_call(new_ident("__def"), {self2, m->key, init, number_node(3)}));
+        statement = new_statement(new_call(new_ident("%__def"), {self2, m->key, init, number_node(3)}));
       } else {
         Node* target = make(m->computed ? NodeKind::Index : NodeKind::Member);
         Node* assign = make(NodeKind::Assign);
@@ -2336,7 +2343,7 @@ class Parser {
       if (parent) {   // after the statement that calls super
         for (Node** p = &ctor->a->list; *p; p = &(*p)->next) {
           Node* s = *p;
-          if (s->kind == NodeKind::ExprStmt && s->a && s->a->kind == NodeKind::Call && s->a->a && s->a->a->kind == NodeKind::Ident && s->a->a->text.equals("__super_init")) {
+          if (s->kind == NodeKind::ExprStmt && s->a && s->a->kind == NodeKind::Call && s->a->a && s->a->a->kind == NodeKind::Ident && s->a->a->text.equals("%__super_init")) {
             at = &s->next;
             break;
           }
@@ -2363,7 +2370,7 @@ class Parser {
     if (!add(new_var(cname, ctor))) return nullptr;
     Node* parent_ref = parent ? new_ident("%S") : make(NodeKind::Ident);
     if (!parent) parent_ref->text = "undefined";
-    if (!add(new_var("%P", new_call(new_ident("__class"), {new_ident(cname), parent_ref})))) return nullptr;
+    if (!add(new_var("%P", new_call(new_ident("%__class"), {new_ident(cname), parent_ref})))) return nullptr;
     for (ClassMember* m = first; m; m = m->next) {
       if (m->is_block) {
         if (!add(new_statement(new_call(new_member(m->value, "call"), {new_ident(cname)})))) return nullptr;
@@ -2375,7 +2382,7 @@ class Parser {
         Node* init = m->value ? m->value : new_ident("undefined");
         Node* statement;
         if (m->is_private) {
-          statement = new_statement(new_call(new_ident("__def"), {target, m->key, init, number_node(3)}));
+          statement = new_statement(new_call(new_ident("%__def"), {target, m->key, init, number_node(3)}));
         } else {
           Node* member = make(m->computed ? NodeKind::Index : NodeKind::Member);
           Node* assign = make(NodeKind::Assign);
@@ -2391,7 +2398,7 @@ class Parser {
         if (!add(statement)) return nullptr;
         continue;
       }
-      if (!add(new_statement(new_call(new_ident("__def"), {target, m->key, m->value, number_node(m->accessor)})))) return nullptr;
+      if (!add(new_statement(new_call(new_ident("%__def"), {target, m->key, m->value, number_node(m->accessor)})))) return nullptr;
     }
     Node* ret = make(NodeKind::Return);
     if (!ret) [[unlikely]] return nullptr;
@@ -2417,7 +2424,7 @@ class Parser {
     if (!self) [[unlikely]] return nullptr;
     if (class_super_.empty()) [[unlikely]] {   // in a method of an object literal: super.name looks in the prototype of the object (the literal is wrapped in a function that names it, see object_literal)
       object_super_used_ = true;
-      Node* base = new_call(new_ident("__proto_of"), {new_ident(object_super_)});
+      Node* base = new_call(new_ident("%__proto_of"), {new_ident(object_super_)});
       if (!base) return nullptr;
       if (accept(T::Dot)) {
         if (!is(T::Ident)) [[unlikely]] return null_fail("Unexpected token");
@@ -2441,7 +2448,7 @@ class Parser {
     if (is(T::LParen)) {
       Node* call = make(NodeKind::Call);
       if (!call) [[unlikely]] return nullptr;
-      call->a = new_ident("__super_init");
+      call->a = new_ident("%__super_init");
       Node* parent = new_ident(class_super_);
       if (!call->a || !parent) return nullptr;
       parent->next = self;
@@ -2524,7 +2531,7 @@ class Parser {
     Node* helper_name = make(NodeKind::Ident);
     Node* call = make(NodeKind::Call);
     if (!cooked || !raw || !helper || !helper_name || !call) [[unlikely]] return nullptr;
-    helper_name->text = "__template";
+    helper_name->text = "%__template";
     Node** cooked_tail = &cooked->list;
     Node* expressions = nullptr;
     Node** expression_tail = &expressions;
@@ -2725,7 +2732,7 @@ class Parser {
     if (w.equals("this")) {
       Node* n = make(NodeKind::This);
       next();
-      if (check_this_ && n) return new_call(new_ident("__this_check"), {n});
+      if (check_this_ && n) return new_call(new_ident("%__this_check"), {n});
       return n;
     }
     if (w.equals("null")) {
@@ -2768,8 +2775,8 @@ class Parser {
     }
     if (!expect(T::RParen, "Unexpected token")) return nullptr;
     Node* referrer = module_ ? new_member(new_ident("import.meta"), "url") : new_ident("undefined");
-    if (options) return new_call(new_ident("__dynamic_import"), {specifier, referrer, options});
-    return new_call(new_ident("__dynamic_import"), {specifier, referrer});
+    if (options) return new_call(new_ident("%__dynamic_import"), {specifier, referrer, options});
+    return new_call(new_ident("%__dynamic_import"), {specifier, referrer});
   }
 
   Node* array_literal() {
@@ -3008,6 +3015,8 @@ class Parser {
   uint32_t line_ = 1;
   uint64_t column_pos_ = 0;           // (column_at: the place last asked about, and its column counted from 0)
   uint32_t column_ = 0;
+  uint32_t first_column_ = 0;         // (set_origin: the columns of the first line, which ends at first_line_end_, start there)
+  uint64_t first_line_end_ = 0;
   Token cur_;
   bool lenient_escapes_ = false;   // inside a tagged template an invalid escape is allowed: the cooked string is undefined
   StringView object_super_;   // while an object literal is parsed: the variable that will hold it (for super.name in its methods), empty outside
@@ -3036,8 +3045,9 @@ Node* parse_module(StringView source, Arena& arena, String* error, ModuleRequest
   return parser.module_program(requests);
 }
 
-Node* parse_program(StringView source, Arena& arena, String* error, uint32_t* error_line, uint32_t* error_column) {
+Node* parse_program(StringView source, Arena& arena, String* error, uint32_t* error_line, uint32_t* error_column, SourceOrigin origin) {
   Parser parser(source, arena, error);
+  parser.set_origin(origin);
   Node* program = parser.program();
   if (!program) {
     if (error_line) *error_line = parser.fail_line();

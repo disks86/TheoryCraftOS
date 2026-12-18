@@ -317,6 +317,22 @@ class Compiler {
     return pos() - 1;
   }
   uint32_t emit(Opc op, int32_t a = 0) { return emit(op, a, 0, line_); }
+  // A global name that is the host's own (Vm::internals()): one the parser wrote for a call it makes itself ("%__class": no source can spell it), or a
+  // "__name" in the host's library code. A page's "__name" is an ordinary global.
+  bool internal_name(StringView name, StringView* key) const {
+    if (name.size() > 3 && name[0] == '%' && name[1] == '_' && name[2] == '_') {
+      *key = name.substr(1);
+      return true;
+    }
+    *key = name;
+    return library_ && Vm::is_internal_name(name);
+  }
+  // GetGlobal / SetGlobal / TypeofGlobal / DeclareGlobal of a name, in the internals when it is one of those
+  uint32_t emit_global(Opc op, StringView name, uint32_t line) {
+    StringView key;
+    const bool internal = internal_name(name, &key);
+    return emit(op, static_cast<int32_t>(constant_string(key)), internal ? Vm::kInternalName : 0, line);
+  }
   void patch(uint32_t instr) {
     if (instr < cur_->code->code.count()) cur_->code->code[instr].a = static_cast<int32_t>(pos());
   }
@@ -556,7 +572,7 @@ class Compiler {
       return;
     }
     if (cur_->is_global) {
-      emit(Opc::DeclareGlobal, static_cast<int32_t>(constant_string(name)));
+      emit_global(Opc::DeclareGlobal, name, line_);
       return;
     }
     // function-level bindings go first so that block variables of the same name shadow them
@@ -687,7 +703,7 @@ class Compiler {
     } else if (name.equals("undefined")) {
       emit(Opc::PushUndef);
     } else {
-      emit(Opc::GetGlobal, static_cast<int32_t>(constant_string(name)), 0, line);
+      emit_global(Opc::GetGlobal, name, line);
     }
   }
   // Stores the value on the top of the stack into a name, leaving the value there.
@@ -711,7 +727,7 @@ class Compiler {
         else if (resolved_lexical_) cur_->code->code[at].unused = checked_mark(name);
       }
     } else {
-      emit(Opc::SetGlobal, static_cast<int32_t>(constant_string(name)), 0, line);
+      emit_global(Opc::SetGlobal, name, line);
     }
   }
 
@@ -1608,7 +1624,7 @@ class Compiler {
           }
         }
         if (n->a->kind == NodeKind::Ident && !resolve(n->a->text, &depth, &slot) && !n->a->text.equals("undefined")) {
-          emit(Opc::TypeofGlobal, static_cast<int32_t>(constant_string(n->a->text)), 0, n->line);
+          emit_global(Opc::TypeofGlobal, n->a->text, n->line);
         } else {
           expression(n->a);
           emit(Opc::Typeof);

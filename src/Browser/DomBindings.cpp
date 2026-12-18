@@ -273,7 +273,7 @@ bool DomBindings::dispatch(dom::Node* target, StringView type, const EventInit& 
 bool DomBindings::call_hook(StringView name, const HookArg* args, uint32_t count, String* result) {
   Impl& c = *impl_;
   Value fn;
-  if (!vm_.get_named(Value::make_object(vm_.global()), name, &fn) || !Vm::is_callable(fn)) return false;
+  if (!vm_.get_host_value(name, &fn) || !Vm::is_callable(fn)) return false;
   List<Value> values(vm_.allocator());   // (the arguments are copied onto the VM's stack by the call, before anything can collect them)
   for (uint32_t i = 0; i < count; ++i) {
     switch (args[i].kind) {
@@ -304,6 +304,8 @@ bool DomBindings::call_hook(StringView name, const HookArg* args, uint32_t count
   }
   return ok;
 }
+
+void DomBindings::frame_composited() { bind::composite_gl(*impl_); }
 
 void DomBindings::schedule_hook(StringView name, const HookArg* args, uint32_t count) {
   Value runner;

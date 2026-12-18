@@ -752,7 +752,9 @@ class GlContext final : public shader::ITextureHost {
   void resize(uint32_t w, uint32_t h);
   // The drawing buffer starts over at its size, as a freshly made one (transparent black, or opaque black without alpha; depth 1, stencil 0); the rest of
   // the state (viewport, scissor, clear values, objects) stays. What transferToImageBitmap() leaves behind (WebGL, HTML OffscreenCanvas).
-  void reset_drawing_buffer();
+  // `shown` false: the clear after the buffer was composited with preserveDrawingBuffer false (WebGL 2.2). What is shown stays as it was until something
+  // is drawn: present() gives nothing until then, and then the whole buffer.
+  void reset_drawing_buffer(bool shown = true);
   // Desktop GL: the default framebuffer lives in a window surface shared by the contexts drawing to it (src/OpenGl/GlSurface.hpp). `read` is the colour buffer reads take; null
   // `color` = there is no default framebuffer (an incomplete one).
   // (`swapped`: the colour image is the other buffer of a window after a swap - its contents are undefined, so the picture the 3D hardware has, the frame
@@ -1120,6 +1122,7 @@ class GlContext final : public shader::ITextureHost {
   Image* ddepth_ = nullptr;
   gpu::TouchBox dirty_;
   bool all_dirty_ = true;
+  bool whole_pending_ = false;   // (reset_drawing_buffer(false): the next present() that has something to give gives all of it)
 
   // bindings
   uint32_t array_buffer_ = 0, copy_read_ = 0, copy_write_ = 0, pixel_pack_ = 0, pixel_unpack_ = 0, tf_buffer_ = 0, uniform_buffer_ = 0;

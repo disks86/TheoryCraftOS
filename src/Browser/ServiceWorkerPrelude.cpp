@@ -91,7 +91,7 @@ const char kCachePrelude[] = R"JSPRELUDE((function (g) {
   function responseOf(name, index) {
     var e = __cache_entry(name, index, true);
     if (!e) return undefined;
-    return g.__new_response(e.responseType || 'default', e.status, e.statusText, e.headers, e.body, e.responseUrl, e.redirected, e.opaqueBody || 0);
+    return __new_response(e.responseType || 'default', e.status, e.statusText, e.headers, e.body, e.responseUrl, e.redirected, e.opaqueBody || 0);
   }
   function requestOf(name, index) {
     var e = __cache_entry(name, index, false);
@@ -293,7 +293,7 @@ const char kClientPrelude[] = R"JSPRELUDE((function (g) {
   method(ServiceWorker.prototype, 'postMessage', function (message, transfer) {
     if (arguments.length < 1) throw new TypeError("Failed to execute 'postMessage' on 'ServiceWorker': 1 argument required, but only 0 present.");
     if (this.state === 'redundant') throw new DOMException("Failed to execute 'postMessage' on 'ServiceWorker': ServiceWorker is in redundant state.", 'InvalidStateError');
-    var s = g.__serialize_transfer(message, transfer);
+    var s = __serialize_transfer(message, transfer);
     __sw_post(this.__id, s.text, s.ids);
   });
 
@@ -329,21 +329,21 @@ const char kClientPrelude[] = R"JSPRELUDE((function (g) {
     var r = this, res = JSON.parse(__sw_update(r.__id));
     if (!res.ok) return Promise.reject(error(res));
     apply(r, res.reg);
-    if (g.__sw_flush) g.__sw_flush();   // (what the update made - updatefound - is heard before it is answered)
+    if (__sw_flush) __sw_flush();   // (what the update made - updatefound - is heard before it is answered)
     return Promise.resolve(r);
   });
   method(ServiceWorkerRegistration.prototype, 'unregister', function () { return Promise.resolve(__sw_unregister(this.__id)); });
   method(ServiceWorkerRegistration.prototype, 'showNotification', function (title, options) {
     if (arguments.length < 1) return Promise.reject(new TypeError("Failed to execute 'showNotification' on 'ServiceWorkerRegistration': 1 argument required, but only 0 present."));
     var sp;
-    try { sp = g.__notification_spec(title, options); } catch (e) { return Promise.reject(e); }
+    try { sp = __notification_spec(title, options); } catch (e) { return Promise.reject(e); }
     var res = JSON.parse(__nt_show(this.__id, sp.title, sp.body, sp.tag, sp.sticky, sp.renotify, sp.options, sp.ids, sp.titles));
     if (!res.ok) return Promise.reject(res.name === 'NotAllowedError' ? new TypeError("Failed to execute 'showNotification' on 'ServiceWorkerRegistration': " + res.message) : error(res));
     return Promise.resolve();
   });
   method(ServiceWorkerRegistration.prototype, 'getNotifications', function (filter) {
     var tag = filter && filter.tag !== undefined ? String(filter.tag) : '';
-    return Promise.resolve(JSON.parse(__nt_list(this.__id, tag)).map(g.__notification_from));
+    return Promise.resolve(JSON.parse(__nt_list(this.__id, tag)).map(function (spec) { return __notification_from(spec); }));
   });
   function manager(r, key, make) { return r.__managers[key] || (r.__managers[key] = make(r)); }
   accessor(ServiceWorkerRegistration.prototype, 'navigationPreload', function () {
@@ -482,8 +482,8 @@ const char kClientPrelude[] = R"JSPRELUDE((function (g) {
   method(PushManager.prototype, 'permissionState', function () { return Promise.resolve(__pu_state(this.__reg.__id)); });
   PushManager.supportedContentEncodings = ['aes128gcm'];
 
-  hide(g, '__sw_internals', { worker: worker, registration: registration });
-  hide(g, '__push_data', messageData); hide(g, '__push_subscription', subscription);
+  __sw_internals = ({ worker: worker, registration: registration });
+  __push_data = (messageData); __push_subscription = (subscription);
   if (inScope || !g.navigator || g.isSecureContext === false) return;
   var N = g.navigator;
 
@@ -542,14 +542,14 @@ const char kClientPrelude[] = R"JSPRELUDE((function (g) {
   Object.defineProperty(N, 'serviceWorker', { get: function () { return container; }, enumerable: true, configurable: true });
 
   // what the hub tells the document
-  hide(g, '__sw_flush', function () {
+  __sw_flush = (function () {
     for (var guard = 0; guard < 64; guard++) {
       var text = __sw_take_event();
       if (!text) break;
-      g.__sw_event(text);
+      __sw_event(text);
     }
   });
-  hide(g, '__sw_event', function (json) {
+  __sw_event = (function (json) {
     var e = JSON.parse(json), r, w;
     switch (e.t) {
       case 'state':
@@ -570,17 +570,17 @@ const char kClientPrelude[] = R"JSPRELUDE((function (g) {
         break;
       case 'message':
         var got;
-        try { got = g.__deserialize_transfer(e.data, e.ports); } catch (x) { container.dispatchEvent(new g.MessageEvent('messageerror', { data: null })); break; }
+        try { got = __deserialize_transfer(e.data, e.ports); } catch (x) { container.dispatchEvent(new g.MessageEvent('messageerror', { data: null })); break; }
         container.dispatchEvent(new g.MessageEvent('message', { data: got.data, origin: e.origin, lastEventId: '', source: workerObjs[e.worker] || null, ports: got.ports }));
         break;
       case 'permission':
-        g.__notify_permission_changed(e.state);
+        __notify_permission_changed(e.state);
         break;
       case 'notification':
-        g.__notify_event(e.id, e.ev);
+        __notify_event(e.id, e.ev);
         break;
       case 'port':
-        g.__port_deliver(e.port, e.data, e.ports);
+        __port_deliver(e.port, e.data, e.ports);
         break;
       case 'navigate':
         g.location.href = e.url;
@@ -596,7 +596,7 @@ const char kScopePrelude[] = R"JSPRELUDE((function (g) {
   var method = function (proto, name, fn) { Object.defineProperty(proto, name, { value: fn, writable: true, configurable: true }); };
   var tag = function (ctor, name) { try { Object.defineProperty(ctor.prototype, Symbol.toStringTag, { value: name, configurable: true }); } catch (e) { } };
   var accessor = function (proto, name, get) { Object.defineProperty(proto, name, { get: get, enumerable: true, configurable: true }); };
-  var internals = g.__sw_internals;
+  var internals = __sw_internals;
   var typeErr = function (what, message) { return new TypeError("Failed to execute '" + what + "': " + message); };
 
   // events: new Name(type, init) builds on Event
@@ -679,13 +679,13 @@ const char kScopePrelude[] = R"JSPRELUDE((function (g) {
   }
   method(Client.prototype, 'postMessage', function (message, transfer) {
     if (arguments.length < 1) throw typeErr('postMessage on Client', '1 argument required, but only 0 present.');
-    var s = g.__serialize_transfer(message, transfer);
+    var s = __serialize_transfer(message, transfer);
     __sws_client_post(this.id, s.text, s.ids);
   });
   method(WindowClient.prototype, 'focus', function () { return Promise.resolve(this); });
   method(WindowClient.prototype, 'navigate', function (url) {
     var self = this;
-    var resolved = g.__url_resolve(String(url), g.location.href);
+    var resolved = __url_resolve(String(url), g.location.href);
     if (resolved === null) return Promise.reject(new TypeError("Failed to execute 'navigate' on 'WindowClient': Invalid URL"));
     var text = __sws_client_navigate(self.id, resolved);
     return text ? Promise.resolve(clientObject(JSON.parse(text))) : Promise.reject(new TypeError("Failed to execute 'navigate' on 'WindowClient': Cannot navigate to URL: " + resolved));
@@ -703,7 +703,7 @@ const char kScopePrelude[] = R"JSPRELUDE((function (g) {
   });
   method(Clients.prototype, 'openWindow', function (url) {
     if (arguments.length < 1) return Promise.reject(typeErr('openWindow on Clients', '1 argument required, but only 0 present.'));
-    var resolved = g.__url_resolve(String(url), g.location.href);
+    var resolved = __url_resolve(String(url), g.location.href);
     if (resolved === null) return Promise.reject(new TypeError("Failed to execute 'openWindow' on 'Clients': 'url' is invalid."));
     if (!openAllowed) return Promise.reject(new DOMException('Not allowed to open a window.', 'InvalidAccessError'));
     __sws_open_window(resolved);
@@ -735,11 +735,11 @@ const char kScopePrelude[] = R"JSPRELUDE((function (g) {
   });
   hide(g, 'importScripts', function () {
     for (var i = 0; i < arguments.length; i++) {
-      var url = g.__url_resolve(String(arguments[i]), g.location.href);
+      var url = __url_resolve(String(arguments[i]), g.location.href);
       if (url === null) throw new DOMException("Failed to execute 'importScripts' on 'WorkerGlobalScope': The URL '" + arguments[i] + "' is invalid.", 'SyntaxError');
-      var source = __sws_import(url);
-      if (source === null) throw new DOMException("Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '" + url + "' failed to load.", 'NetworkError');
-      (0, eval)(source);
+      var got = __sws_import(url);   // ([text, muted]: never handed to anything the worker's own script can replace)
+      if (got === null) throw new DOMException("Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '" + url + "' failed to load.", 'NetworkError');
+      __run_classic_script(got[0], url, got[1]);
     }
   });
 
@@ -755,22 +755,22 @@ const char kScopePrelude[] = R"JSPRELUDE((function (g) {
     event.__open = true;
     try { g.dispatchEvent(event); } finally { event.__open = false; }
   }
-  hide(g, '__sw_dispatch', function (type, token, argJson) {
+  __sw_dispatch = (function (type, token, argJson) {
     var arg = argJson ? JSON.parse(argJson) : {}, event;
     switch (type) {
       case 'install': event = new InstallEvent('install'); break;
       case 'activate': event = new ExtendableEvent('activate'); break;
       case 'message':
         var got;
-        try { got = g.__deserialize_transfer(arg.data, arg.ports); } catch (e) { __sws_done(token, false, 'The message could not be deserialized'); return; }
+        try { got = __deserialize_transfer(arg.data, arg.ports); } catch (e) { __sws_done(token, false, 'The message could not be deserialized'); return; }
         var info = arg.source ? __sws_client(arg.source) : '';
         event = new ExtendableMessageEvent('message', { data: got.data, origin: arg.origin || '', lastEventId: '', source: info ? clientObject(JSON.parse(info)) : null, ports: got.ports });
         break;
       case 'sync': event = new g.SyncEvent('sync', { tag: arg.tag, lastChance: !!arg.lastChance }); break;
-      case 'push': event = new g.PushEvent('push', { data: arg.data === undefined ? null : g.__push_data(arg.data) }); break;
-      case 'pushsubscriptionchange': event = new g.PushSubscriptionChangeEvent('pushsubscriptionchange', { oldSubscription: arg.old ? g.__push_subscription(arg.old, JSON.parse(__sws_registration()).id) : null, newSubscription: null }); break;
-      case 'notificationclose': event = new g.NotificationEvent('notificationclose', { notification: arg.notification ? g.__notification_from(arg.notification) : null, action: arg.action || '' }); break;
-      case 'notificationclick': openAllowed = true; event = new g.NotificationEvent('notificationclick', { notification: arg.notification ? g.__notification_from(arg.notification) : null, action: arg.action || '' }); break;
+      case 'push': event = new g.PushEvent('push', { data: arg.data === undefined ? null : __push_data(arg.data) }); break;
+      case 'pushsubscriptionchange': event = new g.PushSubscriptionChangeEvent('pushsubscriptionchange', { oldSubscription: arg.old ? __push_subscription(arg.old, JSON.parse(__sws_registration()).id) : null, newSubscription: null }); break;
+      case 'notificationclose': event = new g.NotificationEvent('notificationclose', { notification: arg.notification ? __notification_from(arg.notification) : null, action: arg.action || '' }); break;
+      case 'notificationclick': openAllowed = true; event = new g.NotificationEvent('notificationclick', { notification: arg.notification ? __notification_from(arg.notification) : null, action: arg.action || '' }); break;
       default: __sws_done(token, true, ''); return;
     }
     try { fire(event); } finally { openAllowed = false; }
@@ -787,7 +787,7 @@ const char kScopePrelude[] = R"JSPRELUDE((function (g) {
     return request;
   }
   var NETWORK_ERROR = function (token) { __sws_answer(token, 2, 0, '', '', '', '', '', false); };
-  hide(g, '__sw_dispatch_fetch', function (token, infoJson, body) {
+  __sw_dispatch_fetch = (function (token, infoJson, body) {
     var info = JSON.parse(infoJson), request;
     try { request = buildRequest(info, body); } catch (e) { __sws_answer(token, 0, 0, '', '', '', '', '', false); return; }
     var preload;

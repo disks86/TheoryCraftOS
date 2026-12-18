@@ -1025,7 +1025,7 @@ const char kStdlib[] = R"JSLIB((function (g) {
   // The body of an async generator is a plain generator in which `await x` was made `yield __aw(x)`: the driver waits for what is awaited and goes on, and
   // hands out what is yielded to the callers of next() (one at a time, in order).
   function AwaitMarker(value) { this.value = value; }
-  def(g, '__aw', function (value) { return new AwaitMarker(value); });
+  __aw = (function (value) { return new AwaitMarker(value); });
   function AsyncGenerator(inner) {
     Object.defineProperty(this, '__inner', { value: inner });
     Object.defineProperty(this, '__queue', { value: [] });
@@ -1069,7 +1069,7 @@ const char kStdlib[] = R"JSLIB((function (g) {
   def(AsyncGenerator.prototype, 'return', function (v) { return request(this, 2, v); });
   def(AsyncGenerator.prototype, '@@asyncIterator', function () { return this; });
   def(AsyncGenerator.prototype, '@@toStringTag', 'AsyncGenerator');
-  def(g, '__async_gen', function (inner) { return new AsyncGenerator(inner); });
+  __async_gen = (function (inner) { return new AsyncGenerator(inner); });
   // ------------------------------------------------------------------------------------------------------------------ BigInt
   // A BigInt is an object of its own kind with a sign and its decimal digits (hidden); the operators of the interpreter call __bigint_op for it. Here the
   // digits are worked on as arrays of base 10^7 limbs, least significant first.
@@ -1080,7 +1080,7 @@ const char kStdlib[] = R"JSLIB((function (g) {
   }
   var BP = {};
   BigInt.prototype = BP;
-  def(g, '__bigint_proto', BP);
+  __bigint_proto = (BP);
   def(BP, 'constructor', BigInt);
   def(g, 'BigInt', BigInt);
   function isBig(v) { return typeof v === 'bigint'; }
@@ -1249,7 +1249,7 @@ const char kStdlib[] = R"JSLIB((function (g) {
     return flip ? -r : r;
   }
   function mixError() { return new TypeError('Cannot mix BigInt and other types, use explicit conversions'); }
-  def(g, '__bigint_op', function (op, a, b) {
+  __bigint_op = (function (op, a, b) {
     switch (op) {
       case 'neg': return negate(a);
       case '~': return addBig(negate(a), toBigInt(-1));
@@ -1322,7 +1322,7 @@ const char kStdlib[] = R"JSLIB((function (g) {
   // A value as text (JSON, with markers for what JSON cannot say) and back: the structured clone of postMessage for plain data, dates, maps, sets, typed arrays,
   // regular expressions and errors.
   function dataCloneError(message) { return typeof DOMException === 'function' ? new DOMException(message, 'DataCloneError') : new Error(message); }
-  def(g, '__wire_encode', function (value) {
+  __wire_encode = (function (value) {
     var seen = [];
     function conv(v) {
       if (v === undefined) return { $u: 1 };
@@ -1351,7 +1351,7 @@ const char kStdlib[] = R"JSLIB((function (g) {
     }
     return JSON.stringify(conv(value));
   });
-  def(g, '__wire_decode', function (text) {
+  __wire_decode = (function (text) {
     function restore(v) {
       if (v === null || typeof v !== 'object') return v;
       if (Array.isArray(v)) return v.map(restore);
@@ -1370,9 +1370,9 @@ const char kStdlib[] = R"JSLIB((function (g) {
     }
     return restore(JSON.parse(text));
   });
-  def(g, 'structuredClone', function (v) { return g.__wire_decode(g.__wire_encode(v)); });
+  def(g, 'structuredClone', function (v) { return __wire_decode(__wire_encode(v)); });
 
-  def(g, '__async_iter', function (iterable) {
+  __async_iter = (function (iterable) {
     var method = iterable === null || iterable === undefined ? undefined : iterable['@@asyncIterator'];
     if (typeof method === 'function') return method.call(iterable);
     var it;

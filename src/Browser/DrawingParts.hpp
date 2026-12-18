@@ -94,7 +94,7 @@ class SvgFileParts final : public ISvgParts {
   SvgFile& file_;
   font::FontSet* fonts_;
   PartPictures pictures_;
-  PartPictures again_;   // (a second painting, when the drawings in the HTML have <foreignObject>s of their own: with the first one's pictures of those)
+  PartPictures again_;   // (the paintings after the first, when the drawings in the HTML have <foreignObject>s of their own: lay_out() takes turns with the two)
   PartPictures* shown_ = &pictures_;
   bool tried_ = false;
 };

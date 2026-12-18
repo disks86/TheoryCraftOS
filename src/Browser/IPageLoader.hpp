@@ -54,7 +54,7 @@ struct NetRequest {
 };
 
 struct NetResponse {
-  explicit NetResponse(allocators::IAllocator& a) : allocator(a), reason(a), url(a), headers(a), error(a), body(a) {}
+  explicit NetResponse(allocators::IAllocator& a) : allocator(a), reason(a), url(a), headers(a), error(a), body(a), unsafe_content_type(a) {}
   allocators::IAllocator& allocator;
   uint32_t status = 0;      // 0 for an opaque answer (a cross-origin request made without CORS)
   String reason;
@@ -74,6 +74,10 @@ struct NetResponse {
   bool left_origin = false;
   // What a Clear-Site-Data header asked to be cleared (fetch_resource() already did the cookies): 1 cookies, 2 storage, 4 cache.
   uint8_t clear_site_data = 0;
+  // Of an opaque answer the Fetcher made: the status and Content-Type it really had, which never reach a script. HTML checks them when a worker imports
+  // a script of another origin without CORS (the "unsafe response"). 0 and empty for anything else, and for an opaque answer a service worker handed over.
+  uint32_t unsafe_status = 0;
+  String unsafe_content_type;
 };
 
 // A WebSocket connection made for a page (see IPageLoader::open_websocket). The page calls poll() often and reads what has arrived.

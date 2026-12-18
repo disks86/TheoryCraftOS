@@ -63,19 +63,6 @@ void error_json(String* json, StringView name, StringView message) {
   json->push_back('}');
 }
 
-bool is_script_type(StringView content_type) {
-  StringView type = content_type;
-  const uint64_t semi = type.find(';');
-  if (semi != StringView::npos) type = type.first(semi);
-  type = type.trimmed();
-  static const char* const kTypes[] = {"application/javascript", "text/javascript", "application/x-javascript", "text/ecmascript", "application/ecmascript", "text/jscript",
-                                       "text/x-javascript", "text/livescript", "application/x-ecmascript", "text/x-ecmascript", "application/jscript", "text/javascript1.0",
-                                       "text/javascript1.1", "text/javascript1.2", "text/javascript1.3", "text/javascript1.4", "text/javascript1.5"};
-  for (const char* t : kTypes)
-    if (type.equals_ignore_case(t)) return true;
-  return false;
-}
-
 // A secure context for a registration: https, or a local development host.
 bool secure_origin(const WebUrl& url) {
   if (url.scheme.equals("https")) return true;
@@ -525,13 +512,16 @@ void ServiceWorkerHub::worker_answer(uint32_t worker, uint32_t token, FetchAnswe
   w->ok = true;
 }
 
-bool ServiceWorkerHub::worker_import(uint32_t worker, StringView url, String* source) {
+bool ServiceWorkerHub::worker_import(uint32_t worker, StringView url, String* source, bool* muted) {
   Worker* w = find_worker(worker);
   if (!w || !host_) return false;
   String plain(allocator_);
   without_fragment(allocator_, url, &plain);
   for (const Import& i : w->imports)
-    if (i.url.view().equals(plain.view())) return source->assign(i.source.view());
+    if (i.url.view().equals(plain.view())) {
+      *muted = i.muted;
+      return source->assign(i.source.view());
+    }
   if (!w->evaluating && w->state != Worker::State::Installing) return false;   // (only the first run of a worker may fetch more: the rest is what it was installed with)
   FetchOptions o;
   o.url = plain.view();
@@ -542,6 +532,9 @@ bool ServiceWorkerHub::worker_import(uint32_t worker, StringView url, String* so
   Import import(allocator_);
   import.url.assign(plain.view());
   import.source.assign(StringView(r.body.view()));
+  // (no CORS: a script of another origin, or one that went through another on its way, runs with its errors muted)
+  import.muted = !same_origin_address(allocator_, w->script_url.view(), plain.view()) || (!r.url.empty() && !same_origin_address(allocator_, w->script_url.view(), r.url.view()));
+  *muted = import.muted;
   source->assign(import.source.view());
   w->imports.push_back(util::move(import));
   return true;
@@ -566,6 +559,7 @@ bool ServiceWorkerHub::new_worker(Registration& r, String&& source, const List<I
       Import copy(allocator_);
       copy.url.assign(i.url.view());
       copy.source.assign(i.source.view());
+      copy.muted = i.muted;
       made->imports.push_back(util::move(copy));
     }
   *out = made.get();

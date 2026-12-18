@@ -71,6 +71,9 @@ void page_origin_of(allocators::IAllocator& allocator, StringView address, Strin
 // Is `address` of the origin of the page at `page_address`? Never for a page without an origin of its own (a file: its origin is opaque).
 [[nodiscard]] bool same_origin_address(allocators::IAllocator& allocator, StringView page_address, StringView address);
 
+// Is `content_type` (a Content-Type value, parameters allowed) a JavaScript MIME type (MIME Sniffing: its essence is one of those HTML lists)?
+[[nodiscard]] bool is_script_type(StringView content_type);
+
 // Helpers for header blocks ("Name: value\r\n" lines).
 // The value of the first header called `name` (any case), blanks trimmed; false if there is none.
 bool header_value(StringView block, StringView name, StringView* value);

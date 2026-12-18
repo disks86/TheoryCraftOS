@@ -134,7 +134,7 @@ const char kCollections[] = R"JSLIB((function (g) {
     return { value: this.__kind === 0 ? i : this.__kind === 1 ? list[i] : [i, list[i]], done: false };
   });
   Object.defineProperty(ArrayIteratorProto, Symbol.toStringTag, { value: 'Array Iterator', configurable: true });
-  def(g, '__array_iterator', function (list, kind) {
+  __array_iterator = (function (list, kind) {
     var it = Object.create(ArrayIteratorProto);
     Object.defineProperty(it, '__list', { value: list, writable: true });
     Object.defineProperty(it, '__at', { value: 0, writable: true });
@@ -646,7 +646,7 @@ const char kCollections[] = R"JSLIB((function (g) {
   if (!Array.of) def(Array, 'of', function () { var out = []; for (var i = 0; i < arguments.length; i++) out.push(arguments[i]); return out; });
   // Typed arrays: the methods that walk the elements (the natives are in TypedArray.cpp)
   (function () {
-    var T = g.__typed_array_proto;
+    var T = __typed_array_proto;
     var kinds = ['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array'];
     function relative(i, n) { i = Math.trunc(i) || 0; return i < 0 ? Math.max(n + i, 0) : Math.min(i, n); }
     function same(a, n) { return new a.constructor(n); }
@@ -724,7 +724,7 @@ const char kCollections[] = R"JSLIB((function (g) {
     def(T, 'with', function (index, value) { var out = this.slice(); index = Math.trunc(index) || 0; if (index < 0) index += this.length; if (index < 0 || index >= this.length) throw new RangeError('Invalid typed array index'); out[index] = value; return out; });
     def(T, 'toReversed', function () { return this.slice().reverse(); });
     def(T, 'toSorted', function (compare) { return this.slice().sort(compare); });
-    function walk(a, kind) { return g.__array_iterator(a, kind); }
+    function walk(a, kind) { return __array_iterator(a, kind); }
     def(T, 'keys', function () { return walk(this, 0); });
     def(T, 'values', function () { return walk(this, 1); });
     def(T, 'entries', function () { return walk(this, 2); });
@@ -817,9 +817,9 @@ void Engine::sync_document() {
   if (!title.as_string()->view().equals(host_->title())) host_->set_title(title.as_string()->view());
 }
 
-bool Engine::run(StringView source, String* error, String* result, uint32_t script) {
+bool Engine::run(StringView source, String* error, String* result, uint32_t script, SourceOrigin origin) {
   bool ok = false;
-  on_big_stack([&] { ok = run_here(source, error, result, nullptr, true, false, script); });
+  on_big_stack([&] { ok = run_here(source, error, result, nullptr, true, false, script, origin); });
   return ok;
 }
 
@@ -835,7 +835,7 @@ bool Engine::evaluate(StringView source, String* error, Value* value) {
   return ok;
 }
 
-bool Engine::run_here(StringView source, String* error, String* result, Value* out_value, bool sync, bool library, uint32_t script) {
+bool Engine::run_here(StringView source, String* error, String* result, Value* out_value, bool sync, bool library, uint32_t script, SourceOrigin origin) {
   if (!vm_.ok()) [[unlikely]] {
     error->assign("Error: the script engine could not start");
     return false;
@@ -845,7 +845,7 @@ bool Engine::run_here(StringView source, String* error, String* result, Value* o
   Arena arena(allocator_);
   String message(allocator_);
   uint32_t line = 0, column = 0;
-  Node* program = parse_program(source, arena, &message, &line, &column);
+  Node* program = parse_program(source, arena, &message, &line, &column, origin);
   // a script that does not compile: a SyntaxError placed in it, taken as an exception the script threw (the error event is given it, and where it is)
   const auto syntax_error = [&](uint32_t at_line, uint32_t at_column) {
     vm_.throw_error(ErrorKind::SyntaxError, message.view());

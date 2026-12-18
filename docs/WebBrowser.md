@@ -84,8 +84,9 @@ drawing into a bitmap elsewhere (an `<image>` of another drawing), does the same
   picture changes. There are at most as many rounds as the levels of nesting in the document (`PartPictures::nesting`), plus one. The document is finite, so a drawing
   that shows itself through `<use>` cannot keep the rounds going.
 - **Pictures in a `.svg` picture.** A drawing used as an image loads nothing from elsewhere, as SVG asks. Its HTML shows what the file holds (`FileObjects`): `<img>` and CSS
-  `url()` pictures at `data:` addresses (up to 16 million pixels for the file), and `<svg>` drawings, with `<foreignObject>`s of their own (painted a second time, with the
-  pictures of the first). Other addresses show the alternative text. Pictures inside pictures stop at 8 levels (`kMaxSvgNesting`), so a file that holds itself over and over
+  `url()` pictures at `data:` addresses (up to 16 million pixels for the file), and `<svg>` drawings, with `<foreignObject>`s of their own to any depth
+  (`SvgFileParts::lay_out` paints again with the pictures of the round before, as `Page::render` does, with the same cap: levels of nesting plus one, and it stops
+  when no picture changes). Other addresses show the alternative text. Pictures inside pictures stop at 8 levels (`kMaxSvgNesting`), so a file that holds itself over and over
   cannot use up the stack.
 
 A `.svg` file used as a picture is drawn at its natural size and then scaled; a picture that moves shows its first frame in an `<image>`.
@@ -300,20 +301,44 @@ everything.
   default goes by the address, since an environment without its own network does not redirect. A service worker's answer counts as it is: an opaque one mutes.
   Scripts that a script inserts run through `__run_classic_script`, with the flag from `__classic_script_source`.
 - An exception in a timer or a listener that the engine calls is reported as that task ends (`IHost::report_uncaught`), each one, not only the first of a batch.
+- The line of an error in an inline script counts from the document's first line, and on the script's first line its column counts from the start of the
+  document's line, as browsers report them. `HtmlBuilder` notes where each script's text starts (`note_script_start`) and passes it to
+  `IScriptRunner::run_inline`, which hands it to the parser as a `SourceOrigin`. Lines that `document.write` wrote are not part of the document: a script
+  written by it counts from 1 again (`written_spans_`). A property read on `null` or `undefined` is placed at the property's name, as V8 places it.
+- `importScripts()` in a dedicated worker fetches a script of another origin without CORS, as HTML fetches a classic worker's imports: it runs, and its errors
+  reach the worker's `onerror` and `error` event muted, unless it came back CORS-same-origin. Scripts of the worker's own origin keep everything, now with the line
+  and column of the throw. As HTML asks, the import is still refused (`NetworkError`) when its real status is not 2xx or it is not served as JavaScript: the
+  Fetcher keeps those of an opaque answer for the host (`NetResponse::unsafe_status`, `unsafe_content_type`), and `__worker_import_source` checks them. An
+  opaque answer that a service worker hands over carries neither, and its body is taken as it is. A service worker's imports (`ServiceWorkerHub::worker_import`) carry the same flag (`Import::muted`), kept with the cached imports.
+  In both, the text goes from the host to `__run_classic_script` and is never held by anything the worker's script could have replaced.
+
+### Internal names
+
+The preludes and the bindings keep their helpers (`__classic_script_source`, `__run_classic_script`, `__window_error`, the `__gpu_*` and `__sws_*` natives and
+some 200 more) on an object of their own, `Vm::internals()`, not on the global object. A page or worker script cannot reach them: `typeof __x` is
+`"undefined"`, `'__x' in window` is false, `Object.getOwnPropertyNames(globalThis)` does not list them, and `eval`, `new Function` and `Reflect` do not see them.
+Only code that the host runs as library code (`Engine::run_library`, the standard library) is compiled to reach them: there a global name starting with `__`
+(and not ending with it) is looked up on the internals object (`Vm::kInternalName`). The parser's own helper names start with `%`, which no source can spell.
+The host reads them with `Vm::get_host_value`, and `define_native`/`define_named` with a literal `__` name put them there. So a script of another site that a
+script inserts is fetched without CORS and runs, but its text never reaches the page.
+
+Properties starting with `__` that the preludes keep on individual objects (a context's `__dev`, a bitmap's `__bitmap`) are still visible to the page that owns
+the objects; none of them is known to hold another origin's data.
 
 ### Handing bitmaps over
 
 - `transferToImageBitmap()` of a WebGL `OffscreenCanvas` gives the bitmap the drawing buffer and leaves a fresh one
   (`GlContext::reset_drawing_buffer`): transparent black (opaque black without alpha), depth 1, stencil 0, whatever `preserveDrawingBuffer` says. The rest of the
   context's state (viewport, clear values, objects) stays. A 2d or `bitmaprenderer` canvas is left transparent black.
+- A WebGPU `OffscreenCanvas` hands over its current texture (`__gpu_hand_over`): presented into the bitmap if it has not been yet, then destroyed, so the next
+  `getCurrentTexture()` gives a new, transparent black one. Without a current texture the bitmap is transparent black.
+- A WebGL canvas on the page with `preserveDrawingBuffer: false` has its drawing buffer cleared after each composite (`DomBindings::frame_composited`, called by
+  `Page::render`): reads after that (`readPixels`, `drawImage`, `toDataURL`) see transparent black, while the page keeps showing the last frame until something
+  is drawn again, and then the whole buffer is shown. A canvas that is never composited (an `OffscreenCanvas`, one off the page) keeps its buffer.
 - `getContext('bitmaprenderer')` gives an `ImageBitmapRenderingContext`. Its `transferFromImageBitmap(bitmap)` shows the bitmap on the canvas, stretched to the
   canvas's size, and detaches the bitmap (its size becomes 0; it cannot be given again: `InvalidStateError`). With `null`, the canvas is transparent black. The canvas
   takes the bitmap's origin-clean flag, which is the one way a tainted canvas becomes clean again (HTML). Anything that is not an `ImageBitmap` is a `TypeError`.
 
-Open gaps: a WebGL canvas on the page keeps its drawing buffer after it is shown, even with `preserveDrawingBuffer: false`. The line of an error in an inline
-script counts from the start of that script, not of the document. Classic worker scripts (`importScripts` of another origin) are not muted. A WebGPU
-`OffscreenCanvas` keeps its texture on `transferToImageBitmap`. `.svg` files used as pictures still paint the `<foreignObject>`s in their drawings twice at
-most (`SvgFileParts`).
 
 ## The self-test in the kernel
 

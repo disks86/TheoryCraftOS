@@ -764,7 +764,8 @@ uint64_t VmJit::helper_set_elem(void* state, uint64_t vm, uint64_t packed) {   /
 uint64_t VmJit::helper_get_global(void* state, uint64_t vm, uint64_t packed) {   // [] -> [value]
   JIT_CALL(call)
   Value v;
-  if (!call.vm.lookup_global(call.code->constants[static_cast<uint32_t>(call.in.a)].as_string(), &v)) return 1;
+  JsString* name = call.code->constants[static_cast<uint32_t>(call.in.a)].as_string();
+  if (!(call.in.b == Vm::kInternalName ? call.vm.lookup_internal(name, &v) : call.vm.lookup_global(name, &v))) return 1;
   call.stack[call.h] = v;
   return 0;
 }

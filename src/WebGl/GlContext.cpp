@@ -81,7 +81,13 @@ void GlContext::resize(uint32_t w, uint32_t h) {
   }
 }
 
-void GlContext::reset_drawing_buffer() { fresh_drawing_buffer(width_, height_); }
+void GlContext::reset_drawing_buffer(bool shown) {
+  fresh_drawing_buffer(width_, height_);
+  if (shown) return;
+  all_dirty_ = false;
+  dirty_ = gpu::TouchBox();
+  whole_pending_ = true;
+}
 
 void GlContext::fresh_drawing_buffer(uint32_t w, uint32_t h) {
   hw_drop();   // a new drawing buffer starts over

@@ -526,14 +526,22 @@ NATIVE(sws_answer) {
   hub->worker_answer(worker, static_cast<uint32_t>(token), util::move(answer));
   return true;
 }
-// __sws_import(url) -> the source, or null
+// __sws_import(url) -> [the source, muted] (muted: of another origin, fetched without CORS), or null
 NATIVE(sws_import) {
   (void)self;
   ServiceWorkerHub* hub;
   uint32_t worker;
   String url(vm.allocator()), source(vm.allocator());
   if (!scope_of(vm, &hub, &worker) || !arg_text(vm, arg_at(args, argc, 0), &url)) return false;
-  *result = hub->worker_import(worker, url.view(), &source) ? str_value(vm, source.view()) : Value::make_null();
+  bool muted = false;
+  if (!hub->worker_import(worker, url.view(), &source, &muted)) {
+    *result = Value::make_null();
+    return true;
+  }
+  JsObject* pair = vm.new_array(2);
+  *result = Value::make_object(pair);
+  vm.array_push(pair, str_value(vm, source.view()));
+  vm.array_push(pair, bool_value(muted));
   return true;
 }
 NATIVE(sws_registration) {

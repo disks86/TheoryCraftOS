@@ -453,6 +453,9 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   bool run_worker_script(StringView source, String* error);
   // Calls a global function of the built-in scripts (see DomBindings::call_hook); microtasks the call queued have run when it returns.
   bool call_global(StringView name, const DomBindings::HookArg* args, uint32_t count, String* result = nullptr);
+  // The names the host keeps out of the page's reach (script::Vm::internals()), each followed by a newline; empty before the engine has started. For
+  // tests that check that none of them can be reached from the page.
+  void internal_names(String* out);
   // Runs the timers that are waiting without waiting for them to be due (at most `max`; up to the last setTimeout, intervals alone are not run ahead); true if
   // any could run. has_timers(): is one waiting?
   bool run_timers_ahead(uint32_t max);
@@ -501,6 +504,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   void external_done(dom::Node* script, uint32_t index) override;
   bool defer(dom::Node* script, uint32_t index) override;
   void run(dom::Node* script, StringView source, String* written) override;
+  void run_inline(dom::Node* script, StringView source, String* written, uint32_t line, uint32_t column) override;
+  void run_placed(dom::Node* script, StringView source, String* written, script::SourceOrigin origin);
 
   // --- IStyleSource
   StringView linked(const dom::Node* link_element) override;

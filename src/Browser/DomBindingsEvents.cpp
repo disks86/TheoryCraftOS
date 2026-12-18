@@ -451,7 +451,7 @@ JsObject* hidden_object(Vm& vm, JsObject* target, const char* key, bool create) 
 
 JsObject* handler_slot(DomBindings::Impl& c) {
   Value v;
-  return c.vm.get_plain(c.vm.global(), c.vm.intern("__handler_slot"), &v) && v.is_object() ? v.as_object() : nullptr;
+  return c.vm.get_plain(c.vm.internals(), c.vm.intern("__handler_slot"), &v) && v.is_object() ? v.as_object() : nullptr;
 }
 
 void keep_markup_handler_first(DomBindings::Impl& c, JsObject* target, StringView type, JsObject* list) {
@@ -674,7 +674,7 @@ bool install_handlers(DomBindings::Impl& c) {
   JsObject* g = vm.global();
   JsObject* slot = vm.new_object(nullptr);
   if (!slot) [[unlikely]] return false;
-  vm.define(g, vm.intern("__handler_slot"), Value::make_object(slot), 0);
+  vm.define(vm.internals(), vm.intern("__handler_slot"), Value::make_object(slot), 0);
   vm.define_native(g, "__handler_get", handler_get, 2);
   vm.define_native(g, "__handler_set", handler_set, 3);
   c.doc.set_handler_attribute_hook(handler_attribute_hook, &c);
@@ -970,12 +970,12 @@ bool dispatch_event(DomBindings::Impl& c, dom::Node* target, bool target_is_wind
   JsObject* global = vm.global();
   Value event_before, event_ours;
   const bool had_event = vm.get_plain(global, vm.intern("event"), &event_before);
-  vm.get_plain(global, vm.intern("__window_event"), &event_ours);
+  vm.get_plain(vm.internals(), vm.intern("__window_event"), &event_ours);
   // (a worker has no `event`)
   const bool show_event = !c.host.worker_scope() && (!had_event || event_before.is_undefined() || (event_before.is_object() && event_ours.is_object() && event_before.as_object() == event_ours.as_object()));
   if (show_event) {
     vm.define(global, vm.intern("event"), event, kWritable);
-    vm.define(global, vm.intern("__window_event"), event, kWritable);
+    vm.define(vm.internals(), vm.intern("__window_event"), event, kWritable);
   }
   bool stopped = event_flag(vm, e, "__stop");   // (stopPropagation() before the dispatch: no listener runs)
   for (uint32_t i = path->length; i > 1 && !stopped; --i) {   // capture: from the outside in
@@ -1006,7 +1006,7 @@ bool dispatch_event(DomBindings::Impl& c, dom::Node* target, bool target_is_wind
     Value now;
     if (vm.get_plain(global, vm.intern("event"), &now) && now.is_object() && now.as_object() == e) {   // (still ours: a listener may have assigned to it)
       vm.define(global, vm.intern("event"), had_event ? event_before : Value(), kWritable);
-      vm.define(global, vm.intern("__window_event"), had_event ? event_before : Value(), kWritable);
+      vm.define(vm.internals(), vm.intern("__window_event"), had_event ? event_before : Value(), kWritable);
     }
   }
   vm.define(e, vm.intern("__dispatching"), bool_value(false), 0);

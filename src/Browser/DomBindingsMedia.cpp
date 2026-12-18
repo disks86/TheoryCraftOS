@@ -639,7 +639,7 @@ bool source_pixels(Vm& vm, const Value& v, ImageSource* src, bool* origin_clean)
     PageObjects::Lock lock(o);
     CanvasBitmap* b = o.existing_canvas(n->serial);
     if (!b) return false;
-    *src = b->snapshot();
+    if (!gl_cleared_pixels(impl(vm), n->serial, src)) *src = b->snapshot();   // (a WebGL drawing buffer cleared after it was composited reads as cleared)
     *origin_clean = o.canvas_origin_clean(n->serial);
     return src->valid();
   }
@@ -1867,7 +1867,7 @@ NATIVE(canvas_get_context) {
   }
   if (is_gl || is_gpu) {
     Value hook;
-    if (!vm.get_named(Value::make_object(vm.global()), is_gl ? "__make_gl_context" : "__make_gpu_context", &hook) || !Vm::is_callable(hook)) {
+    if (!vm.get_host_value(is_gl ? "__make_gl_context" : "__make_gpu_context", &hook) || !Vm::is_callable(hook)) {
       *result = Value::make_null();
       return true;
     }
@@ -1925,7 +1925,8 @@ bool canvas_encode(Vm& vm, dom::Node* n, StringView type, double quality, ByteBu
   if (!objects.canvas_origin_clean(n->serial)) [[unlikely]] return false;   // (the callers have thrown already; nothing of a tainted canvas is ever written out)
   CanvasBitmap* bm = objects.canvas(n->serial, attribute_size(n, "width", 300), attribute_size(n, "height", 150));
   if (!bm) return false;
-  const ImageSource src = bm->snapshot();
+  ImageSource src;
+  if (!gl_cleared_pixels(impl(vm), n->serial, &src)) src = bm->snapshot();   // (a WebGL drawing buffer cleared after it was composited reads as cleared)
   media::Image image(vm.allocator());
   if (!image.create(src.width, src.height)) return false;
   const ArrayView<uint32_t> frame = image.frame(0);
@@ -2019,6 +2020,8 @@ NATIVE(canvas_to_blob) {
 // OffscreenCanvas.transferToImageBitmap() (HTML): a new ImageBitmap gets the pixels, and the canvas a transparent black bitmap of the same size. The bitmap is
 // origin-clean only if the canvas was (so a tainted canvas cannot be laundered through it). Scripts' ImageBitmaps are canvases that draw off the page. A WebGL
 // canvas hands over its drawing buffer and gets a fresh one (whatever preserveDrawingBuffer says), as a resized one is: transparent black, depth 1, stencil 0.
+// A WebGPU canvas's current texture was presented into its bitmap and destroyed by the prelude (__gpu_hand_over); `blank` (the second argument): it had
+// none, and the bitmap is transparent black.
 NATIVE(offscreen_transfer) {
   (void)self;
   DomBindings::Impl& c = impl(vm);
@@ -2044,13 +2047,16 @@ NATIVE(offscreen_transfer) {
     CanvasBitmap* from = objects.canvas(n->serial, w, h);
     CanvasBitmap* to = objects.canvas(copy->serial, w, h);
     if (!from || !to) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
-    const ImageSource pixels = from->snapshot();
-    if (!pixels.valid()) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
-    to->put_image_data(pixels, 0, 0, 0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h));
+    const bool blank = Vm::to_boolean(arg_at(args, argc, 1));   // (a WebGPU canvas without a current texture: the bitmap is transparent black)
+    if (!blank) {
+      const ImageSource pixels = from->snapshot();
+      if (!pixels.valid()) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+      to->put_image_data(pixels, 0, 0, 0, 0, static_cast<int32_t>(w), static_cast<int32_t>(h));
+    }
     const StringView k = kind.as_string()->view();
     const bool gl = k.equals("webgl") || k.equals("experimental-webgl") || k.equals("webgl2");
     if (gl) reset_gl_drawing_buffer(c, n->serial);
-    if (gl || k.equals("2d") || k.equals("bitmaprenderer")) from->clear_pixels();
+    from->clear_pixels();   // (every kind starts again from transparent black: 2d, WebGL, WebGPU, bitmaprenderer)
   }
   if (!objects.canvas_origin_clean(n->serial)) objects.taint_canvas(copy->serial);
   objects.mark_dirty();
@@ -2118,7 +2124,7 @@ bool install_media(DomBindings::Impl& c) {
   JsObject* g = vm.global();
   JsObject* ep = c.element_proto;
   vm.define_native(g, "__video_quality", video_quality_native, 1);
-  vm.define_native(g, "__offscreen_transfer", offscreen_transfer, 1);
+  vm.define_native(g, "__offscreen_transfer", offscreen_transfer, 2);
   vm.define_native(g, "__bitmap_renderer_transfer", bitmap_renderer_transfer, 2);
   vm.define_native(ep, "play", el_play, 0);
   vm.define_native(ep, "pause", el_pause, 0);

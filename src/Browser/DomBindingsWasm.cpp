@@ -218,7 +218,7 @@ bool bigint_to(Vm& vm, const Value& v, int64_t* out) {
 
 bool call_global(Vm& vm, const char* name, const Value& arg, Value* out) {
   Value fn;
-  if (!vm.get_named(Value::make_object(vm.global()), name, &fn) || !Vm::is_callable(fn)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "WebAssembly is not available");
+  if (!vm.get_host_value(name, &fn) || !Vm::is_callable(fn)) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "WebAssembly is not available");
   return vm.call(fn, Value(), &arg, 1, out);
 }
 

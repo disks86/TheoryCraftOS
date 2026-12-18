@@ -614,6 +614,17 @@ bool Page::run_worker_script(StringView source, String* error) {
   return ok;
 }
 
+void Page::internal_names(String* out) {
+  out->clear();
+  if (!engine_) return;
+  const script::JsObject* internals = engine_->vm().internals();
+  for (uint32_t i = 0; i < internals->prop_count; ++i) {
+    if (internals->props[i].key->symbol) continue;
+    out->append(internals->props[i].key->view());
+    out->append("\n");
+  }
+}
+
 bool Page::call_global(StringView name, const DomBindings::HookArg* args, uint32_t count, String* result) {
   if (!start_engine()) return false;
   const bool ok = bindings_->call_hook(name, args, count, result);
@@ -810,7 +821,14 @@ void Page::run_deferred_scripts() {
   deferred_.clear();
 }
 
-void Page::run(dom::Node* script, StringView source, String* written) {
+void Page::run(dom::Node* script, StringView source, String* written) { run_placed(script, source, written, script::SourceOrigin()); }
+
+// (an inline script of the document: its lines, and the columns of its first line, count from the document's)
+void Page::run_inline(dom::Node* script, StringView source, String* written, uint32_t line, uint32_t column) {
+  run_placed(script, source, written, script::SourceOrigin{line, column});
+}
+
+void Page::run_placed(dom::Node* script, StringView source, String* written, script::SourceOrigin origin) {
   if (!start_engine()) return;
   bindings_->set_current_script(script);
   written_.clear();
@@ -825,7 +843,7 @@ void Page::run(dom::Node* script, StringView source, String* written) {
     muted = f.muted;
     break;
   }
-  if (!engine_->run(source, &error, nullptr, engine_->vm().add_script(url, muted))) script_error(error.view());   // (a syntax error too: HTML reports it at the window)
+  if (!engine_->run(source, &error, nullptr, engine_->vm().add_script(url, muted), origin)) script_error(error.view());   // (a syntax error too: HTML reports it at the window)
   const uint64_t took = env_.monotonic_us() - started;
   phase_.script += took;
   ++phase_.script_count;
@@ -1128,6 +1146,7 @@ bool Page::render(HtmlDocument* out) {
   pictured_ = true;
   deliver_object_events();
   if (layout_fonts_) tell_font_news();
+  if (ok && bindings_) bindings_->frame_composited();
   return ok;
 }
 
@@ -1319,6 +1338,7 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
   }
   lap(&phase_.observers_end);
   if (ok && !parent_) look_for_lazy();   // (a page in a frame waits until it is known where that is)
+  if (ok && bindings_) bindings_->frame_composited();
   phase_.render += env_.monotonic_us() - render_started;
   return ok;
 }

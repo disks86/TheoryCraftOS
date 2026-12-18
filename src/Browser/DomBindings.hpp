@@ -385,6 +385,9 @@ class DomBindings {
   // answers itself (firstChild, textContent ...) stands for an accessor on these; a prototype the page puts in front of them (a custom element's class, ShadyDOM's
   // ShadyRoot that a fragment is given with __proto__ =) is looked at first, as in a browser.
   void mark_interfaces();
+  // The page's picture has been made (it is on screen): the WebGL canvases in the document drawn on since the last one, without preserveDrawingBuffer,
+  // have their drawing buffers cleared (WebGL 2.2), while they go on showing what was drawn.
+  void frame_composited();
 
   // Calls a global function that the page's built-in scripts define (a "hook") with these arguments: how the browser delivers the events that are made out of
   // script values (a message with its data, a storage change). False if there is no such function or it threw (counted like a listener that threw).

@@ -1388,8 +1388,8 @@ bool GlContext::present(uint32_t* dst, uint32_t pitch, gpu::TouchBox* changed, b
   if (!dcolor_->defined()) return false;
   const int32_t k = static_cast<int32_t>(dcolor_->ss);
   int32_t x0 = 0, y0 = 0, x1 = static_cast<int32_t>(width_) - 1, y1 = static_cast<int32_t>(height_) - 1;
-  if (!force_all && !all_dirty_) {
-    if (dirty_.empty()) return false;
+  if (!force_all && !all_dirty_ && dirty_.empty()) return false;
+  if (!force_all && !all_dirty_ && !whole_pending_) {
     x0 = dirty_.x0 < 0 ? 0 : dirty_.x0 / k;
     y0 = dirty_.y0 < 0 ? 0 : dirty_.y0 / k;
     x1 = dirty_.x1 / k >= static_cast<int32_t>(width_) ? static_cast<int32_t>(width_) - 1 : dirty_.x1 / k;
@@ -1429,6 +1429,7 @@ bool GlContext::present(uint32_t* dst, uint32_t pitch, gpu::TouchBox* changed, b
   }
   dirty_ = gpu::TouchBox();
   all_dirty_ = false;
+  whole_pending_ = false;
   return true;
 }
 

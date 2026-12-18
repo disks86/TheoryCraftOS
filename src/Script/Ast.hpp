@@ -161,13 +161,20 @@ struct ModuleRequests {
 };
 
 // Parses a module. The result is a program (a Block) whose one statement is the module as an async function expression
-// `async function (__deps, __exports, import.meta) { ... }`: the import declarations are Import nodes at the head of its body, and the exports are
-// defined at its start (each as an accessor on __exports: __export_get(__exports, name, () => local), __export_star(__exports, namespace)).
+// `async function (%deps, %exports, import.meta) { ... }` (names no source can spell): the import declarations are Import nodes at the head of its body, and the exports are
+// defined at its start (each as an accessor on %exports: __export_get(%exports, name, () => local), __export_star(%exports, namespace)).
 // nullptr (with *error set) for a syntax error.
 Node* parse_module(StringView source, Arena& arena, String* error, ModuleRequests* requests);
 
 // Parses a whole program: a Block node whose list holds its statements. nullptr (with *error set to "message (line N)") for a syntax error; then
 // *error_line and *error_column (when not null) say where it is.
-Node* parse_program(StringView source, Arena& arena, String* error, uint32_t* error_line = nullptr, uint32_t* error_column = nullptr);
+// Where a script's text starts in the file it is part of (the line from 1, and the column of its first character on that line, from 0, in UTF-16 units): an
+// inline <script> in an HTML document counts its lines and the columns of its first line from the document's, as browsers report them.
+struct SourceOrigin {
+  uint32_t line = 1;
+  uint32_t column = 0;
+};
+
+Node* parse_program(StringView source, Arena& arena, String* error, uint32_t* error_line = nullptr, uint32_t* error_column = nullptr, SourceOrigin origin = SourceOrigin());
 
 }  // namespace script

@@ -138,7 +138,7 @@ class TreeBuilder {
 
   TreeBuilder(Document& doc, IScriptRunner* scripts, Node* fragment, Node* context, bool allow_shadow_roots = true)
       : doc_(doc), scripts_(scripts), fragment_(fragment), context_(context), allow_shadow_roots_(allow_shadow_roots), a_(doc.allocator()), open_(a_), afe_(a_), tmpl_modes_(a_), input_(a_), chars_(a_), temp_(a_),
-        last_start_(a_), attr_name_(a_), attr_value_(a_), tok_a_(a_), tok_b_(a_), tok_c_(a_), pending_text_(a_), table_text_(a_), written_(a_), spare_attr_(a_) {}
+        last_start_(a_), attr_name_(a_), attr_value_(a_), tok_a_(a_), tok_b_(a_), tok_c_(a_), pending_text_(a_), table_text_(a_), written_(a_), spare_attr_(a_), written_spans_(a_) {}
 
   bool run(StringView html) {
     normalize_input(html);
@@ -1921,6 +1921,7 @@ class TreeBuilder {
       if (!el) return;
       put(p.parent, p.before, el);
       push(el);
+      note_script_start(el);
       state_ = State::ScriptData;
       original_mode_ = mode_;
       mode_ = Mode::Text;
@@ -2789,6 +2790,45 @@ class TreeBuilder {
   }
 
   // ======================================================================== scripts
+  // Where the text of an inline script starts in the document (its line and the column on that line): the tokenizer is just past the start tag. What
+  // scripts wrote with document.write is not part of the document: its lines are not counted, and a script that it holds has no place in the document.
+  struct Span {
+    uint64_t start, end;
+  };
+  bool in_written(uint64_t at) const {
+    for (const Span& s : written_spans_)
+      if (at >= s.start && at < s.end) return true;
+    return false;
+  }
+  void note_script_start(Node* script) {
+    script_start_node_ = script;
+    script_start_known_ = !in_written(pos_);
+    if (!script_start_known_) return;
+    const uint64_t to = pos_ < input_.size() ? pos_ : input_.size();
+    for (; line_pos_ < to; ++line_pos_)   // (pos_ only goes forward, and what is written is put in at pos_: counted once)
+      if (input_[line_pos_] == '\n' && !in_written(line_pos_)) ++lines_;
+    uint64_t from = to;
+    while (from > 0 && input_[from - 1] != '\n') --from;
+    uint32_t column = 0;
+    for (uint64_t i = from; i < to; ++i) {
+      const uint8_t c = static_cast<uint8_t>(input_[i]);
+      column += (c & 0xC0u) == 0x80u ? 0u : c >= 0xF0u ? 2u : 1u;   // (UTF-16 units: continuation bytes add nothing, a character outside the BMP two)
+    }
+    script_start_line_ = lines_ + 1;
+    script_start_column_ = column;
+  }
+  void note_written(uint64_t at, uint64_t length) {
+    for (Span& s : written_spans_) {
+      if (s.start >= at) {
+        s.start += length;
+        s.end += length;
+      } else if (s.end > at) {
+        s.end += length;   // (written by a script that was itself written)
+      }
+    }
+    (void)written_spans_.push_back(Span{at, at + length});   // (no memory: its lines count, which only moves the numbers)
+  }
+
   void run_script(Node* script) {
     StringView type, src;
     const bool has_type = get_attribute(script, "type", &type);
@@ -2810,9 +2850,13 @@ class TreeBuilder {
     }
     written_.clear();
     ++script_depth_;
-    scripts_->run(script, source, &written_);
+    if (!has_src && script == script_start_node_ && script_start_known_) scripts_->run_inline(script, source, &written_, script_start_line_, script_start_column_);
+    else scripts_->run(script, source, &written_);
     if (has_src) scripts_->external_done(script, index);
-    if (!written_.empty()) input_.insert(pos_, written_.view());   // (what the script wrote is read next, in front of the rest of the page)
+    if (!written_.empty()) {   // (what the script wrote is read next, in front of the rest of the page)
+      note_written(pos_, written_.size());
+      input_.insert(pos_, written_.view());
+    }
     written_.clear();
     --script_depth_;
   }
@@ -2839,6 +2883,11 @@ class TreeBuilder {
   Node *head_ = nullptr, *form_ = nullptr, *root_ = nullptr;
   bool ready_ = false, eof_next_ = false, skip_lf_ = false, frameset_ok_ = true, foster_ = false, scripting_ = false, failed_ = false, stopped_ = false;
   uint32_t external_scripts_ = 0, script_depth_ = 0;
+  List<Span> written_spans_;            // (note_script_start)
+  uint64_t line_pos_ = 0;
+  uint32_t lines_ = 0, script_start_line_ = 1, script_start_column_ = 0;
+  Node* script_start_node_ = nullptr;
+  bool script_start_known_ = false;
 };
 
 }  // namespace

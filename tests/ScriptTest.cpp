@@ -76,6 +76,35 @@ static std::string eval(const char* source) {
   return out;
 }
 
+// The same, after `library` has run as the host's library code (it can reach the host's internal names, which a script cannot).
+static std::string eval_after_library(const char* library, const char* source) {
+  TestAllocator a;
+  std::string out;
+  {
+    TestHost host;
+    Engine e(a, &host);
+    e.vm().set_jit(g_jit, 1);
+    String error(a), result(a);
+    if (!e.run_library(library, &error)) out = std::string("LIBRARY ERR: ") + error.c_str();
+    else if (e.run(source, &error, &result)) out = std::string(result.c_str());
+    else out = std::string("ERR: ") + error.c_str();
+  }
+  if (a.live != 0) {
+    printf("   leak (%d cells) after: %s\n", a.live, source);
+    ++g_failed;
+  }
+  return out;
+}
+
+static bool is_after_library(const char* library, const char* source, const char* expected) {
+  const std::string got = eval_after_library(library, source);
+  if (got != expected) {
+    printf("   %s\n   gives   %s\n   expects %s\n", source, got.c_str(), expected);
+    return false;
+  }
+  return true;
+}
+
 static bool is(const char* source, const char* expected) {
   const std::string got = eval(source);
   if (got != expected) {
@@ -1298,14 +1327,37 @@ static void test_regexp_symbol_methods() {
 // The keys of Map, Set, WeakMap and WeakSet are the objects themselves: an object is not found under the key of its prototype (a class and the classes
 // derived from it, a prototype and its instances, Function.prototype and every function), a proxy is a key of its own and its traps are not asked, and a
 // frozen object can be a key. (The table of objects a window hands to other windows is a Map: with Function.prototype in it every function was the same key.)
+// The host's internal names (Vm::internals()): the natives and state its library is written with, and the helpers the parser calls in the code it writes. A
+// script reaches none of them by any name, and a "__name" of its own is an ordinary global; the code the parser writes still finds its helpers.
+static void test_internal_names() {
+  // not there for a script: typeof, in, the global object's names, globalThis[...], a call
+  CHECK(is("[typeof __class, typeof __mark_set, typeof __template, '__class' in globalThis, globalThis.__def, Object.getOwnPropertyNames(globalThis).filter(function (n) { return n.indexOf('__') === 0 }).length,"
+           " Reflect.ownKeys(globalThis).some(function (k) { return typeof k === 'string' && k.indexOf('__') === 0 })].join()", "undefined,undefined,undefined,false,,0,false"));
+  CHECK(is("try { __mark_set({}, 'a', 1); 'called' } catch (e) { e.name + ': ' + e.message }", "ReferenceError: __mark_set is not defined"));
+  // what the parser writes still works: classes, tagged templates, destructuring with a rest, spread, async iteration
+  CHECK(is("class A { constructor() { this.v = 1 } } class B extends A { m() { return 2 } } var t = (s, ...v) => s.raw.join('|') + v.join(); var { a, ...r } = { a: 1, b: 2, c: 3 }; var [x, ...y] = [1, 2, 3];"
+           "[new B().v, new B().m(), t`a${1}b`, Object.keys(r).join(''), y.join('')].join()", "1,2,a|b1,bc,23"));
+  // a script's own "__name" is its own global, and does not change what the parser's code calls
+  CHECK(is("var __class = function () { throw new Error('mine') }; globalThis.__def = 5; class C { x = 1; static s() { return 3 } } [new C().x, C.s(), typeof __class, __def, Object.getOwnPropertyNames(globalThis).indexOf('__def') >= 0].join()",
+           "1,3,function,5,true"));
+  // the names the page owns stay as they are
+  CHECK(is("var o = {}; o.__proto__ = { p: 1 }; var __mine__ = 2; [o.p, __mine__, '__mine__' in globalThis].join()", "1,2,true"));
+  // library code reaches them by name and keeps its own state there, out of the page's sight
+  CHECK(is_after_library("__secret = 'host only'; globalThis.peek = function () { return [typeof __secret, typeof __mark_set].join() };",
+                         "[peek(), typeof __secret, '__secret' in globalThis].join()", "string,function,undefined,false"));
+  // eval and new Function in a script are the script's: no way in through them
+  CHECK(is("[eval('typeof __class'), new Function('return typeof __mark_get')(), (0, eval)('typeof __rest')].join()", "undefined,undefined,undefined"));
+}
+
 static void test_collection_keys() {
   // the own names of a function: length and name first, then prototype for the kinds that have one
   CHECK(is("var N = function (f) { return Object.getOwnPropertyNames(f).join('/') }; async function af() {} class A { static s() {} } var p = function (a, b) {}; p.extra = 1;"
            "[N(p), N(() => 1), N(af), N(A), N(p.bind(null)), N(Math.max), N(function* () {}), 'prototype' in af, 'prototype' in p, af.hasOwnProperty('length'), Reflect.ownKeys(p).join('/')].join(' ')",
            "length/name/prototype/extra length/name length/name length/name/prototype/s length/name length/name length/name/prototype false true true length/name/prototype/extra"));
   // a listing mark: what Object.getOwnPropertyNames gives for the object, whatever it has (a copy each time)
-  CHECK(is("var o = { a: 1, b: 2 }; __mark_set(o, '__listing', ['x', 'y']); var n = Object.getOwnPropertyNames(o); n.push('z');"
-           "[n.join(), Object.getOwnPropertyNames(o).join(), Object.keys(o).join(), 'x' in o, Object.getOwnPropertyNames({ c: 3 }).join()].join('|')", "x,y,z|x,y|a,b|false|c"));
+  CHECK(is_after_library("globalThis.listing = function (o, names) { __mark_set(o, '__listing', names); };",
+                         "var o = { a: 1, b: 2 }; listing(o, ['x', 'y']); var n = Object.getOwnPropertyNames(o); n.push('z');"
+                         "[n.join(), Object.getOwnPropertyNames(o).join(), Object.keys(o).join(), 'x' in o, Object.getOwnPropertyNames({ c: 3 }).join()].join('|')", "x,y,z|x,y|a,b|false|c"));
   CHECK(is("var m = new Map(); m.set(Function.prototype, 'proto'); [m.get(Function.prototype), m.get(Array), m.get(function () {}), m.has(Object), m.size].join()", "proto,,,false,1"));
   CHECK(is("var m = new Map(); m.set(Object.prototype, 1); [m.get({}), m.get([]), m.has(Object.create(null)), m.get(Object.prototype)].join()", ",,false,1"));
   CHECK(is("class A {} class B extends A {} var m = new Map([[A, 'a']]); m.set(A.prototype, 'ap'); var b = new B();"
@@ -1339,6 +1391,7 @@ static void test_collection_keys() {
 static void run_all() {
   test_function_source();
   test_collection_keys();
+  test_internal_names();
   test_regexp_symbol_methods();
   test_apply_array_likes();
   test_large_scopes();

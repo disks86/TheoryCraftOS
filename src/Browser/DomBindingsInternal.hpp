@@ -238,6 +238,10 @@ bool install_gpu(DomBindings::Impl& c);              // WebGPU's natives (DomBin
 bool install_gl(DomBindings::Impl& c);               // WebGL's natives (DomBindingsGl.cpp)
 void flush_gl(DomBindings::Impl& c, uint32_t serial);   // copies what a WebGL canvas has drawn into its bitmap
 void reset_gl_drawing_buffer(DomBindings::Impl& c, uint32_t serial);   // a WebGL canvas's drawing buffer starts over (transferToImageBitmap)
+void composite_gl(DomBindings::Impl& c);   // DomBindings::frame_composited()
+// The pixels of a WebGL canvas whose drawing buffer was cleared after it was composited, and drawn on since: what toDataURL, drawImage and the like read then
+// (transparent black, or opaque black without alpha), not the picture it shows. False for any other canvas (its bitmap is its pixels).
+bool gl_cleared_pixels(DomBindings::Impl& c, uint32_t serial, ImageSource* out);
 // An ImageSource for an <img>, <canvas> or <video> element value (DomBindingsMedia.cpp).
 // The pixels of an <img>, <video> or <canvas> value; `origin_clean` says whether they are CORS-same-origin (WebGL and WebGPU refuse to upload those that are not).
 bool media_source_pixels(Vm& vm, const Value& v, ImageSource* src, bool* origin_clean);

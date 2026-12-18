@@ -132,7 +132,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
   method(SP, 'values', function () { return this.__list.map(function (p) { return p[1]; })[ITER](); });
   method(SP, 'entries', function () { return this.__list.map(function (p) { return [p[0], p[1]]; })[ITER](); });
   method(SP, ITER, function () { return this.entries(); });
-  hide(g, '__make_search_params', function (url) {
+  __make_search_params = (function (url) {
     var sp = new URLSearchParams();
     sp.__url = url;
     parseQuery(sp.__list, url.search);
@@ -408,7 +408,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
   hide(g, 'Blob', Blob);
   hide(g, 'File', File);
   // canvas.toBlob(): its callback gets the file (bytes, one character each) as a Blob from a task of its own, or null
-  hide(g, '__canvas_blob', function (callback, bytes, type) {
+  __canvas_blob = (function (callback, bytes, type) {
     var blob = null;
     if (bytes !== null) { blob = new Blob([], { type: type }); blob.__bytes = bytes; blob.size = bytes.length; }
     setTimeout(function () { callback.call(undefined, blob); }, 0);
@@ -439,8 +439,8 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     }
     return blob;
   }
-  hide(g, '__blob_at', blobAt);
-  hide(g, '__blob_wire', function (url) { var blob = blobUrls[url]; return blob ? serialize(blob, null).text : ''; });
+  __blob_at = (blobAt);
+  __blob_wire = (function (url) { var blob = blobUrls[url]; return blob ? serialize(blob, null).text : ''; });
 
   // ------------------------------------------------------------------------------------------------------------ Media Source Extensions
   // MediaSource, SourceBuffer and SourceBufferList; the bytes, the frames and the ranges are the engine's (DomBindingsMse.cpp, Media/Mse.hpp). Appending is done
@@ -575,7 +575,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     __mse_live_range(this.__id, NaN, 0);
   });
   // What the browser has to say about a MediaSource: an element took it (sourceopen), or let go (sourceclose).
-  hide(g, '__mse_event', function (source, type) {
+  __mse_event = (function (source, type) {
     var ms = mseObjects[source];
     if (!ms) return;
     if (type === 'sourceclose') {
@@ -1155,7 +1155,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
           if (!entry || typeof entry.contentType !== 'string') { reject(new TypeError("Failed to execute 'decodingInfo' on 'MediaCapabilities': The configuration dictionary has neither a video nor an audio member.")); return; }
           var ok = (config.type === 'media-source' || config.type === 'file') && __mse_supported(entry.contentType);
           if (ok && config.video && config.audio) ok = __mse_supported(config.audio.contentType);
-          var how = ok && typeof g.__decode_info === 'function' ? __decode_info(entry.contentType, config.video ? +config.video.width || 0 : 0, config.video ? +config.video.height || 0 : 0, config.video ? +config.video.framerate || 30 : 30) : [ok, false];
+          var how = ok && typeof __decode_info === 'function' ? __decode_info(entry.contentType, config.video ? +config.video.width || 0 : 0, config.video ? +config.video.height || 0 : 0, config.video ? +config.video.framerate || 30 : 30) : [ok, false];
           var info = { supported: ok, smooth: ok && how[0], powerEfficient: ok && how[1] };
           var ks = config.keySystemConfiguration;
           if (ok && ks) {   // encrypted: only Clear Key, and the configuration has to be one it can do
@@ -1602,17 +1602,17 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     if (pause) media.pause();
   };
 
-  hide(g, '__text_tracks', function (media) {
+  __text_tracks = (function (media) {
     ttSync(media);
     return ttOf(media).list;
   });
-  hide(g, '__tt_event', function (serial) {
+  __tt_event = (function (serial) {
     var media = __node_by_serial(serial);
     if (!media) return;
     ttSync(media);
     ttTick(media);
   });
-  hide(g, '__track_get', function (el, key) {
+  __track_get = (function (el, key) {
     switch (key) {
       case 'kind': { var k = lower(elementAttr(el, 'kind')); return k === '' ? 'subtitles' : TT_KINDS.indexOf(k) < 0 ? 'metadata' : k; }
       case 'src': return ttSrc(el);
@@ -1624,7 +1624,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     }
     return undefined;
   });
-  hide(g, '__track_set', function (el, key, value) {
+  __track_set = (function (el, key, value) {
     if (key === 'default') { if (value) el.setAttribute('default', ''); else el.removeAttribute('default'); }
     else el.setAttribute(key, String(value));
   });
@@ -1866,7 +1866,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
   }
   djMediaPlayer.events = DJ_EVENTS;
   djMediaPlayer.create = djCreate;
-  hide(g, '__dash_event', function (serial, what) {
+  __dash_event = (function (serial, what) {
     var media = __node_by_serial(serial);
     if (!media) return;
     for (var i = 0; i < djPlayers.length; i++) djPlayers[i].__element_event(what, media);
@@ -2757,7 +2757,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     method(proto, 'text', function () { return consume(this, 'text').then(utf8Decode); });
     method(proto, 'json', function () { return consume(this, 'json').then(function (b) { return JSON.parse(utf8Decode(b)); }); });
     method(proto, 'arrayBuffer', function () { return consume(this, 'arrayBuffer').then(function (b) { return __string_to_bytes(b).buffer; }); });
-    method(proto, 'bytes', function () { return consume(this, 'bytes').then(__string_to_bytes); });
+    method(proto, 'bytes', function () { return consume(this, 'bytes').then(function (text) { return __string_to_bytes(text); }); });   // (the host's natives are never handed to what a page can replace)
     method(proto, 'blob', function () {
       var type = this.headers.get('content-type') || '';
       return consume(this, 'blob').then(function (b) { return new Blob([b], { type: type }); });
@@ -2854,7 +2854,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
   }
   hide(g, 'Response', Response);
   // for the Cache API: a response made from what was stored (the headers as a "Name: value" block, the body as bytes)
-  hide(g, '__new_response', function (type, status, statusText, headerBlock, bytes, url, redirected, opaqueBody) {
+  __new_response = (function (type, status, statusText, headerBlock, bytes, url, redirected, opaqueBody) {
     var h = Headers.__fromBlock(headerBlock); h.__guard = 'response'; h.__immutable = true;
     return newResponse(type, status, statusText, h, type === 'opaque' || type === 'opaqueredirect' || NULL_BODY.indexOf(status) >= 0 ? null : bytes, url, redirected, opaqueBody);
   });
@@ -3109,12 +3109,12 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     list.forEach(function (e) { if (rank[e.alg] > best) best = rank[e.alg]; });
     var strongest = list.filter(function (e) { return rank[e.alg] === best; });
     var name = best === 3 ? 'SHA-512' : best === 2 ? 'SHA-384' : 'SHA-256';
-    return g.__subtle.digest(name, __string_to_bytes(bytes)).then(function (digest) {
+    return __subtle.digest(name, __string_to_bytes(bytes)).then(function (digest) {
       var actual = btoa(__bytes_to_string(new Uint8Array(digest)));
       return strongest.some(function (e) { return e.hash.replace(/=+$/, '') === actual.replace(/=+$/, ''); });
     });
   }
-  function recordResource(url, start, bytes, initiator) { if (typeof g.__perf_resource === 'function') g.__perf_resource(url, start, bytes, initiator); }
+  function recordResource(url, start, bytes, initiator) { if (typeof __perf_resource === 'function') __perf_resource(url, start, bytes, initiator); }
   function fetch(input, init) {
     return new Promise(function (resolve, reject) {
       var request;
@@ -3637,8 +3637,8 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     }
     return dec(JSON.parse(text));
   }
-  hide(g, '__serialize', function (value) { return serialize(value, null).text; });
-  hide(g, '__deserialize', function (text) { return deserialize(text, null); });
+  __serialize = (function (value) { return serialize(value, null).text; });
+  __deserialize = (function (text) { return deserialize(text, null); });
   hide(g, 'structuredClone', function (value, options) {
     if (arguments.length < 1) throw typeError("execute 'structuredClone' on 'Window'", "1 argument required, but only 0 present.");
     var s = serialize(value, options);
@@ -3711,7 +3711,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     return out;
   }
   // for the service worker bridge: a message with the ports it transfers (they leave the document: messages for them go through the hub), and one that arrives
-  hide(g, '__serialize_transfer', function (value, transfer) {
+  __serialize_transfer = (function (value, transfer) {
     var s = serialize(value, transfer);
     for (var i = 0; i < s.ports.length; i++) { s.ports[i].__detached = true; __port_move(s.ports[i].__id, 4294967295); }
     return { text: s.text, ids: s.ids.join(',') };
@@ -3723,12 +3723,12 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     for (var b = 0; b < s.buffers.length; b++) __detach_buffer(s.buffers[b]);
     return [s.text, s.ids.join(','), s.ports];
   }
-  hide(g, '__worker_wire', wireOut);
-  hide(g, '__deserialize_transfer', function (text, idsCsv) {
+  __worker_wire = (wireOut);
+  __deserialize_transfer = (function (text, idsCsv) {
     var found = [], data = deserialize(text, found);
     return { data: data, ports: arrivedPorts(parseIds(idsCsv), found) };
   });
-  hide(g, '__port_deliver', function (id, text, idsCsv) {
+  __port_deliver = (function (id, text, idsCsv) {
     var port = portRegistry[id];
     if (port && port.__limbo) { port.__limbo.push([text, idsCsv]); return; }   // (on its way to a worker that has not started: kept for it)
     if (!port || port.__closed || port.__detached) return;
@@ -3875,9 +3875,9 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
   var surfaced = false, shaping = null;
   function referenceSurface() {
     surfaced = true;
-    if (!__parent_window_id() || typeof g.__reference_surface !== 'function' || String(g.location && g.location.href) !== 'about:blank') return;
+    if (!__parent_window_id() || typeof __reference_surface !== 'function' || String(g.location && g.location.href) !== 'about:blank') return;
     var table;
-    try { table = JSON.parse(g.__reference_surface()); } catch (e) { return; }
+    try { table = JSON.parse(__reference_surface()); } catch (e) { return; }
     var own = Object.prototype.hasOwnProperty, inert = { o: function () { return {}; }, n: function () { return null; }, u: function () { return undefined; },
       d: function () { return 0; }, s: function () { return ''; }, b: function () { return false; }, c: function () { return function () { }; } };
     var placeholder = function (name) {   // an interface this browser does not have: it cannot be constructed and has no members
@@ -3974,7 +3974,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
       }
     };
   }
-  hide(g, '__window_serve', function (text) {
+  __window_serve = (function (text) {
     if (!surfaced) referenceSurface();
     var req = JSON.parse(text), op = req[0], target = served[req[1]], key = req[2] === '' ? '' : keyIn(req[2]), args = req[3].map(crossIn), out;
     try {
@@ -4016,15 +4016,15 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     }
     return applyTo(functionText, this, []);
   });
-  hide(g, '__window_name', function () { return String(g.name); });
-  hide(g, '__set_window_name', function (name) { g.name = String(name); });
-  hide(g, '__frame_document', function (id) {
+  __window_name = (function () { return String(g.name); });
+  __set_window_name = (function (name) { g.name = String(name); });
+  __frame_document = (function (id) {
     var r;
     try { r = ask(id, ['get', 0, 'document', []]); } catch (e) { return null; }
     var d = r === undefined ? null : crossIn(r);
     return d === undefined ? null : d;
   });
-  hide(g, '__window_proxy', windowProxy);
+  __window_proxy = (windowProxy);
   hide(g, 'postMessage', function (message, second, third) {
     if (arguments.length < 1) throw typeError("execute 'postMessage' on 'Window'", "1 argument required, but only 0 present.");
     postMessageTo(windowId, message, second, third);
@@ -4033,7 +4033,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     g.parent = windowProxy(__parent_window_id());
     g.top = windowProxy(__top_window_id());
   }
-  hide(g, '__fire_message', function (text, origin, sourceId, idsCsv) {
+  __fire_message = (function (text, origin, sourceId, idsCsv) {
     var found = [], data;
     try { data = deserialize(text, found); } catch (e) { g.dispatchEvent(new MessageEvent('messageerror', { data: null, origin: origin })); return; }
     g.dispatchEvent(new MessageEvent('message', { data: data, origin: origin, lastEventId: '', source: windowProxy(sourceId), ports: arrivedPorts(parseIds(idsCsv), found) }));
@@ -4049,7 +4049,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     return e;
   }
   hide(g, 'PromiseRejectionEvent', PromiseRejectionEvent);
-  hide(g, '__unhandled_rejection', function (promise, reason) {
+  __unhandled_rejection = (function (promise, reason) {
     var e = new Event('unhandledrejection', { cancelable: true });
     e.promise = promise;
     e.reason = reason;
@@ -4058,7 +4058,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
   });
   // An error a script did not catch: the text, what was thrown, and where (the script's address, line and column; muted: a script of another origin that
   // was not CORS-same-origin, whose error is told as "Script error." and nothing else, so that the page learns nothing of another site's script).
-  hide(g, '__window_error', function (text, thrown, filename, lineno, colno, muted) {
+  __window_error = (function (text, thrown, filename, lineno, colno, muted) {
     var e = muted ? new ErrorEvent('error', { cancelable: true, message: 'Script error.', filename: '', lineno: 0, colno: 0, error: null })
       : new ErrorEvent('error', { cancelable: true, message: String(text), filename: filename !== undefined ? String(filename) : String(g.location && g.location.href || ''),
                                   lineno: lineno || 0, colno: colno || 0, error: thrown === undefined ? null : thrown });
@@ -4303,7 +4303,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     if (at >= 0) list.splice(at, 1);
   });
   hide(g, 'BroadcastChannel', BroadcastChannel);
-  hide(g, '__bc_incoming', function (name, text) {
+  __bc_incoming = (function (name, text) {
     var list = (channels[name] || []).slice();
     for (var i = 0; i < list.length; i++) {
       if (list[i].__closed) continue;
@@ -4312,11 +4312,11 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
   });
 
   // ----------------------------------------------------------------------------------------------- events the browser makes out of values
-  hide(g, '__storage_event', function (session, key, oldValue, newValue, url) {
+  __storage_event = (function (session, key, oldValue, newValue, url) {
     g.dispatchEvent(new StorageEvent('storage', { key: key, oldValue: oldValue, newValue: newValue, url: url, storageArea: session ? sessionStorage : localStorage }));
   });
-  hide(g, '__fire_popstate', function () { g.dispatchEvent(new PopStateEvent('popstate', { state: history.state })); });
-  hide(g, '__fire_hashchange', function (oldURL, newURL) { g.dispatchEvent(new HashChangeEvent('hashchange', { oldURL: oldURL, newURL: newURL })); });
+  __fire_popstate = (function () { g.dispatchEvent(new PopStateEvent('popstate', { state: history.state })); });
+  __fire_hashchange = (function (oldURL, newURL) { g.dispatchEvent(new HashChangeEvent('hashchange', { oldURL: oldURL, newURL: newURL })); });
 }(this));
 )JSPRELUDE";
 
@@ -4340,7 +4340,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     Object.defineProperty(o, name, { get: function () { return handlerGet(this === undefined ? g : this, name); }, set: function (v) { handlerSet(this === undefined ? g : this, name, v); },
                                      enumerable: true, configurable: true });
   };
-  hide(g, '__handler_property', handlerProperty);
+  __handler_property = (handlerProperty);
   ['onclick', 'ondblclick', 'onmousedown', 'onmouseup', 'onmousemove', 'onmouseover', 'onmouseout', 'onmouseenter', 'onmouseleave', 'oncontextmenu', 'onwheel', 'onkeydown', 'onkeyup',
    'onkeypress', 'oninput', 'onchange', 'onfocus', 'onblur', 'onsubmit', 'onreset', 'oninvalid', 'onselect', 'onscroll', 'onload', 'onerror', 'onabort', 'ondrag', 'ondragstart', 'ondragend',
    'ondragover', 'ondragenter', 'ondragleave', 'ondrop', 'ontouchstart', 'ontouchend', 'ontouchmove', 'ontouchcancel', 'onpointerdown', 'onpointerup', 'onpointermove', 'onpointerover',
@@ -4445,8 +4445,8 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     if (args.length < n) throw new TypeError("Failed to execute '" + what + "' on '" + type + "': " + n + ' argument' + (n > 1 ? 's' : '') + ' required, but only ' + args.length + ' present.');
   };
   // The live ranges and node iterators are kept by the document (dom::LiveRanges), which moves them when the tree changes; these are the ways in.
-  var lrNew = g.__lr_new, lrGet = g.__lr_get, lrSet = g.__lr_set, lrCmp = g.__lr_cmp, niNew = g.__ni_new, niGet = g.__ni_get, niSet = g.__ni_set, niFree = g.__ni_free;
-  var lenOf = g.__node_length, idxOf = g.__node_index, rootOf = g.__node_root, cmpPoints = g.__pt_cmp, checkInsert = g.__check_insert, setData = g.__set_data;
+  var lrNew = __lr_new, lrGet = __lr_get, lrSet = __lr_set, lrCmp = __lr_cmp, niNew = __ni_new, niGet = __ni_get, niSet = __ni_set, niFree = __ni_free;
+  var lenOf = __node_length, idxOf = __node_index, rootOf = __node_root, cmpPoints = __pt_cmp, checkInsert = __check_insert, setData = __set_data;
   // "Replace data" of a text or comment node (the CharacterData methods are this too): offsets are UTF-16 code units, and may cut a surrogate pair.
   var replaceData = function (node, offset, count, data) {
     var s = node.data;
@@ -4455,7 +4455,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     if (count > s.length - offset) count = s.length - offset;
     setData(node, s.substring(0, offset) + data + s.substring(offset + count), offset, count, data.length);
   };
-  hide(g, '__replace_data', replaceData);
+  __replace_data = (replaceData);
   var nodeContains = NP.contains;
   // "Filter" a node: 1 accept, 2 reject, 3 skip.
   function accepts(walker, node) {
@@ -4875,7 +4875,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     t.innerHTML = html;
     return t.content;
   });
-  var rangeRects = g.__range_rects, caretAt = g.__caret_at;
+  var rangeRects = __range_rects, caretAt = __caret_at;
   var rectsOf = function (r) { var id = r.__r; return rangeRects(lrGet(id, 0), lrGet(id, 1), lrGet(id, 2), lrGet(id, 3)); };
   method(RP, 'getBoundingClientRect', function () {
     var all = rectsOf(this), some = all.filter(function (r) { return r.width !== 0 || r.height !== 0; });
@@ -5881,7 +5881,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
       return hex;
     });
     Object.defineProperty(Crypto.prototype, 'subtle', { get: function () { if (g.isSecureContext === false) return undefined; return subtle; }, enumerable: true, configurable: true });
-    hide(g, '__subtle', subtle);
+    __subtle = (subtle);
     hide(g, 'crypto', Object.create(Crypto.prototype));
   }
   var resolved = function (v) { return Promise.resolve(v); };
@@ -5904,7 +5904,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     }
     if (!el.isConnected || !__fs_supported()) return fsError(el);
     var already = __fs_element() === el;
-    if (!already && !g.__activeNow()) return fsError(el, 'API can only be initiated by a user gesture.');   // (a click or a key press of the user, a few seconds ago)
+    if (!already && !__activeNow()) return fsError(el, 'API can only be initiated by a user gesture.');   // (a click or a key press of the user, a few seconds ago)
     if (!__fs_request(el)) return fsError(el);
     return new Promise(function (resolve) {
       setTimeout(function () { if (!already) fsFire(el, 'fullscreenchange'); resolve(); }, 0);
@@ -5990,12 +5990,12 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
   Object.defineProperty(DP, 'pictureInPictureElement', { get: function () { return pipState ? __pip_element() : null; }, configurable: true, enumerable: true });
   Object.defineProperty(DP, 'pictureInPictureEnabled', { get: function () { return !!__pip_supported(); }, configurable: true, enumerable: true });
   // The user closed the window, or changed its size.
-  hide(g, '__pip_left', function () {
+  __pip_left = (function () {
     var state = pipState;
     pipState = null;
     if (state) setTimeout(function () { pipNotice(state.video, 'leavepictureinpicture', state.window); }, 0);
   });
-  hide(g, '__pip_resized', function (w, h) {
+  __pip_resized = (function (w, h) {
     if (!pipState) return;
     var win = pipState.window;
     Object.defineProperty(win, 'width', { value: w, configurable: true, enumerable: true });
@@ -6005,8 +6005,8 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
   hide(g, 'PictureInPictureWindow', PictureInPictureWindow);
   hide(g, 'PictureInPictureEvent', PictureInPictureEvent);
   // The window left fullscreen by itself (Escape): the events follow, as for exitFullscreen().
-  hide(g, '__fs_left', function (node) { setTimeout(function () { fsFire(node || g.document, 'fullscreenchange'); }, 0); });
-  hide(g, '__fs_fire', function (node) { setTimeout(function () { fsFire(node, 'fullscreenchange'); }, 0); });
+  __fs_left = (function (node) { setTimeout(function () { fsFire(node || g.document, 'fullscreenchange'); }, 0); });
+  __fs_fire = (function (node) { setTimeout(function () { fsFire(node, 'fullscreenchange'); }, 0); });
   // (document.execCommand() is in the clipboard section below)
   method(DP, 'startViewTransition', function (callback) {
     var done = Promise.resolve().then(function () { return typeof callback === 'function' ? callback() : undefined; });
@@ -6309,7 +6309,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
   var ffPageSet = ffNewSet(), ffUsed = false;   // (a page that never looks at document.fonts is spared the walk over its style rules)
   Object.defineProperty(doc, 'fonts', { get: function () { ffUsed = true; return ffPageSet; }, configurable: true });
   // After a picture: the engine may have loaded fonts for it. `asked`: the numbers of the faces scripts added that it needs.
-  hide(g, '__font_news', function (asked) {
+  __font_news = (function (asked) {
     var set = ffPageSet;
     if (asked) asked.split(',').map(function (i) { return set.__faces[+i]; }).forEach(function (f) { if (f) f.load(); });
     if (ffUsed) {
@@ -6320,7 +6320,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     }
     set.__settled = true; ffReady(set);
   });
-  hide(g, '__font_load_end', function (pending) {
+  __font_load_end = (function (pending) {
     var settle = function () { ffPageSet.__settled = true; ffReady(ffPageSet); };
     if (pending) g.setTimeout(settle, 3000); else settle();
   });
@@ -6445,9 +6445,9 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     if (!def || el.__ce !== undefined) return;
     Object.defineProperty(el, '__ce', { value: 1, writable: true });
     Object.setPrototypeOf(el, def.ctor.prototype);
-    Object.defineProperty(g, '__upgrading', { value: el, writable: true, configurable: true });   // (HTMLElement() hands this element out: the construction stack)
+    __upgrading = (el);   // (HTMLElement() hands this element out: the construction stack)
     try { __super_init(def.ctor, el); } catch (e) { reportError(e); }   // (new.target of a class constructor is def.ctor, as when super() runs it)
-    g.__upgrading = undefined;
+    __upgrading = undefined;
     // The changes made to the element so far (by the parser, a clone, a script before define(), its own constructor) are not reactions: the attributes it
     // has now are told below, once. Records up to here are taken into the queue, and the ones of this element are skipped by reactions().
     takeLog();
@@ -6544,11 +6544,11 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     logQueue.length = 0;
     logHead = 0;
   }
-  hide(g, '__process_mutations', processLog);
+  __process_mutations = (processLog);
   // The log is looked at when the call that changed the tree is over (and, should that not have happened, in a microtask the first change queued). The observers
   // are told in a microtask of their own, queued when the first record is queued for one of them (or a removed subtree starts being watched): microtasks
   // queued before that run before it.
-  hide(g, '__deliver_mutations', processLog);
+  __deliver_mutations = (processLog);
   var notifyQueued = false;
   queueNotify = function () { if (!notifyQueued) { notifyQueued = true; queueMicrotask(notify); } };
   function notify() {
@@ -7285,7 +7285,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
       if (statuses[name]) return statuses[name];
       var st = Object.create(PermissionStatus.prototype);
       Object.defineProperty(st, 'name', { value: name, enumerable: true });
-      Object.defineProperty(st, 'state', { get: function () { if (name === 'clipboard-read') return g.__activeNow() ? 'granted' : 'prompt'; if (name === 'microphone' && typeof __rtc_op === 'function') { var mp = __rtc_op(0, 'mic_permission', '', '', null, 0, 0); return mp === 'ok:granted' ? 'granted' : mp === 'ok:denied' ? 'denied' : 'prompt'; } if (name === 'notifications' || name === 'push') { var np = __nt_permission(); return np === 'granted' ? 'granted' : np === 'denied' ? 'denied' : 'prompt'; } return granted[name] ? 'granted' : 'prompt'; }, enumerable: true });
+      Object.defineProperty(st, 'state', { get: function () { if (name === 'clipboard-read') return __activeNow() ? 'granted' : 'prompt'; if (name === 'microphone' && typeof __rtc_op === 'function') { var mp = __rtc_op(0, 'mic_permission', '', '', null, 0, 0); return mp === 'ok:granted' ? 'granted' : mp === 'ok:denied' ? 'denied' : 'prompt'; } if (name === 'notifications' || name === 'push') { var np = __nt_permission(); return np === 'granted' ? 'granted' : np === 'denied' ? 'denied' : 'prompt'; } return granted[name] ? 'granted' : 'prompt'; }, enumerable: true });
       st.onchange = null;
       if (name === 'notifications' || name === 'push') told[name] = st.state;
       return (statuses[name] = st);
@@ -7299,7 +7299,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     });
     // the notification permission changed (the user answered): the statuses that follow it say so
     var told = {};
-    Object.defineProperty(g, '__perm_changed', { value: function () {
+    __perm_changed = (function () {
       ['notifications', 'push'].forEach(function (name) {
         var st = statuses[name];
         if (!st) return;
@@ -7307,7 +7307,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
         if (told[name] !== undefined && told[name] !== now) { var e = new Event('change'); if (typeof st.onchange === 'function') st.onchange.call(st, e); st.dispatchEvent(e); }
         told[name] = now;
       });
-    }, writable: true });
+    });
     method(Permissions.prototype, 'request', function (d) { return this.query(d); });
     method(Permissions.prototype, 'revoke', function (d) { return this.query(d); });
     var permissions = Object.create(Permissions.prototype);
@@ -7350,7 +7350,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     var activate = function (e) { if (e && e.isTrusted === false) return; activeUntil = Date.now() + 5000; everActive = true; };
     ['click', 'keydown', 'mousedown', 'pointerdown', 'touchend'].forEach(function (t) { g.addEventListener(t, activate, true); });
     var isActive = function () { return Date.now() <= activeUntil; };
-    hide(g, '__activeNow', isActive);
+    __activeNow = (isActive);
     var secureContext = function () {
       var l = g.location, h = l.hostname;
       return l.protocol === 'https:' || l.protocol === 'file:' || h === 'localhost' || h === '127.0.0.1' || h === '[::1]' || /\.localhost$/.test(h);
@@ -7566,7 +7566,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
       o.icon = options.icon === undefined ? '' : String(options.icon); o.badge = options.badge === undefined ? '' : String(options.badge); o.image = options.image === undefined ? '' : String(options.image);
       o.lang = options.lang === undefined ? '' : String(options.lang); o.dir = dir; o.silent = silent; o.requireInteraction = !!options.requireInteraction; o.renotify = renotify;
       o.vibrate = vibrate; o.actions = actions; o.timestamp = options.timestamp === undefined ? g.Date.now() : Number(options.timestamp);
-      if (options.data !== undefined) { var s = g.__serialize_transfer(options.data, []); o.d = s.text; o.di = s.ids; }
+      if (options.data !== undefined) { var s = __serialize_transfer(options.data, []); o.d = s.text; o.di = s.ids; }
       return { title: String(title), body: options.body === undefined ? '' : String(options.body), tag: tag, sticky: o.requireInteraction, renotify: renotify, options: JSON.stringify(o),
                ids: actions.map(function (a) { return a.action.replace(/\n/g, ' '); }).join('\n'), titles: actions.map(function (a) { return a.title.replace(/\n/g, ' '); }).join('\n') };
     };
@@ -7575,7 +7575,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
       ro('title', title); ro('body', body); ro('tag', tag); ro('icon', o.icon || ''); ro('badge', o.badge || ''); ro('image', o.image || ''); ro('lang', o.lang || ''); ro('dir', o.dir || 'auto');
       ro('silent', o.silent === undefined ? null : o.silent); ro('requireInteraction', !!o.requireInteraction); ro('renotify', !!o.renotify); ro('vibrate', Object.freeze((o.vibrate || []).slice()));
       ro('timestamp', o.timestamp === undefined ? 0 : o.timestamp); ro('actions', Object.freeze((o.actions || []).map(function (a) { return Object.freeze({ action: a.action, title: a.title, icon: a.icon }); })));
-      ro('data', o.d === undefined ? null : g.__deserialize_transfer(o.d, o.di || '').data);
+      ro('data', o.d === undefined ? null : __deserialize_transfer(o.d, o.di || '').data);
       n.onclick = n.onclose = n.onerror = n.onshow = null;
     };
     var Notification = klass('Notification', ET, function (title, options) {
@@ -7600,27 +7600,27 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
         var s = __nt_request();
         if (s === 'pending') waiting.push(resolve); else resolve(s);
       }).then(function (s) {
-        if (g.__perm_changed) g.__perm_changed();
+        if (__perm_changed) __perm_changed();
         if (typeof callback === 'function') callback(s);
         return s;
       });
     };
     method(Notification.prototype, 'close', function () { if (this.__id) __nt_close(this.__id); });
     // what the hub tells the document: the answer the user gave, and what happened to a notice
-    hide(g, '__notify_permission_changed', function (state) {
+    __notify_permission_changed = (function (state) {
       var list = waiting; waiting = [];
       list.forEach(function (resolve) { resolve(state); });
-      if (g.__perm_changed) g.__perm_changed();
+      if (__perm_changed) __perm_changed();
     });
-    hide(g, '__notify_event', function (id, type) {
+    __notify_event = (function (id, type) {
       var n = live[id];
       if (!n) return;
       if (type === 'close') delete live[id];
       fire(n, type);
     });
     // for the service worker side: what showNotification() sends, and a Notification made from what the hub kept
-    hide(g, '__notification_spec', function (title, options) { return spec("execute 'showNotification' on 'ServiceWorkerRegistration'", title, options, true); });
-    hide(g, '__notification_from', function (info) {
+    __notification_spec = (function (title, options) { return spec("execute 'showNotification' on 'ServiceWorkerRegistration'", title, options, true); });
+    __notification_from = (function (info) {
       var n = Object.create(Notification.prototype), o = {};
       try { o = info.o || {}; } catch (e) { }
       fill(n, info.title, info.body, info.tag, o);
@@ -7790,8 +7790,8 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     method(MediaStream.prototype, 'clone', function () { var m = new MediaStream(); this.__tracks.forEach(function (t) { m.addTrack(t.clone()); }); return m; });
     // <audio>/<video> srcObject: a stream with remote tracks plays through the speaker
     var attached = [];
-    hide(g, '__srcobject_get', function (node) { for (var i = 0; i < attached.length; i++) if (attached[i].node === node) return attached[i].stream; return null; });
-    hide(g, '__srcobject_set', function (node, value) {
+    __srcobject_get = (function (node) { for (var i = 0; i < attached.length; i++) if (attached[i].node === node) return attached[i].stream; return null; });
+    __srcobject_set = (function (node, value) {
       if (value !== null && value !== undefined && !(value instanceof MediaStream)) throw typeErr("set 'srcObject' on 'HTMLMediaElement'", "The provided value is not of type 'MediaProvider'.");
       for (var i = 0; i < attached.length; i++) if (attached[i].node === node) {
         var old = attached[i].stream;
@@ -7983,7 +7983,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
       });
       if (!__rtc_available()) throw new DOMException("Failed to construct 'RTCPeerConnection': WebRTC is not available", 'NotSupportedError');
       var id = __rtc_create(servers.join('\n'));
-      if (!id) throw domError(String(g.__rtc_error));
+      if (!id) throw domError(String(__rtc_error));
       hide(this, '__id', id); hide(this, '__channels', {}); hide(this, '__open', true); hide(this, '__config', config);
       hide(this, '__state', { signaling: 'stable', connection: 'new', ice: 'new', gathering: 'new' });
       hide(this, '__tr', makeTransports(this)); hide(this, '__trickle', null); hide(this, '__needed', false); hide(this, '__tx', {}); hide(this, '__txList', []); hide(this, '__streams', {});
@@ -8897,7 +8897,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     ['mark', 'measure', 'getEntriesByName', 'getEntriesByType', 'now'].forEach(function (k) { try { delete P[k]; } catch (e) { } });
     hide(g, 'PerformanceObserverEntryList', klass('PerformanceObserverEntryList', null));
     // the requests the page made (fetch, XMLHttpRequest): resource timing entries
-    hide(g, '__perf_resource', function (url, started, bytes, initiator) {
+    __perf_resource = (function (url, started, bytes, initiator) {
       var e = entry(PerformanceResourceTiming, String(url), 'resource', started, Math.max(0, P.now() - started));
       Object.defineProperty(e, 'initiatorType', { value: initiator, enumerable: true });
       ['transferSize', 'encodedBodySize', 'decodedBodySize'].forEach(function (k) { Object.defineProperty(e, k, { value: bytes, enumerable: true }); });
@@ -9055,7 +9055,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
       return map;
     });
     // (a <details> a script opened or closed: its toggle event)
-    hide(g, '__details_toggled', function (el, wasOpen) { el.dispatchEvent(new g.ToggleEvent('toggle', { oldState: wasOpen ? 'open' : 'closed', newState: wasOpen ? 'closed' : 'open' })); });
+    __details_toggled = (function (el, wasOpen) { el.dispatchEvent(new g.ToggleEvent('toggle', { oldState: wasOpen ? 'open' : 'closed', newState: wasOpen ? 'closed' : 'open' })); });
     // popover: the state and the events
     var open = [];
     put('popover', function () { var v = this.getAttribute('popover'); return v === null ? null : v === 'manual' ? 'manual' : v === 'hint' ? 'hint' : 'auto'; }, function (v) { if (v === null) this.removeAttribute('popover'); else this.setAttribute('popover', String(v)); });
@@ -9557,7 +9557,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     });
     // The sheet of a <style>: made when asked for, re-read when the element's text changed.
     var sheets = [];
-    hide(g, '__sheet_of', function (el) {
+    __sheet_of = (function (el) {
       if (!el || (el.localName !== 'style' && el.localName !== 'link') || !el.isConnected) return null;
       var sheet = el.__sheet;
       if (el.localName === 'link') {
@@ -9588,7 +9588,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     // document.styleSheets: the sheets of the <style> and <link rel=stylesheet> elements, in tree order
     var list = function () {
       var out = [], els = doc.querySelectorAll('style, link[rel~="stylesheet" i]');
-      for (var i = 0; i < els.length; i++) { var s = g.__sheet_of(els[i]); if (s) out.push(s); }
+      for (var i = 0; i < els.length; i++) { var s = __sheet_of(els[i]); if (s) out.push(s); }
       var sl = Object.create(StyleSheetList.prototype);
       defineGetter(sl, 'length', function () { return out.length; });
       sl.item = function (i) { return out[i >>> 0] || null; };
@@ -10521,7 +10521,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     try { return base === undefined ? new g.URL(url) : new g.URL(url, base); } catch (e) { return null; }
   });
 
-  hide(g, '__doctype_of', function (d, name, publicId, systemId) {
+  __doctype_of = (function (d, name, publicId, systemId) {
     var t = d.__doctype;
     if (!t) { t = document.implementation.createDocumentType(name === undefined ? 'html' : name, publicId || '', systemId || ''); Object.defineProperty(d, '__doctype', { value: t }); }
     return t;
@@ -10843,7 +10843,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
         try { s.cb.call(obs, entries, obs); } catch (e) { setTimeout(function () { throw e; }, 0); }
       });
     };
-    hide(g, '__io_run', run);
+    __io_run = (run);
     hide(g, 'IntersectionObserver', IntersectionObserver);
   }());
   // ---------------------------------------------------------------------------------------------------------------------------------- ResizeObserver
@@ -10957,24 +10957,24 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
         shallowest = next;
       }
     };
-    hide(g, '__ro_run', run);
+    __ro_run = (run);
     hide(g, 'ResizeObserver', ResizeObserver);
   }());
   // ---------------------------------------------------------------------------------------------------------------------------------- page lifecycle, window.open()
   (function () {
-    hide(g, '__fire_pageshow', function () { g.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: false })); });
+    __fire_pageshow = (function () { g.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: false })); });
     // beforeunload: '1' if a listener asked for the user to be asked (preventDefault(), or a returnValue / the handler's return value)
-    hide(g, '__page_beforeunload', function () {
+    __page_beforeunload = (function () {
       var e = new BeforeUnloadEvent('beforeunload', { cancelable: true });
       g.dispatchEvent(e);
       return e.defaultPrevented || (typeof e.returnValue === 'string' && e.returnValue !== '') ? '1' : '';
     });
     // The <iframe> of this page left its document, but the page is kept for the objects other windows hold: what plays stops.
-    hide(g, '__page_detached', function () {
+    __page_detached = (function () {
       var playing = document.querySelectorAll('video, audio');
       for (var i = 0; i < playing.length; i++) { try { playing[i].pause(); } catch (e) {} }
     });
-    hide(g, '__page_unload', function () {
+    __page_unload = (function () {
       __set_hidden(true);
       document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
       g.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false }));
@@ -11000,7 +11000,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
         wantFrame();
       });
     };
-    hide(g, '__page_visibility', function (hidden) {
+    __page_visibility = (function (hidden) {
       hidden = !!hidden;
       if (document.hidden === hidden) return;
       __set_hidden(hidden);
@@ -11034,7 +11034,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
       get: function () { return restoration; },
       set: function (v) { v = String(v); if (v === 'auto' || v === 'manual') restoration = v; },
       enumerable: true, configurable: true });
-    hide(g, '__scroll_manual', function () { return restoration === 'manual' ? '1' : ''; });
+    __scroll_manual = (function () { return restoration === 'manual' ? '1' : ''; });
 
     var opened = 0;
     var closedWindow = function (name, href) {
@@ -11351,7 +11351,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     method(LP, 'reload', function () { var o = { type: 'reload', href: g.location.href, pair: pair() }; if (begin(o)) { if (o.event.__intercepted) { o.pair.ctl.commit(currentEntry()); finishIntercepted(o); } else { ongoing = null; nativeReload.call(this); } } });
 
     // the browser moved to another entry of this document (Back / Forward / history.go()): the navigation we started is carried out, or one is made up
-    hide(g, '__nav_traversed', function (oldURL, newURL) {
+    __nav_traversed = (function (oldURL, newURL) {
       var o = pendingTraverse, before = lastKey !== null ? wrap[lastKey] : null;
       pendingTraverse = null;
       if (o && ongoing === o) {
@@ -11369,7 +11369,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
       fire('navigatesuccess');
     });
     // a fragment navigation by the page's script (location.hash = ...) or a click on a link to "#...": a new entry
-    hide(g, '__nav_fragment', function (oldURL, newURL) {
+    __nav_fragment = (function (oldURL, newURL) {
       var before = lastKey !== null ? wrap[lastKey] : null;
       var p = { type: 'push', href: newURL, pair: pair(), cancelable: false, sameDocument: true, userInitiated: false };
       if (begin(p)) { ongoing = null; transition = null; }
@@ -11394,7 +11394,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
       });
     };
     // copy / cut / paste: the event, with the data a listener can read (paste) or set (copy, cut). '1' if a listener took over (preventDefault()).
-    hide(g, '__clip_event', function (target, type) {
+    __clip_event = (function (target, type) {
       var dt = new DataTransfer();
       if (type === 'paste') fill(dt);
       dt.__d.mode = type === 'paste' ? 'ro' : 'rw';
@@ -11421,13 +11421,13 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
       div.appendChild(sel.getRangeAt(0).cloneContents());
       return __clipboard_write(sel.toString(), div.innerHTML, null) ? '1' : '';
     };
-    hide(g, '__clip_copy_selection', copySelection);
+    __clip_copy_selection = (copySelection);
     var selectAll = function () {
       var f = activeField();
       if (f) { f.select(); return; }
       if (document.body) g.getSelection().selectAllChildren(document.body);
     };
-    hide(g, '__select_all', selectAll);
+    __select_all = (selectAll);
     var replaceInField = function (f, text) {
       var s = f.selectionStart, e = f.selectionEnd, v = f.value;
       f.value = v.slice(0, s) + text + v.slice(e);
@@ -11490,13 +11490,13 @@ const char kWebAssemblyPrelude[] = R"JSPRELUDE((function (g) {
     // The WebAssembly object: Module, Instance, Memory, Table, Global, the errors, validate / compile / instantiate. The runtime and the conversions of values are
     // natives (__wasm_*); this is the JavaScript API around them. A wrapper holds the number the runtime knows its object by (__wasm_kind, __wasm_id).
     var externs = [], externIds = new Map();
-    hide(g, '__wasm_extern_in', function (v) {
+    __wasm_extern_in = (function (v) {
       if (v === null) return 0;
       var h = externIds.get(v);
       if (h === undefined) { externs.push(v); h = externs.length; externIds.set(v, h); }
       return h;
     });
-    hide(g, '__wasm_extern_out', function (h) { return h === 0 ? null : externs[h - 1]; });
+    __wasm_extern_out = (function (h) { return h === 0 ? null : externs[h - 1]; });
     var WA = {};
     var waDefine = function (name, value) { Object.defineProperty(WA, name, { value: value, writable: true, configurable: true }); };
     var waTag = function (o, tag) { Object.defineProperty(o.prototype || o, Symbol.toStringTag, { value: tag, configurable: true }); };
@@ -11531,7 +11531,7 @@ const char kWebAssemblyPrelude[] = R"JSPRELUDE((function (g) {
     var wrapTable = function (id) { return tables[id] || (tables[id] = waWrap(Table.prototype, 'table', id)); };
     var wrapGlobal = function (id) { return globals[id] || (globals[id] = waWrap(Global.prototype, 'global', id)); };
     var wrapTag = function (id) { return tags[id] || (tags[id] = waWrap(Tag.prototype, 'tag', id)); };
-    hide(g, '__wasm_exception_wrap', function (id) { return exceptions[id] || (exceptions[id] = waWrap(Exception.prototype, 'exception', id)); });
+    __wasm_exception_wrap = (function (id) { return exceptions[id] || (exceptions[id] = waWrap(Exception.prototype, 'exception', id)); });
     var waCount = function (v, what, api) {
       var n = Number(v);
       if (!(n >= 0) || n !== Math.floor(n) || n > 4294967295) throw new TypeError(api + ": Property '" + what + "': value " + String(v) + ' is not a valid size');
@@ -11549,7 +11549,7 @@ const char kWebAssemblyPrelude[] = R"JSPRELUDE((function (g) {
       var u = src instanceof ArrayBuffer ? new Uint8Array(src.slice(0)) : new Uint8Array(src.buffer.slice(src.byteOffset, src.byteOffset + src.byteLength));
       Object.defineProperty(m, '__wasm_src', { value: u });
     };
-    hide(g, '__wasm_module_bytes', function (v) { return waIs(v, 'module') ? v.__wasm_src : null; });
+    __wasm_module_bytes = (function (v) { return waIs(v, 'module') ? v.__wasm_src : null; });
     var needModule = function (m, api) { if (!waIs(m, 'module')) throw new TypeError(api + ': Argument 0 must be a WebAssembly.Module'); };
     Module.imports = function (m) {
       needModule(m, 'WebAssembly.Module.imports()');
@@ -11868,7 +11868,7 @@ const char kWorkerPrelude[] = R"JSPRELUDE((function (g) {
     __worker_out(wire[0], wire[1]);
   });
   var closing = false;
-  hide(g, 'close', function close() { closing = true; if (g.__timers) g.__timers.length = 0; __worker_close(); });   // (the timers that wait are dropped)
+  hide(g, 'close', function close() { closing = true; if (__timers) __timers.length = 0; __worker_close(); });   // (the timers that wait are dropped)
   var thrownBy = null;
   var scripty = function (type) {
     var essence = String(type).split(';')[0].replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '').toLowerCase();
@@ -11886,36 +11886,46 @@ const char kWorkerPrelude[] = R"JSPRELUDE((function (g) {
         var blob = __blob_at(url);
         if (!blob) throw failed();
         if (blob.type && !scripty(blob.type)) throw failed();
-        sources.push({ url: url, text: new TextDecoder().decode(__string_to_bytes(blob.__bytes)) });
-      } else {
+        sources.push({ url: url, text: new TextDecoder().decode(__string_to_bytes(blob.__bytes)), muted: false });
+      } else if (url.slice(0, 5) === 'data:' || new URL(url).origin === new URL(address).origin) {
         var x = new XMLHttpRequest();
         try { x.open('GET', url, false); x.send(); } catch (e) { throw failed(); }
         if (x.status < 200 || x.status > 299) throw failed();
         var type = x.getResponseHeader('Content-Type');
         if (type && !scripty(type)) throw failed();   // (a script must be served as one)
-        sources.push({ url: url, text: x.responseText });
+        sources.push({ url: url, text: x.responseText, muted: false });
+      } else {
+        // (another origin: fetched without CORS, as HTML fetches a classic worker's imports. It runs, with its errors muted unless it came back
+        // CORS-same-origin; its text goes from the host to the host, and nothing the worker's own script can replace - eval, XMLHttpRequest, the
+        // prototypes - ever holds it)
+        var got = __worker_import_source(url);   // (null: a network error, a status that is not 2xx, or not served as a script)
+        if (got === null) throw failed();
+        sources.push({ url: url, text: got[0], muted: !got[1] });
       }
     }
     for (var k = 0; k < sources.length; k++) {
-      try { (0, eval)(sources[k].text); }
+      try { __run_classic_script(sources[k].text, sources[k].url, sources[k].muted); }
       catch (e) { if (!thrownBy || thrownBy.value !== e) thrownBy = { value: e, url: sources[k].url }; throw e; }   // (if nothing catches it, the error event names the file it is from)
     }
   });
 
   // --- errors: the scope's error event first; what it does not cancel is the error event of the Worker object in the page
   var unhandled = function (message, filename) { __worker_fail(String(message), false, filename || ''); };
-  hide(g, '__worker_unhandled', unhandled);
-  hide(g, '__worker_unusable', function (e) { __worker_fail(String(e && e.name !== undefined && e.message !== undefined ? e.name + ': ' + e.message : e), true); });
+  __worker_unhandled = (unhandled);
+  __worker_unusable = (function (e) { __worker_fail(String(e && e.name !== undefined && e.message !== undefined ? e.name + ': ' + e.message : e), true); });
   var raise = function (message, error) {
-    var where = address;
+    var where = address, line = 0, column = 0;
     if (thrownBy) { if (thrownBy.value === error) where = thrownBy.url; thrownBy = null; }
-    var e = new ErrorEvent('error', { message: String(message), filename: where, lineno: 0, colno: 0, error: error === undefined ? null : error, cancelable: true });
+    var site = __error_site(error);   // ([address, line, column, muted] of where it was thrown)
+    if (site !== null) { where = site[0]; line = site[1]; column = site[2]; }
+    if (site !== null && site[3]) { message = 'Script error.'; where = ''; line = 0; column = 0; error = null; }   // (an imported script of another site, without CORS)
+    var e = new ErrorEvent('error', { message: String(message), filename: where, lineno: line, colno: column, error: error === undefined ? null : error, cancelable: true });
     var go = true;
     try { go = g.dispatchEvent(e); } catch (x) { }
     if (go) unhandled(message, where);
     return !go;
   };
-  hide(g, '__window_error', function (text, thrown) { return raise(text, thrown); });
+  __window_error = (function (text, thrown) { return raise(text, thrown); });
   hide(g, 'reportError', function reportError(error) {
     if (arguments.length < 1) throw new TypeError("Failed to execute 'reportError' on 'WorkerGlobalScope': 1 argument required, but only 0 present.");
     raise('Uncaught ' + (error && error.name !== undefined && error.message !== undefined ? error.name + ': ' + error.message : String(error)), error);
@@ -11930,15 +11940,15 @@ const char kWorkerPrelude[] = R"JSPRELUDE((function (g) {
   });
 
   // --- messages from the page
-  hide(g, '__fire_message', function (text, origin, sourceId, idsCsv) {
+  __fire_message = (function (text, origin, sourceId, idsCsv) {
     if (closing) return;
     var m;
     try { m = __deserialize_transfer(text, idsCsv); } catch (e) { g.dispatchEvent(new MessageEvent('messageerror', { data: null })); return; }
     g.dispatchEvent(new MessageEvent('message', { data: m.data, origin: '', lastEventId: '', source: null, ports: m.ports }));
   });
-  var runModule = g.__worker_module;
-  hide(g, '__worker_module', function (where, text) { moduleWorker = true; runModule(where, text); });
-  hide(g, '__storage_event', function () { });   // (a worker has no Web Storage to hear about)
+  var runModule = __worker_module;
+  __worker_module = (function (where, text) { moduleWorker = true; runModule(where, text); });
+  __storage_event = (function () { });   // (a worker has no Web Storage to hear about)
 
   // --- FileReaderSync
   function FileReaderSync() {
@@ -12050,7 +12060,7 @@ const char kModulePrelude[] = R"JSPRELUDE((function (g) {
   function sourceOf(address, withCredentials) {
     var failed = function () { return new TypeError('Failed to fetch dynamically imported module: ' + address); };
     if (address.indexOf('blob:') === 0) {
-      var b = blobs[address] || (typeof g.__blob_at === 'function' ? g.__blob_at(address) : null);
+      var b = blobs[address] || (typeof __blob_at === 'function' ? __blob_at(address) : null);
       if (!b) throw failed();
       return b.__bytes;
     }
@@ -12162,16 +12172,16 @@ const char kModulePrelude[] = R"JSPRELUDE((function (g) {
     return evaluate(rec, []).then(function () { return rec.ns; });
   }
 
-  Object.defineProperty(g, '__export_get', { value: function (o, name, getter) { Object.defineProperty(o, name, { get: getter, enumerable: true, configurable: true }); } });
-  Object.defineProperty(g, '__export_star', { value: function (o, ns) {
+  __export_get = (function (o, name, getter) { Object.defineProperty(o, name, { get: getter, enumerable: true, configurable: true }); });
+  __export_star = (function (o, ns) {
     Object.keys(ns).forEach(function (k) {
       if (k === 'default' || Object.prototype.hasOwnProperty.call(o, k)) return;
       var d = Object.getOwnPropertyDescriptor(ns, k);
       Object.defineProperty(o, k, { get: d.get, enumerable: true, configurable: true });
     });
-  } });
+  });
   // import(specifier) with the address of the module that wrote it (undefined in a script: the document's)
-  Object.defineProperty(g, '__dynamic_import', { value: function (specifier, referrer, options) {
+  __dynamic_import = (function (specifier, referrer, options) {
     return new Promise(function (resolve, reject) {
       try {
         var type = '';
@@ -12187,7 +12197,7 @@ const char kModulePrelude[] = R"JSPRELUDE((function (g) {
         resolve(importRecord(recordFor(resolveSpecifier(String(specifier), referrer || baseAddress()) + type)));
       } catch (e) { reject(e); }
     });
-  } });
+  });
 
   // --------------------------------------------------------------------------------------------------------------------------- script elements
   var JS_TYPES = /^(application\/(x-)?(ecma|java)script|text\/(x-)?(ecma|java)script(1\.[0-5])?|text\/(jscript|livescript))$/;
@@ -12207,14 +12217,14 @@ const char kModulePrelude[] = R"JSPRELUDE((function (g) {
       ev = site && site[3] ? new ErrorEvent('error', { message: 'Script error.', filename: '', lineno: 0, colno: 0, error: null, cancelable: true })
         : new ErrorEvent('error', { message: text, filename: site ? site[0] : String(g.location && g.location.href || ''), lineno: site ? site[1] : 0, colno: site ? site[2] : 0, error: e, cancelable: true });
     } catch (x) { ev = null; }
-    if (ev) { if (g.dispatchEvent(ev)) { if (typeof g.__worker_unhandled === 'function') g.__worker_unhandled(ev.message); else console.error(text); } } else console.error(String(e));
+    if (ev) { if (g.dispatchEvent(ev)) { if (typeof __worker_unhandled === 'function') __worker_unhandled(ev.message); else console.error(text); } } else console.error(String(e));
   }
   // The script of a module worker: `text` is the module at `address` (already read by the page that made the worker).
-  Object.defineProperty(g, '__worker_module', { value: function (address, text) {
+  __worker_module = (function (address, text) {
     var rec = newRecord(address, address, text);
-    try { load(rec, {}); link(rec, {}); } catch (e) { g.__worker_unusable(e); return; }   // (it never ran)
+    try { load(rec, {}); link(rec, {}); } catch (e) { __worker_unusable(e); return; }   // (it never ran)
     evaluate(rec, []).then(function () {}, function (e) { report(e); });
-  } });
+  });
   function fire(el, type) { try { el.dispatchEvent(new Event(type)); } catch (e) { report(e); } }
   function later(fn) { setTimeout(fn, 0); }
 
@@ -12222,10 +12232,8 @@ const char kModulePrelude[] = R"JSPRELUDE((function (g) {
   // CORS-same-origin, so that an error in it is told as "Script error." only.
   function runClassic(el, text, address, muted) {
     if (address === undefined) address = String(document.URL);
-    try {
-      if (typeof __run_classic_script === 'function') __run_classic_script(text, address, !!muted);
-      else (0, eval)(text);
-    } catch (e) { report(e); }
+    // (only through the host: never through anything the page can replace, such as eval, since the text may be another site's)
+    try { __run_classic_script(text, address, !!muted); } catch (e) { report(e); }
   }
   function runModule(el, rec, withEvents, done) {
     var failed = false;
@@ -12241,7 +12249,7 @@ const char kModulePrelude[] = R"JSPRELUDE((function (g) {
   }
 
   // A <script> element is in the document. `parsed`: the parser met it (modules and import maps, which the parser leaves to this code), `done` is called when a module has run.
-  Object.defineProperty(g, '__prepare_script', { value: function (el, parsed, done) {
+  __prepare_script = (function (el, parsed, done) {
     if (started && started.has(el) && !parsed) return;
     var kind = scriptKind(el);
     if (kind === null) return;
@@ -12264,7 +12272,7 @@ const char kModulePrelude[] = R"JSPRELUDE((function (g) {
         var body, muted = false;
         try {
           if (!address) body = null;
-          else if (!cors && /^https?:$/.test(address.protocol) && typeof __classic_script_source === 'function') {
+          else if (!cors && /^https?:$/.test(address.protocol)) {
             var got = __classic_script_source(address.href);   // ([text, CORS-same-origin]: a script of another site without CORS runs with its errors muted)
             body = got === null ? null : got[0];
             muted = got !== null && !got[1];
@@ -12296,19 +12304,19 @@ const char kModulePrelude[] = R"JSPRELUDE((function (g) {
       runModule(el, rec, withEvents, done);
     };
     if (parsed) go(); else later(go);
-  } });
-  Object.defineProperty(g, '__script_inserted', { value: function (el) { g.__prepare_script(el, false); } });
+  });
+  __script_inserted = (function (el) { __prepare_script(el, false); });
   // The scripts the parser left: import maps first, then the modules in the order of the page, each after the one before it has run.
-  Object.defineProperty(g, '__run_parsed_scripts', { value: function () {
+  __run_parsed_scripts = (function () {
     var scripts = Array.prototype.slice.call(document.getElementsByTagName('script'));
-    scripts.forEach(function (el) { if (el.getAttribute('type') === 'importmap') g.__prepare_script(el, true); });
+    scripts.forEach(function (el) { if (el.getAttribute('type') === 'importmap') __prepare_script(el, true); });
     var chain = Promise.resolve();
     scripts.forEach(function (el) {
       var type = el.getAttribute('type');
       if (type === null || String(type).toLowerCase() !== 'module') return;
-      chain = chain.then(function () { return new Promise(function (resolve) { g.__prepare_script(el, true, resolve); }); });
+      chain = chain.then(function () { return new Promise(function (resolve) { __prepare_script(el, true, resolve); }); });
     });
-  } });
+  });
 
   if (typeof HTMLScriptElement === 'function') {
     var supports = function (type) { type = String(type); return type === 'classic' || type === 'module' || type === 'importmap'; };
@@ -12738,8 +12746,8 @@ const char kFinishPrelude[] = R"JSPRELUDE((function (g) {
     attributes[name].split(' ').forEach(function (n) {
       if (n in proto) return;
       Object.defineProperty(proto, n, {
-        get: function () { if (this === proto) throw new TypeError('Illegal invocation'); return g.__host_get(this, n); },
-        set: function (v) { if (this === proto) throw new TypeError('Illegal invocation'); if (g.__host_set(this, n, v)) return; Object.defineProperty(this, n, { value: v, writable: true, enumerable: true, configurable: true }); },
+        get: function () { if (this === proto) throw new TypeError('Illegal invocation'); return __host_get(this, n); },
+        set: function (v) { if (this === proto) throw new TypeError('Illegal invocation'); if (__host_set(this, n, v)) return; Object.defineProperty(this, n, { value: v, writable: true, enumerable: true, configurable: true }); },
         enumerable: false, configurable: true });
     });
   });
@@ -12787,9 +12795,9 @@ const char kFinishPrelude[] = R"JSPRELUDE((function (g) {
   handlerAccessors(g.XMLHttpRequestEventTarget, ['onloadstart', 'onprogress', 'onabort', 'onerror', 'onload', 'ontimeout', 'onloadend']);
   handlerAccessors(g.XMLHttpRequest, ['onreadystatechange']);
   ['HTMLStyleElement', 'HTMLLinkElement'].forEach(function (name) {   // `disabled` of a style or link element is the flag of its style sheet
-    if (!g[name] || !g.__sheet_of) return;
-    Object.defineProperty(g[name].prototype, 'disabled', { get: function () { var sh = g.__sheet_of(this); return sh ? sh.disabled : false; },
-      set: function (v) { var sh = g.__sheet_of(this); if (sh) sh.disabled = v; }, enumerable: true, configurable: true });
+    if (!g[name] || !__sheet_of) return;
+    Object.defineProperty(g[name].prototype, 'disabled', { get: function () { var sh = __sheet_of(this); return sh ? sh.disabled : false; },
+      set: function (v) { var sh = __sheet_of(this); if (sh) sh.disabled = v; }, enumerable: true, configurable: true });
   });
 
   // ---------------------------------------------------------------------------------------------------------------------- members and interfaces the platform lists
@@ -12986,7 +12994,7 @@ const char kFinishPrelude[] = R"JSPRELUDE((function (g) {
       var ids = 0;
       // (players watch the dropped frames to step down a quality the machine cannot decode in time)
       M(g.HTMLVideoElement, 'getVideoPlaybackQuality', function () {
-        var q = typeof g.__video_quality === 'function' ? __video_quality(this) : [0, 0];
+        var q = typeof __video_quality === 'function' ? __video_quality(this) : [0, 0];
         var o = Object.create(g.VideoPlaybackQuality ? g.VideoPlaybackQuality.prototype : Object.prototype);
         o.creationTime = g.performance.now(); o.totalVideoFrames = q[0] + q[1]; o.droppedVideoFrames = q[1]; o.corruptedVideoFrames = 0; o.totalFrameDelay = 0;
         return o;
@@ -13018,7 +13026,9 @@ const char kFinishPrelude[] = R"JSPRELUDE((function (g) {
       });
       // (the bitmap is an offscreen canvas of its own, as createImageBitmap's are; it carries the canvas's origin-clean flag)
       M(OC, 'transferToImageBitmap', function () {
-        var bm = __offscreen_transfer(this);
+        var handed = true;   // (WebGPU: the current texture is handed over, or nothing is)
+        if (this.__ctxkind === 'webgpu' && typeof __gpu_hand_over === 'function') handed = __gpu_hand_over(this.__ctx);
+        var bm = __offscreen_transfer(this, !handed);
         Object.defineProperty(bm, '__bitmap', { value: true });
         Object.defineProperty(bm, 'close', { value: function () { Object.defineProperty(bm, 'width', { value: 0, configurable: true }); Object.defineProperty(bm, 'height', { value: 0, configurable: true }); Object.defineProperty(bm, '__detached', { value: true, configurable: true }); }, configurable: true });
         return bm;
@@ -13847,7 +13857,7 @@ const char kSvgPrelude[] = R"JSPRELUDE((function (g) {
   // An element as the animations in its drawing have it now: what animVal reads. It cannot be written to.
   function moving(el) {
     return { __svg: {}, localName: el.localName, namespaceURI: el.namespaceURI, get parentNode() { return el.parentNode; },
-      getAttribute: function (n) { var v = g.__svg_animated ? g.__svg_animated(el, n) : undefined; return v === undefined ? el.getAttribute(n) : v; },
+      getAttribute: function (n) { var v = __svg_animated ? __svg_animated(el, n) : undefined; return v === undefined ? el.getAttribute(n) : v; },
       setAttribute: function () { throw new DOMException('The object is read-only.', 'NoModificationAllowedError'); } };
   }
   function emptyStringList() { var l = Object.create(SVGStringList.prototype); hide(l, '__items', function () { return []; }); hide(l, '__write', function () { }); return l; }
@@ -14100,7 +14110,7 @@ const char kSvgPrelude[] = R"JSPRELUDE((function (g) {
   ];
   var protos = { svg: SVGSVGElement.prototype, g: null };
   table.forEach(function (row) { var C = iface(row[0], row[2]); protos[row[1]] = C.prototype; });
-  Object.keys(protos).forEach(function (name) { if (protos[name]) g.__register_svg_tag(name, protos[name]); });
+  Object.keys(protos).forEach(function (name) { if (protos[name]) __register_svg_tag(name, protos[name]); });
   // points of a polygon or polyline (a list of points over its attribute) and the path data of a path as segments
   function pointList(el) {
     var st = store(el);
@@ -14134,7 +14144,7 @@ const char kSvgPrelude[] = R"JSPRELUDE((function (g) {
     }
     return out;
   });
-  g.__register_svg_tag('svg', SVGSVGElement.prototype);
+  __register_svg_tag('svg', SVGSVGElement.prototype);
   function lengthsFor(proto, names, defaults) { names.forEach(function (n) { accessor(proto, n, function () { return animatedLength(this, n, defaults && defaults[n]); }); }); }
   lengthsFor(SVGSVGElement.prototype, ['x', 'y', 'width', 'height']);
   lengthsFor(protos.rect, ['x', 'y', 'width', 'height', 'rx', 'ry']);
@@ -14156,7 +14166,7 @@ const char kSvgPrelude[] = R"JSPRELUDE((function (g) {
   accessor(SVGGraphicsElement.prototype, 'farthestViewportElement', function () { var r = null; for (var p = this.parentNode; p; p = p.parentNode) if (p.localName === 'svg' && p.namespaceURI === SVGNS) r = p; return r; });
   ['requiredExtensions', 'systemLanguage'].forEach(function (n) { [SVGGraphicsElement, SVGAnimationElement].forEach(function (C) { accessor(C.prototype, n, function () { return emptyStringList(); }); }); });
   // the animations of a drawing: what they do is worked out natively (SvgMotion)
-  var motion = function (el, what, number) { return g.__svg_motion ? g.__svg_motion(el, what, number || 0) : undefined; };
+  var motion = function (el, what, number) { return __svg_motion ? __svg_motion(el, what, number || 0) : undefined; };
   var seconds = function (v, name, where) { v = Number(v); if (v !== v || v === Infinity || v === -Infinity) throw new TypeError("Failed to execute '" + name + "' on '" + where + "': The provided float value is non-finite."); return v; };
   accessor(SVGAnimationElement.prototype, 'targetElement', function () { return motion(this, 9) || null; });
   ['onbegin', 'onend', 'onrepeat'].forEach(function (n) {
@@ -14199,7 +14209,7 @@ const char kSvgPrelude[] = R"JSPRELUDE((function (g) {
   constants(g.SVGMarkerElement, { SVG_MARKERUNITS_UNKNOWN: 0, SVG_MARKERUNITS_USERSPACEONUSE: 1, SVG_MARKERUNITS_STROKEWIDTH: 2, SVG_MARKER_ORIENT_UNKNOWN: 0, SVG_MARKER_ORIENT_AUTO: 1, SVG_MARKER_ORIENT_ANGLE: 2 });
 
   // methods
-  var placeOf = function (el, what) { return g.__svg_place ? g.__svg_place(el, what) : undefined; };
+  var placeOf = function (el, what) { return __svg_place ? __svg_place(el, what) : undefined; };
   def(SVGGraphicsElement.prototype, 'getBBox', function () {
     var b = placeOf(this, 0);
     return b ? new g.DOMRect(b[0], b[1], b[2], b[3]) : bboxOf(this);
@@ -15444,7 +15454,7 @@ const char kWebAudioPrelude[] = R"JSPRELUDE((function (g) {
       if (data.byteLength === 0) { reject(domex("Failed to execute 'decodeAudioData' on 'BaseAudioContext': Unable to decode audio data", 'EncodingError')); return; }
       var bytes = data.slice(0);
       setTimeout(function () {
-        var decoded = typeof g.__decode_audio === 'function' ? g.__decode_audio(g.__bytes_to_string(new Uint8Array(bytes))) : null;
+        var decoded = typeof __decode_audio === 'function' ? __decode_audio(__bytes_to_string(new Uint8Array(bytes))) : null;
         if (!decoded) { reject(domex('Unable to decode audio data', 'EncodingError')); return; }
         resolve(resample(decoded, self.sampleRate));
       }, 0);
@@ -15468,7 +15478,7 @@ const char kWebAudioPrelude[] = R"JSPRELUDE((function (g) {
     return renderQuantum(ctx);
   }
   function sinkOut(ctx, blocks) {
-    var sink = g.__audio_sink;
+    var sink = __audio_sink;
     if (typeof sink !== 'function' || !blocks.length) return;
     var ch = blocks[0].length, data = new Float32Array(blocks.length * QUANTUM * ch);
     for (var b = 0; b < blocks.length; b++) for (var i = 0; i < QUANTUM; i++) for (var c = 0; c < ch; c++) data[(b * QUANTUM + i) * ch + c] = blocks[b][c][i];
@@ -15583,7 +15593,7 @@ const char kAnimationPrelude[] = R"JSPRELUDE((function (g) {
     });
   };
   var now = function () { return g.performance && g.performance.now ? g.performance.now() : Date.now(); };
-  var hasNative = typeof g.__set_animated_style === 'function';
+  var hasNative = typeof __set_animated_style === 'function';
   var origGCS = g.getComputedStyle;   // (the wrapper below flushes CSS transitions and animations first: this does not)
 
   // ------------------------------------------------------------------------------------------------------------------------------ easing
@@ -16270,7 +16280,7 @@ const char kAnimationPrelude[] = R"JSPRELUDE((function (g) {
     return out;
   }
   var applied = [];   // elements that carry animated declarations
-  function clearElement(el) { if (hasNative) g.__set_animated_style(el, ''); var i = applied.indexOf(el); if (i >= 0) applied.splice(i, 1); }
+  function clearElement(el) { if (hasNative) __set_animated_style(el, ''); var i = applied.indexOf(el); if (i >= 0) applied.splice(i, 1); }
   function applyAll() {
     var byEl = [], elements = [];
     live.forEach(function (a) {
@@ -16286,7 +16296,7 @@ const char kAnimationPrelude[] = R"JSPRELUDE((function (g) {
       list.forEach(function (a) { var ct = effectProgress(a); timings.push(ct); if (ct && ct.progress !== null) a.__a.effect.__e.frames.forEach(function (f) { f.props.forEach(function (p) { if (need.indexOf(p[0]) < 0) need.push(p[0]); }); }); });
       if (!need.length) { clearElement(el); return; }
       var under = {};
-      if (hasNative) { g.__set_animated_style(el, ''); need.forEach(function (p) { under[p] = underlying(el, p); }); }
+      if (hasNative) { __set_animated_style(el, ''); need.forEach(function (p) { under[p] = underlying(el, p); }); }
       var final = {};
       list.forEach(function (a, i) {
         if (!timings[i] || timings[i].progress === null) return;
@@ -16298,7 +16308,7 @@ const char kAnimationPrelude[] = R"JSPRELUDE((function (g) {
         });
       });
       var text = Object.keys(final).map(function (p) { return p + ':' + final[p]; }).join(';');
-      if (hasNative) { g.__set_animated_style(el, text); if (applied.indexOf(el) < 0) applied.push(el); }
+      if (hasNative) { __set_animated_style(el, text); if (applied.indexOf(el) < 0) applied.push(el); }
     });
   }
   function relevant(a) {
@@ -16410,7 +16420,7 @@ const char kAnimationPrelude[] = R"JSPRELUDE((function (g) {
   var listOf = function (text) { return splitTop(String(text || ''), ',').map(function (x) { return x.trim(); }).filter(function (x) { return x !== ''; }); };
   var millis = function (t) { var m = /^(-?[\d.]+(?:e-?\d+)?)(m?s)$/.exec(String(t).trim()); if (!m) return 0; return m[2] === 'ms' ? parseFloat(m[1]) : parseFloat(m[1]) * 1000; };
   var pick = function (list, i) { return list.length ? list[i % list.length] : ''; };
-  function motionState(el) { var st = states.get(el); if (!st) { st = { anims: {}, trans: {}, before: {} }; states.set(el, st); if (typeof g.__motion_track === 'function') __motion_track(el, true); } return st; }
+  function motionState(el) { var st = states.get(el); if (!st) { st = { anims: {}, trans: {}, before: {} }; states.set(el, st); if (typeof __motion_track === 'function') __motion_track(el, true); } return st; }
   var motionSince = [-1, -1, -1];   // (__motion_changed: the style clock, epoch and sheet generation the elements were last looked at)
   function queueCss(el, kind, type, name, elapsed) { cssQueue.push({ el: el, kind: kind, type: type, name: name, elapsed: elapsed }); schedule(); }
   function findKeyframes(name) {
@@ -16510,7 +16520,7 @@ const char kAnimationPrelude[] = R"JSPRELUDE((function (g) {
     Object.keys(st.trans).forEach(function (p) { if (tracked.indexOf(p) < 0) tracked.push(p); });
     if (!tracked.length) { st.before = {}; return; }
     var cur = {};
-    if (hasNative) g.__set_animated_style(el, '');
+    if (hasNative) __set_animated_style(el, '');
     var fresh = origGCS.call(g, el);
     tracked.forEach(function (p) { cur[p] = fresh.getPropertyValue(p); });
     tracked.forEach(function (p) {
@@ -16539,7 +16549,7 @@ const char kAnimationPrelude[] = R"JSPRELUDE((function (g) {
   }
   function updateMotion() {
     // only the elements whose style may have changed since the last look, and of those the ones with an animation or a transition or with state kept
-    var all = typeof g.__motion_changed === 'function' ? __motion_changed(motionSince[0], motionSince[1], motionSince[2]) : null, first = 3;
+    var all = typeof __motion_changed === 'function' ? __motion_changed(motionSince[0], motionSince[1], motionSince[2]) : null, first = 3;
     if (all) motionSince = [all[0], all[1], all[2]];
     else { all = document.querySelectorAll('*'); first = 0; }
     for (var i = first; i < all.length; i++) {
@@ -16554,40 +16564,39 @@ const char kAnimationPrelude[] = R"JSPRELUDE((function (g) {
       if (el.isConnected) return;
       Object.keys(st.anims).forEach(function (n) { cancelCss(st.anims[n], true); }); Object.keys(st.trans).forEach(function (n) { cancelCss(st.trans[n], true); });
       states.delete(el);
-      if (typeof g.__motion_track === 'function') __motion_track(el, false);
+      if (typeof __motion_track === 'function') __motion_track(el, false);
     });
   }
   function flushMotion() {
-    if (updating || !hasNative || typeof g.__style_version !== 'function') return;
-    var v = g.__style_version();
+    if (updating || !hasNative || typeof __style_version !== 'function') return;
+    var v = __style_version();
     if (v === lastStyleVersion) return;
     lastStyleVersion = v;
-    if (!g.__motion_in_use()) {
-      if (states.size) { states.forEach(function (st, el) { Object.keys(st.anims).forEach(function (n) { cancelCss(st.anims[n], false); }); Object.keys(st.trans).forEach(function (n) { cancelCss(st.trans[n], false); }); if (typeof g.__motion_track === 'function') __motion_track(el, false); }); states.clear(); }
+    if (!__motion_in_use()) {
+      if (states.size) { states.forEach(function (st, el) { Object.keys(st.anims).forEach(function (n) { cancelCss(st.anims[n], false); }); Object.keys(st.trans).forEach(function (n) { cancelCss(st.trans[n], false); }); if (typeof __motion_track === 'function') __motion_track(el, false); }); states.clear(); }
       return;
     }
     updating = true;
     try { updateMotion(); } finally { updating = false; }
     if (live.length) { applyAll(); schedule(); }
   }
-  g.__style_dirty = function () {
-    if (motionScheduled || typeof g.requestAnimationFrame !== 'function' || !hasNative || typeof g.__motion_in_use !== 'function' || !(g.__motion_in_use() || states.size)) return;
+  __style_dirty = function () {
+    if (motionScheduled || typeof g.requestAnimationFrame !== 'function' || !hasNative || typeof __motion_in_use !== 'function' || !(__motion_in_use() || states.size)) return;
     motionScheduled = true;
     g.requestAnimationFrame(function () { motionScheduled = false; flushMotion(); });
   };
-  Object.defineProperty(g, '__style_dirty', { enumerable: false });   // (the host's own: not among the properties a page lists)
   // getComputedStyle(el) brings el's transitions and animations up to date (a script that sets a value, reads the style and sets another expects a transition
   // between them); the rest of the page's wait for the next frame (looking at every changed element on every read cost YouTube seconds).
   function flushMotionOf(el) {
-    if (updating || !hasNative || !el || el.nodeType !== 1 || typeof g.__style_version !== 'function' || g.__style_version() === lastStyleVersion) return;
-    if (!g.__motion_in_use()) return;
+    if (updating || !hasNative || !el || el.nodeType !== 1 || typeof __style_version !== 'function' || __style_version() === lastStyleVersion) return;
+    if (!__motion_in_use()) return;
     var cs = origGCS.call(g, el), st = states.get(el);
     var hasAnim = cs.animationName !== 'none' && cs.animationName !== '', hasTrans = cs.transitionProperty !== 'none' && cs.transitionProperty !== '' && !(cs.transitionProperty === 'all' && /^0s(,\s*0s)*$/.test(cs.transitionDuration) && /^0s(,\s*0s)*$/.test(cs.transitionDelay));
     if (!st && !hasAnim && !hasTrans) return;
     updating = true;
     try { st = motionState(el); updateAnimations(el, st, cs); updateTransitions(el, st, cs); } finally { updating = false; }
     if (live.length) { applyAll(); schedule(); }
-    g.__style_dirty();
+    __style_dirty();
   }
   var wrappedGCS = function (el, pseudo) { flushMotionOf(el); return origGCS.apply(this, arguments); };
   Object.defineProperty(wrappedGCS, 'name', { value: 'getComputedStyle' });
@@ -16625,7 +16634,7 @@ const char kAnimationPrelude[] = R"JSPRELUDE((function (g) {
       } catch (e) { }
     });
   }
-  if (typeof g.addEventListener === 'function') { g.addEventListener('DOMContentLoaded', function () { g.__style_dirty(); }); g.addEventListener('load', function () { g.__style_dirty(); }); }
+  if (typeof g.addEventListener === 'function') { g.addEventListener('DOMContentLoaded', function () { __style_dirty(); }); g.addEventListener('load', function () { __style_dirty(); }); }
 }(globalThis));
 )JSPRELUDE";
 

@@ -239,6 +239,19 @@ void element_fetch_options(const ElementFetch& request, StringView page_origin, 
   }
 }
 
+bool is_script_type(StringView content_type) {
+  StringView type = content_type;
+  const uint64_t semi = type.find(';');
+  if (semi != StringView::npos) type = type.first(semi);
+  type = type.trimmed();
+  static const char* const kTypes[] = {"application/javascript", "text/javascript", "application/x-javascript", "text/ecmascript", "application/ecmascript", "text/jscript",
+                                       "text/x-javascript", "text/livescript", "application/x-ecmascript", "text/x-ecmascript", "application/jscript", "text/javascript1.0",
+                                       "text/javascript1.1", "text/javascript1.2", "text/javascript1.3", "text/javascript1.4", "text/javascript1.5"};
+  for (const char* t : kTypes)
+    if (type.equals_ignore_case(t)) return true;
+  return false;
+}
+
 bool element_answer_clean(const NetResponse& response) { return !response.opaque && response.tainting != NetResponse::Tainting::Opaque; }
 
 bool fetch_resource(allocators::IAllocator& allocator, IPageLoader& loader, CookieJar& cookies, const FetchOptions& opt, NetResponse* response) {
@@ -555,6 +568,9 @@ bool fetch_resource(allocators::IAllocator& allocator, IPageLoader& loader, Cook
       response->opaque = true;
       response->status = 0;
       response->url.clear();
+      response->unsafe_status = answer.status;   // (what HTML still checks of it for a worker's importScripts: the host's eyes only)
+      StringView unsafe_type;
+      if (header_value(answer.headers.view(), "Content-Type", &unsafe_type) && !response->unsafe_content_type.assign(unsafe_type)) [[unlikely]] return fail("out of memory");
       if (!response->body.append(answer.body.view())) [[unlikely]] return fail("out of memory");
       return true;
     }
