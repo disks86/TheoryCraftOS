@@ -3163,7 +3163,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
             rl.text("; read pointer ").dec(s.rptr).text(" (written back ").dec(s.written_back).text("), write pointer ").dec(s.wptr);
             rl.text(", GRBM_STATUS ").hex(s.grbm_status).text(", CP_STAT ").hex(s.cp_stat).text(", SDMA status ").hex(s.sdma_status);
             using Kick = hardware::AmdGfx11Rings::Status::Kick;
-            rl.text("; moved by ").text(s.kick == Kick::Register ? "the register" : s.kick == Kick::Doorbell ? "the doorbell" : "nothing");
+            rl.text("; moved by ").text(s.kick == Kick::Register ? "the register" : s.kick == Kick::Doorbell ? "the doorbell" : s.kick == Kick::Poll ? "write-pointer polling" : "nothing");
           };
           // The command processor's state (amdgpu's gfx_v11_0 hang dump), whether or not the test passed.
           auto cp = [&](const hardware::AmdGfx11Rings::Status& s) {
@@ -3174,10 +3174,20 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
             d.text(" poll ").hex(s.poll_cntl).text(" headers ").hex(s.pfp_header).text(" ").hex(s.me_header).text(" doorbell ").hex(s.doorbell_control);
             Entry d2(Level::Info, "GPU");
             d2.text("CP before the rings: CP_STAT ").hex(s.cp_stat_before).text(" CP_ME_CNTL ").hex(s.me_cntl_before).text("; ring 1 read pointer ").dec(s.ring1_rptr);
+            d2.text("; gfx queues active ").hex(s.hqd_active);
+          };
+          // The MEC as the KIQ's test left it.
+          auto mec = [&](const hardware::AmdGfx11Rings::Status& s) {
+            Entry d(Level::Info, "GPU");
+            d.text("MEC: ip ").hex(s.mec_ip).text(" header ").hex(s.mec_header).text(" CPC ").hex(s.cpc_status).text(" busy ").hex(s.cpc_busy);
+            d.text(" stalled ").hex(s.cpc_stalled1).text(" CP_MEC_CNTL ").hex(s.mec_cntl).text(" poll ").hex(s.poll_cntl).text("; KIQ active ").hex(s.hqd_active);
+            d.text(" doorbell ").hex(s.doorbell_control).text("; CP_STAT before ").hex(s.cp_stat_before).text(", once started ").hex(s.cp_stat_started);
           };
           using Step = hardware::AmdGfx11Device::Step;
           Entry bases(Level::Info, "GPU");
           bases.text("graphics register bases ").hex(r.gc_base0).text(", ").hex(r.gc_base1).text("; clear state ").dec(hardware::AmdGfx11Rings::clear_state_dwords()).text(" dwords");
+          ring("KIQ", r.kiq, r.step >= Step::KiqTest, r.step > Step::KiqTest);
+          if (r.step >= Step::KiqTest) mec(r.kiq);
           ring("gfx ring 0", r.gfx, r.step >= Step::GfxTest, r.step > Step::GfxTest);
           if (r.step >= Step::GfxTest) cp(r.gfx);
           ring("SDMA 0 ring", r.sdma, r.sdma_tested, r.sdma_tested && r.sdma.value == hardware::AmdGfx11Rings::kTestValue);

@@ -36,7 +36,7 @@ namespace hardware {
 // (KIQ, MES) and interrupts are not set up yet.
 class AmdGfx11Device {
  public:
-  enum class Step : uint8_t { None, Blocks, Memory, Psp, Toc, Tmr, Firmware, Autoload, Smu, Bootload, GraphicsHub, ClearState, GfxRing, GfxTest, SdmaRing, SdmaTest, Done };
+  enum class Step : uint8_t { None, Blocks, Memory, Psp, Toc, Tmr, Firmware, Autoload, Smu, Bootload, GraphicsHub, ClearState, KiqRing, KiqTest, GfxRing, GfxTest, SdmaRing, SdmaTest, Done };
   static const char* step_name(Step step);
 
   struct Report {
@@ -56,7 +56,7 @@ class AmdGfx11Device {
     AmdVmHubState gfxhub_before, gfxhub_after;   // the same for the graphics hub
     uint64_t gc_base0 = 0, gc_base1 = 0;   // graphics' register bases
     AmdGfx11Rings::Error ring_error = AmdGfx11Rings::Error::None;
-    AmdGfx11Rings::Status gfx, sdma;       // the ring tests (gfx: SCRATCH_REG0 through the CP; sdma: a dword written to memory)
+    AmdGfx11Rings::Status kiq, gfx, sdma;  // the ring tests (KIQ and gfx: SCRATCH_REG0 through the CP; sdma: a dword written to memory)
     bool sdma_tested = false;              // (SDMA is tried even when the gfx ring failed)
     bool doorbells = false;                // the doorbell page was mapped
     uint32_t nbio_doorbell_before = 0, nbio_doorbell_after = 0;   // RCC_DEV0_EPF0_0_RCC_DOORBELL_APER_EN
