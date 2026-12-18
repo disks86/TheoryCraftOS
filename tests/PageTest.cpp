@@ -3127,6 +3127,212 @@ static void test_internal_names_hidden() {
                "__window_error:ReferenceError __error_site:ReferenceError");
 }
 
+// What the library keeps on the objects it makes (a context's __dev, a bitmap's __bitmap, a Headers list, a WeakMap's entries ...) is under hidden keys
+// (Vm::hidden_key): no list of keys shows them, no way of naming them reaches them, no proxy trap is handed one, and a page that writes or freezes
+// properties of those names on its own objects does not change what the browser does with them.
+static void test_hidden_properties() {
+  TestAllocator a;
+  TaintSite site(a);
+  std::string list;
+  uint32_t count = 0;
+  {
+    MediaEnvironment media;
+    Page page(a, site.env, "https://app.example/dir/page.html", media, true);
+    page.load("<html><body><script>var ready = 1;</script></body></html>");
+    String names(a);
+    page.hidden_key_names(&names);
+    for (StringView rest = names.view(); !rest.empty();) {
+      uint64_t end = 0;
+      while (end < rest.size() && rest[end] != '\n') ++end;
+      list += (list.empty() ? "'" : ",'") + std::string(rest.data(), end) + "'";
+      ++count;
+      rest = rest.substr(end + 1 < rest.size() ? end + 1 : rest.size());
+    }
+  }
+  CHECK(count > 300 && list.find("'__dev'") != std::string::npos && list.find("'__bitmap'") != std::string::npos && list.find("'__ctx'") != std::string::npos &&
+        list.find("'__state'") != std::string::npos);
+  const std::string script = "var names = [" + list + "];" + R"JS(
+function internal(k) { return typeof k === 'string' && k.length > 2 && k.indexOf('__') === 0 && k.slice(-2) !== '__'; }
+var objs = [], ctors = [];
+function add(label, o) { if (o !== null && o !== undefined && (typeof o === 'object' || typeof o === 'function')) objs.push([label, o]); }
+function tryAdd(label, f) { try { add(label, f()); } catch (e) { } }
+Object.getOwnPropertyNames(window).forEach(function (n) { var v; try { v = window[n]; } catch (e) { return; } if (typeof v === 'function') ctors.push([n, v]); });
+var c2 = document.createElement('canvas'); c2.width = 4; c2.height = 4; var x2 = c2.getContext('2d'); x2.fillRect(0, 0, 1, 1);
+var gl = document.createElement('canvas').getContext('webgl'), gl2 = document.createElement('canvas').getContext('webgl2');
+var off = new OffscreenCanvas(4, 4), offx = off.getContext('2d');
+var div = document.createElement('div'); div.className = 'a b'; div.style.color = 'red'; div.dataset.x = '1'; document.body.appendChild(div);
+var video = document.createElement('video'), mc = new MessageChannel(), shadowHost = document.createElement('section');
+[['document', function () { return document; }], ['window', function () { return window; }], ['navigator', function () { return navigator; }], ['location', function () { return location; }],
+ ['history', function () { return history; }], ['localStorage', function () { return localStorage; }], ['sessionStorage', function () { return sessionStorage; }],
+ ['performance', function () { return performance; }], ['crypto', function () { return crypto; }], ['subtle', function () { return crypto.subtle; }], ['screen', function () { return screen; }],
+ ['body', function () { return document.body; }], ['div', function () { return div; }], ['classList', function () { return div.classList; }], ['style', function () { return div.style; }],
+ ['dataset', function () { return div.dataset; }], ['attributes', function () { return div.attributes; }], ['attr', function () { return div.attributes[0]; }], ['childNodes', function () { return document.body.childNodes; }],
+ ['children', function () { return document.children; }], ['text', function () { return document.createTextNode('t'); }], ['comment', function () { return document.createComment('c'); }],
+ ['canvas', function () { return c2; }], ['2d', function () { return x2; }], ['imageData', function () { return x2.getImageData(0, 0, 1, 1); }], ['path', function () { return new Path2D('M0 0L1 1'); }],
+ ['gradient', function () { return x2.createLinearGradient(0, 0, 1, 1); }], ['pattern', function () { return x2.createPattern(c2, 'repeat'); }], ['textMetrics', function () { return x2.measureText('a'); }],
+ ['webgl', function () { return gl; }], ['buffer', function () { return gl.createBuffer(); }], ['texture', function () { return gl.createTexture(); }], ['program', function () { return gl.createProgram(); }],
+ ['shader', function () { return gl.createShader(gl.VERTEX_SHADER); }], ['framebuffer', function () { return gl.createFramebuffer(); }], ['ext', function () { return gl.getExtension('OES_vertex_array_object'); }],
+ ['webgl2', function () { return gl2; }], ['vao', function () { return gl2.createVertexArray(); }], ['offscreen', function () { return off; }], ['offscreen2d', function () { return offx; }],
+ ['headers', function () { return new Headers({ a: '1' }); }], ['request', function () { return new Request('https://app.example/x'); }], ['response', function () { return new Response('r'); }],
+ ['blob', function () { return new Blob(['b']); }], ['file', function () { return new File(['f'], 'f.txt'); }], ['formData', function () { return new FormData(); }], ['url', function () { return new URL('https://a.example/?q=1'); }],
+ ['params', function () { return new URLSearchParams('a=1'); }], ['event', function () { return new Event('e'); }], ['custom', function () { return new CustomEvent('c', { detail: 1 }); }],
+ ['mouse', function () { return new MouseEvent('click'); }], ['keyboard', function () { return new KeyboardEvent('keydown'); }], ['abort', function () { return new AbortController(); }],
+ ['signal', function () { return new AbortController().signal; }], ['channel', function () { return mc; }], ['port', function () { return mc.port1; }], ['encoder', function () { return new TextEncoder(); }],
+ ['decoder', function () { return new TextDecoder(); }], ['readable', function () { return new ReadableStream(); }], ['reader', function () { return new ReadableStream().getReader(); }],
+ ['writable', function () { return new WritableStream(); }], ['transform', function () { return new TransformStream(); }], ['promise', function () { return Promise.resolve(1); }],
+ ['map', function () { return new Map([[div, 1]]); }], ['set', function () { return new Set([div]); }], ['weakMap', function () { return new WeakMap([[div, 1]]); }], ['weakSet', function () { return new WeakSet([div]); }],
+ ['weakRef', function () { return new WeakRef(div); }], ['date', function () { return new Date(); }], ['regexp', function () { return /a/g; }], ['error', function () { return new TypeError('e'); }],
+ ['generator', function () { return (function* () { yield 1; })(); }], ['numberFormat', function () { return new Intl.NumberFormat('en'); }], ['parser', function () { return new DOMParser(); }],
+ ['xhr', function () { return new XMLHttpRequest(); }], ['video', function () { return video; }], ['buffered', function () { return video.buffered; }], ['audio', function () { return document.createElement('audio'); }],
+ ['image', function () { return new Image(); }], ['range', function () { return document.createRange(); }], ['walker', function () { return document.createTreeWalker(document); }],
+ ['iterator', function () { return document.createNodeIterator(document); }], ['selection', function () { return getSelection(); }], ['mutation', function () { return new MutationObserver(function () { }); }],
+ ['intersection', function () { return new IntersectionObserver(function () { }); }], ['resize', function () { return new ResizeObserver(function () { }); }], ['fontFace', function () { return new FontFace('f', 'url(x.woff)'); }],
+ ['fonts', function () { return document.fonts; }], ['styleSheets', function () { return document.styleSheets; }], ['implementation', function () { return document.implementation; }],
+ ['broadcast', function () { return new BroadcastChannel('b'); }], ['iframe', function () { return document.createElement('iframe'); }], ['imageData2', function () { return new ImageData(1, 1); }],
+ ['template', function () { return document.createElement('template').content; }], ['fragment', function () { return document.createDocumentFragment(); }], ['shadow', function () { return shadowHost.attachShadow({ mode: 'open' }); }],
+ ['eventTarget', function () { return new EventTarget(); }], ['indexedDB', function () { return indexedDB; }], ['caches', function () { return caches; }], ['serviceWorker', function () { return navigator.serviceWorker; }],
+ ['customElements', function () { return customElements; }], ['mediaDevices', function () { return navigator.mediaDevices; }], ['audioContext', function () { return new AudioContext(); }],
+ ['matrix', function () { return new DOMMatrix(); }], ['rect', function () { return div.getBoundingClientRect(); }], ['computed', function () { return getComputedStyle(div); }], ['gpu', function () { return navigator.gpu; }]
+].forEach(function (p) { tryAdd(p[0], p[1]); });
+function audit() {
+  var bad = [];
+  function keysOf(o) {
+    var keys = [];
+    try { keys = keys.concat(Object.getOwnPropertyNames(o), Reflect.ownKeys(o).filter(function (k) { return typeof k === 'string'; }), Object.keys(Object.getOwnPropertyDescriptors(o)), Object.keys(o)); } catch (e) { }
+    try { for (var k in o) keys.push(k); } catch (e) { }
+    try { var j = JSON.stringify(o); if (j && j.charAt(0) === '{') keys = keys.concat(Object.keys(JSON.parse(j))); } catch (e) { }
+    return keys;
+  }
+  objs.forEach(function (p) {
+    var label = p[0], o = p[1], keys = keysOf(o);
+    try { for (var q = Object.getPrototypeOf(o); q; q = Object.getPrototypeOf(q)) keys = keys.concat(keysOf(q)); } catch (e) { }
+    keys.forEach(function (k) { if (internal(k)) bad.push(label + ' lists ' + k); });
+    names.forEach(function (n) {
+      var how = '';
+      try { if (n in o) how += 'in '; if (o[n] !== undefined) how += 'get '; if (Object.prototype.hasOwnProperty.call(o, n)) how += 'own '; if (Reflect.getOwnPropertyDescriptor(o, n)) how += 'desc '; } catch (e) { how += e.name; }
+      if (how) bad.push(label + ' ' + n + ' ' + how);
+    });
+  });
+  ctors.forEach(function (p) {
+    keysOf(p[1]).concat(p[1].prototype ? keysOf(p[1].prototype) : []).forEach(function (k) { if (internal(k)) bad.push(p[0] + ' lists ' + k); });
+    names.forEach(function (n) { try { if (n in p[1]) bad.push(p[0] + ' has ' + n); } catch (e) { } });
+  });
+  return bad;
+}
+// (a proxy that notes every internal-looking key one of its traps is handed)
+var trapped = [];
+function spy(t) {
+  var h = {};
+  ['get', 'set', 'has', 'defineProperty', 'getOwnPropertyDescriptor', 'deleteProperty', 'ownKeys', 'getPrototypeOf', 'apply', 'construct'].forEach(function (trap) {
+    h[trap] = function (tt, k) { if (internal(k)) trapped.push(trap + ' ' + k); return Reflect[trap].apply(null, arguments); };
+  });
+  return new Proxy(t, h);
+}
+var uses = [
+  function () { return Headers.prototype.get.call(spy(new Headers({ a: '1' })), 'a'); },
+  function () { return new Response('x', spy({ status: 201, headers: spy({ b: '2' }) })).status; },
+  function () { return new Blob(['a'], spy({ type: 'text/plain' })).type; },
+  function () { return new Request('https://app.example/', spy({ method: 'POST', body: 'x' })).method; },
+  function () { return new URLSearchParams(spy({ a: '1' })).toString(); },
+  function () { return new Event('e', spy({ bubbles: true })).bubbles; },
+  function () { var d = document.createElement('div'), n = 0; d.addEventListener('e', spy({ handleEvent: function () { n++; } }), spy({ once: true })); d.dispatchEvent(new Event('e')); return n; },
+  function () { x2.drawImage(spy(c2), 0, 0); return 'drawn'; },
+  function () { return CanvasRenderingContext2D.prototype.getImageData.call(spy(x2), 0, 0, 1, 1).width; },
+  function () { return x2.createPattern(spy(c2), 'repeat') ? 'pattern' : 'none'; },
+  function () { return structuredClone(spy({ a: 1 })).a; },
+  function () { return JSON.stringify(spy({ a: [1] })); },
+  function () { return Object.assign({}, spy({ a: 1 })).a; },
+  function () { var m = new Map(), k = spy({}); m.set(k, 1); return m.get(k); },
+  function () { var m = new WeakMap(), k = spy({}); m.set(k, 2); return m.get(k); },
+  function () { var k = Object.create(spy(Object.create(null))), m = new WeakMap(); m.set(k, 3); return m.get(k) + new Map([[k, 4]]).get(k); },
+  function () { return Node.prototype.appendChild.call(spy(document.createElement('div')), document.createElement('span')).tagName; },
+  function () { var d = document.createElement('div'); d.append(spy(document.createElement('b'))); return d.innerHTML; },
+  function () { return new TextDecoder().decode(spy(new Uint8Array([65]))); },
+  function () { return gl ? (gl.bindBuffer(gl.ARRAY_BUFFER, spy(gl.createBuffer())), gl.getError()) : 'nogl'; },
+  function () { return Date.prototype.getTime.call(spy(new Date(7))); },
+  function () { var c = document.createElement('canvas'); Object.setPrototypeOf(c, spy(HTMLCanvasElement.prototype)); return c.getContext('2d') ? 'context' : 'none'; },
+  function () { return new ReadableStream(spy({ start: function (c) { c.enqueue(1); } })).locked; },
+  function () { var f = fetch(spy(new Request('https://app.example/dir/same.png'))); f.then(null, function () { }); return f instanceof Promise; },
+  function () { var p = createImageBitmap(spy(c2)); p.then(null, function () { }); return p instanceof Promise; },
+  function () { return mc.port1.postMessage(spy({ z: 1 })) === undefined; }
+];
+var used = uses.map(function (f) { try { return String(f()); } catch (e) { return e.name; } });
+// what a page writes under those names, or freezes, on objects of its own: the browser does the same with them
+function exercise(sabotage, freeze) {
+  var out = [];
+  function spoil(o) {
+    if (!sabotage) return o;
+    names.forEach(function (n) {
+      try { o[n] = 'junk'; } catch (e) { }
+      try { Object.defineProperty(o, n, { get: function () { throw new Error('spoiled ' + n); }, set: function () { throw new Error('spoiled ' + n); }, configurable: true }); } catch (e) { }
+    });
+    if (freeze) Object.freeze(o);
+    return o;
+  }
+  var h = spoil(new Headers()); h.append('a', '1'); h.set('b', '2'); out.push(h.get('a'), h.get('b'), Array.from(h.keys()).join('+'));
+  var p = spoil(new URLSearchParams('x=1')); p.append('y', '2'); out.push(p.toString());
+  var c = spoil(document.createElement('canvas')); c.width = 2; c.height = 2; var x = spoil(c.getContext('2d')); x.fillStyle = '#0f0'; x.fillRect(0, 0, 2, 2); out.push(Array.prototype.join.call(x.getImageData(0, 0, 1, 1).data));
+  var d = spoil(document.createElement('div')); document.body.appendChild(d); d.classList.add('k'); d.style.color = 'blue'; d.setAttribute('data-q', '1'); out.push(d.className, d.getAttribute('style'), d.dataset.q);
+  var n = 0, ev = spoil(new Event('go', { cancelable: true })); d.addEventListener('go', function (e) { n++; e.preventDefault(); }); d.dispatchEvent(ev); out.push(n, ev.defaultPrevented);
+  var key = spoil({}), other = spoil({}), m = new Map([[key, 'm']]), w = new WeakMap([[key, 'w']]); out.push(m.get(key), m.get(other), w.get(key), w.get(other), new Set([key, other, key]).size, w.has(other));
+  var ac = spoil(new AbortController()), fired = 0; ac.signal.onabort = function () { fired++; }; ac.abort(); out.push(ac.signal.aborted, fired);
+  var dt = spoil(new Date(5)); out.push(dt.getTime(), Object.prototype.toString.call(dt));
+  var te = spoil(new TextEncoder()); out.push(te.encode('ab').length);
+  var r = spoil(new Response('body', { status: 202 })); out.push(r.status, r.ok);
+  var b = spoil(new Blob(['xyz'])); out.push(b.size, b.type === '');
+  var v = spoil(document.createElement('video')); out.push(v.buffered.length, v.paused);
+  var g = spoil(document.createElement('canvas')); g.width = 2; g.height = 2; var gx = g.getContext('webgl');
+  if (gx) { spoil(gx); gx.clearColor(0, 0, 1, 1); gx.clear(gx.COLOR_BUFFER_BIT); var px = new Uint8Array(4); gx.readPixels(0, 0, 1, 1, gx.RGBA, gx.UNSIGNED_BYTE, px); out.push(Array.prototype.join.call(px), gx.getError()); }
+  var o = spoil(new OffscreenCanvas(2, 2)), ox = spoil(o.getContext('2d')); ox.fillStyle = '#f00'; ox.fillRect(0, 0, 2, 2); var bm = spoil(o.transferToImageBitmap()); out.push(bm.width);
+  var c3 = document.createElement('canvas'), x3 = c3.getContext('2d'); x3.drawImage(bm, 0, 0); out.push(Array.prototype.join.call(x3.getImageData(0, 0, 1, 1).data));
+  return out.join(' ');
+}
+var plain = exercise(false, false), spoiled = exercise(true, false), frozen = exercise(true, true);
+// later: the objects that come from promises, and reading bodies of spoiled and frozen objects
+function later() {
+  var spoilAll = function (o) { names.forEach(function (n) { try { o[n] = 'junk'; } catch (e) { } }); return Object.freeze(o); };
+  var r = spoilAll(new Response('abc')), b = spoilAll(new Blob(['de']));
+  return Promise.all([
+    createImageBitmap(c2).then(function (bm) { add('bitmap', bm); }),
+    fetch('https://app.example/dir/same.png').then(function (res) { add('fetched', res); add('fetchedHeaders', res.headers); }),
+    navigator.gpu ? navigator.gpu.requestAdapter().then(function (ad) { add('adapter', ad); return ad.requestDevice(); }).then(function (dev) {
+      add('device', dev); add('queue', dev.queue); add('gpuBuffer', dev.createBuffer({ size: 4, usage: 8 }));
+      var gc = document.createElement('canvas').getContext('webgpu'); gc.configure({ device: dev, format: 'rgba8unorm' }); add('gpuContext', gc); add('gpuTexture', gc.getCurrentTexture());
+      add('encoder', dev.createCommandEncoder());
+    }) : null,
+    r.text(), b.text(),
+    new Promise(function (resolve) {   // (a worker: its global scope and what it makes)
+      var source = 'onmessage = function (e) { var names = e.data, bad = [], objs = [["self", self], ["headers", new Headers({ a: "1" })], ["response", new Response("r")], ["blob", new Blob(["b"])],' +
+                   ' ["url", new URL("https://a.example/")], ["event", new Event("e")], ["map", new Map()], ["weak", new WeakMap()], ["date", new Date()], ["readable", new ReadableStream()], ["location", location],' +
+                   ' ["navigator", navigator], ["encoder", new TextEncoder()], ["offscreen", new OffscreenCanvas(2, 2)], ["channel", new MessageChannel()]];' +
+                   ' objs.forEach(function (p) { var keys = []; for (var q = p[1]; q; q = Object.getPrototypeOf(q)) keys = keys.concat(Object.getOwnPropertyNames(q)); for (var k in p[1]) keys.push(k);' +
+                   '   keys.forEach(function (k) { if (k.indexOf("__") === 0 && k.slice(-2) !== "__") bad.push(p[0] + " lists " + k); });' +
+                   '   names.forEach(function (n) { try { if (n in p[1] || p[1][n] !== undefined) bad.push(p[0] + " " + n); } catch (x) { bad.push(p[0] + " " + n + " " + x.name); } }); });' +
+                   ' postMessage(objs.length + " " + (bad.length ? bad.slice(0, 8).join(" | ") : "none")); };';
+      var w = new Worker(URL.createObjectURL(new Blob([source], { type: 'text/javascript' })));
+      w.onmessage = function (e) { resolve(e.data); }; w.onerror = function (e) { resolve('worker error ' + e.message); };
+      w.postMessage(names);
+    })
+  ]).then(function (got) { return got[3] + got[4] + ' worker ' + got[5]; });
+}
+later().then(function (bodies) {
+  var bad = audit();
+  out('objects', objs.length > 90, 'ctors', ctors.length > 300, 'audit', bad.length ? bad.slice(0, 12).join(' | ') + ' (' + bad.length + ')' : 'none');
+  out('traps', trapped.length ? trapped.slice(0, 12).join(' | ') : 'none', 'used', used.join(','));
+  out('spoiled', plain === spoiled, plain === frozen, 'bodies', bodies);
+  if (plain !== spoiled || plain !== frozen) out('plain', plain, '| spoiled', spoiled, '| frozen', frozen);
+}, function (e) { out('failed', e && e.message); });
+)JS";
+  const std::string log = site.run(script);
+  if (getenv("SHOWLOG")) printf("HIDDEN %s\n", log.c_str());
+  CHECK(log.find("objects true ctors true audit none") != std::string::npos);
+  // (a proxy of a platform object is not one: the brand checks refuse it as browsers do - TypeError - and nothing is asked of its traps on the way)
+  CHECK(log.find("traps none used TypeError,201,text/plain,POST,a=1,true,1,TypeError,TypeError,TypeError,1,{\"a\":[1]},1,1,2,7,TypeError,[object HTMLElement],TypeError,0,TypeError,context,false,true,true,true") !=
+        std::string::npos);
+  CHECK(log.find("error:") == std::string::npos);
+  CHECK(log.find("spoiled true true bodies abcde worker 15 none") != std::string::npos);
+}
+
 // An error in an inline script is placed in the document, as browsers report it: its line counts from the document's first line, and on the script's first
 // line the column counts from the start of the document's line. What document.write wrote is not part of the document: its lines do not count.
 static void test_inline_script_lines() {
@@ -10638,6 +10844,63 @@ static void test_service_worker_pictures() {
   CHECK(a.live == 0);
 }
 
+// A worker's importScripts() of another origin, answered by the page's service worker with an opaque response - straight from its fetch(), or kept in the
+// Cache API first: the status and type it really had travel with it (out of every script's reach), so the import is refused (NetworkError) when the
+// script was not 2xx or not JavaScript, as it is from the network; one that is runs, its errors muted.
+static void test_service_worker_opaque_imports() {
+  const char* sw =
+      "self.addEventListener('install', function () { self.skipWaiting(); }); self.addEventListener('activate', function (e) { e.waitUntil(clients.claim()); });\n"
+      "var real = { ok: 'https://cdn.other/real-ok.js', text: 'https://cdn.other/real.txt', missing: 'https://cdn.other/real-missing.js' };\n"
+      "self.addEventListener('fetch', function (e) {\n"
+      "  var u = new URL(e.request.url), m = /^\\/(direct|cached)-(ok|text|missing)\\.js$/.exec(u.pathname);\n"
+      "  if (u.host !== 'cdn.other' || !m) return;\n"
+      "  var from = real[m[2]];\n"
+      "  if (m[1] === 'direct') { e.respondWith(fetch(from, { mode: 'no-cors' })); return; }\n"
+      "  e.respondWith(caches.open('imports').then(function (c) { return fetch(from, { mode: 'no-cors' }).then(function (r) { return c.put(e.request.url, r); })\n"
+      "    .then(function () { return c.match(e.request.url); }).then(function (r) { return r || Response.error(); }); }));\n"
+      "});\n";
+  const char* worker =
+      "var out = []; self.onerror = function (m, s, l, c, err) { out.push('error ' + m + '|' + s + '|' + l + '|' + (err === null ? 'null' : 'set')); return true; };\n"
+      "function t(name) { try { importScripts('https://cdn.other/' + name + '.js'); out.push(name + ' ok ' + self.got); } catch (e) { out.push(name + ' ' + e.name); } self.got = undefined; }\n"
+      "['direct-ok', 'direct-text', 'direct-missing', 'cached-ok', 'cached-text', 'cached-missing'].forEach(t);\n"
+      "try { importScripts('https://cdn.other/direct-ok.js'); failing(); } catch (e) { reportError(e); }\n"
+      "postMessage(out.join(' '));\n";
+  const std::string page = std::string("var out = []; function log(x) { out.push(String(x)); } function done() { console.log(out.join(' ')); } "
+                                       "function fail(e) { log('ERR:' + (e && e.name ? e.name + ':' + e.message : e)); done(); } function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }\n") +
+      "navigator.serviceWorker.register('/sw.js').then(function () { return navigator.serviceWorker.ready; }).then(function () { return wait(20); })\n"
+      ".then(function () { return new Promise(function (resolve) { var w = new Worker('/w.js'); w.onmessage = function (e) { resolve(e.data); }; w.onerror = function (e) { resolve('worker error ' + e.message); }; }); })\n"
+      ".then(function (t) { log(t); return caches.open('imports'); }).then(function (c) { return c.match('https://cdn.other/cached-ok.js'); })\n"
+      ".then(function (r) { log('kept ' + r.type + ' ' + r.status + ' [' + Array.from(r.headers.keys()).join() + ']'); done(); }).catch(fail);";
+  TestAllocator a;
+  {
+    FakeEnvironment env(a);
+    const char* js = "Content-Type: text/javascript\r\n";
+    serve(env, "/sw.js", "application/javascript", sw);
+    serve(env, "/w.js", "application/javascript", worker);
+    env.net.answers["GET https://cdn.other/real-ok.js"] = {200, js, "self.got = 'imported';\nfunction failing() {\n  throw new Error('secret detail');\n}"};
+    env.net.answers["GET https://cdn.other/real.txt"] = {200, "Content-Type: text/plain\r\n", "self.got = 'text';"};
+    env.net.answers["GET https://cdn.other/real-missing.js"] = {404, js, "self.got = 'missing';"};
+    MediaEnvironment media;
+    Page p(a, env, "https://app.example/dir/page.html", media, true);
+    p.load(("<html><body><script>" + page + "</script></body></html>").c_str());
+    HtmlDocument doc(a);
+    for (int round = 0; round < 600 && page_log(p).empty(); ++round) {
+      p.render(&doc);
+      p.run_due_timers(static_cast<double>(env.clock));
+      settle_page(p, env, 1);
+    }
+    const std::string got = page_log(p);
+    const char* want = "direct-ok ok imported direct-text NetworkError direct-missing NetworkError cached-ok ok imported cached-text NetworkError cached-missing NetworkError "
+                       "error Script error.||0|null kept opaque 0 []";
+    if (got != want) {
+      printf("   service worker imports logged: %s\n", got.c_str());
+      for (const std::string& sent : env.net.sent) printf("     sent %s\n", sent.substr(0, sent.find('\n')).c_str());
+    }
+    CHECK(got == want);
+  }
+  CHECK(a.live == 0);
+}
+
 static void test_service_workers() {
   // register, the states in order, ready, the controller, fetch events (a cached shell, a made response, a rejected promise, a bad answer, a redirect, the network), messages
   CHECK(visits_are({{"https://app.example/dir/page.html", std::string(kSwPrelude) +
@@ -10711,8 +10974,11 @@ static void test_service_workers() {
       ".then(function (r) { log('scope ' + r); return attempt('/dir/allowed.js', { scope: '/' }); }).then(function (r) { log('allowed ' + r); return attempt('https://other.example/sw.js'); })\n"
       ".then(function (r) { log('origin ' + r); return attempt('/syntax.js'); }).then(function (r) { log('syntax ' + r); return attempt('/throws.js'); }).then(function (r) { log('throws ' + r); return attempt('/imports.js'); })\n"
       ".then(function (r) { log('imports ' + r); return attempt('/dir/ok.js', { scope: '/dir/x/' }); }).then(function (r) { log('inner ' + r); return attempt('/dir/ok.js', { type: 'bogus' }); })\n"
-      ".then(function (r) { log('type ' + r); return navigator.serviceWorker.getRegistrations(); }).then(function (l) { log(l.map(function (r) { return r.scope; }).join()); done(); }).catch(fail);"}},
-      "404 TypeError mime SecurityError scope SecurityError allowed ok origin SecurityError syntax TypeError throws TypeError imports TypeError inner ok type TypeError https://app.example/,https://app.example/dir/x/",
+      ".then(function (r) { log('type ' + r); return attempt('/imports-text.js'); }).then(function (r) { log('import-mime ' + r); return attempt('/imports-203.js'); })\n"
+      // (an import that is not JavaScript fails the install as one that is missing does; any 2xx answer will do)
+      ".then(function (r) { log('import-203 ' + r); return navigator.serviceWorker.getRegistrations(); }).then(function (l) { log(l.map(function (r) { return r.scope; }).join()); done(); }).catch(fail);"}},
+      "404 TypeError mime SecurityError scope SecurityError allowed ok origin SecurityError syntax TypeError throws TypeError imports TypeError inner ok type TypeError "
+      "import-mime TypeError import-203 ok https://app.example/,https://app.example/dir/x/",
       [](FakeEnvironment& env) {
         serve(env, "/html.js", "text/html", "x");
         serve(env, "/dir/sw.js", "application/javascript", "");
@@ -10720,6 +10986,10 @@ static void test_service_workers() {
         serve(env, "/syntax.js", "application/javascript", "function (");
         serve(env, "/throws.js", "application/javascript", "throw new Error('boom');");
         serve(env, "/imports.js", "application/javascript", "importScripts('/nothing.js');");
+        serve(env, "/imports-text.js", "application/javascript", "importScripts('/lib.txt');");
+        serve(env, "/lib.txt", "text/plain", "var fromText = 1;");
+        serve(env, "/imports-203.js", "application/javascript", "importScripts('/lib203.js'); if (self.from203 !== 1) throw new Error('not run');");
+        serve(env, "/lib203.js", "text/javascript", "self.from203 = 1;", 203);
         serve(env, "/dir/ok.js", "application/javascript", "");
       }));
   // a page that is not in a secure context has no service workers; a local one has
@@ -12103,6 +12373,7 @@ int main(int argc, char** argv) {
   RUN(test_cache_api);
   RUN(test_service_workers);
   RUN(test_service_worker_pictures);
+  RUN(test_service_worker_opaque_imports);
   RUN(test_webrtc);
   RUN(test_messaging);
   RUN(test_history_api);
@@ -12117,6 +12388,7 @@ int main(int argc, char** argv) {
   RUN(test_canvas_taint);
   RUN(test_crossorigin_scripts_and_styles);
   RUN(test_internal_names_hidden);
+  RUN(test_hidden_properties);
   RUN(test_inline_script_lines);
   RUN(test_worker_import_muting);
   RUN(test_script_error_muting);

@@ -1329,6 +1329,54 @@ static void test_regexp_symbol_methods() {
 // frozen object can be a key. (The table of objects a window hands to other windows is a Map: with Function.prototype in it every function was the same key.)
 // The host's internal names (Vm::internals()): the natives and state its library is written with, and the helpers the parser calls in the code it writes. A
 // script reaches none of them by any name, and a "__name" of its own is an ordinary global; the code the parser writes still finds its helpers.
+static const char* const kHiddenLibrary =
+    "function Box(v) { this.__state = v; Object.defineProperty(this, '__count', { value: 0, writable: true, configurable: true }); }"
+    "Box.prototype.__step = function () { return 1; };"
+    "Box.prototype.bump = function () { this.__count += this.__step(); return this.__state + ':' + this.__count; };"
+    "Box.keep = function (o, v) { o.__kept = v; return o; };"
+    "Box.read = function (o) { return o.__kept; };"
+    "Box.has = function (o) { return '__kept' in o && Object.prototype.hasOwnProperty.call(o, '__kept'); };"
+    "Box.literal = function () { return '__kept'; };"
+    "Box.dynamic = function (o, v) { o[__hidden_key('__dyn' + 1)] = v; return o['__dyn1']; };"
+    "globalThis.Box = Box;";
+
+// What the library keeps on objects is under hidden keys: a page's script does not see them, cannot name them, cannot stop them being written, and a proxy
+// it hands the library is not asked about them.
+static void test_hidden_keys() {
+  // not listed, not reachable by name, whatever the page does
+  CHECK(is_after_library(kHiddenLibrary,
+                         "var b = new Box('s'), o = Box.keep({ a: 1 }, 'k'), keys = [];"
+                         "for (var k in b) keys.push(k); for (var k2 in o) keys.push(k2);"
+                         "keys = keys.concat(Object.getOwnPropertyNames(b), Reflect.ownKeys(o).map(String), Object.keys(Object.getOwnPropertyDescriptors(o)), Object.getOwnPropertyNames(Box.prototype),"
+                         "  Object.keys(JSON.parse(JSON.stringify(b))), Object.keys(Object.assign({}, o)), Object.keys({ ...o }), Object.getOwnPropertySymbols(o).map(String));"
+                         "[keys.join('+'), b.__state, b['__state'], '__state' in b, Reflect.has(b, '__count'), Object.getOwnPropertyDescriptor(b, '__count'), b.__step, o.__kept, Box.read(o), Box.has(o), Box.has({ __kept: 1 }), b.bump()].join()",
+                         "bump+a+a+a+bump+constructor+a+a,,,false,false,,,,k,true,false,s:1"));
+  // a page's own properties of those names are its own: the library's are untouched, and freezing the object stops neither
+  CHECK(is_after_library(kHiddenLibrary,
+                         "var b = new Box('s'); b.__state = 'page'; b.__count = 100; Object.defineProperty(b, '__step', { get: function () { throw new Error('no') } }); Object.freeze(b);"
+                         "var o = Object.freeze(Box.keep({}, 1)); Box.keep(o, 2); var p = Object.preventExtensions({}); Box.keep(p, 3);"
+                         "[b.bump(), b.bump(), b.__state, b.__count, Box.read(o), Box.read(p), Object.isFrozen(o), Object.isFrozen(b), Object.isExtensible(p), JSON.stringify(b)].join()",
+                         "s:1,s:2,page,100,2,3,true,true,false,{\"__state\":\"page\",\"__count\":100}"));
+  // a proxy's traps are never handed a hidden key: the library's reads and writes act on the proxy itself
+  CHECK(is_after_library(kHiddenLibrary,
+                         "var seen = [], t = {}; var h = {}; ['get', 'set', 'has', 'defineProperty', 'getOwnPropertyDescriptor', 'deleteProperty'].forEach(function (n) { h[n] = function (tt, k) { seen.push(n + ' ' + String(k)); return Reflect[n].apply(null, arguments); }; });"
+                         "var p = new Proxy(t, h); Box.keep(p, 'x'); var child = Object.create(p); Box.keep(child, 'y');"
+                         "[Box.read(p), Box.has(p), Box.read(child), Box.read(Object.create(p)), t.__kept, seen.join('|') || 'none', Object.keys(t).length].join()",
+                         "x,true,y,x,,none,0"));
+  // a hidden key handed to a page's script is the public key of its text there, and when the page hands it back to the library (Reflect.get is library
+  // code): it opens nothing
+  CHECK(is_after_library(kHiddenLibrary,
+                         "var o = Box.keep({}, 'secret'), k = Box.literal(), d = {}; Box.dynamic(d, 'dyn'); o[k] = 'mine';"
+                         "[typeof k, k, k === '__kept', k.length, o[k], Box.read(o), Reflect.get(o, k), Object.keys(o).join(), Object.getOwnPropertyDescriptor(o, k).value, d['__dyn1'], Object.keys(d).length].join()",
+                         "string,__kept,true,6,mine,secret,mine,__kept,mine,,0"));
+  // WeakMap and Map entries cannot be read or forged through the objects that are their keys
+  CHECK(is("var k = {}, w = new WeakMap([[k, 'w']]), m = new Map([[k, 'm']]), other = {};"
+           "var names = Object.getOwnPropertyNames(k).concat(Reflect.ownKeys(k).map(String));"
+           "for (var i = 0; i < 4; i++) { other['__wm' + i] = 'forged'; other['__oid'] = 1; k['__oid'] = 2; }"
+           "[names.length, w.get(k), m.get(k), w.get(other), m.get(other), new Set([k, other]).size].join()",
+           "0,w,m,,,2"));
+}
+
 static void test_internal_names() {
   // not there for a script: typeof, in, the global object's names, globalThis[...], a call
   CHECK(is("[typeof __class, typeof __mark_set, typeof __template, '__class' in globalThis, globalThis.__def, Object.getOwnPropertyNames(globalThis).filter(function (n) { return n.indexOf('__') === 0 }).length,"
@@ -1392,6 +1440,7 @@ static void run_all() {
   test_function_source();
   test_collection_keys();
   test_internal_names();
+  test_hidden_keys();
   test_regexp_symbol_methods();
   test_apply_array_likes();
   test_large_scopes();

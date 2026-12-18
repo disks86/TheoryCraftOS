@@ -37,7 +37,7 @@ namespace {
 #define NATIVE(name) bool name(Vm& vm, const Value& self, const Value* args, uint32_t argc, Value* result)
 #define IS(text) k.equals(text)
 
-JsString* key_of(Vm& vm, const char* name) { return vm.intern(name); }
+JsString* key_of(Vm& vm, const char* name) { return vm.key(name); }
 
 // --- Text and bytes ------------------------------------------------------------------------------------------------------------
 
@@ -320,7 +320,7 @@ void build_answer(Vm& vm, NetJob& job, Value* result) {
   vm.define_named(r, "opaque", bool_value(response.opaque));
   vm.define_named(r, "headers", str_value(vm, response.headers.view()));
   if (response.opaque) {   // (another origin's bytes without CORS: kept out of the script's reach, which gets the number of the kept body)
-    vm.define_named(r, "opaqueBody", num_value(c.opaque_bodies.keep(response.body.view())));
+    vm.define_named(r, "opaqueBody", num_value(c.opaque_bodies.keep(response.body.view(), response.unsafe_status, response.unsafe_content_type.view())));
     vm.define_named(r, "body", Value::make_object(make_byte_array(c, StringView())));
     return;
   }
@@ -869,17 +869,18 @@ NATIVE(url_resolve) {
 
 }  // namespace
 
-uint32_t OpaqueBodies::keep(ConstByteView body) {
+uint32_t OpaqueBodies::keep(ConstByteView body, uint32_t unsafe_status, StringView unsafe_content_type) {
   if (body.size() > kMaxBytes) [[unlikely]] return 0;
   UniquePointer<ByteBuffer> copy = UniquePointer<ByteBuffer>::make(allocator_, allocator_);
-  if (!copy || !copy->append(body)) [[unlikely]] return 0;
+  UniquePointer<String> type = UniquePointer<String>::make(allocator_, allocator_);
+  if (!copy || !copy->append(body) || !type || !type->assign(unsafe_content_type)) [[unlikely]] return 0;
   while (kept_.count() > 0 && (kept_.count() >= kMaxBodies || bytes_ > kMaxBytes - body.size())) {   // (the oldest go first)
     bytes_ -= kept_[0].body->size();
     kept_.remove_at(0);
   }
   const uint32_t id = next_id_;
   next_id_ = next_id_ == UINT32_MAX ? 1 : next_id_ + 1;
-  if (!kept_.push_back(Kept{id, util::move(copy)})) [[unlikely]] return 0;
+  if (!kept_.push_back(Kept{id, util::move(copy), unsafe_status, util::move(type)})) [[unlikely]] return 0;
   bytes_ += body.size();
   return id;
 }
@@ -888,6 +889,15 @@ const ByteBuffer* OpaqueBodies::find(uint32_t id) const {
   for (const Kept& k : kept_.view())
     if (k.id == id && id != 0) return k.body.get();
   return nullptr;
+}
+
+bool OpaqueBodies::unsafe_of(uint32_t id, uint32_t* status, String* content_type) const {
+  for (const Kept& k : kept_.view())
+    if (k.id == id && id != 0) {
+      *status = k.unsafe_status;
+      return content_type->assign(k.unsafe_content_type->view());
+    }
+  return false;
 }
 
 DomBindings::Impl::~Impl() {

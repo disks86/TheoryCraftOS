@@ -31,13 +31,16 @@ bool BrowserStore::ensure_tables() {
          run("CREATE TABLE IF NOT EXISTS web_local_storage (origin TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL)") &&
          run("CREATE TABLE IF NOT EXISTS web_cache_entries (origin TEXT NOT NULL, cache TEXT NOT NULL, position INTEGER, method TEXT, url TEXT, request_headers TEXT, status INTEGER, "
              "status_text TEXT, headers TEXT, body BLOB, response_url TEXT, response_type TEXT, redirected INTEGER)") &&
+         // (an opaque response's own status and Content-Type, CacheStore::Entry::unsafe_status, by the position of its entry: a table of its own, so a store
+         // saved before they were kept loads as it is, its opaque entries without them)
+         run("CREATE TABLE IF NOT EXISTS web_cache_opaque (position INTEGER, unsafe_status INTEGER, unsafe_content_type TEXT)") &&
          run("CREATE TABLE IF NOT EXISTS web_service_workers (origin TEXT NOT NULL, scope TEXT NOT NULL, script_url TEXT, update_via_cache TEXT, type TEXT, source BLOB, imports BLOB, "
              "preload_enabled INTEGER, preload_header TEXT)");
 }
 
 bool BrowserStore::save(browser::CookieJar& cookies, browser::StorageHub& local_storage, browser::CacheStore& caches, browser::IServiceWorkerPersistence& workers, uint64_t now_ms) {
   if (!ensure_tables() || connection_.begin() != DbStatus::Ok) return false;
-  bool ok = run("DELETE FROM web_cookies") && run("DELETE FROM web_local_storage") && run("DELETE FROM web_cache_entries") && run("DELETE FROM web_service_workers");
+  bool ok = run("DELETE FROM web_cookies") && run("DELETE FROM web_local_storage") && run("DELETE FROM web_cache_entries") && run("DELETE FROM web_cache_opaque") && run("DELETE FROM web_service_workers");
   List<browser::CookieJar::Cookie> list(allocator_);
   if (ok) cookies.snapshot_persistent(now_ms, &list);
   for (uint64_t i = 0; ok && i < list.count(); ++i) {
@@ -72,6 +75,10 @@ bool BrowserStore::save(browser::CookieJar& cookies, browser::StorageHub& local_
                                 DbParam::from_bytes(e->body.view().bytes()), DbParam::from_text(e->response_url.view()), DbParam::from_text(e->response_type.view()),
                                 DbParam::from_int(e->redirected ? 1 : 0)};
       ok = run("INSERT INTO web_cache_entries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", ArrayView<const DbParam>(params, 13));
+      if (ok && (e->unsafe_status != 0 || !e->unsafe_content_type.empty())) {
+        const DbParam opaque[] = {DbParam::from_int(position - 1), DbParam::from_int(e->unsafe_status), DbParam::from_text(e->unsafe_content_type.view())};
+        ok = run("INSERT INTO web_cache_opaque VALUES (?, ?, ?)", ArrayView<const DbParam>(opaque, 3));
+      }
     });
   }
   if (ok) {   // the registrations of service workers
@@ -132,9 +139,12 @@ bool BrowserStore::load(browser::CookieJar& cookies, browser::StorageHub& local_
       if (local_storage.area(rows->text(r, 0)).set(rows->text(r, 1), rows->text(r, 2))) ++*item_count;
   }
   rows.reset();
+  UniquePointer<database::IResultSet> opaque;   // (the opaque entries' own status and type, by position)
+  if (connection_.execute("SELECT position, unsafe_status, unsafe_content_type FROM web_cache_opaque ORDER BY position", &opaque) != DbStatus::Ok) opaque.reset();
   if (connection_.execute("SELECT origin, cache, position, method, url, request_headers, status, status_text, headers, body, response_url, response_type, redirected FROM web_cache_entries ORDER BY position",
                           &rows) == DbStatus::Ok && rows) {
     ByteBuffer body(allocator_);
+    uint64_t next_opaque = 0;
     for (uint64_t r = 0; r < rows->row_count(); ++r) {
       int64_t position = 0, status = 200, redirected = 0;
       rows->get_int(r, 2, &position);
@@ -157,6 +167,14 @@ bool BrowserStore::load(browser::CookieJar& cookies, browser::StorageHub& local_
       e.response_type.assign(rows->text(r, 11));
       rows->get_int(r, 12, &redirected);
       e.redirected = redirected != 0;
+      // (both in the order of position: walked side by side. None in a store saved before they were kept: 0, which no import takes)
+      int64_t at = -1;
+      while (opaque && next_opaque < opaque->row_count() && (!opaque->get_int(next_opaque, 0, &at) || at < position)) ++next_opaque;
+      if (opaque && next_opaque < opaque->row_count() && at == position) {
+        int64_t unsafe_status = 0;
+        if (opaque->get_int(next_opaque, 1, &unsafe_status) && unsafe_status > 0 && unsafe_status < 1000) e.unsafe_status = static_cast<uint32_t>(unsafe_status);
+        e.unsafe_content_type.assign(opaque->text(next_opaque, 2));
+      }
       if (caches.restore(rows->text(r, 0), rows->text(r, 1), util::move(e)) && cache_entries) ++*cache_entries;
     }
   }

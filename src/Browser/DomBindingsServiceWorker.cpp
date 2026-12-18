@@ -119,7 +119,7 @@ NATIVE(cache_entry) {
   vm.define_named(o, "headers", str_value(vm, e.headers.view()));
   if (e.response_type.view().equals("opaque")) {   // (another origin's bytes: script gets the number of the body the bindings keep for it, never the body)
     vm.define_named(o, "body", str_value(vm, StringView()));
-    vm.define_named(o, "opaqueBody", num_value(Vm::to_boolean(arg_at(args, argc, 2)) ? impl(vm).opaque_bodies.keep(e.body.view().bytes()) : 0));
+    vm.define_named(o, "opaqueBody", num_value(Vm::to_boolean(arg_at(args, argc, 2)) ? impl(vm).opaque_bodies.keep(e.body.view().bytes(), e.unsafe_status, e.unsafe_content_type.view()) : 0));
   } else {
     vm.define_named(o, "body", str_value(vm, e.body.view()));
   }
@@ -149,8 +149,10 @@ NATIVE(cache_write) {
   if (e.response_type.view().equals("opaque")) {   // (the body of an opaque response is the one the bindings keep; script could not have given it)
     double kept = 0;
     if (!prop_number(vm, entry, "opaqueBody", &kept)) return false;
-    const ByteBuffer* body = kept >= 1 && kept <= UINT32_MAX ? impl(vm).opaque_bodies.find(static_cast<uint32_t>(kept)) : nullptr;
+    const uint32_t id = kept >= 1 && kept <= UINT32_MAX ? static_cast<uint32_t>(kept) : 0;
+    const ByteBuffer* body = impl(vm).opaque_bodies.find(id);
     if (!e.body.assign(body ? StringView(body->view()) : StringView())) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+    if (body && !impl(vm).opaque_bodies.unsafe_of(id, &e.unsafe_status, &e.unsafe_content_type)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");   // (kept with it)
   }
   const String origin = origin_of(vm);
   bool over = false;
@@ -520,8 +522,10 @@ NATIVE(sws_answer) {
   if (answer.type.view().equals("opaque")) {
     double kept = 0;
     if (!vm.to_number(arg_at(args, argc, 9), &kept)) return false;
-    const ByteBuffer* body = kept >= 1 && kept <= UINT32_MAX ? impl(vm).opaque_bodies.find(static_cast<uint32_t>(kept)) : nullptr;
+    const uint32_t id = kept >= 1 && kept <= UINT32_MAX ? static_cast<uint32_t>(kept) : 0;
+    const ByteBuffer* body = impl(vm).opaque_bodies.find(id);
     if (!answer.body.assign(body ? StringView(body->view()) : StringView())) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+    if (body && !impl(vm).opaque_bodies.unsafe_of(id, &answer.unsafe_status, &answer.unsafe_content_type)) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
   }
   hub->worker_answer(worker, static_cast<uint32_t>(token), util::move(answer));
   return true;

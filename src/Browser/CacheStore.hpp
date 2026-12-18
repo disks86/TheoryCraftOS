@@ -34,12 +34,19 @@ class CacheStore {
   static constexpr uint32_t kMaxEntries = 4096, kMaxCaches = 256;
 
   struct Entry {
-    explicit Entry(allocators::IAllocator& a) : method(a), url(a), request_headers(a), status_text(a), headers(a), body(a), response_url(a), response_type(a) {}
+    explicit Entry(allocators::IAllocator& a)
+        : method(a), url(a), request_headers(a), status_text(a), headers(a), body(a), response_url(a), response_type(a), unsafe_content_type(a) {}
     String method, url, request_headers;   // the request: "Name: value\r\n" lines
     uint32_t status = 200;
     String status_text, headers, body, response_url, response_type;   // the response (the body as bytes)
     bool redirected = false;
-    uint64_t bytes() const { return method.size() + url.size() + request_headers.size() + status_text.size() + headers.size() + body.size() + response_url.size() + 64; }
+    // An opaque response: the status and Content-Type it really had (0 and empty for any other, or one saved before they were kept). No script sees
+    // them; a worker's importScripts() checks them (NetResponse::unsafe_status).
+    uint32_t unsafe_status = 0;
+    String unsafe_content_type;
+    uint64_t bytes() const {
+      return method.size() + url.size() + request_headers.size() + status_text.size() + headers.size() + body.size() + response_url.size() + unsafe_content_type.size() + 64;
+    }
   };
 
   explicit CacheStore(allocators::IAllocator& allocator) : allocator_(allocator), origins_(allocator) {}

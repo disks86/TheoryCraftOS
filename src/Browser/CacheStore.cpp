@@ -105,6 +105,8 @@ bool CacheStore::read(StringView origin, StringView name, uint32_t index, Entry*
   out->response_url.assign(e.response_url.view());
   out->response_type.assign(e.response_type.view());
   out->redirected = e.redirected;
+  out->unsafe_status = e.unsafe_status;
+  out->unsafe_content_type.assign(e.unsafe_content_type.view());
   if (with_body) out->body.assign(e.body.view());
   else out->body.clear();
   return true;

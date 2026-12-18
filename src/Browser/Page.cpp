@@ -625,6 +625,16 @@ void Page::internal_names(String* out) {
   }
 }
 
+void Page::hidden_key_names(String* out) {
+  out->clear();
+  if (!engine_) return;
+  const script::JsObject* keys = engine_->vm().hidden_keys();
+  for (uint32_t i = 0; i < keys->prop_count; ++i) {
+    out->append(keys->props[i].key->view());
+    out->append("\n");
+  }
+}
+
 bool Page::call_global(StringView name, const DomBindings::HookArg* args, uint32_t count, String* result) {
   if (!start_engine()) return false;
   const bool ok = bindings_->call_hook(name, args, count, result);

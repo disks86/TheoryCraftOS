@@ -58,7 +58,7 @@ namespace {
 
 #define NATIVE(name) bool name(Vm& vm, const Value& self, const Value* args, uint32_t argc, Value* result)
 
-JsString* hidden(Vm& vm, const char* name) { return vm.intern(name); }
+JsString* hidden(Vm& vm, const char* name) { return vm.key(name); }   // (the hidden key of the library's "__name": see Vm::hidden_key)
 
 // The listeners of an object: { type: [[function, capture, once], ...] }, kept in a property of its own that scripts do not see.
 JsObject* listeners_of(Vm& vm, JsObject* target, bool create) {
@@ -197,7 +197,7 @@ NATIVE(dispatch_event_native) {
 
 bool event_flag(Vm& vm, JsObject* e, const char* name) {
   Value v;
-  return vm.get_plain(e, vm.intern(name), &v) && Vm::to_boolean(v);
+  return vm.get_plain(e, vm.key(name), &v) && Vm::to_boolean(v);
 }
 
 NATIVE(event_prevent_default) {
@@ -440,7 +440,7 @@ bool handler_place(DomBindings::Impl& c, JsObject* target, StringView name, Hand
 
 JsObject* hidden_object(Vm& vm, JsObject* target, const char* key, bool create) {
   Value v;
-  JsString* k = vm.intern(key);
+  JsString* k = vm.key(key);
   if (vm.get_plain(target, k, &v) && v.is_object()) return v.as_object();
   if (!create) return nullptr;
   JsObject* o = vm.new_object(nullptr);
@@ -451,7 +451,7 @@ JsObject* hidden_object(Vm& vm, JsObject* target, const char* key, bool create) 
 
 JsObject* handler_slot(DomBindings::Impl& c) {
   Value v;
-  return c.vm.get_plain(c.vm.internals(), c.vm.intern("__handler_slot"), &v) && v.is_object() ? v.as_object() : nullptr;
+  return c.vm.get_plain(c.vm.internals(), c.vm.key("__handler_slot"), &v) && v.is_object() ? v.as_object() : nullptr;
 }
 
 void keep_markup_handler_first(DomBindings::Impl& c, JsObject* target, StringView type, JsObject* list) {
@@ -674,7 +674,7 @@ bool install_handlers(DomBindings::Impl& c) {
   JsObject* g = vm.global();
   JsObject* slot = vm.new_object(nullptr);
   if (!slot) [[unlikely]] return false;
-  vm.define(vm.internals(), vm.intern("__handler_slot"), Value::make_object(slot), 0);
+  vm.define(vm.internals(), vm.key("__handler_slot"), Value::make_object(slot), 0);
   vm.define_native(g, "__handler_get", handler_get, 2);
   vm.define_native(g, "__handler_set", handler_set, 3);
   c.doc.set_handler_attribute_hook(handler_attribute_hook, &c);
@@ -735,7 +735,7 @@ bool invoke(DomBindings::Impl& c, dom::Node* node, JsObject* current, StringView
   vm.define_named(e, "eventPhase", num_value(phase == Phase::Capture ? 1 : phase == Phase::Bubble ? 3 : 2));
   {   // what a listener outside a shadow tree sees as the target is the host of the tree the event came from
     Value original;
-    if (vm.get_plain(e, vm.intern("__orig"), &original)) {
+    if (vm.get_plain(e, vm.key("__orig"), &original)) {
       dom::Node* t = DomBindings::unwrap(original);
       dom::Node* seen = t;
       for (int guard = 0; seen && guard < 16; ++guard) {
@@ -786,8 +786,8 @@ bool invoke(DomBindings::Impl& c, dom::Node* node, JsObject* current, StringView
   JsObject* keep = nullptr;
   {
     Value keep_value;
-    if (vm.get_plain(e, vm.intern("__keep"), &keep_value) && keep_value.is_object()) keep = keep_value.as_object();
-    else if ((keep = vm.new_array()) != nullptr) vm.define(e, vm.intern("__keep"), Value::make_object(keep), kWritable);
+    if (vm.get_plain(e, vm.key("__keep"), &keep_value) && keep_value.is_object()) keep = keep_value.as_object();
+    else if ((keep = vm.new_array()) != nullptr) vm.define(e, vm.key("__keep"), Value::make_object(keep), kWritable);
   }
   if (!keep || !vm.array_push(keep, Value::make_object(entries))) return false;
   const uint32_t kept_at = keep->length - 1;
@@ -818,9 +818,9 @@ bool invoke(DomBindings::Impl& c, dom::Node* node, JsObject* current, StringView
       }
     }
     const bool passive = entry->length > 3 && Vm::to_boolean(entry->items[3]);   // (a passive listener's preventDefault() does nothing)
-    if (passive) vm.define(e, vm.intern("__passive"), bool_value(true), 0);
+    if (passive) vm.define(e, vm.key("__passive"), bool_value(true), 0);
     call_listener(c, entry->items[0], current, event, type);
-    if (passive) vm.define(e, vm.intern("__passive"), bool_value(false), 0);
+    if (passive) vm.define(e, vm.key("__passive"), bool_value(false), 0);
     if (event_flag(vm, e, "__stopi")) go_on = false;
   }
   if (keep->length > kept_at) keep->length = kept_at;   // (the copy is let go)
@@ -920,20 +920,20 @@ bool dispatch_event(DomBindings::Impl& c, dom::Node* target, bool target_is_wind
   // (the window is on the path of events that go through the document, but not of load, which is the window's)
   const bool to_window = target_is_window || (nodes.count() && nodes[nodes.count() - 1]->type == dom::NodeType::Document);
   if (to_window) vm.array_push(path, Value::make_object(vm.global()));
-  vm.define(e, vm.intern("__path"), Value::make_object(path), 0);
+  vm.define(e, vm.key("__path"), Value::make_object(path), 0);
   JsObject* keep = nullptr;   // (the path is used after the listeners ran: kept where the collector sees it, even if one dispatches this event again)
   {
     Value keep_value;
-    if (vm.get_plain(e, vm.intern("__keep"), &keep_value) && keep_value.is_object()) keep = keep_value.as_object();
-    else if ((keep = vm.new_array()) != nullptr) vm.define(e, vm.intern("__keep"), Value::make_object(keep), kWritable);
+    if (vm.get_plain(e, vm.key("__keep"), &keep_value) && keep_value.is_object()) keep = keep_value.as_object();
+    else if ((keep = vm.new_array()) != nullptr) vm.define(e, vm.key("__keep"), Value::make_object(keep), kWritable);
   }
   if (!keep || !vm.array_push(keep, Value::make_object(path))) {
     report_error(c, "dispatchEvent");
     return true;
   }
   const uint32_t kept_at = keep->length - 1;
-  vm.define(e, vm.intern("__orig"), path->length ? path->items[0] : Value::make_null(), 0);
-  vm.define(e, vm.intern("__dispatching"), bool_value(true), 0);
+  vm.define(e, vm.key("__orig"), path->length ? path->items[0] : Value::make_null(), 0);
+  vm.define(e, vm.key("__dispatching"), bool_value(true), 0);
   // A click on a checkbox or a radio button changes it before the listeners run (they see the new state: frameworks read `checked` in their click
   // listeners), and a listener that cancels the click puts the old state back.
   dom::Node* activation = nullptr;
@@ -970,12 +970,12 @@ bool dispatch_event(DomBindings::Impl& c, dom::Node* target, bool target_is_wind
   JsObject* global = vm.global();
   Value event_before, event_ours;
   const bool had_event = vm.get_plain(global, vm.intern("event"), &event_before);
-  vm.get_plain(vm.internals(), vm.intern("__window_event"), &event_ours);
+  vm.get_plain(vm.internals(), vm.key("__window_event"), &event_ours);
   // (a worker has no `event`)
   const bool show_event = !c.host.worker_scope() && (!had_event || event_before.is_undefined() || (event_before.is_object() && event_ours.is_object() && event_before.as_object() == event_ours.as_object()));
   if (show_event) {
     vm.define(global, vm.intern("event"), event, kWritable);
-    vm.define(vm.internals(), vm.intern("__window_event"), event, kWritable);
+    vm.define(vm.internals(), vm.key("__window_event"), event, kWritable);
   }
   bool stopped = event_flag(vm, e, "__stop");   // (stopPropagation() before the dispatch: no listener runs)
   for (uint32_t i = path->length; i > 1 && !stopped; --i) {   // capture: from the outside in
@@ -1006,12 +1006,12 @@ bool dispatch_event(DomBindings::Impl& c, dom::Node* target, bool target_is_wind
     Value now;
     if (vm.get_plain(global, vm.intern("event"), &now) && now.is_object() && now.as_object() == e) {   // (still ours: a listener may have assigned to it)
       vm.define(global, vm.intern("event"), had_event ? event_before : Value(), kWritable);
-      vm.define(vm.internals(), vm.intern("__window_event"), had_event ? event_before : Value(), kWritable);
+      vm.define(vm.internals(), vm.key("__window_event"), had_event ? event_before : Value(), kWritable);
     }
   }
-  vm.define(e, vm.intern("__dispatching"), bool_value(false), 0);
-  vm.define(e, vm.intern("__stop"), bool_value(false), 0);
-  vm.define(e, vm.intern("__stopi"), bool_value(false), 0);
+  vm.define(e, vm.key("__dispatching"), bool_value(false), 0);
+  vm.define(e, vm.key("__stop"), bool_value(false), 0);
+  vm.define(e, vm.key("__stopi"), bool_value(false), 0);
   Value dp;
   vm.get_named(event, "defaultPrevented", &dp);
   *prevented = Vm::to_boolean(dp);

@@ -170,7 +170,7 @@ bool history_get(Vm& vm, JsObject* o, JsString* key, Value* out) {
     return true;
   }
   Value cached_text, cached_value;
-  if (vm.get_plain(o, vm.intern("__sj"), &cached_text) && cached_text.is_string() && cached_text.as_string()->view().equals(json.view()) && vm.get_plain(o, vm.intern("__sv"), &cached_value)) {
+  if (vm.get_plain(o, vm.key("__sj"), &cached_text) && cached_text.is_string() && cached_text.as_string()->view().equals(json.view()) && vm.get_plain(o, vm.key("__sv"), &cached_value)) {
     *out = cached_value;
     return true;
   }
@@ -183,8 +183,8 @@ bool history_get(Vm& vm, JsObject* o, JsString* key, Value* out) {
     }
     parsed = Value::make_null();
   }
-  vm.define(o, vm.intern("__sj"), text, kWritable);
-  vm.define(o, vm.intern("__sv"), parsed, kWritable);
+  vm.define(o, vm.key("__sj"), text, kWritable);
+  vm.define(o, vm.key("__sv"), parsed, kWritable);
   *out = parsed;
   return true;
 }
@@ -497,8 +497,8 @@ NATIVE(node_clips_native) {   // (IntersectionObserver: does an ancestor's box c
 
 // __worker_import_source(address): [text, CORS-same-origin] of a script that a classic worker's importScripts() asks for (HTML, "fetch a classic worker-imported
 // script": no-cors, credentials included, destination script), or null for a network error: a failed request, a status that is not 2xx, or a type that is not
-// JavaScript. Of another origin the answer is opaque, and those checks look at what it really was (NetResponse::unsafe_status); its text goes only to the
-// prelude, which runs it with its errors muted. (An opaque answer a service worker handed over carries no status or type: its body is taken as it is.)
+// JavaScript. Of another origin the answer is opaque, and those checks look at what it really was (NetResponse::unsafe_status), wherever it came from: the
+// network, a service worker that fetched it, or the Cache API it was kept in. Its text goes only to the prelude, which runs it with its errors muted.
 NATIVE(worker_import_source) {
   (void)self;
   DomBindings::Impl& c = impl(vm);
@@ -514,11 +514,10 @@ NATIVE(worker_import_source) {
   *result = Value::make_null();
   if (!c.host.http_request(options, &response)) return true;
   c.host.http_answered(response);
-  const bool handed_over = response.opaque && response.unsafe_status == 0;
-  const uint32_t status = response.opaque ? response.unsafe_status : response.status;
+  const uint32_t status = response.opaque ? response.unsafe_status : response.status;   // (0 for an opaque answer kept before its status was: refused)
   StringView type = response.unsafe_content_type.view();
   if (!response.opaque && !header_value(response.headers.view(), "Content-Type", &type)) type = StringView();
-  if (!handed_over && (status < 200 || status > 299 || (!type.empty() && !is_script_type(type)))) return true;
+  if (status < 200 || status > 299 || (!type.empty() && !is_script_type(type))) return true;
   JsObject* pair = vm.new_array(2);
   *result = Value::make_object(pair);
   vm.array_push(pair, str_value(vm, StringView(response.body.view())));
@@ -903,7 +902,7 @@ NATIVE(console_count) {
 // --- Observers and other things that exist but report nothing ---------------------------------------------------------------------
 
 NATIVE(observer_constructor) {
-  if (self.is_object() && argc > 0) vm.define(self.as_object(), vm.intern("__callback"), args[0], 0);
+  if (self.is_object() && argc > 0) vm.define(self.as_object(), vm.key("__callback"), args[0], 0);
   *result = self;
   return true;
 }
@@ -924,7 +923,7 @@ NATIVE(win_match_media) {
   vm.define_named(mql, "media", str_value(vm, media_valid(query.view()) ? query.view() : StringView("not all")));
   vm.define_named(mql, "matches", bool_value(matches));
   vm.define_named(mql, "onchange", Value::make_null());
-  vm.define(mql, vm.intern("__q"), str_value(vm, query.view()), 0);
+  vm.define(mql, vm.key("__q"), str_value(vm, query.view()), 0);
   vm.array_push(c.media_lists, Value::make_object(mql));
   *result = Value::make_object(mql);
   return true;
@@ -936,7 +935,7 @@ NATIVE(mql_add_listener) {   // addListener(fn) / addEventListener("change", fn)
   Value fn = argc > 1 && arg_at(args, argc, 0).is_string() ? args[1] : arg_at(args, argc, 0);
   if (argc > 1 && arg_at(args, argc, 0).is_string() && !args[0].as_string()->view().equals("change")) return true;
   if (!Vm::is_callable(fn) && !fn.is_object()) return true;
-  JsString* key = vm.intern("__fns");
+  JsString* key = vm.key("__fns");
   Value list;
   if (!vm.get_plain(mql, key, &list) || !list.is_object()) {
     list = Value::make_object(vm.new_array());
@@ -952,7 +951,7 @@ NATIVE(mql_remove_listener) {
   if (!self.is_object()) return true;
   Value fn = argc > 1 && arg_at(args, argc, 0).is_string() ? args[1] : arg_at(args, argc, 0);
   Value list;
-  if (!vm.get_plain(self.as_object(), vm.intern("__fns"), &list) || !list.is_object()) return true;
+  if (!vm.get_plain(self.as_object(), vm.key("__fns"), &list) || !list.is_object()) return true;
   JsObject* l = list.as_object();
   for (uint32_t i = 0; i < l->length; ++i) {
     if (vm.strict_equals(l->items[i], fn)) {
@@ -1377,7 +1376,7 @@ uint32_t media_changed_impl(DomBindings::Impl& c) {
   for (uint32_t i = 0; i < c.media_lists->length; ++i) {
     JsObject* mql = c.media_lists->items[i].as_object();
     Value q, was;
-    if (!vm.get_plain(mql, vm.intern("__q"), &q) || !q.is_string() || !vm.get_plain(mql, vm.intern("matches"), &was)) continue;
+    if (!vm.get_plain(mql, vm.key("__q"), &q) || !q.is_string() || !vm.get_plain(mql, vm.intern("matches"), &was)) continue;
     const bool now = media_matches(q.as_string()->view(), c.host.media());
     if (now == Vm::to_boolean(was)) continue;
     ++changed;
@@ -1402,7 +1401,7 @@ uint32_t media_changed_impl(DomBindings::Impl& c) {
       }
     }
     Value list;
-    if (vm.get_plain(mql, vm.intern("__fns"), &list) && list.is_object()) {
+    if (vm.get_plain(mql, vm.key("__fns"), &list) && list.is_object()) {
       List<Value> copy(vm.allocator());
       for (uint32_t k = 0; k < list.as_object()->length; ++k) copy.push_back(list.as_object()->items[k]);
       for (uint64_t k = 0; k < copy.count(); ++k) {

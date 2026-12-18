@@ -112,12 +112,13 @@ Vm::Vm(allocators::IAllocator& allocator, IHost* host)
   sentinel_ = new_object(object_proto_);
   global_ = new_object(object_proto_);
   internals_ = new_object(nullptr);
+  hidden_keys_ = new_object(nullptr);
   promise_proto_ = new_object(object_proto_);
   micro_ = new_array();
   rejections_ = new_array();
   error_protos_[0] = error_proto_;
   for (int i = 1; i < 5; ++i) error_protos_[i] = new_object(error_proto_);
-  ok_ = empty_ && global_ && internals_ && error_protos_[4] && install_builtins(*this);
+  ok_ = empty_ && global_ && internals_ && hidden_keys_ && error_protos_[4] && install_builtins(*this);
   if (!ok_) halted_ = true;
   jit_ = UniquePointer<VmJit>::make(allocator_, *this);
 }
@@ -771,7 +772,7 @@ JsObject* Vm::new_object(JsObject* proto) {
 
 JsObject* Vm::new_bigint(bool negative, StringView digits) {
   Value proto;
-  get_plain(internals_, intern("__bigint_proto"), &proto);
+  get_plain(internals_, key("__bigint_proto"), &proto);
   JsObject* b = new_object(proto.is_object() ? proto.as_object() : object_proto_);
   b->okind = ObjKind::BigInt;
   uint64_t skip = 0;
@@ -785,7 +786,7 @@ JsObject* Vm::new_bigint(bool negative, StringView digits) {
 
 bool Vm::bigint_parts(const Value& v, bool* negative, StringView* digits) {
   Value neg, mag;
-  if (!is_bigint(v) || !get_plain(v.as_object(), intern("__neg"), &neg) || !get_plain(v.as_object(), intern("__mag"), &mag) || !mag.is_string()) return false;
+  if (!is_bigint(v) || !get_plain(v.as_object(), key("__neg"), &neg) || !get_plain(v.as_object(), key("__mag"), &mag) || !mag.is_string()) return false;
   *negative = neg.is_bool() && neg.u.boolean;
   *digits = mag.as_string()->view();
   return true;
@@ -944,7 +945,7 @@ bool Vm::compatible_descriptor(bool extensible, const PropDesc& desc, bool has_c
 }
 
 bool Vm::get_own_descriptor(JsObject* o, JsString* key, bool* present, PropDesc* out) {
-  if (o->okind == ObjKind::Proxy) return proxy_get_own_property(o, key, present, out);
+  if (o->okind == ObjKind::Proxy && !key->hidden) return proxy_get_own_property(o, key, present, out);
   *present = ordinary_descriptor(o, key, out);
   return true;
 }
@@ -1607,7 +1608,7 @@ void Vm::mark_roots() {
   mark(promise_proto_);
   mark(micro_);
   mark(rejections_);
-  for (JsObject* o : {global_, internals_, object_proto_, function_proto_, array_proto_, string_proto_, number_proto_, boolean_proto_, symbol_proto_, error_proto_, iterator_proto_, sentinel_}) mark(o);
+  for (JsObject* o : {global_, internals_, hidden_keys_, object_proto_, function_proto_, array_proto_, string_proto_, number_proto_, boolean_proto_, symbol_proto_, error_proto_, iterator_proto_, sentinel_}) mark(o);
   for (int i = 0; i < 5; ++i) mark(error_protos_[i]);
   mark(eval_function_);
   mark(pending_eval_.env);
@@ -1906,9 +1907,33 @@ void Vm::define_accessor(JsObject* o, JsString* key, const Value& getter, const 
   define(o, key, Value::make_object(pair), static_cast<uint8_t>((flags & kEnumerable) | kAccessor));
 }
 
-void Vm::define_native(JsObject* o, StringView name, NativeFn fn, uint32_t arity) {
+void Vm::define_native(JsObject* o, StringView name, NativeFn fn, uint32_t arity) { define_native_as(o, intern(name), name, fn, arity); }
+
+void Vm::define_native_as(JsObject* o, JsString* key, StringView name, NativeFn fn, uint32_t arity) {
   JsObject* f = new_native(fn, name, arity);
-  define(o, intern(name), Value::make_object(f), kWritable);   // (not enumerable)
+  if (!f || !key) [[unlikely]] return;
+  define(o, key, Value::make_object(f), kWritable);   // (not enumerable)
+}
+
+JsString* Vm::find_hidden_key(StringView name) {
+  Value v;
+  return hidden_keys_ && get_plain(hidden_keys_, intern(name), &v) && v.is_string() ? v.as_string() : nullptr;
+}
+
+JsString* Vm::hidden_key(StringView name) {
+  if (JsString* had = find_hidden_key(name)) return had;
+  JsString* fresh = fresh_hidden_key(name);
+  JsString* by = intern(name);
+  if (!fresh || !by || !hidden_keys_) [[unlikely]] return fresh;
+  define(hidden_keys_, by, Value::make_string(fresh), kWritable);
+  return fresh;
+}
+
+JsString* Vm::fresh_hidden_key(StringView text) {
+  JsString* s = new_string(text);
+  if (!s || s == empty_) [[unlikely]] return s;
+  s->hidden = true;
+  return s;
 }
 
 bool Vm::canonical_index(StringView s, uint32_t* index) {
@@ -1976,7 +2001,7 @@ void Vm::sync_arguments(JsObject* o) {
 }
 
 bool Vm::get_own(JsObject* o, JsString* key, Value* out) {
-  if (o->host && o->host->get) {
+  if (o->host && o->host->get && !key->hidden) {   // (a host hook answers for names a page can use: an element called "__d" is not the library's __d)
     const InHost inside(*this);
     if (o->host->get(*this, o, key, out)) return true;
   }
@@ -2043,7 +2068,7 @@ bool Vm::get_own(JsObject* o, JsString* key, Value* out) {
       JsObject* proto = new_plain();
       if (o->code->is_generator) {   // the objects a generator function makes inherit from the generator prototype
         Value generator_proto;
-        if (get_plain(internals_, intern("__generator_proto"), &generator_proto) && generator_proto.is_object()) {
+        if (get_plain(internals_, hidden_key("__generator_proto"), &generator_proto) && generator_proto.is_object()) {
           barrier(proto);
           proto->proto = generator_proto.as_object();
         }
@@ -2097,7 +2122,7 @@ bool Vm::get_plain(JsObject* o, JsString* key, Value* out) {
 bool Vm::has_property(JsObject* o, JsString* key) {
   Value ignored;
   for (JsObject* p = o; p; p = p->proto) {
-    if (p->okind == ObjKind::Proxy) {
+    if (p->okind == ObjKind::Proxy && !key->hidden) {   // (a hidden key never reaches a trap: the handler would be handed it)
       bool found = false;
       return proxy_has(p, key, &found) && found;
     }
@@ -2141,12 +2166,17 @@ bool Vm::get(const Value& base, JsString* key, Value* out) {
     case Tag::Boolean: o = boolean_proto_; break;
     case Tag::Object: o = base.as_object(); break;
   }
-  if (o && o->okind == ObjKind::Proxy) return proxy_get(o, key, base, out);
+  if (o && o->okind == ObjKind::Proxy && !key->hidden) return proxy_get(o, key, base, out);
   const Value saved_receiver = receiver_;
   const bool saved_has = has_receiver_;
   receiver_ = base;
   has_receiver_ = true;
   for (; o; o = o->proto) {
+    if (o->okind == ObjKind::Proxy && !key->hidden) {   // (a proxy further up the chain: its [[Get]], with this receiver - OrdinaryGet)
+      receiver_ = saved_receiver;
+      has_receiver_ = saved_has;
+      return proxy_get(o, key, base, out);
+    }
     if (get_own(o, key, out)) {
       receiver_ = saved_receiver;
       has_receiver_ = saved_has;
@@ -2166,13 +2196,20 @@ bool Vm::get(const Value& base, JsString* key, Value* out) {
 // [[Get]] on `base` (an object) with `receiver` as the `this` of getters.
 bool Vm::get_with_receiver(const Value& base, JsString* key, const Value& receiver, Value* out) {
   JsObject* o = base.as_object();
-  if (o->okind == ObjKind::Proxy) return proxy_get(o, key, receiver, out);
+  if (o->okind == ObjKind::Proxy && !key->hidden) return proxy_get(o, key, receiver, out);
   const Value saved_receiver = receiver_;
   const bool saved_has = has_receiver_;
   receiver_ = receiver;
   has_receiver_ = true;
   bool found = false;
-  for (; o && !found; o = o->proto) found = get_own(o, key, out);
+  for (; o && !found; o = o->proto) {
+    if (o->okind == ObjKind::Proxy && !key->hidden) {   // (as in get())
+      receiver_ = saved_receiver;
+      has_receiver_ = saved_has;
+      return proxy_get(o, key, receiver, out);
+    }
+    found = get_own(o, key, out);
+  }
   receiver_ = saved_receiver;
   has_receiver_ = saved_has;
   if (getter_failed_) {
@@ -2186,6 +2223,10 @@ bool Vm::get_with_receiver(const Value& base, JsString* key, const Value& receiv
 bool Vm::to_property_key(const Value& v, JsString** out) {
   if (v.is_string()) {
     JsString* s = v.as_string();
+    if (s->hidden) [[unlikely]] {   // (the library's own key; a page's script that was handed one gets the key a page has for that text)
+      *out = in_page_code() ? intern(s->view()) : s;
+      return true;
+    }
     *out = s->interned || s->symbol ? s : intern(s->view());
     return true;
   }
@@ -2255,8 +2296,9 @@ bool Vm::put_ex(const Value& base, JsString* key, const Value& value, bool stric
   };
   if (!base.is_object()) [[unlikely]] return refuse("Cannot create property '", "' on a primitive value");
   JsObject* o = base.as_object();
-  if (o->okind == ObjKind::Proxy) return proxy_set(o, key, value, base, strict);
-  if (o->host && o->host->set) {
+  const bool hidden = key->hidden;
+  if (o->okind == ObjKind::Proxy && !hidden) return proxy_set(o, key, value, base, strict);
+  if (o->host && o->host->set && !hidden) {
     const HostClass::Set r = host_set(o, key, value);
     if (r == HostClass::Set::Threw) return false;
     if (r == HostClass::Set::Handled) {
@@ -2269,7 +2311,7 @@ bool Vm::put_ex(const Value& base, JsString* key, const Value& value, bool stric
     if (!to_number(value, &d)) return false;
     if (!(d >= 0 && d < 4294967296.0 && d == static_cast<double>(static_cast<uint32_t>(d)))) [[unlikely]] return throw_error(ErrorKind::RangeError, "Invalid array length");
   }
-  if (o->frozen) [[unlikely]] return refuse("Cannot assign to read only property '", "' of object");
+  if (o->frozen && !hidden) [[unlikely]] return refuse("Cannot assign to read only property '", "' of object");   // (what the library keeps is not the page's to freeze)
   const int64_t at = find_prop(o, key);
   if (at < 0 && (key == name_ || key == length_) && (o->okind == ObjKind::Function || o->okind == ObjKind::Native || o->okind == ObjKind::Bound)) [[unlikely]]
     return refuse("Cannot assign to read only property '", "' of function");
@@ -2302,7 +2344,7 @@ bool Vm::put_ex(const Value& base, JsString* key, const Value& value, bool stric
     if (!(p->props[up].flags & kWritable) && !p->host) [[unlikely]] return refuse("Cannot assign to read only property '", "' of object");
     break;
   }
-  if (o->non_extensible || o->sealed) [[unlikely]] return refuse("Cannot add property ", ", object is not extensible");
+  if ((o->non_extensible || o->sealed) && !hidden) [[unlikely]] return refuse("Cannot add property ", ", object is not extensible");
   define(o, key, value);
   return true;
 }
@@ -2351,16 +2393,17 @@ void Vm::set_property_flags(JsObject* o, JsString* key, uint8_t bits, uint8_t ma
 }
 
 bool Vm::delete_property(JsObject* o, JsString* key) {
-  if (o->okind == ObjKind::Proxy) {
+  const bool hidden = key->hidden;
+  if (o->okind == ObjKind::Proxy && !hidden) {
     bool deleted = false;
     return proxy_delete(o, key, &deleted) && deleted;
   }
-  if (o->host && o->host->remove) {
+  if (o->host && o->host->remove && !hidden) {
     bool deleted = true;
     const InHost inside(*this);
     if (o->host->remove(*this, o, key, &deleted)) return deleted;
   }
-  if (o->frozen || o->sealed) {
+  if ((o->frozen || o->sealed) && !hidden) {
     Value ignored;
     uint8_t flags;
     return !own_property(o, key, &ignored, &flags);   // (deleting what is not there succeeds)
@@ -2483,28 +2526,17 @@ JsObject* Vm::own_symbols(JsObject* o) {
   if (o->okind == ObjKind::Proxy) return proxy_keys(o, 2);
   JsObject* out = new_array(0);
   for (uint32_t i = 0; i < o->prop_count; ++i)
-    if (o->props[i].key->symbol) array_push(out, Value::make_string(o->props[i].key));
+    if (o->props[i].key->symbol && !o->props[i].key->hidden) array_push(out, Value::make_string(o->props[i].key));
   return out;
 }
 
 // The own property names of an ordinary object, in the order the language gives: integer indices ascending, then the rest as they were added.
-namespace {
-// The properties Map, Set and the weak collections mark an object with (__oid, __ws<n>, __wm<n>): not the page's, so not among the names it gets to see.
-// (What the host keeps for its own library is not on the global object at all: see internals().)
-bool is_identity_key(StringView k) {
-  if (k.equals("__oid") || k.equals("__listing") || k.equals("__shape") || k.equals("__values")) return true;
-  if ((!k.starts_with("__ws") && !k.starts_with("__wm")) || k.size() == 4) return false;
-  for (uint64_t i = 4; i < k.size(); ++i)
-    if (k[i] < '0' || k[i] > '9') return false;
-  return true;
-}
-}  // namespace
 
 void Vm::push_property_keys(JsObject* names, JsObject* o, bool enumerable) {
   List<uint32_t> indexed(allocator_);
   for (uint32_t i = 0; i < o->prop_count; ++i) {
     uint32_t n;
-    if (!o->props[i].key->symbol && ((o->props[i].flags & kEnumerable) != 0) == enumerable && canonical_index(o->props[i].key->view(), &n)) indexed.push_back(i);
+    if (!o->props[i].key->symbol && !o->props[i].key->hidden && ((o->props[i].flags & kEnumerable) != 0) == enumerable && canonical_index(o->props[i].key->view(), &n)) indexed.push_back(i);
   }
   for (uint64_t a = 1; a < indexed.count(); ++a) {   // (insertion sort by the index: objects with many integer keys are arrays, which do not come here)
     const uint32_t item = indexed[a];
@@ -2522,7 +2554,7 @@ void Vm::push_property_keys(JsObject* names, JsObject* o, bool enumerable) {
   for (uint64_t a = 0; a < indexed.count(); ++a) array_push(names, Value::make_string(o->props[indexed[a]].key));
   for (uint32_t i = 0; i < o->prop_count; ++i) {
     uint32_t n;
-    if (!o->props[i].key->symbol && ((o->props[i].flags & kEnumerable) != 0) == enumerable && !canonical_index(o->props[i].key->view(), &n) && (enumerable || !is_identity_key(o->props[i].key->view())))
+    if (!o->props[i].key->symbol && !o->props[i].key->hidden && ((o->props[i].flags & kEnumerable) != 0) == enumerable && !canonical_index(o->props[i].key->view(), &n))
       array_push(names, Value::make_string(o->props[i].key));
   }
 }
@@ -2531,20 +2563,7 @@ JsObject* Vm::own_names(JsObject* o) {
   if (o->okind == ObjKind::Proxy) return proxy_keys(o, 1);
   JsObject* names = own_keys(o);
   if (o->okind == ObjKind::Array) array_push(names, Value::make_string(length_));
-  push_property_keys(names, o, false);
-  if (o->host != nullptr) {   // (what the page library keeps on a host object for itself - hidden properties called __something - is not the page's to list)
-    uint32_t kept = 0;
-    for (uint32_t i = 0; i < names->length; ++i) {
-      const Value& v = names->items[i];
-      if (v.is_string() && v.as_string()->view().starts_with("__")) {
-        uint8_t flags = 0;
-        Value ignored;
-        if (own_property(o, v.as_string(), &ignored, &flags) && !(flags & kEnumerable)) continue;
-      }
-      names->items[kept++] = v;
-    }
-    names->length = kept;
-  }
+  push_property_keys(names, o, false);   // (what the library keeps on an object for itself is under hidden keys, which no list has)
   if (o->okind != ObjKind::Function && o->okind != ObjKind::Native && o->okind != ObjKind::Bound) return names;
   // a function: its length and name (and prototype, if it has or would get one) come first, whether or not they have been looked at yet
   bool prototype = makes_prototype(o);
@@ -2863,7 +2882,7 @@ void Vm::describe(const Value& v, String* out, uint32_t depth) {
   out->push_back('{');
   bool first = true;
   for (uint32_t i = 0; i < o->prop_count && i < 50; ++i) {
-    if (!(o->props[i].flags & kEnumerable)) continue;
+    if (!(o->props[i].flags & kEnumerable) || o->props[i].key->hidden) continue;
     if (!first) out->append(", ");
     first = false;
     out->append(o->props[i].key->view());
@@ -3379,18 +3398,25 @@ bool Vm::push_frame(JsObject* fn, const Value& this_value, const Value* args, ui
   Env* env = new_env(code->slot_count, fn->env);
   if (!env) [[unlikely]] return throw_error(ErrorKind::RangeError, "out of memory");
   Value* slots = env->slots();
+  // A page's script calling the library (Reflect.get, a platform method): a hidden key among the arguments is the page's key of its text from here on,
+  // so whatever the library does with a key it is given reaches only what the page could reach itself (see JsString::hidden).
+  const bool crossing = code->library && in_page_code();
+  const auto argument = [&](uint32_t k) {
+    const Value v = args[k];
+    return crossing && v.is_string() && v.as_string()->hidden ? Value::make_string(intern(v.as_string()->view())) : v;
+  };
   for (uint32_t i = 0; i < code->param_count; ++i) {
     if (code->has_rest && i + 1 == code->param_count) {
       JsObject* rest = new_array(argc > i ? argc - i : 0);
-      for (uint32_t k = i; k < argc; ++k) array_push(rest, args[k]);
+      for (uint32_t k = i; k < argc; ++k) array_push(rest, argument(k));
       slots[i] = Value::make_object(rest);
     } else {
-      slots[i] = i < argc ? args[i] : Value();
+      slots[i] = i < argc ? argument(i) : Value();
     }
   }
   if (code->arguments_slot >= 0) {
     JsObject* list = new_array(argc);
-    for (uint32_t k = 0; k < argc; ++k) array_push(list, args[k]);
+    for (uint32_t k = 0; k < argc; ++k) array_push(list, argument(k));
     list->position = kArgumentsMark;   // (an array that stands for an arguments object: Object.prototype.toString says so)
     if (code->mapped_arguments) {   // arguments[i] is parameter i for the parameters that were passed
       list->env = env;
@@ -4636,7 +4662,7 @@ bool Vm::run_generator(JsObject* co, bool start, int mode, const Value& input, V
 
 bool Vm::is_generator_return(const Value& v) {
   Value flag;
-  return v.is_object() && v.as_object()->okind == ObjKind::Plain && get_plain(v.as_object(), intern("__generator_return"), &flag) && flag.is_bool();
+  return v.is_object() && v.as_object()->okind == ObjKind::Plain && get_plain(v.as_object(), key("__generator_return"), &flag) && flag.is_bool();
 }
 
 bool Vm::generator_resume(const Value& generator, int mode, const Value& input, Value* result) {

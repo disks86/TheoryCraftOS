@@ -267,6 +267,7 @@ bool integrity_holds(const JsObject* o, bool frozen) {
   if (!o->non_extensible && !o->sealed) return false;
   if (o->okind == ObjKind::Array && o->length > 0) return false;
   for (uint32_t i = 0; i < o->prop_count; ++i) {
+    if (o->props[i].key->hidden) continue;   // (the library's own: not the page's to freeze, and not counted)
     const uint8_t f = o->props[i].flags;
     if (o->sealed) {
       if (frozen && !(f & kAccessor) && (f & kWritable)) return false;
@@ -367,7 +368,7 @@ NATIVE(object_define_property) {
   JsString* key;
   if (!vm.to_property_key(arg_at(args, argc, 1), &key)) return false;
   JsObject* o = target.as_object();
-  if (o->okind == ObjKind::Proxy) {
+  if (o->okind == ObjKind::Proxy && !key->hidden) {   // (a hidden key never reaches a trap)
     Vm::PropDesc parsed;
     if (!vm.to_descriptor(desc, &parsed)) return false;
     bool ok = true;
@@ -410,8 +411,10 @@ NATIVE(object_define_property) {
     if (has_get) name_library_function(vm, getter, key, "get ", "get");
     if (has_set) name_library_function(vm, setter, key, "set ", "set");
   }
+  // (what the library keeps under its hidden keys is not the page's to lock: freezing or sealing the object does not stop it)
+  const bool locked = !key->hidden;
   if (!exists) {
-    if (o->non_extensible || o->sealed || o->frozen) [[unlikely]] return refuse("Cannot define property ");
+    if (locked && (o->non_extensible || o->sealed || o->frozen)) [[unlikely]] return refuse("Cannot define property ");
     uint8_t flags = static_cast<uint8_t>((Vm::to_boolean(enumerable) ? kEnumerable : 0) | ((has_configurable ? Vm::to_boolean(configurable) : default_configurable) ? 0 : kNonConfigurable));
     if (accessor) {
       vm.define_accessor(o, key, has_get ? getter : Value(), has_set ? setter : Value(), flags);
@@ -424,9 +427,9 @@ NATIVE(object_define_property) {
     return true;
   }
   // an existing property: a non-configurable one may only change in ways that keep what code relying on it saw
-  const bool non_configurable = (current & kNonConfigurable) || o->frozen || o->sealed;
+  const bool non_configurable = (current & kNonConfigurable) || (locked && (o->frozen || o->sealed));
   const bool current_accessor = (current & kAccessor) != 0;
-  const bool current_writable = !current_accessor && (current & kWritable) && !o->frozen;
+  const bool current_writable = !current_accessor && (current & kWritable) && !(locked && o->frozen);
   const bool current_enumerable = (current & kEnumerable) != 0;
   if (non_configurable) {
     if (has_configurable && Vm::to_boolean(configurable)) [[unlikely]] return refuse("Cannot redefine property: ");
@@ -486,7 +489,7 @@ NATIVE(object_get_own_property_descriptor) {
   }
   JsString* key;
   if (!vm.to_property_key(arg_at(args, argc, 1), &key)) return false;
-  if (target.as_object()->okind == ObjKind::Proxy) {
+  if (target.as_object()->okind == ObjKind::Proxy && !key->hidden) {
     Vm::PropDesc desc;
     bool present = false;
     if (!vm.get_own_descriptor(target.as_object(), key, &present, &desc)) return false;
@@ -522,7 +525,7 @@ NATIVE(object_get_own_property_names) {
   }
   // (an object whose list of names the host has laid down - Vm::mark_set(object, "__listing", array) - lists those; see DomBindingsSurface.cpp)
   Value listing;
-  JsString* mark = vm.intern("__listing");
+  JsString* mark = vm.key("__listing");
   if (mark && vm.mark_get(target.as_object(), mark, &listing) && listing.is_object() && listing.as_object()->okind == ObjKind::Array) {
     const JsObject* from = listing.as_object();
     JsObject* names = vm.new_array(from->length);
@@ -819,7 +822,7 @@ NATIVE(object_to_string) {
       case ObjKind::Promise: name = "[object Promise]"; break;
       case ObjKind::Plain: {
         Value date;
-        if (vm.get_own(self.as_object(), vm.intern("__date"), &date) && date.is_bool()) name = "[object Date]";
+        if (vm.get_own(self.as_object(), vm.key("__date"), &date) && date.is_bool()) name = "[object Date]";
         break;
       }
       case ObjKind::Primitive: {
@@ -2365,8 +2368,32 @@ bool mark_target(Vm& vm, const Value* args, uint32_t argc, JsObject** object, Js
   const Value target = arg_at(args, argc, 0), key = arg_at(args, argc, 1);
   if (!target.is_object() || !key.is_string() || key.as_string()->symbol) return false;
   *object = target.as_object();
-  *name = vm.intern(key.as_string()->view());
+  // (a mark is the library's own: under the hidden key it was given - a weak collection's own, from __fresh_key - or that of its name)
+  JsString* given = key.as_string();
+  *name = given->hidden ? given : vm.key(given->view());
   return *name != nullptr;
+}
+
+// __hidden_key(name): the key the library's code has for "__name" when it puts the name together itself ('__on' + type); any other name is itself.
+NATIVE(hidden_key) {
+  (void)self;
+  const Value name = arg_at(args, argc, 0);
+  if (!name.is_string() || name.as_string()->symbol) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "a name is needed");
+  JsString* got = name.as_string()->hidden ? name.as_string() : vm.key(name.as_string()->view());
+  if (!got) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "out of memory");
+  *result = Value::make_string(got);
+  return true;
+}
+
+// __fresh_key(text): a hidden key of its own (not the one of its text), which lives as long as something holds it: the entries of one weak collection.
+NATIVE(fresh_key) {
+  (void)self;
+  JsString* text;
+  if (!vm.to_string(arg_at(args, argc, 0), &text)) return false;
+  JsString* got = vm.fresh_hidden_key(text->view());
+  if (!got || !got->hidden) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "out of memory");
+  *result = Value::make_string(got);
+  return true;
 }
 
 NATIVE(mark_get) {
@@ -2410,7 +2437,7 @@ NATIVE(oid_of) {
   const Value target = arg_at(args, argc, 0);
   *result = Value();
   if (!target.is_object()) return true;
-  JsString* name = vm.intern("__oid");
+  JsString* name = vm.key("__oid");
   if (!name) return true;
   if (vm.mark_get(target.as_object(), name, result) && result->is_number()) return true;
   *result = arg_at(args, argc, 1);
@@ -3195,8 +3222,8 @@ NATIVE(date_ctor) {
   double t = vm.clock_ms();
   if (argc > 0 && args[0].is_number()) t = args[0].u.number;
   vm.define_named(d, "__t", num_value(t), kWritable);
-  vm.define(d, vm.intern("__date"), Value::make_bool(true), kWritable);
-  JsString* proto_name = vm.intern("__date_proto");
+  vm.define(d, vm.key("__date"), Value::make_bool(true), kWritable);
+  JsString* proto_name = vm.key("__date_proto");
   Value proto;
   vm.get(Value::make_object(vm.internals()), proto_name, &proto);
   if (proto.is_object()) d->proto = proto.as_object();
@@ -3546,6 +3573,8 @@ bool install_builtins(Vm& vm) {
   }
   vm.define_native(g, "__symbol_info", symbol_info, 2);
   vm.define_native(g, "__mark_get", mark_get, 2);
+  vm.define_native(g, "__hidden_key", hidden_key, 1);
+  vm.define_native(g, "__fresh_key", fresh_key, 1);
   vm.define_native(g, "__mark_has", mark_has, 2);
   vm.define_native(g, "__mark_set", mark_set, 3);
   vm.define_native(g, "__mark_delete", mark_delete, 2);
@@ -3553,7 +3582,7 @@ bool install_builtins(Vm& vm) {
   vm.define_native(g, "__primitive_of", primitive_of_native, 1);
   vm.define_native(g, "__htmldda", mark_htmldda, 1);
   vm.define_native(g, "__proto_of", object_get_prototype_of, 1);
-  vm.define_accessor(vm.object_proto(), vm.intern("__proto__"), Value::make_object(vm.new_native(proto_getter, "get __proto__", 0)), Value::make_object(vm.new_native(proto_setter, "set __proto__", 1)), 0);
+  vm.define_accessor(vm.object_proto(), vm.key("__proto__"), Value::make_object(vm.new_native(proto_getter, "get __proto__", 0)), Value::make_object(vm.new_native(proto_setter, "set __proto__", 1)), 0);
   vm.define_native(g, "__reflect_construct", reflect_construct, 3);
   vm.define_native(g, "__reflect_apply", reflect_apply, 3);
   vm.define_native(g, "__function_protos", function_protos, 0);

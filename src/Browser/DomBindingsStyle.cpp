@@ -1451,7 +1451,7 @@ constexpr uint32_t kSnapshotPlaces = 64;
 Value computed_snapshot(DomBindings::Impl& c, dom::Node* element, PseudoElement pseudo, bool full) {
   Vm& vm = c.vm;
   if (!element) return build_computed_snapshot(c, element, pseudo, full);
-  JsString* const ring_key = vm.intern("__snapshots");
+  JsString* const ring_key = vm.key("__snapshots");
   Value found;
   JsObject* ring = nullptr;
   if (vm.get_plain(c.computed_proto, ring_key, &found) && found.is_object()) {

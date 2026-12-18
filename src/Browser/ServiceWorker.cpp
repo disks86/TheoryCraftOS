@@ -528,7 +528,12 @@ bool ServiceWorkerHub::worker_import(uint32_t worker, StringView url, String* so
   o.mode = FetchOptions::Mode::Subresource;
   o.now_ms = host_->now_ms();
   NetResponse r(allocator_);
-  if (!host_->http_request(o, &r) || r.status != 200) return false;
+  if (!host_->http_request(o, &r)) [[unlikely]] return false;
+  // (HTML "fetch a classic worker-imported script": anything but a 2xx answer that is JavaScript is a network error, of any origin - the network answers this
+  // fetch straight, so its status and type are the real ones)
+  StringView content_type;
+  header_value(r.headers.view(), "content-type", &content_type);
+  if (r.status < 200 || r.status > 299 || !is_script_type(content_type)) return false;
   Import import(allocator_);
   import.url.assign(plain.view());
   import.source.assign(StringView(r.body.view()));
@@ -1945,6 +1950,8 @@ ServiceWorkerHub::Intercept ServiceWorkerHub::intercept(uint32_t client, const F
   response->body.clear();
   response->body.append(answer.body.view().bytes());
   response->redirected = answer.redirected;
+  response->unsafe_status = opaque_answer ? answer.unsafe_status : 0;   // (what HTML checks of an opaque import, as on a direct fetch)
+  if (!response->unsafe_content_type.assign(opaque_answer ? answer.unsafe_content_type.view() : StringView())) [[unlikely]] return Intercept::Failed;
   return Intercept::Responded;
 }
 
@@ -2125,6 +2132,7 @@ void ServiceWorkerHub::snapshot(List<SavedRegistration>* out) {
     s.type.assign(r.type.view());
     s.source.assign(w->source.view());
     for (const Import& im : w->imports) {
+      if (im.muted) s.imports.push_back('!');   // (no address starts with it)
       s.imports.append(im.url.view());
       s.imports.push_back('\n');
       s.imports.append_uint(im.source.size());
@@ -2158,7 +2166,10 @@ bool ServiceWorkerHub::restore(SavedRegistration&& saved) {
     const uint64_t nl = rest.find('\n');
     if (nl == StringView::npos) break;
     Import im(allocator_);
-    im.url.assign(rest.first(nl));
+    // ("!" before the address: its errors are muted. A store saved before that was kept has none: such an import is muted when it is of another origin)
+    const bool marked = nl > 0 && rest[0] == '!';
+    im.url.assign(marked ? rest.substr(1, nl - 1) : rest.first(nl));
+    im.muted = marked || !same_origin_address(allocator_, saved.script_url.view(), im.url.view());
     rest = rest.substr(nl + 1);
     const uint64_t nl2 = rest.find('\n');
     if (nl2 == StringView::npos) break;

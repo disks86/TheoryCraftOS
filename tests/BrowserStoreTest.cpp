@@ -115,6 +115,12 @@ int main() {
       binary.redirected = true;
       CHECK(caches.write("https://example.com", "pages", -1, static_cast<CacheStore::Entry&&>(binary), &over));
       CHECK(caches.write("https://other.example:8443", "pages", -1, entry_of(a, "https://other.example:8443/c", 200, "gamma"), &over));
+      // an opaque response keeps the status and type it really had (CacheStore::Entry::unsafe_status)
+      CacheStore::Entry opaque = entry_of(a, "https://cdn.other/lib.js", 0, "hidden");
+      opaque.response_type.assign("opaque");
+      opaque.unsafe_status = 404;
+      opaque.unsafe_content_type.assign("text/plain; charset=utf-8");
+      CHECK(caches.write("https://other.example:8443", "pages", -1, static_cast<CacheStore::Entry&&>(opaque), &over));
       // a service worker registration
       SavedRegistration saved(a);
       saved.origin.assign("https://example.com");
@@ -140,16 +146,18 @@ int main() {
       CacheStore caches(a);
       FakeWorkers workers(a);
       uint32_t nc = 0, ni = 0, ne = 0, nr = 0;
-      CHECK(store.load(cookies, local, caches, workers, kNow, &nc, &ni, &ne, &nr) && nc == 2 && ni == 3 && ne == 3 && nr == 1);
+      CHECK(store.load(cookies, local, caches, workers, kNow, &nc, &ni, &ne, &nr) && nc == 2 && ni == 3 && ne == 4 && nr == 1);
       {   // the caches and the registration are as they were saved
         List<String> names(a);
         caches.names("https://example.com", &names);
         CHECK(names.count() == 2 && names[0].view().equals("pages") && names[1].view().equals("empty"));
-        CHECK(caches.count("https://example.com", "pages") == 2 && caches.count("https://example.com", "empty") == 0 && caches.count("https://other.example:8443", "pages") == 1);
+        CHECK(caches.count("https://example.com", "pages") == 2 && caches.count("https://example.com", "empty") == 0 && caches.count("https://other.example:8443", "pages") == 2);
         CacheStore::Entry e(a);
         CHECK(caches.read("https://example.com", "pages", 1, &e, true) && e.url.view().equals("https://example.com/b?x=1") && e.status == 201 && e.redirected && e.body.size() == 8 &&
               e.body[2] == static_cast<char>(0xFF) && e.body[0] == '\0' && e.response_type.view().equals("basic") && e.request_headers.view().equals("Accept: */*\r\n"));
-        CHECK(caches.read("https://example.com", "pages", 0, &e, true) && e.body.view().equals("alpha") && !e.redirected);
+        CHECK(caches.read("https://example.com", "pages", 0, &e, true) && e.body.view().equals("alpha") && !e.redirected && e.unsafe_status == 0 && e.unsafe_content_type.empty());
+        CHECK(caches.read("https://other.example:8443", "pages", 1, &e, true) && e.response_type.view().equals("opaque") && e.status == 0 && e.unsafe_status == 404 &&
+              e.unsafe_content_type.view().equals("text/plain; charset=utf-8") && e.body.view().equals("hidden"));
         CHECK(workers.list.count() == 1 && workers.list[0].scope.view().equals("https://example.com/app/") && workers.list[0].source.view().starts_with("self.addEventListener") &&
               workers.list[0].imports.view().equals("https://example.com/lib.js\n9\nvar x = 1;") && workers.list[0].preload_enabled && workers.list[0].preload_header.view().equals("custom"));
       }
@@ -174,6 +182,35 @@ int main() {
       CacheStore caches2(a);
       FakeWorkers workers2(a);
       CHECK(store.load(late, local2, caches2, workers2, kNow + 7200000, &nc, &ni) && nc == 0 && ni == 3);
+    }
+    {   // a store saved before the opaque responses' own status and type were kept (no web_cache_opaque): its entries load with none
+      filesystem::RamFileSystem old_files(a);
+      database::local::LocalDatabase database(a, &old_files, "/AppStore/System/system.db");
+      CHECK(database.open() == database::DbStatus::Ok);
+      database::local::LocalConnection old(a, database);
+      CHECK(old.execute("CREATE TABLE web_cache_entries (origin TEXT NOT NULL, cache TEXT NOT NULL, position INTEGER, method TEXT, url TEXT, request_headers TEXT, status INTEGER, "
+                             "status_text TEXT, headers TEXT, body BLOB, response_url TEXT, response_type TEXT, redirected INTEGER)") == database::DbStatus::Ok);
+      const database::DbParam body[] = {database::DbParam::from_bytes(StringView("old").bytes())};
+      CHECK(old.execute("INSERT INTO web_cache_entries VALUES ('https://example.com', 'old', 0, 'GET', 'https://cdn.other/old.js', '', 0, '', '', ?, '', 'opaque', 0)",
+                             ArrayView<const database::DbParam>(body, 1), nullptr) == database::DbStatus::Ok);
+      BrowserStore store(a, database);
+      CookieJar cookies(a);
+      StorageHub local(a);
+      CacheStore caches(a);
+      FakeWorkers workers(a);
+      uint32_t nc = 9, ni = 9, ne = 9, nr = 9;
+      CHECK(store.load(cookies, local, caches, workers, kNow, &nc, &ni, &ne, &nr) && ne == 1);
+      CacheStore::Entry e(a);
+      CHECK(caches.read("https://example.com", "old", 0, &e, true) && e.response_type.view().equals("opaque") && e.unsafe_status == 0 && e.body.view().equals("old"));
+      e.unsafe_status = 200;   // (and saved again, with them)
+      e.unsafe_content_type.assign("text/javascript");
+      bool over = false;
+      CHECK(caches.write("https://example.com", "old", 0, static_cast<CacheStore::Entry&&>(e), &over));
+      CHECK(store.save(cookies, local, caches, workers, kNow));
+      CacheStore again(a);
+      CHECK(store.load(cookies, local, again, workers, kNow, &nc, &ni, &ne, &nr) && ne == 1);
+      CacheStore::Entry back(a);
+      CHECK(again.read("https://example.com", "old", 0, &back, true) && back.unsafe_status == 200 && back.unsafe_content_type.view().equals("text/javascript"));
     }
     {   // an empty jar and no storage: everything is gone from the table
       database::local::LocalDatabase database(a, &files, "/AppStore/System/system.db");

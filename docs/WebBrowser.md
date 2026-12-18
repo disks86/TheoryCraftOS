@@ -308,8 +308,14 @@ everything.
 - `importScripts()` in a dedicated worker fetches a script of another origin without CORS, as HTML fetches a classic worker's imports: it runs, and its errors
   reach the worker's `onerror` and `error` event muted, unless it came back CORS-same-origin. Scripts of the worker's own origin keep everything, now with the line
   and column of the throw. As HTML asks, the import is still refused (`NetworkError`) when its real status is not 2xx or it is not served as JavaScript: the
-  Fetcher keeps those of an opaque answer for the host (`NetResponse::unsafe_status`, `unsafe_content_type`), and `__worker_import_source` checks them. An
-  opaque answer that a service worker hands over carries neither, and its body is taken as it is. A service worker's imports (`ServiceWorkerHub::worker_import`) carry the same flag (`Import::muted`), kept with the cached imports.
+  Fetcher keeps those of an opaque answer for the host (`NetResponse::unsafe_status`, `unsafe_content_type`), and `__worker_import_source` checks them.
+  They travel with the opaque body wherever it goes, never where a script can read them: the bindings keep them next to the body they hold for an opaque
+  `Response` (`OpaqueBodies::keep`, under the number the `Response` carries), the Cache API stores them with the entry (`CacheStore::Entry::unsafe_status`,
+  saved in `web_cache_opaque`, by the position of the entry, so that a store saved before has none, and such an import is refused), and a service worker's
+  `respondWith` hands them to `ServiceWorkerHub::intercept` (`FetchAnswer::unsafe_status`). So an import that a service worker answers with an opaque
+  response, straight from its `fetch()` or out of `caches`, is checked as one from the network. A service worker's own imports
+  (`ServiceWorkerHub::worker_import`) must be 2xx and JavaScript too, of any origin, and carry the same flag (`Import::muted`), kept with the cached imports
+  and in the saved registration (a `!` before the address).
   In both, the text goes from the host to `__run_classic_script` and is never held by anything the worker's script could have replaced.
 
 ### Internal names
@@ -322,8 +328,19 @@ Only code that the host runs as library code (`Engine::run_library`, the standar
 The host reads them with `Vm::get_host_value`, and `define_native`/`define_named` with a literal `__` name put them there. So a script of another site that a
 script inserts is fetched without CORS and runs, but its text never reaches the page.
 
-Properties starting with `__` that the preludes keep on individual objects (a context's `__dev`, a bitmap's `__bitmap`) are still visible to the page that owns
-the objects; none of them is known to hold another origin's data.
+Properties starting with `__` that the preludes keep on individual objects (a context's `__dev`, a bitmap's `__bitmap` and `__ctx`, a node's `__ce`, a
+response's `__r`, a WeakMap's `__p`, more than 300 names in all) are keyed by **hidden keys**, modelled on V8's private symbols. A hidden key is a string cell
+with the `JsString::hidden` flag, not interned, one per name (`Vm::hidden_key`, kept in `Vm::hidden_keys()`); `Vm::key(name)` gives it for an internal name and
+the interned string for any other. The compiler of library code turns a `__` property name into its hidden key, as it does for globals; a page compiles the
+same text to an ordinary string, which is another key, so `obj.__dev` in a page reads and writes a property of its own and never the browser's. Hidden keys
+are left out of every listing (`Object.getOwnPropertyNames`, `Reflect.ownKeys`, `for-in`, `Object.keys`, `JSON.stringify`, the
+inspector's `describe`); a `Proxy`'s traps are never called with one (the operation acts on the proxy object itself, so the library cannot be lied to through
+a page's handler), host get and set hooks skip them, and `freeze`, `seal` and `preventExtensions` do not stop the library from keeping its state on an
+object a page has frozen. Where a hidden key could reach page code (a library function returning a property name, a page calling a library function with
+one), it turns back into the ordinary string (`to_property_key` in page code, `push_frame` when page code calls into the library). Names made at run time
+use `__hidden_key(name)`, and `__fresh_key(text)` makes one no table holds (each WeakMap's own key). `Page::hidden_key_names` lists them for tests;
+`PageTest`'s `test_hidden_properties` walks some 100 instances and every interface object and prototype of a window and a worker, through listings, `in`,
+reads, descriptors and a spying `Proxy`, and checks that a page that writes, deletes or freezes those names does not change what the objects do.
 
 ### Handing bitmaps over
 

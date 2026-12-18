@@ -342,8 +342,8 @@ bool handle_arg(Vm& vm, const Value* args, uint32_t argc, uint32_t i, uint64_t l
 bool wrapper_handle(Vm& vm, const Value& v, const char* kind, uint32_t* out) {
   if (!v.is_object()) return false;
   Value k, id;
-  if (!vm.get_plain(v.as_object(), vm.intern("__wasm_kind"), &k) || !k.is_string() || !k.as_string()->view().equals(kind)) return false;
-  if (!vm.get_plain(v.as_object(), vm.intern("__wasm_id"), &id) || !id.is_number()) return false;
+  if (!vm.get_plain(v.as_object(), vm.key("__wasm_kind"), &k) || !k.is_string() || !k.as_string()->view().equals(kind)) return false;
+  if (!vm.get_plain(v.as_object(), vm.key("__wasm_id"), &id) || !id.is_number()) return false;
   *out = static_cast<uint32_t>(id.u.number);
   return true;
 }

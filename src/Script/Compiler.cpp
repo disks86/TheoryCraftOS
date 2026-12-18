@@ -331,7 +331,7 @@ class Compiler {
   uint32_t emit_global(Opc op, StringView name, uint32_t line) {
     StringView key;
     const bool internal = internal_name(name, &key);
-    return emit(op, static_cast<int32_t>(constant_string(key)), internal ? Vm::kInternalName : 0, line);
+    return emit(op, static_cast<int32_t>(constant_string(key, internal)), internal ? Vm::kInternalName : 0, line);
   }
   void patch(uint32_t instr) {
     if (instr < cur_->code->code.count()) cur_->code->code[instr].a = static_cast<int32_t>(pos());
@@ -340,8 +340,11 @@ class Compiler {
     if (instr < cur_->code->code.count()) cur_->code->code[instr].a = static_cast<int32_t>(target);
   }
 
-  uint32_t constant_string(StringView text) {
-    JsString* s = vm_.intern(text);
+  // The constant for a name or a string. In the host's library an internal name ("__state") is its hidden key (Vm::hidden_key) wherever it is spelled -
+  // a property (o.__state, { __state: v }), a literal handed to defineProperty or `in`, a global of the internals - so what the library keeps on objects is
+  // out of the pages' reach. A page's "__state" is the interned text, another key.
+  uint32_t constant_string(StringView text, bool hidden = false) {
+    JsString* s = hidden || (library_ && Vm::is_internal_name(text)) ? vm_.hidden_key(text) : vm_.intern(text);
     List<Value>& k = cur_->code->constants;
     if (k.count() >= kConstantIndexFrom && index_constants(*cur_)) {   // (a long list: a function with thousands of names in it would search it for each)
       const List<uint32_t>& places = cur_->constant_places;

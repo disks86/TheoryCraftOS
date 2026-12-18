@@ -2872,7 +2872,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     if (arguments.length < 1) throw typeError("construct 'Request'", "1 argument required, but only 0 present.");
     if (init !== undefined && init !== null && typeof init !== 'object') throw typeError("construct 'Request'", "The provided value is not of type 'RequestInit'.");
     init = init || {};
-    var src = input instanceof Request ? input : null;
+    var src = input instanceof Request && input.__b !== undefined ? input : null;   // (a Request is one with a body slot: a proxy of one is a string, as WebIDL has it)
     var url;
     if (src) url = src.url;
     else {
@@ -6295,9 +6295,9 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
   });
   ['loading', 'loadingdone', 'loadingerror'].forEach(function (n) {
     Object.defineProperty(FontFaceSet.prototype, 'on' + n, {
-      get: function () { return this['__on' + n] || null; },
+      get: function () { return this[__hidden_key('__on' + n)] || null; },
       set: function (v) {
-        var key = '__on' + n, old = this[key];
+        var key = __hidden_key('__on' + n), old = this[key];
         if (old && old.__wrap) this.removeEventListener(n, old.__wrap);
         if (typeof v === 'function') { var w = function (e) { v.call(this, e); }; Object.defineProperty(this, key, { value: v, writable: true, configurable: true }); Object.defineProperty(v, '__wrap', { value: w, configurable: true, writable: true }); this.addEventListener(n, w); }
         else Object.defineProperty(this, key, { value: null, writable: true, configurable: true });
@@ -6499,8 +6499,9 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
         if (el.__ce !== undefined && !el.isConnected) disconnected(el);
       });
     } else if (record.type === 'attributes') {
-      var el = record.target, def = el.nodeType === 1 ? defOf(el) : null;
-      if (def && el.__ce !== undefined && record.__seq > (el.__ceSeq || 0) && def.observed.indexOf(record.attributeName) >= 0)
+      // (only an element its definition has upgraded gets the callback: the others - an OffscreenCanvas's own canvas among them - are not looked up)
+      var el = record.target, def = el.__ce !== undefined && el.nodeType === 1 ? defOf(el) : null;
+      if (def && record.__seq > (el.__ceSeq || 0) && def.observed.indexOf(record.attributeName) >= 0)
         callback(el, 'attributeChangedCallback', [record.attributeName, record.oldValue, el.getAttribute(record.attributeName), record.attributeNamespace === undefined ? null : record.attributeNamespace]);
     }
   }
@@ -9003,7 +9004,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
       return t;
     };
     var tokenList = function (el, attr, supported) {
-      var key = '__tl_' + attr, have = Object.getOwnPropertyDescriptor(el, key);
+      var key = __hidden_key('__tl_' + attr), have = Object.getOwnPropertyDescriptor(el, key);
       if (have) return have.value;
       var list = Object.create(PartList.prototype), write = function (t) { el.setAttribute(attr, t.join(' ')); };
       defineGetter(list, 'length', function () { return tokens(el, attr).length; });
@@ -11292,7 +11293,7 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     defineGetter(Navigation.prototype, 'activation', function () { return activation; });
     var activation = null;
     ['navigate', 'navigatesuccess', 'navigateerror', 'currententrychange'].forEach(function (type) {
-      var key = '__on' + type, wired = '__w' + type;
+      var key = __hidden_key('__on' + type), wired = __hidden_key('__w' + type);
       Object.defineProperty(Navigation.prototype, 'on' + type, { get: function () { return this[key] || null; }, set: function (fn) {
         hide(this, key, typeof fn === 'function' ? fn : null);
         if (!this[wired]) { var self = this; hide(this, wired, true); this.addEventListener(type, function (e) { if (self[key]) self[key].call(self, e); }); }

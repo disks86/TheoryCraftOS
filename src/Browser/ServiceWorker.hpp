@@ -160,11 +160,14 @@ class ServiceWorkerHub final : public IServiceWorkerPersistence {
   // The worker finished (or failed) what was dispatched to it under `token`; or answered a fetch event: status 0 with `kind` 2 is a network error, kind 1 a response, kind 0 none.
   void worker_done(uint32_t worker, uint32_t token, bool ok, StringView message);
   struct FetchAnswer {
-    explicit FetchAnswer(allocators::IAllocator& a) : status_text(a), headers(a), body(a), url(a), type(a) {}
+    explicit FetchAnswer(allocators::IAllocator& a) : status_text(a), headers(a), body(a), url(a), type(a), unsafe_content_type(a) {}
     uint32_t kind = 0;   // 0 the worker did not answer (go to the network), 1 a response, 2 a network error
     uint32_t status = 0;
     String status_text, headers, body, url, type;
     bool redirected = false;
+    // An opaque answer: the status and Content-Type it really had, carried with its body out of the scripts' reach (NetResponse::unsafe_status).
+    uint32_t unsafe_status = 0;
+    String unsafe_content_type;
   };
   void worker_answer(uint32_t worker, uint32_t token, FetchAnswer&& answer);
   // importScripts(): the source at `url` (from what the worker had when it was installed, else the network). False if it cannot be had.

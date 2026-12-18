@@ -540,7 +540,7 @@ dom::Node* nodes_to_fragment(Vm& vm, const Value* args, uint32_t argc) {
 
 Value cached_object(Vm& vm, JsObject* o, const char* name, Value (*make)(DomBindings::Impl&, dom::Node*), dom::Node* n) {
   Value cached;
-  JsString* key = vm.intern(name);
+  JsString* key = vm.key(name);
   if (vm.get_plain(o, key, &cached)) return cached;
   cached = make(impl(vm), n);
   vm.define(o, key, cached, 0);
@@ -557,11 +557,11 @@ JsObject* live_cache(Vm& vm, JsObject* o) {
   DomBindings::Impl& c = impl(vm);
   dom::Node* root = static_cast<dom::Node*>(o->host_data);
   Value cached, stamp, kind_value, arg_value;
-  JsString* cache_key = vm.intern("__lc");
+  JsString* cache_key = vm.key("__lc");
   const double version = static_cast<double>(root->owner->version());
-  if (vm.get_plain(o, cache_key, &cached) && cached.is_object() && vm.get_plain(o, vm.intern("__lv"), &stamp) && stamp.is_number() && stamp.u.number == version) return cached.as_object();
-  vm.get_plain(o, vm.intern("__lk"), &kind_value);
-  vm.get_plain(o, vm.intern("__la"), &arg_value);
+  if (vm.get_plain(o, cache_key, &cached) && cached.is_object() && vm.get_plain(o, vm.key("__lv"), &stamp) && stamp.is_number() && stamp.u.number == version) return cached.as_object();
+  vm.get_plain(o, vm.key("__lk"), &kind_value);
+  vm.get_plain(o, vm.key("__la"), &arg_value);
   const LiveKind kind = static_cast<LiveKind>(static_cast<int>(kind_value.is_number() ? kind_value.u.number : 0));
   const StringView arg = arg_value.is_string() ? arg_value.as_string()->view() : StringView();
   JsObject* list = vm.new_array();
@@ -594,7 +594,7 @@ JsObject* live_cache(Vm& vm, JsObject* o) {
     }
   }
   vm.define(o, cache_key, Value::make_object(list), 0);
-  vm.define(o, vm.intern("__lv"), num_value(version), 0);
+  vm.define(o, vm.key("__lv"), num_value(version), 0);
   return list;
 }
 
@@ -633,8 +633,8 @@ Value make_live(DomBindings::Impl& c, dom::Node* root, LiveKind kind, StringView
   JsObject* base = vm.array_proto();
   if (vm.get_named(Value::make_object(vm.global()), html_collection ? "HTMLCollection" : "NodeList", &ctor) && ctor.is_object() && vm.get_named(ctor, "prototype", &proto) && proto.is_object()) base = proto.as_object();
   JsObject* o = vm.new_host_object(base, &kLiveClass, root);
-  vm.define(o, vm.intern("__lk"), num_value(static_cast<double>(kind)), 0);
-  vm.define(o, vm.intern("__la"), str_value(vm, arg), 0);
+  vm.define(o, vm.key("__lk"), num_value(static_cast<double>(kind)), 0);
+  vm.define(o, vm.key("__la"), str_value(vm, arg), 0);
   return Value::make_object(o);
 }
 
@@ -644,7 +644,7 @@ Value attributes_value(DomBindings::Impl& c, dom::Node* n) {
   for (uint64_t i = 0; i < n->attrs.count(); ++i) {
     JsObject* a = vm.new_plain();
     vm.define_named(a, "name", str_value(vm, n->attrs[i].name.view()));
-    vm.define(a, vm.intern("__v"), str_value(vm, n->attrs[i].value.view()), kWritable);   // (Attr.prototype's value reads it; writing value sets the attribute)
+    vm.define(a, vm.key("__v"), str_value(vm, n->attrs[i].value.view()), kWritable);   // (Attr.prototype's value reads it; writing value sets the attribute)
     vm.define_named(a, "specified", bool_value(true));
     vm.define_named(a, "nodeType", num_value(2));
     vm.define_named(a, "nodeName", str_value(vm, n->attrs[i].name.view()));
@@ -725,7 +725,7 @@ bool node_get(Vm& vm, JsObject* o, JsString* key, Value* out) {
   if (IS("previousSibling")) { *out = node_value(c, n->prev); return true; }
   if (IS("nextSibling")) { *out = node_value(c, n->next); return true; }
   if (IS("childNodes")) {
-    JsString* key = vm.intern("__childNodes");   // (the same object every time)
+    JsString* key = vm.key("__childNodes");   // (the same object every time)
     if (!vm.get_plain(o, key, out)) {
       *out = make_live(c, n, LiveKind::ChildNodes, StringView(), false);
       vm.define(o, key, *out, 0);
@@ -747,7 +747,7 @@ bool node_get(Vm& vm, JsObject* o, JsString* key, Value* out) {
   if (IS("baseURI")) { *out = str_value(vm, n->owner == &c.doc ? c.host.base_address() : c.host.address()); return true; }
   if (container) {
     if (IS("children")) {
-      JsString* key = vm.intern("__children");
+      JsString* key = vm.key("__children");
       if (!vm.get_plain(o, key, out)) {
         *out = make_live(c, n, LiveKind::Children, StringView(), true);
         vm.define(o, key, *out, 0);
@@ -1367,7 +1367,7 @@ void adopt_moved(dom::Node* from, dom::Node* to, void* user) {
   w->host_data = to;
   to->script = w;
   from->script = nullptr;
-  for (const char* cached : {"__classList", "__style", "__dataset", "__childNodes", "__children", "__attributes"}) vm.delete_property(w, vm.intern(cached));   // (they point at the old node)
+  for (const char* cached : {"__classList", "__style", "__dataset", "__childNodes", "__children", "__attributes"}) vm.delete_property(w, vm.key(cached));   // (they point at the old node)
 }
 
 bool adopt_node(Vm& vm, dom::Node** node, dom::Document& target) {

@@ -510,7 +510,7 @@ NATIVE(array_buffer_is_view) {
   *result = Value::make_bool(is_typed_array(v) || (v.is_object() && v.as_object()->host_data == nullptr && false));
   if (v.is_object()) {
     Value flag;
-    if (vm.get_plain(v.as_object(), vm.intern("__dataview"), &flag)) *result = Value::make_bool(true);
+    if (vm.get_plain(v.as_object(), vm.key("__dataview"), &flag)) *result = Value::make_bool(true);
   }
   return true;
 }
@@ -650,7 +650,7 @@ struct ViewParts {
 
 bool view_parts(Vm& vm, const Value& self, ViewParts* parts) {
   Value flag, buffer, offset, length;
-  if (!self.is_object() || !vm.get_plain(self.as_object(), vm.intern("__dataview"), &flag) || !vm.get_plain(self.as_object(), vm.intern("buffer"), &buffer) ||
+  if (!self.is_object() || !vm.get_plain(self.as_object(), vm.key("__dataview"), &flag) || !vm.get_plain(self.as_object(), vm.intern("buffer"), &buffer) ||
       !vm.get_plain(self.as_object(), vm.intern("byteOffset"), &offset) || !vm.get_plain(self.as_object(), vm.intern("byteLength"), &length) || !is_buffer(buffer)) [[unlikely]]
     return vm.throw_error(ErrorKind::TypeError, "Receiver is not a DataView");
   parts->cell = cell_of(buffer.as_object());

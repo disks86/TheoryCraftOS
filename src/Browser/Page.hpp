@@ -456,6 +456,8 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   // The names the host keeps out of the page's reach (script::Vm::internals()), each followed by a newline; empty before the engine has started. For
   // tests that check that none of them can be reached from the page.
   void internal_names(String* out);
+  // The names of the hidden keys the library has used so far (Vm::hidden_key), one per line: for tests that check no page can reach them.
+  void hidden_key_names(String* out);
   // Runs the timers that are waiting without waiting for them to be due (at most `max`; up to the last setTimeout, intervals alone are not run ahead); true if
   // any could run. has_timers(): is one waiting?
   bool run_timers_ahead(uint32_t max);

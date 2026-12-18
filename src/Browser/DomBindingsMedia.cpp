@@ -64,7 +64,7 @@ bool need_args(Vm& vm, uint32_t argc, uint32_t n, const char* function) {
   return vm.throw_error(ErrorKind::TypeError, m.view());
 }
 
-JsString* key_of(Vm& vm, const char* name) { return vm.intern(name); }
+JsString* key_of(Vm& vm, const char* name) { return vm.key(name); }
 
 // --- Byte arrays: the script engine's Uint8ClampedArray and Uint8Array (Script/TypedArray.hpp); these helpers make and read them.
 
@@ -172,11 +172,21 @@ NATIVE(thenable_finally) {
 Value make_thenable(DomBindings::Impl& c) { return Value::make_object(c.vm.new_object(c.thenable_proto)); }
 
 // A TimeRanges: one range, 0 to `end` (none when `end` is 0).
+// The boundaries, [start 0, end 0, start 1 ...], under a hidden key (a page that writes `length` or anything else changes nothing); null for what is not a
+// TimeRanges.
+JsObject* range_edges(Vm& vm, const Value& self) {
+  Value edges;
+  if (!self.is_object() || !vm.get_plain(self.as_object(), vm.key("__edges"), &edges) || !edges.is_object() || edges.as_object()->okind != ObjKind::Array) return nullptr;
+  return edges.as_object();
+}
+
 bool range_index(Vm& vm, const Value& self, uint32_t* index_out, const Value* args, uint32_t argc, const char* function) {
+  JsObject* edges = range_edges(vm, self);
+  if (!edges) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
   if (!need_args(vm, argc, 1, function)) return false;
-  double index, length;
-  Value l;
-  if (!arg_number(vm, args, argc, 0, &index) || !vm.get_named(self, "length", &l) || !vm.to_number(l, &length)) return false;
+  double index;
+  const double length = edges->length / 2;
+  if (!arg_number(vm, args, argc, 0, &index)) return false;
   if (index_out) *index_out = index >= 0 && index < 4294967295.0 ? static_cast<uint32_t>(index) : 0;
   if (!(index >= 0 && index < length)) [[unlikely]] {
     String m(vm.allocator());
@@ -191,15 +201,13 @@ bool range_index(Vm& vm, const Value& self, uint32_t* index_out, const Value* ar
   }
   return true;
 }
-// (the boundaries are properties of their own, __s0, __e0, __s1 ...)
 bool range_edge(Vm& vm, const Value& self, const Value* args, uint32_t argc, const char* function, char which, Value* result) {
   uint32_t index = 0;
   if (!range_index(vm, self, &index, args, argc, function)) return false;
-  String name(vm.allocator());
-  name.append("__");
-  name.push_back(which);
-  name.append_uint(index);
-  return vm.get_named(self, name.view(), result);
+  const JsObject* edges = range_edges(vm, self);
+  const uint64_t at = uint64_t{index} * 2 + (which == 'e');
+  *result = edges && at < edges->length ? edges->items[at] : Value();
+  return true;
 }
 NATIVE(ranges_start) { return range_edge(vm, self, args, argc, "start", 's', result); }
 NATIVE(ranges_end) { return range_edge(vm, self, args, argc, "end", 'e', result); }
@@ -218,16 +226,11 @@ Value make_media_error(DomBindings::Impl& c, uint32_t code) {
 Value make_time_ranges(DomBindings::Impl& c, const double* pairs, uint32_t count) {
   Vm& vm = c.vm;
   JsObject* o = vm.new_object(c.time_ranges_proto);
+  JsObject* edges = vm.new_array(count * 2);
+  if (!o || !edges) [[unlikely]] return Value::make_null();
   vm.define_named(o, "length", num_value(count));
-  for (uint32_t i = 0; i < count; ++i) {
-    String start(vm.allocator()), end(vm.allocator());
-    start.append("__s");
-    start.append_uint(i);
-    end.append("__e");
-    end.append_uint(i);
-    vm.define(o, vm.intern(start.view()), num_value(pairs[i * 2]), 0);
-    vm.define(o, vm.intern(end.view()), num_value(pairs[i * 2 + 1]), 0);
-  }
+  for (uint32_t i = 0; i < count * 2; ++i) vm.array_push(edges, num_value(pairs[i]));
+  vm.define(o, vm.key("__edges"), Value::make_object(edges), 0);
   return Value::make_object(o);
 }
 

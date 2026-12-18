@@ -132,6 +132,10 @@ struct JsString : Cell {
   bool interned = false;   // property names are interned: two equal names are the same cell
   bool symbol = false;     // a Symbol: a string cell that scripts see as a symbol (typeof, no conversion to string or number, hidden from the string property lists); its text is "@@<description>#<n>"
   bool described = false;  // a symbol made with a description (Symbol('') is not Symbol())
+  // A key of the host's own (Vm::hidden_key): what its library keeps on objects - "__state", a context's "__dev" - under a cell that no page can name.
+  // It is a string to every operation, but as a property key it is not the interned "__state" a page would get: no list of keys has it, no proxy trap or
+  // host hook is asked about it, freezing an object does not stop it being written, and page code that is handed one gets the public key of its text.
+  bool hidden = false;
   // What the bytes mean to a script (looked at when something asks for the length in characters or an index; see Vm::string_kind):
   //   ascii: every byte is a character; text: valid UTF-8 (a lone surrogate is kept as its three bytes), a character is a UTF-16 code unit;
   //   binary: raw bytes made by __bytes_to_string, atob and the like (or anything that is not valid UTF-8): every byte is a character, its value.

@@ -60,15 +60,20 @@ class OpaqueBodies {
   static constexpr uint32_t kMaxBodies = 256;
   static constexpr uint64_t kMaxBytes = 64ull << 20;
   explicit OpaqueBodies(allocators::IAllocator& a) : allocator_(a), kept_(a) {}
-  // Keeps a copy of `body`: the number script holds for it (0 if memory ran out or it is larger than kMaxBytes).
-  [[nodiscard]] uint32_t keep(ConstByteView body);
+  // Keeps a copy of `body`, with the status and Content-Type the answer really had (NetResponse::unsafe_status: an import checks them): the number script
+  // holds for it (0 if memory ran out or it is larger than kMaxBytes).
+  [[nodiscard]] uint32_t keep(ConstByteView body, uint32_t unsafe_status, StringView unsafe_content_type);
   // The body kept for `id`; null if there is none (any more).
   const ByteBuffer* find(uint32_t id) const;
+  // The status and Content-Type kept with it; false if there is none.
+  [[nodiscard]] bool unsafe_of(uint32_t id, uint32_t* status, String* content_type) const;
 
  private:
   struct Kept {
     uint32_t id = 0;
     UniquePointer<ByteBuffer> body;
+    uint32_t unsafe_status = 0;
+    UniquePointer<String> unsafe_content_type;
   };
   allocators::IAllocator& allocator_;
   List<Kept> kept_;   // (oldest first)
@@ -182,7 +187,7 @@ inline Value str_value(Vm& vm, StringView text) { return Value::make_string(vm.n
 // (WebPrelude.cpp: lift), after that the record their getters read.
 inline JsObject* values_of(Vm& vm, JsObject* object) {
   Value values;
-  return vm.mark_get(object, vm.intern("__values"), &values) && values.is_object() ? values.as_object() : object;
+  return vm.mark_get(object, vm.key("__values"), &values) && values.is_object() ? values.as_object() : object;
 }
 inline Value num_value(double d) { return Value::make_number(d); }
 inline Value bool_value(bool b) { return Value::make_bool(b); }

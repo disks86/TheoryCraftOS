@@ -507,7 +507,7 @@ const char kCollections[] = R"JSLIB((function (g) {
   }
   function WeakMap(iterable) {
     needNew(this, WeakMap, 'WeakMap');
-    def(this, '__p', '__wm' + weakId++);
+    def(this, '__p', __fresh_key('__wm' + weakId++));   // (a key no page can name, for this map's entries on its keys)
     if (iterable !== undefined && iterable !== null) for (var e of iterable) this.set(e[0], e[1]);
   }
   var WMP = WeakMap.prototype;
@@ -525,7 +525,7 @@ const char kCollections[] = R"JSLIB((function (g) {
   def(g, 'WeakMap', WeakMap);
   function WeakSet(iterable) {
     needNew(this, WeakSet, 'WeakSet');
-    def(this, '__p', '__ws' + weakId++);
+    def(this, '__p', __fresh_key('__ws' + weakId++));
     if (iterable !== undefined && iterable !== null) for (var v of iterable) this.add(v);
   }
   var WSP = WeakSet.prototype;
