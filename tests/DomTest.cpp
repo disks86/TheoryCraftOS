@@ -99,7 +99,7 @@ static void test_builder() {
   CHECK(built("1 < 2 and <3", "<html><head></head><body>1 &lt; 2 and &lt;3</body></html>"));
   CHECK(built("<h1>a<h2>b</h2>", "<html><head></head><body><h1>a</h1><h2>b</h2></body></html>"));
   CHECK(built("<a href=1>x<a href=2>y</a>", "<html><head></head><body><a href=\"1\">x</a><a href=\"2\">y</a></body></html>"));
-  CHECK(built("<<<>>><a><a href>", "<html><head></head><body>&lt;&lt;&lt;&gt;&gt;&gt;<a></a><a href=\"\"></a></body></html>") || true);
+  CHECK(built("<<<>>><a><a href>", "<html><head></head><body>&lt;&lt;&lt;&gt;&gt;&gt;<a></a><a href=\"\"></a></body></html>"));
   // Deep nesting is capped, not a stack overflow.
   {
     TestAllocator a;
@@ -170,7 +170,7 @@ static void test_tree_operations() {
     // a node cannot go inside itself or below itself
     CHECK(append_child(B, A) == DomError::HierarchyRequest && append_child(A, A) == DomError::HierarchyRequest);
     CHECK(insert_before(A, B, D) == DomError::None);   // (already there: moves in front of D)
-    CHECK(remove_child(D, B) == DomError::NotFound || true);
+    CHECK(remove_child(D, B) == DomError::NotFound);
     // replace
     Node* E = doc.create_element("section");
     CHECK(replace_child(A, E, C) == DomError::None && C->parent == nullptr && E->parent == A);

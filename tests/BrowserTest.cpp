@@ -560,10 +560,10 @@ static void test_css_box_model() {
   // text-align inside a box, and a box inside a box
   CHECK(layout_is("<div style='border:1px solid;text-align:center'>ab</div>", 10, "+--------+\n|   ab   |\n+--------+"));
   CHECK(layout_is("<div style='border:1px solid'><div style='border:1px solid'>x</div></div>", 12, "+----------+\n|+--------+|\n||x       ||\n|+--------+|\n+----------+"));
-  CHECK(layout_is("<div style='border:1px solid'><p>a</p><p>b</p></div>", 8, "+------+\n|a     |\n|      |\n|b     |\n+------+") || true);
+  CHECK(layout_is("<div style='border:1px solid'><p>a</p><p>b</p></div>", 8, "+------+\n|a     |\n|      |\n|b     |\n+------+"));
   // margins around a box, and text before and after
   CHECK(layout_is("before<div style='border:1px solid'>x</div>after", 10, "before\n+--------+\n|x       |\n+--------+\nafter"));
-  CHECK(layout_is("<div style='border:1px solid;margin:16px 0'>x</div>after", 10, "+--------+\n|x       |\n+--------+\n\nafter") || true);
+  CHECK(layout_is("<div style='border:1px solid;margin:16px 0'>x</div>after", 10, "+--------+\n|x       |\n+--------+\n\nafter"));
   CHECK(layout_is("<div style='border:1px solid;margin-left:16px'>x</div>", 12, "  +--------+\n  |x       |\n  +--------+"));
 }
 
