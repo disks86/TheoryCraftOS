@@ -60,6 +60,7 @@ const char* AmdGfx11Device::step_name(Step step) {
     case Step::GfxTest: return "gfx ring test";
     case Step::SdmaRing: return "SDMA ring";
     case Step::SdmaTest: return "SDMA ring test";
+    case Step::Draw: return "draw";
     case Step::Done: return "done";
   }
   return "?";
@@ -301,9 +302,16 @@ AmdGfx11Device::Report AmdGfx11Device::start(const AmdGfx11Files& files, ConstBy
       user_error = rings_.test_user_queues(user_pool_, hubs, &r.user);
     }
   }
+  // Last, so a draw that hangs the graphics pipe cannot disturb the tests before it: one triangle through the NGG pipeline.
+  AmdGfx11Rings::Error draw_error = AmdGfx11Rings::Error::None;
+  if (cp_step == Step::None && rings_.gfx_running()) {
+    r.draw_tried = true;
+    draw_error = rings_.test_draw(&r.draw);
+  }
   if (cp_step != Step::None) [[unlikely]] return ring_step(cp_step, cp_error);
   if (re != AmdGfx11Rings::Error::None) [[unlikely]] return ring_step(r.sdma_tested ? Step::SdmaTest : Step::SdmaRing, re);
   if (user_error != AmdGfx11Rings::Error::None) [[unlikely]] return ring_step(Step::UserQueue, user_error);
+  if (draw_error != AmdGfx11Rings::Error::None) [[unlikely]] return ring_step(Step::Draw, draw_error);
   if (r.mes_tried && !r.mes_used) [[unlikely]] return ring_step(Step::Mes, mes_error);
   return finish(Step::Done, AmdPspError::None);
 }

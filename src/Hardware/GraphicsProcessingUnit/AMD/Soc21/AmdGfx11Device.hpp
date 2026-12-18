@@ -37,7 +37,7 @@ namespace hardware {
 // an IB and a shader dispatch, and SDMA 0, each with its test. Interrupts are not set up yet.
 class AmdGfx11Device {
  public:
-  enum class Step : uint8_t { None, Blocks, Memory, Psp, Toc, Tmr, Firmware, Autoload, Smu, Bootload, GraphicsHub, ClearState, KiqRing, KiqTest, GfxRing, GfxTest, ComputeRing, ComputeTest, ComputeIb, Dispatch, SdmaRing, SdmaTest, UserQueue, Mes, Done };
+  enum class Step : uint8_t { None, Blocks, Memory, Psp, Toc, Tmr, Firmware, Autoload, Smu, Bootload, GraphicsHub, ClearState, KiqRing, KiqTest, GfxRing, GfxTest, ComputeRing, ComputeTest, ComputeIb, Dispatch, SdmaRing, SdmaTest, UserQueue, Draw, Mes, Done };
   static const char* step_name(Step step);
 
   struct Report {
@@ -69,6 +69,8 @@ class AmdGfx11Device {
     bool mes_tried = false, mes_used = false;
     AmdGfx11Rings::UserQueueReport user;   // the user-queue self-test (with the MES and a doorbell page)
     bool user_tried = false;
+    AmdGfx11Rings::DrawReport draw;       // the draw self-test (a triangle through the NGG pipeline on the gfx ring)
+    bool draw_tried = false;
     bool doorbells = false;                // the doorbell page was mapped
     uint32_t nbio_doorbell_before = 0, nbio_doorbell_after = 0;   // RCC_DEV0_EPF0_0_RCC_DOORBELL_APER_EN
   };

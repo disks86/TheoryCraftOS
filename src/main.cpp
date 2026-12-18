@@ -3277,6 +3277,33 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
               }
             }
           }
+          // A triangle through the NGG pipeline on the gfx ring.
+          if (r.draw_tried) {
+            using DrawStep = hardware::AmdGfx11Rings::DrawStep;
+            static constexpr const char* kDrawSteps[] = {"not started", "memory", "the fence", "the pixels", "done"};
+            const auto& d = r.draw;
+            const uint32_t at = static_cast<uint32_t>(d.step);
+            const bool ok = d.step == DrawStep::Done;
+            Entry dr(ok ? Level::Ok : Level::Warning, "GPU");
+            dr.text(ok ? "draw: a triangle through the NGG pipeline in " : "draw: failed at ").text(ok ? "" : at < 5 ? kDrawSteps[at] : "?");
+            if (!ok) dr.text(" after ");
+            dr.dec(d.microseconds).text(" us; ").dec(d.drawn).text(" pixels drawn, ").dec(d.inside).text(" inside, ").dec(d.wrong).text(" wrong");
+            if (d.wrong != 0) dr.text(" (first ").dec(d.first_wrong).text(" = ").hex(d.first_wrong_value).text(")");
+            dr.text("; centre ").hex(d.center).text(", fence ").hex(d.fence).text(", ").dec(d.packets_dwords).text(" dwords; GRBM_STATUS ").hex(d.grbm_status);
+            dr.text(", CP_STAT ").hex(d.cp_stat);
+          }
+          if (r.draw_tried) {
+            const auto& d = r.draw;
+            Entry ds(d.step == hardware::AmdGfx11Rings::DrawStep::Done ? Level::Info : Level::Warning, "GPU");
+            ds.text("draw: pixel shader flag ").hex(d.ps_flag).text("; statistics PS ").dec(d.stats[0]).text(" clipper ").dec(d.stats[2]).text("/").dec(d.stats[1]);
+            ds.text(" VS ").dec(d.stats[3]).text(" GS ").dec(d.stats[4]).text("/").dec(d.stats[5]).text(" assembled ").dec(d.stats[6]).text("/").dec(d.stats[7]);
+          }
+          if (r.draw_tried) {
+            const auto& d = r.draw;
+            Entry dv(Level::Info, "GPU");
+            dv.text("draw: vertex lanes (v5 v0 s2 s3)");
+            for (const auto& lane : d.vs_lanes) dv.text(" ").hex(lane[0]).text(" ").hex(lane[1]).text(" ").hex(lane[2]).text(" ").hex(lane[3]).text(";");
+          }
           if (r.step >= Step::GfxTest) cp(r.gfx);
           ring("SDMA 0 ring", r.sdma, r.sdma_tested, r.sdma_tested && r.sdma.value == hardware::AmdGfx11Rings::kTestValue);
           Entry db(Level::Info, "GPU");
