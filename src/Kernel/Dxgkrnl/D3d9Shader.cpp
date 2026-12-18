@@ -90,6 +90,7 @@ struct D3d9Program::State {
   Q layer = {{0, 0, 0, 0}};             // a geometry shader's SV_RenderTargetArrayIndex output (the integer in x)
   Q viewport = {{0, 0, 0, 0}};          // ... and its SV_ViewportArrayIndex (of a vertex or domain shader too)
   Q shading_rate = {{0, 0, 0, 0}};      // ... and a vertex or geometry shader's SV_ShadingRate (the integer in x)
+  Q point_size = {{0, 0, 0, 0}};        // ... and the point size of a vertex, geometry or domain shader (x)
   const graphics::GeometryInputData* geometry_in = nullptr;
   const graphics::HullInputData* hull_in = nullptr;        // a hull shader's input control points
   const graphics::HullOutputData* patch_in = nullptr;      // a domain shader's patch (control points and constants)
@@ -286,8 +287,10 @@ NtStatus D3d9Program::compile(allocators::IAllocator& allocator, ConstByteView b
         if (vertex && d->number == 0) return status::kSuccess;
         return status::kNotSupported;
       case kRastOut:
-        if (!vertex || d->number != 0) [[unlikely]] return status::kNotSupported;   // fog and point size
-        d->slot = kSlotPosition;
+        // (oPos, oFog - not taken - and oPts, the point size: kFeature3PointSize)
+        if (!vertex || (d->number != 0 && d->number != 2)) [[unlikely]] return status::kNotSupported;
+        d->slot = d->number == 2 ? kSlotPointSize : kSlotPosition;
+        if (d->number == 2) program->writes_point_size_ = true, program->extra_features3_ |= graphics::kFeature3PointSize;
         return status::kSuccess;
       case kAttrOut:
         if (!vertex || major >= 3 || d->number >= 2) [[unlikely]] return status::kNotSupported;
@@ -297,6 +300,7 @@ NtStatus D3d9Program::compile(allocators::IAllocator& allocator, ConstByteView b
         if (!vertex || d->number >= kMaxOutputs) [[unlikely]] return status::kNotSupported;
         if (major >= 3) {
           d->slot = decl_slot[d->number];
+          if (d->slot == kSlotPointSize) program->writes_point_size_ = true, program->extra_features3_ |= graphics::kFeature3PointSize;
           return d->slot == kSlotNone ? status::kNotSupported : status::kSuccess;
         }
         if (d->number >= 2) [[unlikely]] return status::kNotSupported;
@@ -334,6 +338,7 @@ NtStatus D3d9Program::compile(allocators::IAllocator& allocator, ConstByteView b
       } else if (major >= 3 && ((vertex && type == kTexCrdOut) || (!vertex && type == kInput))) {
         if (number >= kMaxOutputs) [[unlikely]] return status::kInvalidParameter;
         if (vertex && usage == kUsagePosition && index == 0) decl_slot[number] = kSlotPosition;
+        else if (vertex && usage == kUsagePointSize && index == 0) decl_slot[number] = kSlotPointSize;   // (the point size: kFeature3PointSize)
         else decl_slot[number] = semantic_slot(usage, index);
         if (decl_slot[number] == kSlotNone) [[unlikely]] return status::kNotSupported;
       }
@@ -622,9 +627,11 @@ void D3d9Program::execute(State& s, uint64_t begin, uint64_t end) const {
       case kTemp: target = &s.r[d.number]; break;
       case kAddrTex: target = &s.a0; break;
       case kPatchOut: target = d.number < graphics::kMaxPatchRegisters ? &s.patch_out[d.number] : nullptr; break;
-      case kRastOut: target = d.slot == kSlotLayer ? &s.layer : d.slot == kSlotViewport ? &s.viewport : d.slot == kSlotShadingRate ? &s.shading_rate : &s.pos; break;
+      case kRastOut:
+        target = d.slot == kSlotLayer ? &s.layer : d.slot == kSlotViewport ? &s.viewport : d.slot == kSlotShadingRate ? &s.shading_rate : d.slot == kSlotPointSize ? &s.point_size : &s.pos;
+        break;
       case kAttrOut:
-      case kTexCrdOut: target = d.slot == kSlotPosition ? &s.pos : d.slot >= 0 ? &s.var[d.slot] : nullptr; break;
+      case kTexCrdOut: target = d.slot == kSlotPosition ? &s.pos : d.slot == kSlotPointSize ? &s.point_size : d.slot >= 0 ? &s.var[d.slot] : nullptr; break;
       case kColorOut: target = d.slot >= 0 && d.slot < static_cast<int8_t>(graphics::kMaxColorTargets) ? &s.color[d.slot] : nullptr; break;
       case kCoverageOut: target = &s.coverage_out, s.coverage_written = true; break;
       default: break;
@@ -832,6 +839,7 @@ void D3d9Program::execute(State& s, uint64_t begin, uint64_t end) const {
         v.layer = layer_out(s.layer.f, s.viewport.f);
         v.viewport = viewport_out(s.layer.f, s.viewport.f);
         v.shading_rate = bits_of(s.shading_rate.f[0]);
+        v.point_size = s.point_size.f[0];
         const uint32_t stream = ins.control < graphics::kMaxGeometryStreams ? ins.control : 0;
         out->restart[out->count] = s.geometry_cut[stream];
         out->stream[out->count] = static_cast<uint8_t>(stream);
@@ -1741,6 +1749,7 @@ void D3d9Program::run_vertex_ex(const graphics::Vec4* attributes, const uint8_t*
   out->layer = layer_out(s.layer.f, s.viewport.f);         // (SV_RenderTargetArrayIndex and SV_ViewportArrayIndex of a vertex shader: 0 when it writes neither)
   out->viewport = viewport_out(s.layer.f, s.viewport.f);
   out->shading_rate = bits_of(s.shading_rate.f[0]);
+  out->point_size = s.point_size.f[0];
 }
 
 bool D3d9Program::run_fragment(const graphics::Vec4* varyings, const uint8_t* constants, const graphics::ITextureSet* textures, graphics::Vec4* color) const {
@@ -1765,6 +1774,7 @@ bool D3d9Program::run_fragment_ex(const graphics::Vec4* varyings, const graphics
   s.sys[kSysSampleIndex].f[0] = from_bits(context.sample_index);
   s.sys[kSysCoverage].f[0] = from_bits(context.coverage);
   s.sys[kSysInnerCoverage].f[0] = from_bits(context.inner_coverage ? 1u : 0u);
+  s.sys[kSysPointCoord] = {{context.point_x, context.point_y, 0.0f, 0.0f}};
   s.fragment = &context;
   s.storage = context.storage;
   s.images = context.images;
@@ -1815,6 +1825,7 @@ bool D3d9Program::run_fragment_wave(const graphics::Vec4* varyings, const graphi
     s.sys[kSysPrimitiveId].f[0] = from_bits(context.primitive_id);
     s.sys[kSysViewId].f[0] = from_bits(context.view_id);
     s.sys[kSysShadingRate].f[0] = from_bits(context.shading_rate);
+    s.sys[kSysPointCoord] = {{context.point_x, context.point_y, 0.0f, 0.0f}};   // (a point's lanes: its own place - points have no quad, their derivatives are zero)
     s.sys[kSysHelperLane].f[0] = from_bits((helper || (k == own && context.helper)) ? 0xFFFFFFFFu : 0u);
     s.sys[kSysBarycentrics] = {{bary.x, bary.y, bary.z, 0.0f}};
     s.sys[kSysBarycentricsLinear] = {{bary_linear.x, bary_linear.y, bary_linear.z, 0.0f}};
@@ -1887,6 +1898,7 @@ void D3d9Program::run_domain(const graphics::HullOutputData& patch, float u, flo
   for (uint32_t i = 0; i < graphics::kMaxVaryings; ++i) out->varying[i] = {s.var[i].f[0], s.var[i].f[1], s.var[i].f[2], s.var[i].f[3]};
   out->layer = layer_out(s.layer.f, s.viewport.f);
   out->viewport = viewport_out(s.layer.f, s.viewport.f);
+  out->point_size = s.point_size.f[0];
 }
 
 void D3d9Program::run_geometry(const graphics::GeometryInputData& input, const uint8_t* constants, graphics::GeometryOutputData* output) const {

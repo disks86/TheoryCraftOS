@@ -1208,6 +1208,52 @@ real virglrenderer 1.3.0); `test_rasterizer_state` (the refusals, a device witho
 `test_sampler_state` (Wine's `test_logic_op` table on an `R8G8B8A8_UINT` target, the depth formats' units, `MaxLOD` / `MinLOD` / `MipLODBias` of 0.3, anisotropy of 2 and 4
 on the CPU renderer).
 
+### OpenGL's rasterizer state: provoking vertex, sized points, point fill
+
+Three features of `DeviceFeature3` for OpenGL, each offered only by a device that does it (Direct3D 9's `D3DFILL_POINT` and `D3DRS_POINTSIZE*` could use them too; d3d9.dll does
+not send them yet):
+
+- **`kFeature3ProvokingVertexLast`** (bit 29): `GraphicsPipelineDesc::provoking_last` / `PipelineDesc::provoking_last`: flat (`nointerpolation`) varyings take the last vertex
+  of each primitive - OpenGL's provoking vertex - instead of the first (Direct3D's leading vertex). The kernel expands strips and fans into lists in the order that puts the
+  provoking vertex where the device takes it (Vulkan's orders, `VK_EXT_provoking_vertex`): a strip's triangle i is i, i+1, i+2, at an odd i i, i+2, i+1 (first) or i+1, i, i+2
+  (last); a fan's triangle i is i+1, i+2, 0 (first) or 0, i+1, i+2 (last); a line strip's line i is i, i+1. Every triangle keeps the winding of the list, so culling is the same in
+  both modes. CPU renderer: the flat varyings of a line or triangle come from its first or last vertex (and of a geometry shader's strips the same way); virgl: the rasterizer's
+  `flatshade_first` off (as for a GL text); Venus: `VkPipelineRasterizationProvokingVertexStateCreateInfoEXT` with `VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT` where the host has
+  `provokingVertexLast`.
+- **`kFeature3PointSize`** (bit 30): sized points, `GraphicsPipelineDesc::points` (`graphics::PointState`): `enable`, the pipeline's `size`, the clamp `min_size` .. `max_size`
+  (0 <= least <= greatest <= `graphics::kMaxPointSize`, 256) and the sprite coordinates' origin (`lower_left`: GL's `GL_POINT_SPRITE_COORD_ORIGIN` `GL_LOWER_LEFT`; else the upper
+  left). With it on a point is the square of the size centred on the vertex (GL's point sprites: every pixel whose centre is inside, the varyings the vertex's all over it), the
+  size the last vertex processing stage's point size output if it writes one (`ShaderModuleDesc::writes_point_size`), else the pipeline's - clamped to the range and to at least
+  1. Off (the default) a point is the single pixel it always was, whatever the shader writes. The point size output is a DXBC output whose system value is
+  **`kDxbcNamePointSize` (0x7C01)**, in the output signature or a `dcl_output_siv` (a private name in the range Microsoft's compilers do not use; no HLSL name reaches it, so a
+  GL front end writes the container itself), or Direct3D 9's `oPts` (vs_1_1 .. vs_2_x) and a vs_3_0 output of usage `PSIZE`; a pixel shader reads the place in the point
+  (x right, y down from the origin, 0 .. 1) as **`kDxbcNamePointCoord` (0x7C02)** in a `dcl_input_ps_siv` (red and green of the input's x and y; 0, 0 off a point). Either needs
+  the feature (`D3d9Program::required_features3`). CPU renderer: `raster_point`; virgl: `point_quad_rasterization`, `sprite_coord_mode`, `point_size_per_vertex` with a TGSI
+  `PSIZE` output clamped to `CONST[kRasterizerRegister].zw` (the device fills z and w with the pipeline's range, at least 1, `ShaderModuleDesc::sampler_constants`) and the
+  `PCOORD` input, and the rasterizer state's point size word; Venus (where the host has `largePoints`): the text's `PSIZE` (clamped the same way, the constant block's
+  `kRasterizerRegister` row) or the pipeline's size as `PointSize` (`CompileOptions::point_size`; without sized points 1.0 whatever the text writes,
+  `ignore_text_point_size`), `PCOORD` as `BuiltIn PointCoord` (turned to the lower left origin with `point_coord_lower_left`). SVGA3D refuses a program with a point size
+  (`emit_svga_tokens`).
+- **`kFeature3PolygonModes`** (bit 31): `FillMode::Point` (2): a point fill culls first and then draws each vertex of a polygon as a point (the pipeline's points: one
+  pixel, or sized), with the polygon's depth bias (with `kFeature2RasterizerState`). CPU renderer: `point_fill`, the polygon's facing picks the mode; virgl: `fill_front` /
+  `fill_back` `PIPE_POLYGON_MODE_POINT` (2), the offset-point bit with a bias; Venus (where the host has `fillModeNonSolid`): `VK_POLYGON_MODE_POINT`, the point size written by
+  the last stage whatever the primitives.
+- **`kFeature3SeparateFillModes`** (bit 28): the back faces' own fill mode (`GraphicsPipelineDesc::separate_back_fill`, `back_fill_mode`: GL's
+  `glPolygonMode(GL_FRONT / GL_BACK, ...)`; a back point fill needs `kFeature3PolygonModes` too). A back faces' mode the same as the front's is no separate mode and needs
+  nothing. Only the CPU renderer offers it: virgl's host runs a core profile, whose `glPolygonMode` takes `GL_FRONT_AND_BACK` only (virglrenderer fills both faces as the
+  front, which the conformance run showed), and Vulkan has one `polygonMode`.
+
+The escape `CreatePipeline` carries them in the tagged part **`kPipelineGlRasterTag` ('GLR1', 0x31524C47, `kPipelineGlRasterWords` 8)**: provoking vertex (0 first, 1 last),
+sized points (0, 1), the point size, the least and the greatest (floats' bits), the origin (0 upper left, 1 lower left), the back faces' own fill mode (0, 1) and that mode
+(0 .. 2). 'RST1''s fill mode takes 2 as well. A part with a count other than 8, cut short, given twice or with a value out of range (a NaN or a size outside 0 ..
+`kMaxPointSize`, the least above the greatest) is `kInvalidParameter`; a pipeline that needs a feature its device does not have is `kNotSupported`.
+
+Tests: `DxgkrnlTest`'s `test_gl_rasterizer_state` (flat varyings first and last for lists, strips, fans, lines and line strips; points of one pixel without sized points, from
+the shader, from the pipeline, clamped up, down and to at least 1; the sprite coordinates at both origins; the point fill with and without culling, the back faces filled
+apart and the other way round, sized points of a point fill; Direct3D 9 `oPts` and `PSIZE`; the TGSI; bad values and a device without the bits; the 'GLR1' part, cut short,
+twice, out of range and every bit flipped) and the conformance scenes "OpenGL provoking vertex", "OpenGL point sizes ...", "OpenGL point fill mode with culling" and "OpenGL point fill of the front
+faces, the back faces filled".
+
 Not done, in the order a program is likely to meet them: views of a typeless R8 / R8G8 / R16 / R16G16 texture in another kind on a device without that narrow format (the texture is
 kept widened there, its other views not made); a depth buffer read
 by shaders while it is also the pass's (read-only) depth buffer, depth buffers of several samples read as textures, SampleCmp of the levels of a mipmapped texture on virgl

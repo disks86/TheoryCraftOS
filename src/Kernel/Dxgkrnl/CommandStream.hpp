@@ -245,6 +245,8 @@ constexpr uint32_t kDecodeHistogram = 0x31474844;    // 'DHG1': DecodeFrame's hi
 
 // How the vertices (or indices) of a draw make triangles (D3D10 IASetPrimitiveTopology / D3D9 primitive types); the default is a list. A strip or fan is expanded to a list of
 // triangles by the kernel, so any device draws it; with an index buffer the index 0xFFFF (0xFFFFFFFF for 32-bit indices) ends a strip and starts the next.
+// (strips and fans are drawn as lists the kernel makes, each triangle in the order that keeps the strip's winding and puts the provoking vertex - the pipeline's
+// provoking_last, kFeature3ProvokingVertexLast - where the device takes it: docs/Direct3DKernelMode.md "OpenGL's rasterizer state")
 enum class Topology : uint32_t { TriangleList = 0, TriangleStrip = 1, TriangleFan = 2, LineList = 3, LineStrip = 4, PointList = 5, LineListAdjacency = 0x100, TriangleListAdjacency = 0x101 };   // (the adjacency lists need a geometry shader that takes them: kFeatureGeometryShaders)   // (lines and points: kFeatureLines of the adapter)
 
 // A list of patches of `n` control points (1 .. graphics::kMaxPatchControlPoints), for a pipeline with a hull and a domain shader (the adapter's kFeatureTessellation): Topology value kPatchListBase + n.

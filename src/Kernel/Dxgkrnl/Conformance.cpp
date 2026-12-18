@@ -3686,6 +3686,157 @@ void scene_storage_cube_levels(Rig& rig, ArrayView<uint32_t> out) {
   draw_views(rig, out, cube, v, 12, draws, 2);
 }
 
+// OpenGL's rasterizer state (graphics::kFeature3ProvokingVertexLast, kFeature3PointSize, kFeature3PolygonModes, kFeature3SeparateFillModes). Two programs made here (the private system values of
+// DxgTypes.hpp have no HLSL name, so no compiler writes them): a vertex shader passing the position and colour through with the point size kDxbcNamePointSize, 16 times the
+// colour's alpha; and a pixel shader whose red and green are the place in the point (kDxbcNamePointCoord).
+const uint32_t kVsPointSize[] = {
+    0x43425844, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x000001B4, 0x00000003, 0x0000002C, 0x0000007C,
+    0x000000EC, 0x4E475349, 0x00000048, 0x00000002, 0x00000008, 0x00000038, 0x00000000, 0x00000000, 0x00000003, 0x00000000,
+    0x00000F0F, 0x00000041, 0x00000000, 0x00000000, 0x00000003, 0x00000001, 0x00000F0F, 0x49534F50, 0x4E4F4954, 0x4C4F4300,
+    0x0000524F, 0x4E47534F, 0x00000068, 0x00000003, 0x00000008, 0x00000050, 0x00000000, 0x00000001, 0x00000003, 0x00000000,
+    0x00000F0F, 0x0000005C, 0x00000000, 0x00000000, 0x00000003, 0x00000001, 0x00000F0F, 0x00000062, 0x00000000, 0x00007C01,
+    0x00000003, 0x00000002, 0x00000F0F, 0x505F5653, 0x7469736F, 0x006E6F69, 0x4F4C4F43, 0x53500052, 0x00455A49, 0x52444853,
+    0x000000C0, 0x00010040, 0x00000030, 0x0300005F, 0x00101072, 0x00000000, 0x0300005F, 0x001010F2, 0x00000001, 0x04000067,
+    0x001020F2, 0x00000000, 0x00000001, 0x03000065, 0x001020F2, 0x00000001, 0x04000067, 0x00102012, 0x00000002, 0x00007C01,
+    0x05000036, 0x00102072, 0x00000000, 0x00101E46, 0x00000000, 0x08000036, 0x00102082, 0x00000000, 0x00004002, 0x3F800000,
+    0x3F800000, 0x3F800000, 0x3F800000, 0x05000036, 0x001020F2, 0x00000001, 0x00101E46, 0x00000001, 0x0A000038, 0x00102012,
+    0x00000002, 0x00101FF6, 0x00000001, 0x00004002, 0x41800000, 0x41800000, 0x41800000, 0x41800000, 0x0100003E,
+};
+const uint32_t kPsPointCoord[] = {
+    0x43425844, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000001, 0x00000120, 0x00000003, 0x0000002C, 0x0000007C,
+    0x000000B0, 0x4E475349, 0x00000048, 0x00000002, 0x00000008, 0x00000038, 0x00000000, 0x00000000, 0x00000003, 0x00000001,
+    0x00000F0F, 0x0000003E, 0x00000000, 0x00007C02, 0x00000003, 0x00000002, 0x00000F0F, 0x4F4C4F43, 0x43500052, 0x44524F4F,
+    0x00000000, 0x4E47534F, 0x0000002C, 0x00000001, 0x00000008, 0x00000020, 0x00000000, 0x00000000, 0x00000003, 0x00000000,
+    0x00000F0F, 0x545F5653, 0x65677261, 0x00000074, 0x52444853, 0x00000068, 0x00000040, 0x0000001A, 0x03001062, 0x001010F2,
+    0x00000001, 0x04001064, 0x00101032, 0x00000002, 0x00007C02, 0x03000065, 0x001020F2, 0x00000000, 0x05000036, 0x00102032,
+    0x00000000, 0x00101E46, 0x00000002, 0x08000036, 0x001020C2, 0x00000000, 0x00004002, 0x00000000, 0x00000000, 0x00000000,
+    0x3F800000, 0x0100003E,
+};
+// A vertex shader of Direct3D 9 (vs_2_0) writing oPts from a def constant (4), the position and the colour as given.
+const uint32_t kVsTokensPointSize[] = {0xFFFE0200, 0x05000051, 0xA00F0000, 0x40800000, 0, 0, 0, 0x0200001F, 0x80000000, 0x900F0000, 0x0200001F, 0x8000000A, 0x900F0001,
+                                       0x02000001, 0xC00F0000, 0x90E40000, 0x02000001, 0xD00F0000, 0x90E40001, 0x02000001, 0xC0010002, 0xA0000000, 0x0000FFFF};
+// (a place of the target in pixels, y down)
+Vertex at_pixel(float px, float py, float r, float g, float b, float a = 1) { return Vertex{px / (kSize / 2) - 1, 1 - py / (kSize / 2), 0.5f, r, g, b, a}; }
+
+// Flat varyings from Direct3D's leading vertex (the left half) and OpenGL's provoking vertex, the last (the right half): a strip of two triangles, a fan of two, a line, a strip of
+// two lines - the colours of the vertices red, green, blue and white.
+void scene_provoking_vertex(Rig& rig, ArrayView<uint32_t> out) {
+  namespace b = conformance_blobs;
+  if (!rig.has3(graphics::kFeature3ProvokingVertexLast) || !rig.has(graphics::kFeatureLines) || !rig.has(graphics::kFeatureSystemInputs)) return void(rig.step("provoking vertex", status::kNotSupported));
+  Vertex v[26];
+  for (uint32_t half = 0; half < 2; ++half) {
+    const float x = static_cast<float>(half * 16);
+    Vertex* h = v + half * 13;
+    h[0] = at_pixel(x, 0, 1, 0, 0), h[1] = at_pixel(x, 10, 0, 1, 0), h[2] = at_pixel(x + 16, 0, 0, 0, 1), h[3] = at_pixel(x + 16, 10, 1, 1, 1);         // strip
+    h[4] = at_pixel(x, 11, 1, 0, 0), h[5] = at_pixel(x, 21, 0, 1, 0), h[6] = at_pixel(x + 16, 21, 0, 0, 1), h[7] = at_pixel(x + 16, 11, 1, 1, 1);      // fan
+    h[8] = at_pixel(x + 1, 23.5f, 1, 0, 0), h[9] = at_pixel(x + 15, 23.5f, 0, 1, 0);                                                                  // line
+    h[10] = at_pixel(x + 1, 27.5f, 1, 0, 0), h[11] = at_pixel(x + 8, 27.5f, 0, 1, 0), h[12] = at_pixel(x + 15, 27.5f, 0, 0, 1);                       // line strip
+  }
+  const Handle vb = rig.buffer(kAllocVertexBuffer, bytes_of(v, sizeof v));
+  const Handle vs = rig.vertex_shader(bytes_of(b::k_vs_msaa, sizeof b::k_vs_msaa)), ps = rig.pixel_shader(bytes_of(b::k_ps_flat, sizeof b::k_ps_flat));
+  PipelineDesc pd = colour_pipeline_desc(vs, ps);
+  const Handle first = rig.pipeline(pd);
+  pd.provoking_last = true;
+  const Handle last = rig.pipeline(pd);
+  const Handle target = rig.image(kAllocRenderTarget, Format::A8R8G8B8, kSize, kSize);
+  CommandWriter w(rig.allocator());
+  begin(w, 0, kNoAllocation, {0, 0, 0, 1});
+  w.bind_vertex_buffer(1);
+  for (uint32_t half = 0; half < 2; ++half) {
+    w.bind_pipeline(half ? last : first);
+    w.set_topology(Topology::TriangleStrip);
+    w.draw(4, half * 13);
+    w.set_topology(Topology::TriangleFan);
+    w.draw(4, half * 13 + 4);
+    w.set_topology(Topology::LineList);
+    w.draw(2, half * 13 + 8);
+    w.set_topology(Topology::LineStrip);
+    w.draw(3, half * 13 + 10);
+  }
+  w.end_pass();
+  rig.render(w, {target, vb});
+  rig.read(target, out);
+}
+
+// Sized points: from the shader (DXBC, 16 times the alpha, clamped to 2 .. 6; Direct3D 9's oPts), from the pipeline (3), and with the sprite coordinates (8 pixels, the upper left
+// and the lower left origin). Centred on pixel corners (or, for odd sizes, centres), so that no pixel centre lies on an edge.
+void scene_point_sizes(Rig& rig, ArrayView<uint32_t> out) {
+  namespace b = conformance_blobs;
+  if (!rig.has3(graphics::kFeature3PointSize) || !rig.has(graphics::kFeatureSystemInputs)) return void(rig.step("point sizes", status::kNotSupported));
+  const Vertex v[9] = {at_pixel(4, 4, 1, 0, 0, 0.25f), at_pixel(12, 4, 0, 1, 0, 0.0625f), at_pixel(22, 6, 0, 0, 1, 0.5f),   // shader sizes 4, 1 (2), 8 (6)
+                       at_pixel(6, 14, 1, 1, 0, 1),                                                                          // Direct3D 9: 4
+                       at_pixel(24.5f, 12.5f, 1, 0, 1, 1),                                                                   // the pipeline's 3
+                       at_pixel(8, 24, 1, 1, 1, 1), at_pixel(24, 24, 1, 1, 1, 1)};                                           // sprites, 8
+  const Handle vb = rig.buffer(kAllocVertexBuffer, bytes_of(v, sizeof v));
+  const Handle vs_size = rig.vertex_shader(bytes_of(kVsPointSize, sizeof kVsPointSize)), ps_flat = rig.pixel_shader(bytes_of(b::k_ps_flat, sizeof b::k_ps_flat));
+  const Handle vs_d3d9 = rig.vertex_shader(bytes_of(kVsTokensPointSize, sizeof kVsTokensPointSize), ShaderKind::D3d9Bytecode);
+  const Handle ps_d3d9 = rig.pixel_shader(bytes_of(kPixelTokens, sizeof kPixelTokens), ShaderKind::D3d9Bytecode);
+  const Handle vs_plain = rig.vertex_shader(bytes_of(b::k_vs_msaa, sizeof b::k_vs_msaa)), ps_coord = rig.pixel_shader(bytes_of(kPsPointCoord, sizeof kPsPointCoord));
+  PipelineDesc shader_sized = colour_pipeline_desc(vs_size, ps_flat);
+  shader_sized.points.enable = true, shader_sized.points.min_size = 2, shader_sized.points.max_size = 6;
+  PipelineDesc d3d9 = colour_pipeline_desc(vs_d3d9, ps_d3d9);
+  d3d9.points.enable = true;
+  PipelineDesc fixed = colour_pipeline_desc(vs_plain, ps_flat);
+  fixed.points.enable = true, fixed.points.size = 3;
+  PipelineDesc sprite = colour_pipeline_desc(vs_plain, ps_coord);
+  sprite.points.enable = true, sprite.points.size = 8;
+  PipelineDesc sprite_ll = sprite;
+  sprite_ll.points.lower_left = true;
+  const Handle pipes[5] = {rig.pipeline(shader_sized), rig.pipeline(d3d9), rig.pipeline(fixed), rig.pipeline(sprite), rig.pipeline(sprite_ll)};
+  const uint32_t first[5] = {0, 3, 4, 5, 6}, count[5] = {3, 1, 1, 1, 1};
+  const Handle target = rig.image(kAllocRenderTarget, Format::A8R8G8B8, kSize, kSize);
+  CommandWriter w(rig.allocator());
+  begin(w, 0, kNoAllocation, {0, 0, 0, 1});
+  w.bind_vertex_buffer(1);
+  w.push_constants(bytes_of(kIdentity, sizeof kIdentity));
+  w.set_topology(Topology::PointList);
+  for (uint32_t k = 0; k < 5; ++k) {
+    w.bind_pipeline(pipes[k]);
+    w.draw(count[k], first[k]);
+  }
+  w.end_pass();
+  rig.render(w, {target, vb});
+  rig.read(target, out);
+}
+
+// The point fill: two triangles - the left wound counter-clockwise (the front), the right clockwise - drawn as their vertices with the back faces culled; below them the same two
+// with no culling (`separate`: the front faces as points and the back faces filled, kFeature3SeparateFillModes), and a strip of ten triangles along the bottom drawn so (each vertex of
+// several triangles: drawn again on its pixel).
+void point_fill_scene(Rig& rig, ArrayView<uint32_t> out, bool separate) {
+  namespace b = conformance_blobs;
+  if (!rig.has3(graphics::kFeature3PolygonModes) || !rig.has2(graphics::kFeature2RasterizerState) || !rig.has(graphics::kFeatureSystemInputs)) return void(rig.step("point fill", status::kNotSupported));
+  if (separate && !rig.has3(graphics::kFeature3SeparateFillModes)) return void(rig.step("front and back filled apart", status::kNotSupported));
+  Vertex v[24];
+  for (uint32_t k = 0; k < 12; ++k) v[12 + k] = at_pixel(1.5f + 2.5f * static_cast<float>(k), k % 2 ? 30.5f : 25.5f, 0, 0, 1);
+  for (uint32_t row = 0; row < 2; ++row) {
+    const float y = static_cast<float>(row * 12);
+    v[row * 6 + 0] = at_pixel(1.5f, y + 1.5f, 1, 0, 0), v[row * 6 + 1] = at_pixel(1.5f, y + 11.5f, 1, 0, 0), v[row * 6 + 2] = at_pixel(11.5f, y + 1.5f, 1, 0, 0);
+    v[row * 6 + 3] = at_pixel(17.5f, y + 1.5f, 0, 1, 0), v[row * 6 + 4] = at_pixel(27.5f, y + 1.5f, 0, 1, 0), v[row * 6 + 5] = at_pixel(17.5f, y + 11.5f, 0, 1, 0);
+  }
+  const Handle vb = rig.buffer(kAllocVertexBuffer, bytes_of(v, sizeof v));
+  const Handle vs = rig.vertex_shader(bytes_of(b::k_vs_msaa, sizeof b::k_vs_msaa)), ps = rig.pixel_shader(bytes_of(b::k_ps_flat, sizeof b::k_ps_flat));
+  PipelineDesc culled = colour_pipeline_desc(vs, ps);
+  culled.fill_mode = graphics::FillMode::Point, culled.cull_mode = graphics::CullMode::Back;
+  PipelineDesc mixed = colour_pipeline_desc(vs, ps);
+  mixed.fill_mode = graphics::FillMode::Point, mixed.separate_back_fill = separate, mixed.back_fill_mode = graphics::FillMode::Solid;
+  const Handle first = rig.pipeline(culled), second = rig.pipeline(mixed);
+  const Handle target = rig.image(kAllocRenderTarget, Format::A8R8G8B8, kSize, kSize);
+  CommandWriter w(rig.allocator());
+  begin(w, 0, kNoAllocation, {0, 0, 0, 1});
+  w.bind_vertex_buffer(1);
+  w.bind_pipeline(first);
+  w.draw(6);
+  w.bind_pipeline(second);
+  w.draw(6, 6);
+  w.set_topology(Topology::TriangleStrip);
+  w.draw(12, 12);
+  w.end_pass();
+  rig.render(w, {target, vb});
+  rig.read(target, out);
+}
+void scene_point_fill(Rig& rig, ArrayView<uint32_t> out) { point_fill_scene(rig, out, false); }
+void scene_separate_fill(Rig& rig, ArrayView<uint32_t> out) { point_fill_scene(rig, out, true); }
+
 const Entry kScenes[] = {
     {"Direct3D 9 vertex colours", scene_vertex_colours},
     {"Direct3D 9 Shader Model 3", scene_sm3},
@@ -3711,6 +3862,10 @@ const Entry kScenes[] = {
     {"Direct3D 10 depth comparison", scene_depth_compare},
     {"Direct3D 10 stencil", scene_stencil},
     {"Direct3D 10 lines and points", scene_lines_points, true},
+    {"OpenGL provoking vertex: strips, fans and lines, first and last", scene_provoking_vertex, true},
+    {"OpenGL point sizes from shaders and pipelines, sprite coordinates (DXBC, Direct3D 9 oPts)", scene_point_sizes},
+    {"OpenGL point fill mode with culling", scene_point_fill},
+    {"OpenGL point fill of the front faces, the back faces filled", scene_separate_fill},
     {"Direct3D 10 per-instance attribute", scene_instanced_colour},
     {"Direct3D 10 instancing", scene_instancing},
     {"Direct3D 10 multiple render targets (DXBC)", scene_multiple_targets},

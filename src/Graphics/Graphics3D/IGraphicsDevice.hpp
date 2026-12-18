@@ -595,6 +595,9 @@ struct ShaderIo {
   // The shading rate of the primitive (SV_ShadingRate, kFeature2ShadingRate): written by a vertex or geometry shader, a D3D12_SHADING_RATE value (see ShadingRate below); the primitive takes
   // its first vertex's. It counts only where the combiners of set_shading_rate take it.
   uint32_t shading_rate = 0;
+  // The point's size in pixels (kFeature3PointSize; Direct3D 9's PSIZE, OpenGL's gl_PointSize, the DXBC signature's kDxbcNamePointSize): written by the last stage before the rasterizer
+  // when its module says so (ShaderModuleDesc::writes_point_size). Used only by a pipeline with GraphicsPipelineDesc::points.enable, for its points.
+  float point_size = 0.0f;
 };
 
 // --- Storage images (DeviceInfo::features2 kFeature2StorageImages) -----------
@@ -750,6 +753,9 @@ struct FragmentContext {
   const void* evaluate_user = nullptr;
   // Where a shader that writes SV_Coverage (ShaderModuleDesc::writes_coverage) puts its mask: the samples its result reaches are only those of the coverage that are set in it.
   uint32_t* coverage_out = nullptr;
+  // The fragment's place in the point being drawn (kFeature3PointSize, a pipeline with points.enable: OpenGL's gl_PointCoord, the DXBC kDxbcNamePointCoord input): x from 0 at the point's
+  // left edge to 1 at its right, y from 0 at its top to 1 at its bottom (PointState::lower_left: from 0 at the bottom), at the pixel's centre. (0, 0) for the other primitives.
+  float point_x = 0.0f, point_y = 0.0f;
 };
 using VertexShaderFnEx = void (*)(const Vec4* attributes, const uint8_t* constants, const VertexContext& context, ShaderIo* out);
 using FragmentShaderFnEx = bool (*)(const Vec4* varyings, const FragmentContext& context, const uint8_t* constants, const ITextureSet& textures, Vec4* color);
@@ -959,6 +965,9 @@ struct ShaderModuleDesc {
   uint8_t position_location = kAtCentre;
   bool sample_shading = false;
   bool writes_coverage = false;
+  // The module (a vertex, geometry or domain shader) writes ShaderIo::point_size (kFeature3PointSize): with GraphicsPipelineDesc::points.enable, when it is the last stage before the
+  // rasterizer, its points are that size (clamped to the pipeline's range) instead of points.size. A device without the feature refuses the module.
+  bool writes_point_size = false;
 };
 
 class IShaderModule {
@@ -1083,8 +1092,31 @@ constexpr uint32_t apply_logic_op(LogicOp op, uint32_t s, uint32_t d) {
 }
 
 // How triangles are filled (kFeature2RasterizerState): Wireframe draws the edges of each triangle that is not culled as lines (an edge the clipping or a strip's split made inside a
-// polygon is not drawn), with the triangle's depth and depth bias.
-enum class FillMode : uint8_t { Solid, Wireframe };
+// polygon is not drawn), with the triangle's depth and depth bias. Point (kFeature3PolygonModes; OpenGL's glPolygonMode GL_POINT) draws each vertex of a triangle that is not culled
+// as a point - culling first, as OpenGL does -, drawn as the pipeline draws points (PointState), front or back facing as the triangle is; a vertex the clipping made is not drawn, nor
+// is a vertex the clipping removed.
+enum class FillMode : uint8_t { Solid, Wireframe, Point };
+constexpr uint32_t kFillModeCount = 3;
+
+// How points are drawn (kFeature3PointSize; OpenGL's point rasterization without antialiasing, Direct3D 9's point size and point sprites). Without `enable` a point is the one pixel its
+// position falls in, as Direct3D 10+ draws it. With it a point of size s (the last stage's ShaderIo::point_size when its module writes one, else `size`, clamped to min_size ..
+// max_size and then to 1 .. kMaxPointSize) is the square of side s centred on the vertex: it covers every pixel whose centre lies inside the square (a centre on its left or top edge
+// is inside, on its right or bottom edge outside), each such pixel - every sample of it - is shaded once with every varying the vertex's, and FragmentContext::point_x / point_y say
+// where in the square the pixel's centre is (OpenGL's gl_PointCoord; lower_left: y runs up from the bottom, GL_POINT_SPRITE_COORD_ORIGIN GL_LOWER_LEFT).
+constexpr float kMaxPointSize = 256.0f;
+struct PointState {
+  bool enable = false;
+  bool lower_left = false;
+  float size = 1.0f;
+  float min_size = 0.0f, max_size = kMaxPointSize;
+  // The size a point of the size `size` the shader or the pipeline gave is drawn with.
+  float clamp(float s) const {
+    s = s > min_size ? s : min_size;
+    s = s < max_size ? s : max_size;
+    s = s > 1.0f ? s : 1.0f;
+    return s < kMaxPointSize ? s : kMaxPointSize;   // (a NaN of the shader takes min_size: the first comparison does not hold)
+  }
+};
 
 // Depth bias (kFeature2RasterizerState), as Direct3D 10+ defines it: what is added to the depth of every fragment of a triangle is
 //   bias = constant * r + slope * max(|dz/dx|, |dz/dy|)   (the slope of the triangle's window-space depth, per pixel)
@@ -1192,6 +1224,15 @@ struct GraphicsPipelineDesc {
   // passes of single-sample images and with no depth or stencil test or write, multisample and alpha_to_coverage off (Direct3D's rules for it); lines and points are drawn as without it
   // (aliased lines cover all of a pixel or none of it; the quadrilateral ones are triangles and take it).
   uint32_t forced_samples = 0;
+  // kFeature3ProvokingVertexLast: a flat (nointerpolation) varying takes the value of the primitive's last vertex - OpenGL's provoking vertex, Vulkan's
+  // VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT - instead of its first (Direct3D's leading vertex). The primitives are those of the list the device draws: a strip or fan the kernel expanded
+  // gives each triangle its vertices in the order that makes this OpenGL's provoking vertex of the strip's or fan's triangle (Topology, CommandStream.hpp).
+  bool provoking_last = false;
+  // kFeature3SeparateFillModes: back faces filled as back_fill_mode, front faces as fill_mode (OpenGL's glPolygonMode with GL_FRONT and GL_BACK apart). Without it both are fill_mode.
+  bool separate_back_fill = false;
+  FillMode back_fill_mode = FillMode::Solid;
+  // kFeature3PointSize: how points are drawn - PointList draws, FillMode::Point and a geometry or domain shader's points (PointState).
+  PointState points;
 };
 
 class IPipeline {
@@ -1209,7 +1250,7 @@ class IPipeline {
 
 enum class IndexType : uint8_t { Uint16, Uint32 };
 
-// What the vertices of a draw make (set_primitive_topology, DeviceFeature kFeatureLines for anything but triangles). Lines and points are one pixel wide.
+// What the vertices of a draw make (set_primitive_topology, DeviceFeature kFeatureLines for anything but triangles). Lines are one pixel wide (LineMode), points one pixel unless the pipeline sizes them (PointState).
 enum class ResolveMode : uint8_t { Average, Sample0, Min, Max };
 enum class QueryKind : uint8_t { Occlusion, OcclusionPredicate, IaVertices, IaPrimitives, VsInvocations, PsInvocations, Timestamp, SoPrimitivesWritten, SoPrimitivesNeeded, TimestampFrequency, TimestampDisjoint,
                                  PipelineStatistics };
@@ -1571,6 +1612,14 @@ enum DeviceFeature3 : uint32_t {
   // With kFeature2ShadingRate: the device's coarse pixels stop at 2x2 - the 2x4, 4x2 and 4x4 rates are made 2x2 (Direct3D's AdditionalShadingRatesSupported FALSE; the
   // Venus device on hosts such as RADV whose fragment sizes end there). Without it a device that has the feature takes every rate.
   kFeature3CoarsePixels2x2Only = 1u << 23,
+  // The rasterizer state of OpenGL (bits 28-31, the high end of the range, apart from the ones other work is adding): GraphicsPipelineDesc::provoking_last (flat varyings take the
+  // primitive's last vertex), GraphicsPipelineDesc::points (sized points, the size from the shader - ShaderModuleDesc::writes_point_size - or the pipeline, point sprite coordinates:
+  // FragmentContext::point_x / point_y), FillMode::Point (PolygonModes), and front and back faces filled apart (SeparateFillModes: GraphicsPipelineDesc::separate_back_fill - an OpenGL
+  // core profile host, virgl's, has one glPolygonMode for both).
+  kFeature3SeparateFillModes = 1u << 28,
+  kFeature3ProvokingVertexLast = 1u << 29,
+  kFeature3PointSize = 1u << 30,
+  kFeature3PolygonModes = 1u << 31,
 };
 // The sizes of the CPU renderer's waves (D3D12_FEATURE_DATA_D3D12_OPTIONS1 WaveLaneCountMin / Max): a pixel shader's quad, a compute shader's 32 lanes.
 constexpr uint32_t kWaveLanesPixel = 4, kWaveLanesCompute = 32, kWaveLanesOther = 4;

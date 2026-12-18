@@ -1086,7 +1086,10 @@ uint32_t VenusCommands::constants_offset(bool* ok, uint32_t rows) {
   // ImageDesc::centre_samples, the pass's unless positions were set for its count)
   uint32_t centred = centre_pass() && !positions_set() ? 1u << kRasterizerCentreBit : 0u;
   for (uint32_t u = 0; u < kMaxTextureUnits; ++u) centred |= uint32_t{textures_[u].image && textures_[u].image->desc().centre_samples} << u;
-  const uint32_t raster_row[4] = {samples, centred, 0, 0};
+  // (z and w: the bound pipeline's least and greatest point size - at least 1, as PointState::clamp -, which a text that writes a point size clamps it to)
+  const PointState* points = pipeline_ ? &pipeline_->desc().points : nullptr;
+  const float least = points && points->min_size > 1.0f ? points->min_size : 1.0f, most = points && points->max_size > 1.0f ? points->max_size : 1.0f;
+  const uint32_t raster_row[4] = {samples, centred, __builtin_bit_cast(uint32_t, least), __builtin_bit_cast(uint32_t, most)};
   (void)block.subview(uint64_t{kRasterizerRegister} * 16, 16).copy_from(ConstByteView(reinterpret_cast<const uint8_t*>(raster_row), 16));   // (an unsigned integer's bits)
   // (the system row: the view of view instancing - SV_ViewID - and what is added to the primitives' viewport and layer, as 32-bit unsigned numbers)
   ByteWriter system(block.subview(uint64_t{kVenusSystemRow} * 16, 16));

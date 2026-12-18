@@ -76,7 +76,7 @@ enum Decoration : uint32_t {
 
 enum BuiltIn : uint32_t {
   BiPosition = 0, BiPointSize = 1, BiClipDistance = 3, BiPrimitiveId = 7, BiInvocationId = 8, BiLayer = 9, BiViewportIndex = 10, BiTessLevelOuter = 11,
-  BiTessLevelInner = 12, BiTessCoord = 13, BiPatchVertices = 14, BiFragCoord = 15, BiFrontFacing = 17, BiSampleId = 18, BiSamplePosition = 19, BiSampleMask = 20,
+  BiTessLevelInner = 12, BiTessCoord = 13, BiPatchVertices = 14, BiFragCoord = 15, BiPointCoord = 16, BiFrontFacing = 17, BiSampleId = 18, BiSamplePosition = 19, BiSampleMask = 20,
   BiFragDepth = 22, BiHelperInvocation = 23, BiNumWorkgroups = 24, BiWorkgroupId = 26, BiLocalInvocationId = 27, BiGlobalInvocationId = 28,
   BiLocalInvocationIndex = 29, BiVertexIndex = 42, BiInstanceIndex = 43, BiBaseVertex = 4424, BiBaseInstance = 4425,
   BiPrimitiveShadingRateKHR = 4432, BiShadingRateKHR = 4444, BiBaryCoordKHR = 5286, BiBaryCoordNoPerspKHR = 5287,

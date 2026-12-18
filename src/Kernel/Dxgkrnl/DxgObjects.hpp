@@ -142,6 +142,8 @@ class PipelineObject {
   // The geometry shader's input (a draw must make triangles, lines or points to match), if the pipeline has one.
   // Does the pipeline blend (any target)? Draws into integer targets must not.
   bool blends() const { return blends_; }
+  // Flat varyings take the last vertex of a primitive (PipelineDesc::provoking_last): a strip or fan is expanded in the order that makes OpenGL's provoking vertex the last one.
+  bool provoking_last() const { return provoking_last_; }
   bool has_geometry() const { return static_cast<bool>(geometry_); }
   // Tessellation: the pipeline has a hull and a domain shader, which take patches of this many control points.
   bool has_tessellation() const { return static_cast<bool>(hull_); }
@@ -178,6 +180,7 @@ class PipelineObject {
   uint32_t stream_output_buffers_ = 0;
   bool compute_ = false;
   bool blends_ = false;
+  bool provoking_last_ = false;
   SharedPointer<ShaderObject> geometry_, hull_, domain_;
   uint32_t tess_input_points_ = 0;
   graphics::GeometryPrimitive geometry_input_ = graphics::GeometryPrimitive::Triangle;

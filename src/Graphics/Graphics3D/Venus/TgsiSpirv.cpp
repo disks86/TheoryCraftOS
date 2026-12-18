@@ -38,6 +38,7 @@ enum class IoKind : uint8_t {
   Color,           // a fragment colour (location semantic_index)
   TessOuter, TessInner, Patch, InvocationId, VertexId, InstanceId, TessCoord, BlockId, ThreadId, GridSize, BlockSize, VerticesIn, Helper,
   ViewIndex,       // SV VIEWINDEX: the constants' system row (view instancing as a loop of draws)
+  PointCoord,      // PCOORD: the place in a point (gl_PointCoord, vec2)
   Barycentric,     // BaryCoordKHR / BaryCoordNoPerspKHR (a vec3)
   ShadingRate,     // a fragment's ShadingRateKHR, or a vertex or geometry shader's PrimitiveShadingRateKHR
 };
@@ -528,6 +529,11 @@ bool Compiler::declare_input(const Declaration& d) {
         b_.extension("SPV_KHR_fragment_shading_rate");
         io.kind = IoKind::ShadingRate, io.type = i_, io.value = ValueType::Sint;
         io.var = make_io(Input, i_, 0, 0, BiShadingRateKHR, true);
+        break;
+      case Semantic::Pcoord:
+        if (p_.stage != Stage::Fragment) [[unlikely]] return fail("a point coordinate input outside the fragment stage", d.line);
+        io.kind = IoKind::PointCoord, io.type = f2_;
+        io.var = make_io(Input, f2_, 0, 0, BiPointCoord, false);
         break;
       case Semantic::ClipDist:
         io.kind = IoKind::ClipDist, io.type = f_;
@@ -1040,6 +1046,12 @@ uint32_t Compiler::load_input(const Operand& o) {
     }
     case IoKind::Barycentric: return to_bits(load(f3_, io.var), f3_, ValueType::Float, 3);
     case IoKind::ShadingRate: return splat(u4_, bitcast(u_, load(i_, io.var)));
+    case IoKind::PointCoord: {   // (x, y, 0, 0; y from the lower left with point_coord_lower_left)
+      const uint32_t pc = load(f2_, io.var);
+      if (!o_.point_coord_lower_left) return to_bits(pc, f2_, ValueType::Float, 2);
+      const uint32_t x = extract(f_, pc, 0), y = emit(OpFSub, f_, {b_.c_float(1.0f), extract(f_, pc, 1)});
+      return to_bits(emit(OpCompositeConstruct, f2_, {x, y}), f2_, ValueType::Float, 2);
+    }
     default: return fail("an input this compiler does not read"), zero4();
   }
 }
@@ -1229,7 +1241,7 @@ void Compiler::store_output(const Operand& d, uint32_t bits) {
     case IoKind::PointSize: {
       if (!(mask & 1)) break;
       const uint32_t ptr = io.per_vertex ? chain(Output, f_, io.var, {v, b_.c_int(1)}) : chain(Output, f_, io.var, {b_.c_int(1)});
-      store(ptr, bitcast(f_, extract(u_, bits, 0)));
+      store(ptr, o_.ignore_text_point_size ? b_.c_float(o_.point_size) : bitcast(f_, extract(u_, bits, 0)));
       break;
     }
     case IoKind::ClipDist:
@@ -2172,12 +2184,12 @@ void Compiler::write_view_offsets() {
 
 void Compiler::finish_outputs() {
   const bool last = p_.stage == Stage::Vertex || p_.stage == Stage::TessEval;
-  if (last && o_.write_point_size && out_block_ && !out_has_kind(IoKind::PointSize)) store(chain(Output, f_, out_block_, {b_.c_int(1)}), b_.c_float(1.0f));
+  if (last && o_.write_point_size && out_block_ && !out_has_kind(IoKind::PointSize)) store(chain(Output, f_, out_block_, {b_.c_int(1)}), b_.c_float(o_.point_size));
   if (last) write_view_offsets();
 }
 
 void Compiler::emit_vertex(uint32_t stream) {
-  if (o_.write_point_size && out_block_ && !out_has_kind(IoKind::PointSize)) store(chain(Output, f_, out_block_, {b_.c_int(1)}), b_.c_float(1.0f));
+  if (o_.write_point_size && out_block_ && !out_has_kind(IoKind::PointSize)) store(chain(Output, f_, out_block_, {b_.c_int(1)}), b_.c_float(o_.point_size));
   write_view_offsets();
   if (multi_stream_) emit_void(OpEmitStreamVertex, {b_.c_uint(stream)});
   else emit_void(OpEmitVertex, {});

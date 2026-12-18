@@ -109,9 +109,11 @@ enum SysValue : uint8_t { kSysPosition = 0, kSysFrontFacing, kSysPrimitiveId, kS
                         // (Shader Model 6.1+, from the DXIL translator: SV_ViewID of every stage, a pixel shader's SV_Barycentrics - perspective-correct and noperspective - and SV_ShadingRate)
                         kSysViewId, kSysBarycentrics, kSysBarycentricsLinear, kSysShadingRate, kSysHelperLane /* (IsHelperLane: all ones or zero) */,
                         // (a pixel shader's SV_SampleIndex - it then runs for each sample -, SV_Coverage and SV_InnerCoverage: integers)
-                        kSysSampleIndex, kSysCoverage, kSysInnerCoverage, kSysValueCount };
+                        kSysSampleIndex, kSysCoverage, kSysInnerCoverage,
+                        // (a pixel shader's place in the point being drawn: the private kDxbcNamePointCoord input - graphics::FragmentContext::point_x / point_y in x and y -)
+                        kSysPointCoord, kSysValueCount };
 enum AtomicKind : uint8_t { kAtomicAdd = 0, kAtomicAnd, kAtomicOr, kAtomicXor, kAtomicIMax, kAtomicIMin, kAtomicUMax, kAtomicUMin, kAtomicExchange, kAtomicCompareExchange };
-enum Usage : uint8_t { kUsagePosition = 0, kUsageTexCoord = 5, kUsageColor = 10 };
+enum Usage : uint8_t { kUsagePosition = 0, kUsagePointSize = 4, kUsageTexCoord = 5, kUsageColor = 10 };
 enum Modifier : uint8_t { kModNone, kModNeg, kModBias, kModBiasNeg, kModSign, kModSignNeg, kModComp, kModX2, kModX2Neg, kModDz, kModDw, kModAbs, kModAbsNeg, kModNot };
 
 // Temporaries: Direct3D 9 programs have 32 at most; a program made from DXBC (Direct3D 10 and later, the Vulkan driver's translated SPIR-V) up to kMaxTemps. A run sets to zero only
@@ -121,6 +123,7 @@ constexpr uint32_t kMaxD3d9Temps = 32;   // r0 .. r31 of a Direct3D 9 token stre
 constexpr int8_t kSlotNone = -1, kSlotPosition = -2, kSlotLayer = -3;   // (kSlotLayer: a geometry shader's SV_RenderTargetArrayIndex output, a kRastOut register)
 constexpr int8_t kSlotViewport = -4;   // (SV_ViewportArrayIndex, the same way)
 constexpr int8_t kSlotShadingRate = -5;   // (SV_ShadingRate of a vertex or geometry shader, the same way)
+constexpr int8_t kSlotPointSize = -6;     // (the point size of a vertex, geometry or domain shader - Direct3D 9's oPts or PSIZE, DXBC's kDxbcNamePointSize -, a kRastOut register: x)
 
 }  // namespace d3d9
 

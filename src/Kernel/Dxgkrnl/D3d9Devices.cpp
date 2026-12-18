@@ -146,6 +146,8 @@ FragmentKernel D3d9Program::classify_fragment(uint8_t* varying) const {
 NtStatus D3d9Program::emit_svga_tokens(ConstByteView original, List<uint32_t>* out) const {
   const bool vertex = stage_ == graphics::ShaderStage::Vertex;
   if (!(((major_ == 2 || major_ == 3) && minor_ == 0) || (major_ == 1 && (vertex ? minor_ == 1 : minor_ <= 4))) || original.size() < 8 || original.size() % 4) [[unlikely]] return status::kNotSupported;   // (a DXBC program has major 4 or 5)
+  // (a point size - oPts, an output of usage PSIZE: kFeature3PointSize - is not taken: the SVGA3D device draws the pipeline's points of one pixel, which a written size would change)
+  if (writes_point_size_) [[unlikely]] return status::kNotSupported;
   if (!vertex && major_ == 1) {
     // (a ps_1_x stream goes as it is: the device takes the model as it takes the others, and a pixel shader needs no declarations of its own)
     ByteReader all(original);

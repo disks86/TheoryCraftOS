@@ -1593,11 +1593,13 @@ class Adapter::StreamRunner {
   }
 
   // A strip or fan as a list: the triangles (or, for a line strip, the lines) are worked out from the vertex numbers (or the indices) and drawn with a buffer of indices made for
-  // this draw, which lives until the commands run. The winding of every second triangle of a strip is turned so that all face one way.
+  // this draw, which lives until the commands run. The winding of every second triangle of a strip is turned so that all face one way, and each triangle's vertices are in the order
+  // that puts its provoking vertex first or last (the pipeline's provoking_last), where the device takes it from.
   NtStatus draw_expanded(bool indexed, uint32_t count, uint32_t first, int32_t vertex_offset, uint32_t instance_count, uint32_t first_instance) {
     constexpr uint64_t kMaxExpandedIndices = 3u << 20;
     const bool fan = topology_ == Topology::TriangleFan;
     const bool lines = topology_ == Topology::LineStrip;
+    const bool last = pipeline_->provoking_last();
     ByteBuffer out(adapter_.allocator_);
     uint32_t run[3];   // the vertices of the strip so far (for a fan: the first, the previous and the current)
     uint32_t seen = 0;
@@ -1639,11 +1641,15 @@ class Adapter::StreamRunner {
       } else {
         run[0] = run[1], run[1] = run[2], run[2] = v;
       }
-      // (in a strip the triangle at an odd position has its first two vertices swapped, so that all face one way)
+      // The order of a triangle's vertices, Vulkan's (and VK_EXT_provoking_vertex's for the last vertex): a strip's triangle i is i, i + 1, i + 2, and at an odd i it is turned over so
+      // that all face one way - as i, i + 2, i + 1, its first vertex i (Direct3D's leading vertex), or with provoking_last as i + 1, i, i + 2, its last i + 2 (OpenGL's provoking
+      // vertex); a fan's triangle i is i + 1, i + 2, 0 - its first i + 1 -, or with provoking_last 0, i + 1, i + 2 - its last i + 2. (The flat varyings take that vertex's.)
       uint32_t a = run[0], b = run[1], c = run[2];
-      if (!fan && (strip_triangle_ & 1)) {
-        const uint32_t t = a;
-        a = b, b = t;
+      if (fan && !last) {
+        a = run[1], b = run[2], c = run[0];
+      } else if (!fan && (strip_triangle_ & 1)) {
+        if (last) a = run[1], b = run[0];
+        else b = run[2], c = run[1];
       }
       ++strip_triangle_;
       if (emitted + 3 > kMaxExpandedIndices) return kBad;
@@ -3850,7 +3856,8 @@ NtStatus Adapter::create_shader(const ShaderDesc& desc, SharedPointer<ShaderObje
       const NtStatus t = program->emit_tgsi(&text, caps_.max_varyings, &md.tgsi_bindings, caps_.d3d_sample_order, caps_.features2);
       if (t == status::kNoMemory) return t;
       if (t == status::kSuccess) {
-        md.sampler_constants = program->compare_units() != 0 || program->reads_rasterizer();   // (its comparisons read the bound samplers' from the constants, and the rasterizer's samples)
+        // (its comparisons read the bound samplers' from the constants, the rasterizer's samples, and a point size is clamped to the pipeline's range there)
+        md.sampler_constants = program->compare_units() != 0 || program->reads_rasterizer() || program->writes_point_size();
         shader->text_ = allocate_view<uint8_t>(allocator_, text.size() + 1);
         if (shader->text_.empty()) [[unlikely]] return status::kNoMemory;
         for (uint64_t i = 0; i < text.size(); ++i) shader->text_[i] = static_cast<uint8_t>(text[i]);
@@ -3858,6 +3865,7 @@ NtStatus Adapter::create_shader(const ShaderDesc& desc, SharedPointer<ShaderObje
         md.tgsi = text_pointer(shader->text_);
       }
       md.stage = stage;
+      md.writes_point_size = program->writes_point_size();   // (kFeature3PointSize, checked above)
       md.rasterizer_ordered = (program->required_features3() & graphics::kFeature3RasterizerOrderedViews) != 0;   // (its UAVs are rasterizer ordered: the device orders them)
       // The devices without a shader compiler: SVGA3D takes the (rewritten) Direct3D 9 tokens, Intel Gen9 runs a vertex function and one of two fixed pixel kernels.
       if (stage != graphics::ShaderStage::Compute && stage != graphics::ShaderStage::Geometry && stage != graphics::ShaderStage::Hull && stage != graphics::ShaderStage::Domain) {
@@ -4027,14 +4035,26 @@ NtStatus Adapter::create_pipeline(const PipelineDesc& d, const SharedPointer<Sha
     for (const graphics::BlendState& t : d.target_blend) dual_source = dual_source || (t.custom && t.uses_dual_source());
   if (dual_source && !(caps_.features2 & graphics::kFeature2DualSourceBlend)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
   if (dual_source && d.color_target_count != 1) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
-  if (static_cast<uint32_t>(d.logic_op) >= graphics::kLogicOpCount || static_cast<uint32_t>(d.fill_mode) > 1) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
+  if (static_cast<uint32_t>(d.logic_op) >= graphics::kLogicOpCount || static_cast<uint32_t>(d.fill_mode) >= graphics::kFillModeCount || static_cast<uint32_t>(d.back_fill_mode) >= graphics::kFillModeCount) [[unlikely]]
+    return pipeline_refused(status::kInvalidParameter, __LINE__);
   if (d.logic_op_enable && !(caps_.features2 & graphics::kFeature2LogicOps)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
   const graphics::StencilState& back = d.back_stencil;
   if (static_cast<uint32_t>(back.compare) > 7 || static_cast<uint32_t>(back.fail_op) > 7 || static_cast<uint32_t>(back.depth_fail_op) > 7 || static_cast<uint32_t>(back.pass_op) > 7) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
   const graphics::DepthBias& bias = d.depth_bias;
   if ((bias.unorm_bits != 0 && bias.unorm_bits != 16 && bias.unorm_bits != 24) || bias.constant != bias.constant || bias.slope != bias.slope || bias.clamp != bias.clamp) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
-  const bool raster_state = d.fill_mode != graphics::FillMode::Solid || bias.enabled() || !d.depth_clip || d.separate_back_stencil;
+  const bool back_fill = d.separate_back_fill && d.back_fill_mode != d.fill_mode;   // (the back faces filled apart from the front ones)
+  const bool raster_state = d.fill_mode != graphics::FillMode::Solid || back_fill || bias.enabled() || !d.depth_clip || d.separate_back_stencil;
   if (raster_state && !(caps_.features2 & graphics::kFeature2RasterizerState)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+  // (OpenGL's rasterizer state: a point fill or the back faces' own fill mode, flat varyings from the last vertex, sized points - a size and range that are numbers in 0 ..
+  // kMaxPointSize, the least not above the greatest)
+  const bool point_fill = d.fill_mode == graphics::FillMode::Point || (back_fill && d.back_fill_mode == graphics::FillMode::Point);
+  if (point_fill && !(caps_.features3 & graphics::kFeature3PolygonModes)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+  if (back_fill && !(caps_.features3 & graphics::kFeature3SeparateFillModes)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+  if (d.provoking_last && !(caps_.features3 & graphics::kFeature3ProvokingVertexLast)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
+  const graphics::PointState& points = d.points;
+  if (!(points.size >= 0.0f && points.size <= graphics::kMaxPointSize && points.min_size >= 0.0f && points.max_size >= points.min_size && points.max_size <= graphics::kMaxPointSize)) [[unlikely]]
+    return pipeline_refused(status::kInvalidParameter, __LINE__);
+  if (points.enable && !(caps_.features3 & graphics::kFeature3PointSize)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
   if (d.independent_blend && !(caps_.features & graphics::kFeatureIndependentBlend)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
   if ((d.multisample || d.alpha_to_coverage) && !(caps_.features & graphics::kFeatureMultisample)) [[unlikely]] return pipeline_refused(status::kNotSupported, __LINE__);
   if (d.alpha_to_coverage && !d.multisample) [[unlikely]] return pipeline_refused(status::kInvalidParameter, __LINE__);
@@ -4119,6 +4139,10 @@ NtStatus Adapter::create_pipeline(const PipelineDesc& d, const SharedPointer<Sha
   pd.logic_op_enable = d.logic_op_enable;
   pd.logic_op = d.logic_op;
   pd.line_mode = d.line_mode;
+  pd.provoking_last = d.provoking_last;
+  pd.separate_back_fill = back_fill;
+  pd.back_fill_mode = back_fill ? d.back_fill_mode : d.fill_mode;
+  pd.points = points;
 
   SharedPointer<PipelineObject> pipeline = SharedPointer<PipelineObject>::make(allocator_, device_);
   if (!pipeline) [[unlikely]] return status::kNoMemory;
@@ -4130,6 +4154,7 @@ NtStatus Adapter::create_pipeline(const PipelineDesc& d, const SharedPointer<Sha
   pipeline->hull_ = hull;
   pipeline->domain_ = domain;
   if (hull) pipeline->tess_input_points_ = hull->tess_input_points();
+  pipeline->provoking_last_ = d.provoking_last;
   pipeline->blends_ = d.alpha_blend || d.blend.enable || (d.independent_blend && (d.target_blend[0].enable || d.target_blend[1].enable || d.target_blend[2].enable));
   if (geometry) pipeline->geometry_input_ = geometry->geometry_input();
   for (uint32_t e = 0; e < d.stream_output_count; ++e) pipeline->stream_output_buffers_ |= 1u << d.stream_output[e].buffer;

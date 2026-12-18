@@ -206,6 +206,10 @@ D3d9Writer::D D3d9Writer::destination(const Instr::Dst& in) {
       d.type = kTemp, d.number = in.number;
       break;
     case kRastOut:
+      if (in.slot == kSlotPointSize) {   // (the point size: not written out - the SVGA3D device takes no sized points)
+        unsupported_ = true;
+        break;
+      }
       if (sm3_) d.type = kTexCrdOut, d.number = 0;
       else d.type = kRastOut, d.number = 0;
       break;
