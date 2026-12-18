@@ -254,7 +254,9 @@ Value make_dataset(DomBindings::Impl& c, dom::Node* element);
 void css_name_from_js(StringView js, String* out);
 void js_name_from_css(StringView css, String* out);
 // Fires `error` on the window for an uncaught exception in an event handler, hook or timer (text: what the exception said).
-void fire_error_event(DomBindings::Impl& c, StringView text);
+// The error event of the global scope for an error no listener caught. True if a listener cancelled it (window.onerror returned true): it is then not
+// reported in the console.
+bool fire_error_event(DomBindings::Impl& c, StringView text);
 bool hears_keys(DomBindings::Impl& c);
 WheelInterest wheel_interest(DomBindings::Impl& c);
 uint32_t listener_count(DomBindings::Impl& c, JsObject* target, StringView type);

@@ -1332,8 +1332,7 @@ uint32_t media_changed_impl(DomBindings::Impl& c) {
       if (!vm.call(handler, Value::make_object(mql), &event, 1, &ignored)) {
         String text(vm.allocator());
         vm.take_exception(&text);
-        if (c.error_count++ == 0) c.first_error.assign(text.view());
-        fire_error_event(c, text.view());
+        if (!fire_error_event(c, text.view()) && c.error_count++ == 0) c.first_error.assign(text.view());
       }
     }
     Value list;
@@ -1352,8 +1351,7 @@ uint32_t media_changed_impl(DomBindings::Impl& c) {
         if (!vm.call(fn, self, &event, 1, &ignored)) {
           String text(vm.allocator());
           vm.take_exception(&text);
-          if (c.error_count++ == 0) c.first_error.assign(text.view());
-        fire_error_event(c, text.view());
+          if (!fire_error_event(c, text.view()) && c.error_count++ == 0) c.first_error.assign(text.view());
         }
       }
     }

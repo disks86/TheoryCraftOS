@@ -397,8 +397,9 @@ class DomBindings {
   };
   // `result` (optional) gets the value the function returned as text ("" for undefined and null).
   bool call_hook(StringView name, const HookArg* args, uint32_t count, String* result = nullptr);
-  // An error no listener was running for (a script as it starts, a timer): the error event of the global scope.
-  void fire_error(StringView text);
+  // An error no listener was running for (a script as it starts, a timer): the error event of the global scope. True if it was cancelled (window.onerror
+  // returned true, or a listener called preventDefault()): the error is then not reported.
+  [[nodiscard]] bool fire_error(StringView text);
   // The same, as a task of its own: it runs when the event loop gets to it (the next timer turn), not now.
   void schedule_hook(StringView name, const HookArg* args, uint32_t count);
 

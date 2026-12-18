@@ -289,9 +289,9 @@ bool DomBindings::call_hook(StringView name, const HookArg* args, uint32_t count
   if (!ok) {
     String text(vm_.allocator());
     vm_.take_exception(&text);
-    if (c.error_count++ == 0) c.first_error.assign(text.view());
-        bind::fire_error_event(c, text.view());
-    if (vm_.host()) {
+    const bool handled = bind::fire_error_event(c, text.view());
+    if (!handled && c.error_count++ == 0) c.first_error.assign(text.view());
+    if (!handled && vm_.host()) {
       String line(vm_.allocator());
       line.append("Uncaught ");
       line.append(text.view());
@@ -338,7 +338,7 @@ WheelInterest DomBindings::wheel_interest() { return bind::wheel_interest(*impl_
 bool DomBindings::hears_keys() { return bind::hears_keys(*impl_); }
 void DomBindings::own_key_listeners() { impl_->own_keydown = bind::listener_count(*impl_, impl_->vm.global(), "keydown"); }
 
-void DomBindings::fire_error(StringView text) { bind::fire_error_event(*impl_, text); }
+bool DomBindings::fire_error(StringView text) { return bind::fire_error_event(*impl_, text); }
 
 uint32_t DomBindings::errors() const { return impl_->error_count; }
 

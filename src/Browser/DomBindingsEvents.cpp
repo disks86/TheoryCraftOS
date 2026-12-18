@@ -27,25 +27,26 @@
 namespace browser {
 namespace bind {
 
-void fire_error_event(DomBindings::Impl& c, StringView text) {
+bool fire_error_event(DomBindings::Impl& c, StringView text) {
   if (c.in_error_event) {   // (an error of a listener of the error event is not told to the scope again; a worker's goes on to its Worker object)
     if (c.host.worker_scope()) c.host.worker_scope_fail(text, false, StringView());
-    return;
+    return false;
   }
   Vm& vm = c.vm;
   Value hook;
-  if (!vm.get_named(Value::make_object(vm.global()), "__window_error", &hook) || !Vm::is_callable(hook)) return;
+  if (!vm.get_named(Value::make_object(vm.global()), "__window_error", &hook) || !Vm::is_callable(hook)) return false;
   c.in_error_event = true;
   // (the hook is given the text and what was thrown, which the engine keeps alive until the call has it)
   const Value hook_args[2] = {Value::make_string(vm.new_string(text)), vm.taken_exception()};
-  Value ignored;
-  const bool called = vm.call(hook, Value(), hook_args, 2, &ignored);
+  Value cancelled;   // (the hook answers whether the event was cancelled)
+  const bool called = vm.call(hook, Value(), hook_args, 2, &cancelled);
   if (!called) {
     String dropped(vm.allocator());
     vm.take_exception(&dropped);
   }
   vm.forget_taken_exception();
   c.in_error_event = false;
+  return called && cancelled.is_bool() && Vm::to_boolean(cancelled);
 }
 
 namespace {
@@ -337,8 +338,8 @@ void report_error(DomBindings::Impl& c, StringView what) {
   Vm& vm = c.vm;
   String text(vm.allocator());
   vm.take_exception(&text);
+  if (fire_error_event(c, text.view())) return;   // (window.onerror returned true: handled, not reported)
   if (c.error_count++ == 0) c.first_error.assign(text.view());
-  fire_error_event(c, text.view());
   if (vm.host()) {
     String line(vm.allocator());
     line.append("Uncaught ");
@@ -1195,8 +1196,7 @@ void DomBindings::activate(dom::Node* node) {
           if (!vm_.call(fn, Value::make_object(vm_.global()), nullptr, 0, &ignored)) {
             String text(vm_.allocator());
             vm_.take_exception(&text);
-            if (c.error_count++ == 0) c.first_error.assign(text.view());
-            fire_error_event(c, text.view());
+            if (!fire_error_event(c, text.view()) && c.error_count++ == 0) c.first_error.assign(text.view());
           }
         }
         vm_.release_collector();

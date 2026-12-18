@@ -4050,7 +4050,7 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
   });
   hide(g, '__window_error', function (text, thrown) {
     var e = new ErrorEvent('error', { cancelable: true, message: String(text), filename: String(g.location && g.location.href || ''), lineno: 0, colno: 0, error: thrown === undefined ? null : thrown });
-    g.dispatchEvent(e);
+    return !g.dispatchEvent(e);   // (cancelled: window.onerror returned true, and the error is not reported)
   });
   var idleHandles = {}, idleNext = 1;
   hide(g, 'requestIdleCallback', function (callback, options) {
@@ -11894,8 +11894,9 @@ const char kWorkerPrelude[] = R"JSPRELUDE((function (g) {
     var go = true;
     try { go = g.dispatchEvent(e); } catch (x) { }
     if (go) unhandled(message, where);
+    return !go;
   };
-  hide(g, '__window_error', function (text, thrown) { raise(text, thrown); });
+  hide(g, '__window_error', function (text, thrown) { return raise(text, thrown); });
   hide(g, 'reportError', function reportError(error) {
     if (arguments.length < 1) throw new TypeError("Failed to execute 'reportError' on 'WorkerGlobalScope': 1 argument required, but only 0 present.");
     raise('Uncaught ' + (error && error.name !== undefined && error.message !== undefined ? error.name + ': ' + error.message : String(error)), error);

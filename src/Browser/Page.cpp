@@ -5122,15 +5122,15 @@ void Page::run_dedicated_worker(StringView source, bool module) {
 // An error of a script that no listener was running for (a script as it starts, a timer): an error event of the window (window.onerror). In a worker it is
 // one of the scope, and then of the Worker object in the page.
 void Page::script_error(StringView text) {
-  note_error(text);
-  if (bindings_) {
+  if (bindings_ && engine_) {
     script::Vm& vm = engine_->vm();
     if (vm.halted()) {   // (a script that was stopped for running too long: the scope can hear of it once the engine is usable again)
       vm.recover();
       vm.reset_instruction_count();
     }
-    bindings_->fire_error(text);
+    if (bindings_->fire_error(text)) return;   // (window.onerror returned true: the page handled it, and it is not reported)
   }
+  note_error(text);
 }
 
 bool Page::worker_runtime_closed() const { return worker_runtime_ && worker_runtime_->closed; }

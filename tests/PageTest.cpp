@@ -1153,7 +1153,13 @@ static void test_event_handler_properties() {
            "console.log(window.dispatchEvent(ev), ev.defaultPrevented); window.onerror = function (e) { return true }; var plain = new Event('error', { cancelable: true }); window.dispatchEvent(plain); console.log(plain.defaultPrevented)",
            "onerror m f 3 4 x true | false true | false"));
   CHECK(is("<html><body><script>window.onerror = function (m, s, l, c, e) { console.log('onerror', typeof m, typeof s, typeof l, e instanceof Error, e.message) }</script><script>throw new Error('late')</script></body></html>",
-           "script error: Error: late | onerror string string number true late"));
+           "onerror string string number true late | script error: Error: late"));
+  // returning true handles it: the error is not reported in the console (a script's, a listener's, a timer's), nor one that a listener of `error` cancelled
+  CHECK(is("<html><body><script>window.onerror = function (m) { console.log('handled', m); return true }</script><script>throw new Error('late')</script>"
+           "<script>document.body.addEventListener('x', function () { throw new TypeError('in listener') }); document.body.dispatchEvent(new Event('x')); console.log('after')</script></body></html>",
+           "handled Error: late | handled TypeError: in listener | after"));
+  CHECK(is("<html><body><script>addEventListener('error', function (e) { e.preventDefault() })</script><script>null.x</script><script>console.log('on')</script></body></html>", "on"));
+  CHECK(is("<html><body><script>window.onerror = function () { return false }</script><script>throw new Error('told')</script></body></html>", "script error: Error: told"));
   CHECK(js("", "document.body.onerror = function () { }; console.log(window.onerror === document.body.onerror, document.body.onclick === window.onclick); document.body.onclick = function () { }; console.log(window.onclick === null)", "true true | true"));
   // the document's handlers
   CHECK(js("<p id=p>x</p>", "var log = []; document.onclick = function (e) { log.push('doc ' + (this === document)) }; document.getElementById('p').click(); document.onclick = 7; console.log(log.join(), document.onclick)", "doc true null"));
