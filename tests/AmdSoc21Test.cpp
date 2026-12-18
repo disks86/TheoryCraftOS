@@ -204,6 +204,10 @@ struct FakeGpu final : IVcnRegisters {
   uint64_t cur_eop = 0;
   uint32_t user_resets = 0, removes_of_halted = 0;
   uint32_t user_adds = 0, user_removes = 0, tlb_flushes = 0, mm_vmid_flushes = 0, faults = 0, walks = 0;
+  uint32_t draws = 0, draw_errors = 0, gfx_acquires = 0, instances = 0;
+  bool draw_hung = false, hang_draws = false, stats_started = false;
+  uint32_t pipeline_stats[14] = {};   // hang_draws: every draw hangs the pipe (no fence)
+  uint32_t draw_color = 0xFF0000FFu;   // what the fake's pixel shader writes (changed to show the test checks the pixels)
   bool skip_flush_effect = false;   // a VMID flush is acknowledged but drops nothing (to show the test needs it)
   // The HQD registers are banked per queue. `regs` holds the bank of the queue the RLC names as the KIQ; the other KIQ candidate's (the MEC's
   // or the MES's pipe 1) are kept here and swapped in when RLC_CP_SCHEDULERS changes.
@@ -212,6 +216,7 @@ struct FakeGpu final : IVcnRegisters {
   uint32_t sched_maps = 0, hw_resources = 0, hw_resources1 = 0, mes_queries = 0, mes_adds = 0, mes_removes = 0, mes_set_resources = 0;
   std::vector<uint32_t> sh = std::vector<uint32_t>(0x400, 0);
   std::vector<uint32_t> context = std::vector<uint32_t>(0x400, 0);   // SET_CONTEXT_REG's registers, from 0xa000
+  std::vector<uint32_t> cleared_context;                              // `context` at the gfx ring's CLEAR_STATE
   int errors = 0;
 
   FakeGpu(std::vector<uint8_t>& m, uint64_t mc) : memory(m), window_mc(mc) {
@@ -259,13 +264,43 @@ struct FakeGpu final : IVcnRegisters {
         case 0x28:   // CONTEXT_CONTROL
           if (count != 1 || body[0] != 0x80000000u || body[1] != 0x80000000u) ++errors;
           break;
-        case 0x69:   // SET_CONTEXT_REG
-          if (!in_preamble || body[0] + count > context.size()) { ++errors; break; }
+        case 0x69:   // SET_CONTEXT_REG (the clear state in the preamble, then a draw's state)
+          if (body[0] + count > context.size()) { ++errors; break; }
           for (uint32_t i = 0; i < count; ++i) context[body[0] + i] = body[1 + i];
-          context_registers += count;
+          if (in_preamble) context_registers += count;
+          break;
+        case 0x76:   // SET_SH_REG
+          if (body[0] + count > sh.size()) { ++errors; break; }
+          for (uint32_t i = 0; i < count; ++i) sh[body[0] + i] = body[1 + i];
+          break;
+        case 0x58:   // ACQUIRE_MEM
+          if (count != 6 || body[1] != 0xFFFFFFFFu || body[6] != 0xC3B1u) ++errors;
+          ++gfx_acquires;
+          break;
+        case 0x46:   // EVENT_WRITE: the pipeline statistics (started, then sampled before and after the draw)
+          if (count == 0 && body[0] == 25) {
+            stats_started = true;
+          } else if (count == 2 && body[0] == (30u | 2u << 8) && stats_started) {
+            const uint64_t at = body[1] | uint64_t{body[2]} << 32;
+            for (uint32_t i = 0; i < 14; ++i) { set_mem32(at + i * 8, pipeline_stats[i]); set_mem32(at + i * 8 + 4, 0); }
+          } else {
+            ++errors;
+          }
+          break;
+        case 0x2F:   // NUM_INSTANCES
+          instances = body[0];
+          break;
+        case 0x2D:   // DRAW_INDEX_AUTO
+          if (count != 1 || body[1] != 2 || instances != 1) { ++errors; break; }
+          draw(body[0]);
+          break;
+        case 0x49:   // RELEASE_MEM: the fence once the draw is done (a hung draw never gets there)
+          if (count != 6 || (body[0] & 0xFF) != 0x14 || !(body[0] & (1u << 21)) || (body[1] >> 29) != 1) { ++errors; break; }
+          if (!draw_hung) set_mem32(body[2] | uint64_t{body[3]} << 32, body[4]);
           break;
         case 0x12:   // CLEAR_STATE
           ++(pipe ? clear_states1 : clear_states);
+          if (pipe == 0) cleared_context = context;   // what the clear state left (the draw's state comes after)
           break;
         case 0x79:   // SET_UCONFIG_REG: registers from 0xc000
           for (uint32_t i = 0; i < count; ++i) regs[0xc000 + body[0] + i] = body[1 + i];
@@ -275,6 +310,89 @@ struct FakeGpu final : IVcnRegisters {
     }
     if (mem32(q.wptr_addr) != static_cast<uint32_t>(wptr)) ++errors;   // the memory copy agrees with what was handed over
     set_mem32(q.rptr_addr, static_cast<uint32_t>(cp_rptr));
+  }
+  // The draw (DRAW_INDEX_AUTO on the gfx ring): the state graphics 11.5 needs for a passthrough NGG vertex shader and a pixel shader into a
+  // linear RGBA8 target, each checked; then the triangle rasterised as the hardware would from the viewport and the shaders. The shaders are
+  // recognised, not run: a vertex shader that exports a primitive and position 0 is taken to give the test's triangle, a pixel shader that
+  // exports four 32-bit components to MRT 0, opaque red.
+  uint32_t ureg(uint32_t address) const { return regs[0xc000 + (address - 0x30000) / 4]; }
+  uint32_t creg(uint32_t address) const { return context[(address - 0x28000) / 4]; }
+  uint32_t sreg(uint32_t address) const { return sh[(address - 0xB000) / 4]; }
+  bool shader_has(uint64_t mc, uint32_t word) {
+    for (uint32_t i = 0; i < 64; ++i) {
+      const uint32_t w = mem32(mc + i * 4);
+      if (w == word) return true;
+      if (w == 0xbfb00000u) return false;   // s_endpgm
+    }
+    return false;
+  }
+  void draw(uint32_t vertices) {
+    ++draws;
+    if (hang_draws) { draw_hung = true; return; }
+    auto need = [&](bool ok, const char* what) {
+      if (!ok) { ++errors; ++draw_errors; printf("  draw: %s\n", what); }
+      return ok;
+    };
+    bool ok = need(vertices == 3 && ureg(0x30908) == 4, "a triangle list of three vertices");
+    ok &= need(creg(0x28B54) == 0x06412010u, "VGT_SHADER_STAGES_EN: real ES, primitive generator, wave32, passthrough without messages");
+    ok &= need(ureg(0x3096C) == 0x1F810080u, "GE_CNTL");
+    ok &= need(ureg(0x30998) == 2, "VGT_GS_OUT_PRIM_TYPE triangles");
+    ok &= need(creg(0x286C4) == 0x80 && creg(0x2870C) == 4, "no parameter exports, position 0 with four components");
+    ok &= need(ureg(0x31118) != 0 && (ureg(0x3111C) & 0xFF) == 7 && (ureg(0x3111C) >> 16 & 1), "the attribute ring: 512 KiB an engine, big pages");
+    // The hardware hangs a pixel shader with no input enabled (si_shader_ps: "otherwise we hang the GPU").
+    if (!need((creg(0x286CC) & 0x7F) != 0 && (creg(0x286D0) & 0x7F) != 0, "a pixel shader input enabled")) { draw_hung = true; return; }
+    ok &= need(creg(0x286D8) == 1u << 15, "SPI_PS_IN_CONTROL: wave32, no interpolants");
+    ok &= need((creg(0x28714) & 0xF) == 9 && creg(0x28754) == 0, "MRT 0 exported as 32-bit ABGR, not converted");
+    ok &= need(creg(0x28C70) == (10u | 1u << 15 | 1u << 17), "CB_COLOR0_INFO: 8_8_8_8 unorm");
+    ok &= need(creg(0x28EE0) == 1u << 24, "CB_COLOR0_ATTRIB3: linear 2D");
+    ok &= need(creg(0x28040) == 0 && creg(0x28044) == 0 && creg(0x28800) == 0, "no depth or stencil");
+    ok &= need((creg(0x28238) & 0xF) == 0xF && (creg(0x2823C) & 0xF) == 0xF && (creg(0x28808) >> 4 & 7) == 1, "colour writes on");
+    ok &= need((creg(0x28818) & 0x43F) == 0x43F, "PA_CL_VTE_CNTL: the viewport transform on");
+    ok &= need((sreg(0xB228) & 0x3F) == 1 && (sreg(0xB22C) & 0x3E) == 2u << 1, "the vertex shader's resources (16 VGPRs, two user SGPRs)");
+    ok &= need((sreg(0xB02C) & 0x3E) == 2u << 1, "the pixel shader's two user SGPRs");
+    const uint64_t vs = uint64_t{sreg(0xB320)} << 8 | uint64_t{sreg(0xB324)} << 40;
+    const uint64_t ps = uint64_t{sreg(0xB020)} << 8 | uint64_t{sreg(0xB024)} << 40;
+    ok &= need(shader_has(vs, 0xf8000941u) && shader_has(vs, 0xf80008cfu), "an NGG vertex shader exporting a primitive and position 0");
+    // (the hardware starts an NGG wave without EXEC set: a shader that does not set it draws nothing, as the first run on the machine did)
+    ok &= need(shader_has(vs, 0xbefe00c1u), "the vertex shader sets EXEC to every lane");
+    const bool red = need(shader_has(ps, 0xf800080fu) && shader_has(ps, 0x7e0002f2u), "a pixel shader exporting MRT 0");
+    if (!ok || !red) return;
+    // What the shaders store: each vertex lane its inputs at the VS's user SGPRs, the pixel shader its flag at its own.
+    const uint64_t lanes = sreg(0xB230) | uint64_t{sreg(0xB234)} << 32, flag = sreg(0xB030) | uint64_t{sreg(0xB034)} << 32;
+    for (uint32_t lane = 0; lane < 3; ++lane) {
+      const uint32_t in[4] = {lane, lane == 0 ? (0u | 1u << 10 | 2u << 20) : 0u, 3u << 12 | 1u << 22, 3u | 1u << 8};
+      for (uint32_t i = 0; i < 4; ++i) set_mem32(lanes + lane * 16 + i * 4, in[i]);
+    }
+    uint32_t pixels = 0;
+    const uint64_t target = uint64_t{creg(0x28C60)} << 8 | uint64_t{creg(0x28E40)} << 40;
+    const uint32_t attrib2 = creg(0x28EC0), height = (attrib2 & 0x3FFF) + 1, pitch = (attrib2 >> 14 & 0x3FFF) + 1;
+    if (!need(pitch % 64 == 0, "a linear RGBA8 pitch of whole 64 pixels")) return;
+    const uint32_t br = creg(0x28208), sx = br & 0x7FFF, sy = br >> 16 & 0x7FFF;
+    auto f = [&](uint32_t a) { float v; uint32_t w = creg(a); memcpy(&v, &w, 4); return v; };
+    const float xs = f(0x2843C), xo = f(0x28440), ys = f(0x28444), yo = f(0x28448);
+    const float ndc[3][2] = {{-0.5f, -0.5f}, {0.5f, -0.5f}, {0.0f, 0.5f}};
+    float v[3][2];
+    for (int i = 0; i < 3; ++i) { v[i][0] = ndc[i][0] * xs + xo; v[i][1] = ndc[i][1] * ys + yo; }
+    for (uint32_t y = 0; y < height && y < sy; ++y) {
+      for (uint32_t x = 0; x < pitch && x < sx; ++x) {
+        const float px = x + 0.5f, py = y + 0.5f;
+        float e[3];
+        for (int i = 0; i < 3; ++i) {
+          const float* a = v[i];
+          const float* b = v[(i + 1) % 3];
+          e[i] = (b[0] - a[0]) * (py - a[1]) - (b[1] - a[1]) * (px - a[0]);
+        }
+        const bool in = (e[0] >= 0 && e[1] >= 0 && e[2] >= 0) || (e[0] <= 0 && e[1] <= 0 && e[2] <= 0);   // no culling: either winding
+        if (in) set_mem32(target + (uint64_t{y} * pitch + x) * 4, draw_color);
+        pixels += in;
+      }
+    }
+    set_mem32(flag, 0x1234);
+    pipeline_stats[0] += pixels;   // PS invocations, then clipper primitives and invocations, VS and GS invocations, GS primitives, IA
+    pipeline_stats[1] += 1;
+    pipeline_stats[2] += 1;
+    pipeline_stats[6] += 1;
+    pipeline_stats[7] += 3;
   }
   // GRBM_GFX_CNTL's selection.
   uint32_t selected() const { return regs[gc(Rings::kGrbmGfxCntl)]; }
@@ -1111,12 +1229,13 @@ static void test_bring_up(const Files& f) {
   CHECK(rig.gpu.clear_states == 1 && rig.gpu.context_registers == gfx11_clear_state::kRegisterCount + 1);
   bool defaults = true;
   for (const gfx11_clear_state::Extent& e : gfx11_clear_state::kExtents)
-    for (uint32_t i = 0; i < e.count; ++i) defaults &= rig.gpu.context[e.first_register - 0xa000 + i] == e.values[i];
-  CHECK(defaults && rig.gpu.context[0xd7] == 0);   // (PA_SC_TILE_STEERING_OVERRIDE)
-  CHECK(rig.gpu.context[0x2a0 - 0] == gfx11_clear_state::kContext5[0]);
+    for (uint32_t i = 0; i < e.count; ++i) defaults &= rig.gpu.cleared_context[e.first_register - 0xa000 + i] == e.values[i];
+  CHECK(defaults && rig.gpu.cleared_context[0xd7] == 0);   // (PA_SC_TILE_STEERING_OVERRIDE)
+  CHECK(rig.gpu.cleared_context[0x2a0 - 0] == gfx11_clear_state::kContext5[0]);
   // The ring tests: the scratch register through the CP, a dword through SDMA, and both read pointers written back (padded to the fetch size).
   CHECK(rig.gpu.regs[gc(Rings::kScratchReg0)] == Rings::kTestValue && r.gfx.value == Rings::kTestValue);
-  CHECK(r.gfx.written_back == rig.gpu.cp0_rptr && r.gfx.written_back % 256 == 0 && r.gfx.written_back == 1280);
+  // (Then the draw test's packets on the same ring: 512 dwords once padded.)
+  CHECK(r.gfx.written_back % 256 == 0 && r.gfx.written_back == 1280 && rig.gpu.cp0_rptr == 1280 + 512 && r.draw.packets_dwords == 512);
   CHECK(r.sdma.value == Rings::kTestValue && rig.gpu.sdma_writes == 1 && r.sdma.written_back == 16);
   // Ring 1 on pipe 1: CLEAR_STATE alone, as amdgpu sends it; the constants of gfx_v11_0_constants_init.
   CHECK(rig.gpu.clear_states1 == 1 && rig.gpu.cp1_rptr == 256 && r.gfx.hqd_active == 3);
@@ -1262,6 +1381,40 @@ static void test_gpu_vm() {
   CHECK(pool.give_back(pages[3]) && pool.take().physical == pages[3].physical && rig.carve.read32(pages[3], 0) == 0);
 }
 
+// A triangle through the NGG pipeline on the gfx ring (AmdGfx11Rings::test_draw), after every other test.
+static void test_draw(const Files& f) {
+  auto run = [&](auto setup, auto check) {
+    Rig rig;
+    setup(rig.gpu);
+    AmdGfx11Device device(rig.gpu, 0x20000, rig.table, rig.carve, &rig.clock);
+    const AmdGfx11Device::Report r = device.start(f.views(), view(f.toc), kVram);
+    check(r, rig.gpu);
+    device.stop();
+  };
+  run([](FakeGpu&) {}, [](const AmdGfx11Device::Report& r, FakeGpu& gpu) {
+    const auto& d = r.draw;
+    CHECK(r.step == AmdGfx11Device::Step::Done && r.draw_tried && d.step == Rings::DrawStep::Done && gpu.errors == 0 && gpu.draw_errors == 0);
+    // A triangle 32 pixels wide and 32 high in the 64 by 64 target: about 512 pixels, the centre among them.
+    CHECK(gpu.draws == 1 && gpu.gfx_acquires == 1 && d.drawn > 480 && d.drawn < 544 && d.inside > 400 && d.wrong == 0 && d.center == 0xFF0000FFu);
+    CHECK(d.fence == 0x5EED0001u && d.packets_dwords == 512);
+    // What the shaders stored and the statistics are reported.
+    CHECK(d.ps_flag == 0x1234 && d.vs_lanes[1][0] == 1 && d.vs_lanes[2][0] == 2 && d.vs_lanes[0][3] == (3u | 1u << 8));
+    CHECK(d.stats[0] == d.drawn && d.stats[1] == 1 && d.stats[2] == 1 && d.stats[6] == 1 && d.stats[7] == 3);
+  });
+  // The pixels come out in another colour: every inside pixel is wrong, and the report says where the first was.
+  run([](FakeGpu& gpu) { gpu.draw_color = 0xFF00FF00u; }, [](const AmdGfx11Device::Report& r, FakeGpu&) {
+    const auto& d = r.draw;
+    CHECK(r.step == AmdGfx11Device::Step::Draw && d.step == Rings::DrawStep::Pixels && d.wrong == d.inside && d.inside > 400 && d.first_wrong_value == 0xFF00FF00u);
+    CHECK(r.dispatch.mismatches == 0 && r.sdma.value == Rings::kTestValue);   // the earlier tests stand
+  });
+  // The draw hangs the pipe: the fence never comes, after every other test has run.
+  run([](FakeGpu& gpu) { gpu.hang_draws = true; }, [](const AmdGfx11Device::Report& r, FakeGpu&) {
+    const auto& d = r.draw;
+    CHECK(r.step == AmdGfx11Device::Step::Draw && d.step == Rings::DrawStep::Fence && d.fence == 0 && d.drawn == 0);
+    CHECK(r.dispatch.mismatches == 0 && r.sdma.value == Rings::kTestValue);
+  });
+}
+
 // Queues of processes through the MES (with a doorbell page: a user queue moves only on its doorbell).
 static void test_user_queues(const Files& f) {
   auto run = [&](auto setup, auto check) {
@@ -1387,7 +1540,7 @@ static void test_failures(const Files& f) {
     CHECK(r.mes.kick == Rings::Status::Kick::Doorbell && rig.gpu.sched_doorbell_seen == 1408 && rig.gpu.mes_adds == 3);
     CHECK(r.compute.kick == Rings::Status::Kick::Doorbell && r.dispatch.mismatches == 0 && rig.gpu.compute_doorbell_seen == 768);
     CHECK(r.user_tried && r.user.step == Rings::UserStep::Done && rig.gpu.user_adds == 2 && rig.gpu.user_removes == 2);
-    CHECK(rig.gpu.gfx_doorbell_seen == 1280 && rig.gpu.gfx1_doorbell_seen == 256 && rig.gpu.sdma_doorbell_seen == 64 && rig.gpu.clear_states1 == 1);
+    CHECK(rig.gpu.gfx_doorbell_seen == 1792 && rig.gpu.gfx1_doorbell_seen == 256 && rig.gpu.sdma_doorbell_seen == 64 && rig.gpu.clear_states1 == 1);
     device.stop();
     CHECK(rig.gpu.mes_removes == 3 && rig.gpu.unmaps == 0 && !rig.gpu.compute.mapped && rig.gpu.errors == 0);
   }
@@ -1460,6 +1613,7 @@ int main() {
   test_mec_fallback(f);
   test_gpu_vm();
   test_user_queues(f);
+  test_draw(f);
   test_failures(f);
   if (g_failed) { printf("AmdSoc21Test: %d failure(s)\n", g_failed); return 1; }
   printf("AmdSoc21Test passed\n");

@@ -32,12 +32,14 @@
 namespace hardware {
 class IntelGpu;
 class AmdVegaM;
+class AmdGfx11Rings;
 }
 
 namespace graphics {
 
 class IntelRenderStack;
 class VegaGraphicsDevice;
+class Gfx11GraphicsDevice;
 class VenusDevice;
 
 class RenderNode {
@@ -48,8 +50,11 @@ class RenderNode {
   // has not run on real hardware: the caller decides, see TCOS_INTEL_RENDER, which is on by default; the node's self-tests fall back to the CPU).
   // `vega` is a Radeon RX Vega M that is up (AmdVegaM::bring_up, with room for draws: Inputs::draw_area_bytes): its graphics engine is the 3D device when the node is built with
   // TCOS_AMD_VEGAM and the device draws the test picture. It runs each draw as a round trip to the card, so it is for a GPU that is not the display's (a node with no `gpu` of its own).
+  // `gfx11` is the graphics engine of a Strix Halo APU that is up and drew its test triangle (AmdGfx11Device::draw_rings): its device (Gfx11GraphicsDevice) is the node's
+  // when it passes the same tests; like the Vega M's it runs each draw as a round trip, so the node is one of its own beside the display's.
   RenderNode(hardware::IGraphicsProcessingUnit* gpu, hardware::VirtioGpu* virtio, hardware::VmwareSvgaGpu* vmware, allocators::IAllocator& allocator,
-             bool allow_acceleration = true, hardware::IntelGpu* intel = nullptr, bool allow_intel_render = false, hardware::AmdVegaM* vega = nullptr);
+             bool allow_acceleration = true, hardware::IntelGpu* intel = nullptr, bool allow_intel_render = false, hardware::AmdVegaM* vega = nullptr,
+             hardware::AmdGfx11Rings* gfx11 = nullptr);
   ~RenderNode();
   RenderNode(const RenderNode&) = delete;
   RenderNode& operator=(const RenderNode&) = delete;
@@ -63,11 +68,13 @@ class RenderNode {
   const char* software_reason() const { return reason_; }
   IGraphicsDevice& software_device() { return software_; }
   hardware::IGraphicsProcessingUnit* gpu() { return gpu_; }
+  // The screen the Strix Halo engine's device presents on (Gfx11GraphicsDevice::set_display); false if the node has no such device.
+  [[nodiscard]] bool set_gfx11_display(hardware::IGraphicsProcessingUnit* display);
 
  private:
   // Look for a 3D engine on the GPU and use it if it works (sets the device, or the reason there is none); and give it back (RenderNodeAccel.cpp).
-  void build_accelerated(hardware::VirtioGpu* virtio, hardware::VmwareSvgaGpu* vmware, hardware::IntelGpu* intel, hardware::AmdVegaM* vega, allocators::IAllocator& allocator,
-                         bool allow_acceleration, bool allow_intel_render);
+  void build_accelerated(hardware::VirtioGpu* virtio, hardware::VmwareSvgaGpu* vmware, hardware::IntelGpu* intel, hardware::AmdVegaM* vega, hardware::AmdGfx11Rings* gfx11,
+                         allocators::IAllocator& allocator, bool allow_acceleration, bool allow_intel_render);
   void destroy_accelerated();
   void build_venus(hardware::VirtioGpu& virtio, allocators::IAllocator& allocator);
   bool self_test(IGraphicsDevice& device);
@@ -90,6 +97,8 @@ class RenderNode {
   allocators::IAllocator* venus_allocator_ = nullptr;
   VegaGraphicsDevice* vega_device_ = nullptr;        // (the Vega M's device, when it is the node's: allocated from vega_allocator_)
   allocators::IAllocator* vega_allocator_ = nullptr;
+  Gfx11GraphicsDevice* gfx11_device_ = nullptr;      // (the Strix Halo's device, when it is the node's: allocated from gfx11_allocator_)
+  allocators::IAllocator* gfx11_allocator_ = nullptr;
   const char* reason_ = "";
   FixedString<96> reason_text_;
   IGraphicsDevice* gpu_device_ = nullptr;

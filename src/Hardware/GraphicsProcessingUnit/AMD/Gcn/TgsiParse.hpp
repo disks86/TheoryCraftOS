@@ -74,8 +74,11 @@ struct TgsiImmediate {
 
 struct TgsiShader {
   explicit TgsiShader(allocators::IAllocator& allocator) : instructions(allocator), immediates(allocator) {}
-  static constexpr uint32_t kMaxInputs = 16, kMaxOutputs = 16, kMaxConsts = 64, kMaxTemps = 128, kMaxSamplers = 16, kMaxImmediates = 128;
+  static constexpr uint32_t kMaxInputs = 16, kMaxOutputs = 32, kMaxConsts = 64, kMaxTemps = 128, kMaxSamplers = 16, kMaxImmediates = 128;
   bool fragment = false;
+  // PROPERTY FS_COLOR0_WRITES_ALL_CBUFS: COLOR[0] (the only colour output) goes to every colour target the pipeline has (gl_FragColor, a
+  // Direct3D 9 pixel shader's oC0).
+  bool color0_writes_all_cbufs = false;
   uint32_t inputs = 0, outputs = 0, consts = 0, temps = 0, samplers = 0;           // how many (the highest index declared + 1)
   TgsiSemantic input_semantic[kMaxInputs] = {};
   uint8_t input_semantic_index[kMaxInputs] = {};

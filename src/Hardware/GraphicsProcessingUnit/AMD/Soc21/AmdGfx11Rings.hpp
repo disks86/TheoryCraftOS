@@ -20,6 +20,7 @@
 #include <stdint.h>
 #include "Hardware/Clock/IClock.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdCarveOut.hpp"
+#include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11Draw.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGpuVm.hpp"
 #include "Hardware/Mmio.hpp"
 #include "Hardware/VideoCodec/AMD/AmdVcn1.hpp"
@@ -134,6 +135,29 @@ class AmdGfx11Rings {
   [[nodiscard]] Error test_compute(Status* status);
   [[nodiscard]] Error test_ib(Status* status);
   [[nodiscard]] Error test_dispatch(Status* status);
+  // One triangle through the NGG pipeline on gfx ring 0 into a linear RGBA8 target, every pixel checked against its coverage
+  // (AmdGfx11DrawTest.cpp). Needs the gfx ring running.
+  enum class DrawStep : uint8_t { None, Memory, Fence, Pixels, Done };
+  struct DrawReport {
+    DrawStep step = DrawStep::None;
+    uint32_t packets_dwords = 0, fence = 0, grbm_status = 0, cp_stat = 0;
+    uint32_t inside = 0, drawn = 0, wrong = 0, first_wrong = 0, first_wrong_value = 0, center = 0;
+    uint64_t microseconds = 0;
+    uint32_t ps_flag = 0;            // what the pixel shader stores when it runs (0x1234)
+    uint32_t vs_lanes[4][4] = {};    // the vertex shader's first lanes: v5 (vertex index), v0 (packed primitive), s2, s3 as the hardware gave them
+    // The pipeline statistics of the draw, in SAMPLE_PIPELINESTAT's order: pixel shader invocations, clipper primitives, clipper invocations,
+    // vertex shader and geometry shader invocations, geometry shader primitives, primitives and vertices assembled.
+    uint32_t stats[8] = {};
+  };
+  static constexpr uint32_t kDrawStats = 8;
+  [[nodiscard]] Error test_draw(DrawReport* report);
+  // One draw for the graphics device (AmdGfx11Draw.hpp, AmdGfx11RenderDraw.cpp): the request's code, constants, descriptors, vertices,
+  // textures and targets into the render block (carved out on first use, kRenderBytes), its stream on the graphics ring, a fence at the end
+  // of the pipe, and the targets read back into the request's views. BadState: the request is not drawable (Gfx11DrawLayout::compute);
+  // NoMemory: it does not fit the block; Timeout: the fence did not come (the engine is then left as it is).
+  static constexpr uint64_t kRenderBytes = 40ull << 20;
+  [[nodiscard]] Error draw(const Gfx11DrawRequest& request);
+  uint64_t draws() const { return render_draws_; }
   [[nodiscard]] Error start_sdma();
   [[nodiscard]] Error test_sdma(Status* status);
   // gfx_v11_0_hw_fini and sdma_v6_0_hw_fini for these rings: SDMA's queue and IBs off and the engine halted, the gfx queues unmapped through
@@ -454,6 +478,10 @@ class AmdGfx11Rings {
   AmdCarveOut& memory_;
   const IClock* clock_;
   AmdCarveOut::Block user_memory_;   // the user-queue self-test's pages
+  AmdCarveOut::Block draw_memory_;   // the draw self-test's shaders, target and attribute ring
+  AmdCarveOut::Block render_memory_;   // the graphics device's draws (draw())
+  uint32_t render_sequence_ = 0;
+  uint64_t render_draws_ = 0;
   AmdCarveOut::Block writeback_, clear_state_, kiq_eop_, compute_eop_, ib_, shader_, output_, mes_eop_, mes_resource1_;
   Ring gfx_, gfx1_, sdma_, kiq_, compute_, mes_;
   uint64_t mes_start_[2] = {};
