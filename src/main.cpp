@@ -3230,6 +3230,53 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
             dl.text("; fence ").dec(r.dispatch.fence).text(", GRBM_STATUS ").hex(r.dispatch.grbm_status).text(", CP_STAT ").hex(r.dispatch.cp_stat);
             if (!ok) mec(r.dispatch);
           }
+          // Queues of processes through the MES: two address spaces, a compute queue in each.
+          if (r.user_tried) {
+            using UserStep = hardware::AmdGfx11Rings::UserStep;
+            static constexpr const char* kUserSteps[] = {"not started", "no doorbell page", "memory", "the address spaces", "ADD_QUEUE",
+                                                         "a ring test", "the dispatch", "keeping the processes apart", "the TLB flush",
+                                                         "the fault", "RESET of the faulted queue", "the other process after the fault", "REMOVE_QUEUE", "done"};
+            const auto& u = r.user;
+            const uint32_t at = static_cast<uint32_t>(u.step);
+            const bool ok = u.step == UserStep::Done;
+            {
+              Entry uq(ok ? Level::Ok : Level::Warning, "GPU");
+              uq.text(ok ? "user queues: two processes' compute queues ran through the MES in " : "user queues: failed at ").text(ok ? "" : at < 14 ? kUserSteps[at] : "?");
+              if (!ok) uq.text(" after ");
+              uq.dec(u.microseconds).text(" us; ring tests ").dec(u.ring_us[0]).text("/").dec(u.ring_us[1]).text(" us (").hex(u.ring_value[0]).text("/");
+              uq.hex(u.ring_value[1]).text("), both dispatching at once ").dec(u.dispatch_us).text(" us (").dec(u.mismatches[0]).text("/").dec(u.mismatches[1]);
+              uq.text(" wrong), TLB flush and remap ").dec(u.tlb_us).text(" us (").dec(u.tlb_mismatches).text(" wrong, ").dec(u.old_page_changed).text(" in the old page)");
+            }
+            {
+              Entry uf(ok ? Level::Info : Level::Warning, "GPU");
+              uf.text("user queues: fault record: status ").hex(u.fault_status).text(" VMID ").dec(u.fault_vmid).text(" page ").hex(u.fault_addr_hi);
+              uf.text(":").hex(u.fault_addr_lo).text(", fence ").dec(u.fault_fence).text(" in ").dec(u.fault_us).text(" us; tables ").dec(u.tables[0]).text("/").dec(u.tables[1]);
+              uf.text("; last MES status ").dec(u.mes.api_status).text(", TLB flush of VMIDs ").hex(u.flushed_vmids).text(" in ").dec(u.flush_us).text(" us; GRBM_STATUS ").hex(u.grbm_status);
+              uf.text(", CP_STAT ").hex(u.cp_stat);
+            }
+            {
+              Entry ur(ok ? Level::Info : Level::Warning, "GPU");
+              ur.text("user queues: the faulting queue ").text(u.fault_fenced ? "reached its fence" : "stopped").text(u.reset ? ", reset in " : ", not reset");
+              if (u.reset) ur.dec(u.reset_us).text(" us");
+              ur.text(", removed in ").dec(u.remove_us[0]).text(" us; the other process after it ").dec(u.after_us).text(" us (").dec(u.after_mismatches);
+              ur.text(" wrong), removed in ").dec(u.remove_us[1]).text(" us");
+            }
+            if (!ok) {
+              {
+                Entry ud(Level::Info, "GPU");
+                ud.text("user queues: MQD active ").hex(u.mqd_active).text(" VMID ").hex(u.mqd_vmid).text(" rptr ").hex(u.mqd_rptr).text(" doorbell ").hex(u.mqd_doorbell);
+                ud.text("; written back rptr ").hex(u.rptr_written[0]).text("/").hex(u.rptr_written[1]).text(", wptr ").hex(u.wptr_written[0]).text("/").hex(u.wptr_written[1]);
+                ud.text("; VMID 8-15 tables");
+                for (uint64_t base : u.vmid_table) ud.text(" ").hex(base);
+              }
+              for (uint32_t i = 0; i < u.hqds; ++i) {
+                const auto& h = u.hqd[i];
+                Entry uh(Level::Info, "GPU");
+                uh.text("user queues: HQD pipe ").dec(h.pipe).text(" queue ").dec(h.queue).text(" VMID ").dec(h.vmid).text(" doorbell ").hex(h.doorbell);
+                uh.text(" control ").hex(h.control).text(" rptr ").hex(h.rptr).text(" wptr ").hex(h.wptr).text(" base ").hex(h.base_lo).text(" MQD ").hex(h.mqd_lo);
+              }
+            }
+          }
           if (r.step >= Step::GfxTest) cp(r.gfx);
           ring("SDMA 0 ring", r.sdma, r.sdma_tested, r.sdma_tested && r.sdma.value == hardware::AmdGfx11Rings::kTestValue);
           Entry db(Level::Info, "GPU");

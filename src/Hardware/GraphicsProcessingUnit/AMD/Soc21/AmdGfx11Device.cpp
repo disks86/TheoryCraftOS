@@ -49,6 +49,7 @@ const char* AmdGfx11Device::step_name(Step step) {
     case Step::GraphicsHub: return "graphics hub";
     case Step::ClearState: return "clear state";
     case Step::Mes: return "MES";
+    case Step::UserQueue: return "user queues";
     case Step::KiqRing: return "KIQ";
     case Step::KiqTest: return "KIQ ring test";
     case Step::ComputeRing: return "compute ring";
@@ -288,10 +289,31 @@ AmdGfx11Device::Report AmdGfx11Device::start(const AmdGfx11Files& files, ConstBy
     r.sdma_tested = true;
     re = rings_.test_sdma(&r.sdma);
   }
+  // Queues of processes, through the MES (a doorbell page is what moves them): the self-test of AmdGfx11Rings::test_user_queues.
+  AmdGfx11Rings::Error user_error = AmdGfx11Rings::Error::None;
+  if (r.mes_used && rings_.compute_running() && rings_.doorbells_mapped() && r.dispatch_tested && r.dispatch.mismatches == 0) {
+    if (!user_pool_.valid() && !user_pool_.init(memory_, kUserPoolPages)) [[unlikely]] {
+      r.user.step = AmdGfx11Rings::UserStep::Memory;
+      user_error = AmdGfx11Rings::Error::NoMemory;
+    } else {
+      r.user_tried = true;
+      HubFlusher hubs(*this);
+      user_error = rings_.test_user_queues(user_pool_, hubs, &r.user);
+    }
+  }
   if (cp_step != Step::None) [[unlikely]] return ring_step(cp_step, cp_error);
   if (re != AmdGfx11Rings::Error::None) [[unlikely]] return ring_step(r.sdma_tested ? Step::SdmaTest : Step::SdmaRing, re);
+  if (user_error != AmdGfx11Rings::Error::None) [[unlikely]] return ring_step(Step::UserQueue, user_error);
   if (r.mes_tried && !r.mes_used) [[unlikely]] return ring_step(Step::Mes, mes_error);
   return finish(Step::Done, AmdPspError::None);
+}
+
+bool AmdGfx11Device::HubFlusher::flush_vmid(uint32_t vmid, uint32_t flush_type) {
+  AmdVmHub gfxhub(device_.regs_, gc_bases(device_.discovery_).gc0, kAmdGfxhub115);
+  AmdVmHub mmhub(device_.regs_, device_.mmhub_base_, kAmdMmhub33);
+  const bool gfx = gfxhub.flush_tlb(vmid, flush_type);
+  const bool mm = mmhub.flush_tlb(vmid, flush_type);
+  return gfx && mm;
 }
 
 uint32_t AmdGfx11Device::smu_message(uint16_t message, uint32_t argument, bool wait_previous) {

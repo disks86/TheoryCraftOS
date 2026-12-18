@@ -34,6 +34,11 @@ class AmdCarveOut {
     uint64_t physical = 0; // system physical address
     uint64_t bytes = 0;
     bool valid() const { return bytes != 0; }
+    // `length` bytes from `start` of this block, seen the same three ways; empty if that leaves the block.
+    Block sub(uint64_t start, uint64_t length) const {
+      if (length == 0 || length > bytes || start > bytes - length) [[unlikely]] return Block{};
+      return Block{offset + start, mc + start, physical + start, length};
+    }
   };
 
   AmdCarveOut() = default;

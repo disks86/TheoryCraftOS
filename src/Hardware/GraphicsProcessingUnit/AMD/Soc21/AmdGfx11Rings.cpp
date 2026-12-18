@@ -238,11 +238,24 @@ bool AmdGfx11Rings::allocate_page(AmdCarveOut::Block& block, uint32_t bytes) {
 }
 
 void AmdGfx11Rings::init_compute_mqd(Ring& r, const AmdCarveOut::Block& eop_block, bool active) {
-  // gfx_v11_0_compute_mqd_init for a kernel queue with its doorbell on; only the KIQ is active from the start (MAP_QUEUES activates the others).
+  // A kernel queue with its doorbell on; only the KIQ is active from the start (MAP_QUEUES or the MES activates the others).
+  ComputeQueueAddresses q;
+  q.mqd = r.mqd.mc;
+  q.ring = r.buffer.mc;
+  q.ring_bytes = static_cast<uint32_t>(r.buffer.bytes);
+  q.rptr = writeback_.mc + r.rptr_slot;
+  q.wptr = writeback_.mc + r.wptr_slot;
+  q.eop = eop_block.mc;
+  q.doorbell = r.doorbell;
+  write_compute_mqd(r.mqd, q, true, active);
+}
+
+void AmdGfx11Rings::write_compute_mqd(const AmdCarveOut::Block& mqd_block, const ComputeQueueAddresses& q, bool kernel, bool active) {
+  // gfx_v11_0_compute_mqd_init. A kernel queue is privileged (PRIV_STATE, KMD_QUEUE) and reads its addresses with VMID 0; a user queue
+  // (mes_userq_mqd_create) is neither, and every address but the MQD's own is in its process's space.
   using M = ComputeMqd;
-  auto put = [&](uint32_t field, uint32_t value) { memory_.write32(r.mqd, uint64_t{field} * 4, value); };
-  const uint64_t eop = eop_block.mc >> 8, ring = r.buffer.mc >> 8, mqd = r.mqd.mc;
-  const uint64_t rptr = writeback_.mc + r.rptr_slot, wptr = writeback_.mc + r.wptr_slot;
+  auto put = [&](uint32_t field, uint32_t value) { memory_.write32(mqd_block, uint64_t{field} * 4, value); };
+  const uint64_t eop = q.eop >> 8, ring = q.ring >> 8;
   put(M::kHeader, 0xC0310800u);
   put(M::kPipelinestatEnable, 1);
   put(M::kStaticThreadMgmtSe0, 0xFFFFFFFFu);
@@ -253,31 +266,32 @@ void AmdGfx11Rings::init_compute_mqd(Ring& r, const AmdCarveOut::Block& eop_bloc
   put(M::kEopBaseLo, lo(eop));
   put(M::kEopBaseHi, hi(eop));
   put(M::kEopControl, set_field(0x6, 0x3F, 0, log2_of(kEopBytes / 4) - 1));   // EOP_SIZE: 2^(n+1) dwords
-  const uint32_t doorbell = set_field(0, 0x0FFFFFFC, 2, r.doorbell) | 1u << 30;   // DOORBELL_OFFSET, DOORBELL_EN (SOURCE and HIT 0)
+  const uint32_t doorbell = set_field(0, 0x0FFFFFFC, 2, q.doorbell) | 1u << 30;   // DOORBELL_OFFSET, DOORBELL_EN (SOURCE and HIT 0)
   put(M::kDoorbellControl, doorbell);
   put(M::kDequeueRequest, 0);
   put(M::kPqRptr, 0);
   put(M::kPqWptrLo, 0);
   put(M::kPqWptrHi, 0);
-  put(M::kMqdBaseLo, lo(mqd) & 0xFFFFFFFCu);
-  put(M::kMqdBaseHi, hi(mqd));
+  put(M::kMqdBaseLo, lo(q.mqd) & 0xFFFFFFFCu);
+  put(M::kMqdBaseHi, hi(q.mqd));
   put(M::kMqdControl, 0x100);   // CP_MQD_CONTROL's default, VMID 0
   put(M::kPqBaseLo, lo(ring));
   put(M::kPqBaseHi, hi(ring));
-  uint32_t control = set_field(0x00308509u, 0x3F, 0, log2_of(static_cast<uint32_t>(r.buffer.bytes) / 4) - 1);   // QUEUE_SIZE
-  control = set_field(control, 0x3F00, 8, log2_of(4096 / 4) - 1);                          // RPTR_BLOCK_SIZE: a GPU page
-  control |= 1u << 28 | 1u << 30 | 1u << 31;                                               // UNORD_DISPATCH, PRIV_STATE, KMD_QUEUE
-  control &= ~(1u << 29);                                                                  // TUNNEL_DISPATCH off
+  uint32_t control = set_field(0x00308509u, 0x3F, 0, log2_of(q.ring_bytes / 4) - 1);   // QUEUE_SIZE
+  control = set_field(control, 0x3F00, 8, log2_of(4096 / 4) - 1);                      // RPTR_BLOCK_SIZE: a GPU page
+  control |= 1u << 28;                                                                 // UNORD_DISPATCH
+  if (kernel) control |= 1u << 30 | 1u << 31;                                          // PRIV_STATE, KMD_QUEUE
+  control &= ~(1u << 29);                                                              // TUNNEL_DISPATCH off
   put(M::kPqControl, control);
-  put(M::kRptrReportLo, lo(rptr) & 0xFFFFFFFCu);
-  put(M::kRptrReportHi, hi(rptr) & 0xFFFF);
-  put(M::kWptrPollLo, lo(wptr) & 0xFFFFFFFCu);
-  put(M::kWptrPollHi, hi(wptr) & 0xFFFF);
+  put(M::kRptrReportLo, lo(q.rptr) & 0xFFFFFFFCu);
+  put(M::kRptrReportHi, hi(q.rptr) & 0xFFFF);
+  put(M::kWptrPollLo, lo(q.wptr) & 0xFFFFFFFCu);
+  put(M::kWptrPollHi, hi(q.wptr) & 0xFFFF);
   put(M::kVmid, 0);
   put(M::kPersistentState, set_field(0x0BE05501u, 0x3FF00, 8, 0x55));   // PRELOAD_SIZE
   put(M::kIbControl, set_field(0x00300000u, 0x300000, 20, 3));          // MIN_IB_AVAIL_SIZE
-  put(M::kPipePriority, 0);
-  put(M::kQueuePriority, 0);
+  put(M::kPipePriority, 0);   // (AMDGPU_GFX_PIPE_PRIO_NORMAL)
+  put(M::kQueuePriority, 0);  // (AMDGPU_GFX_QUEUE_PRIORITY_MINIMUM)
   put(M::kQuantum, 1u | 1u << 4 | 1u << 8);   // QUANTUM_EN, QUANTUM_SCALE, QUANTUM_DURATION 1
   put(M::kActive, active ? 1 : 0);
 }
