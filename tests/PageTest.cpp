@@ -10827,9 +10827,11 @@ static void test_service_workers() {
         CHECK(post(endpoint, ok_headers, flipped.view()) == 400);
       }
       CHECK(env.shown.size() == 2);
-      // a message to a subscription that was given up: gone
-      page.load(("<html><body><script>" + std::string(kSwPrelude) + "navigator.serviceWorker.ready.then(function (reg) { return reg.pushManager.getSubscription(); }).then(function (s) { return s.unsubscribe(); }).then(function (r) { log(r); done(); }).catch(fail);</script></body></html>").c_str());
-      settle_page(page, env);
+      // a message to a subscription that was given up: gone (a later document of the site gives it up: a Page holds one document)
+      Page later(a, env, "https://app.example/dir/page.html", media, true);
+      later.load(("<html><body><script>" + std::string(kSwPrelude) + "navigator.serviceWorker.ready.then(function (reg) { return reg.pushManager.getSubscription(); }).then(function (s) { return s.unsubscribe(); }).then(function (r) { log(r); done(); }).catch(fail);</script></body></html>").c_str());
+      settle_page(later, env);
+      CHECK(page_log(later) == "true");
       CHECK(post(endpoint, ok_headers, body.view()) == 410);
     }
     CHECK(a.live == 0);
@@ -11771,6 +11773,7 @@ int main(int argc, char** argv) {
   RUN(test_clipboard);
   RUN(test_wasm);
   RUN(test_cache_api);
+  RUN(test_service_workers);
   RUN(test_service_worker_pictures);
   RUN(test_webrtc);
   RUN(test_messaging);
