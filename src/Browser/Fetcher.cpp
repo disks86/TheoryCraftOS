@@ -205,6 +205,42 @@ bool decode_data_url(allocators::IAllocator& allocator, StringView url, String* 
   return data->append(decoded.view().bytes());
 }
 
+namespace {
+// The origin of a page address, if it has one of its own: an http(s) address, or the address inside a blob: one (a worker or a frame made from a blob).
+bool parse_page(allocators::IAllocator& allocator, StringView address, WebUrl* page) {
+  if (address.starts_with("blob:")) address = address.substr(5);
+  return !address.empty() && WebUrl::parse(allocator, address, nullptr, page) && page->is_special() && !page->is_file();
+}
+}  // namespace
+
+void page_origin_of(allocators::IAllocator& allocator, StringView address, String* out) {
+  out->clear();
+  WebUrl page(allocator);
+  if (parse_page(allocator, address, &page)) page.origin(out);
+  else out->assign("null");
+}
+
+bool same_origin_address(allocators::IAllocator& allocator, StringView page_address, StringView address) {
+  WebUrl page(allocator), other(allocator);
+  return parse_page(allocator, page_address, &page) && WebUrl::parse(allocator, address, nullptr, &other) && page.same_origin(other);
+}
+
+void element_fetch_options(const ElementFetch& request, StringView page_origin, FetchOptions* out) {
+  *out = FetchOptions();
+  out->url = request.address;
+  if (request.cors == CorsSetting::None) {
+    out->mode = FetchOptions::Mode::Subresource;   // (no page_address: the browser's own load, measured against its initiator)
+    out->credentials = FetchOptions::Credentials::Include;
+    out->initiator = page_origin;
+  } else {
+    out->mode = FetchOptions::Mode::Cors;
+    out->credentials = request.cors == CorsSetting::UseCredentials ? FetchOptions::Credentials::Include : FetchOptions::Credentials::SameOrigin;
+    out->page_address = request.page_address;
+  }
+}
+
+bool element_answer_clean(const NetResponse& response) { return !response.opaque && response.tainting != NetResponse::Tainting::Opaque; }
+
 bool fetch_resource(allocators::IAllocator& allocator, IPageLoader& loader, CookieJar& cookies, const FetchOptions& opt, NetResponse* response) {
   response->status = 0;
   response->reason.clear();
@@ -214,6 +250,8 @@ bool fetch_resource(allocators::IAllocator& allocator, IPageLoader& loader, Cook
   response->body.clear();
   response->redirected = false;
   response->opaque = false;
+  response->tainting = NetResponse::Tainting::Basic;
+  response->left_origin = false;
   auto fail = [&](const char* message) {
     response->error.assign(message);
     return false;
@@ -253,6 +291,17 @@ bool fetch_resource(allocators::IAllocator& allocator, IPageLoader& loader, Cook
     if (unchecked || (!has_page && !local_page)) return false;
     if (local_page) return true;
     return !page.same_origin(u);
+  };
+  // Is the address of another origin than the one asking, whatever the mode (for the response tainting)? A Subresource is measured against its initiator;
+  // what the address bar or a navigation asks for has no origin to be measured against.
+  auto is_foreign = [&](const WebUrl& u) {
+    if (navigate) return false;
+    if (has_page) return !page.same_origin(u);
+    if (local_page) return true;
+    if (opt.initiator.empty()) return false;
+    String origin(allocator);
+    u.origin(&origin);
+    return !origin.view().equals(opt.initiator);
   };
 
   if (has_page && page.scheme.equals("https") && target.scheme.equals("http") && !is_local_host(target.host.view()) && !unchecked) [[unlikely]] return fail("Mixed Content: the page is secure but the request is not");
@@ -320,14 +369,42 @@ bool fetch_resource(allocators::IAllocator& allocator, IPageLoader& loader, Cook
   current = static_cast<WebUrl&&>(target);
   ConstByteView body = opt.body;
   bool keep_body = true;
+  // The Fetch Standard's "tainted origin flag": once a redirect has gone from one origin to another while the request was already away from its own, the
+  // request's origin is sent, and checked by CORS, as "null" (the server that redirected may not speak for the page).
+  bool tainted_origin = false;
+  String first_origin(allocator);   // (of the address asked for: has a redirect taken the request away from it?)
+  current.origin(&first_origin);
+  const bool cors_mode = opt.mode == FetchOptions::Mode::Cors;
+  auto serialized_origin = [&]() { return tainted_origin ? StringView("null") : page_origin.view(); };
+  // The CORS check (Fetch, "CORS check") of an answer: its Access-Control-Allow-Origin names the origin (or is * when no credentials go along), and with
+  // credentials Access-Control-Allow-Credentials is "true". Null when it passes, else the reason.
+  auto cors_failure = [&](const NetResponse& answer) -> const char* {
+    StringView allow_origin, allow_credentials;
+    header_value(answer.headers.view(), "Access-Control-Allow-Origin", &allow_origin);
+    header_value(answer.headers.view(), "Access-Control-Allow-Credentials", &allow_credentials);
+    if (!(allow_origin.equals(serialized_origin()) || (allow_origin.equals("*") && !credentials_sent))) [[unlikely]]
+      return allow_origin.empty() ? "Access to fetch has been blocked by CORS policy: no 'Access-Control-Allow-Origin' header is present on the requested resource"
+                                  : "Access to fetch has been blocked by CORS policy: the 'Access-Control-Allow-Origin' header does not match the origin of the page";
+    if (credentials_sent && !allow_credentials.equals("true")) [[unlikely]] return "Access to fetch has been blocked by CORS policy: credentials mode is 'include' but 'Access-Control-Allow-Credentials' is not 'true'";
+    return nullptr;
+  };
+  NetResponse::Tainting tainting = NetResponse::Tainting::Basic;
   for (uint32_t hop = 0;; ++hop) {
     String headers(allocator);
     headers.append(user_headers.view());
     const bool hop_cross = is_cross(current);
+    // (once away from its origin a request stays tainted, even if a redirect brings it back: what the other origin sent it on to is not the page's to read)
+    if (tainting == NetResponse::Tainting::Basic && is_foreign(current)) tainting = cors_mode && !unchecked ? NetResponse::Tainting::Cors : NetResponse::Tainting::Opaque;
+    const bool cors_tainted = tainting == NetResponse::Tainting::Cors;
+    if (hop > 0 && !response->left_origin) {
+      String origin(allocator);
+      current.origin(&origin);
+      response->left_origin = !origin.view().equals(first_origin.view());
+    }
     if (has_page || local_page) {
-      if (hop_cross || !(method.equals("GET") || method.equals("HEAD"))) {
+      if (hop_cross || cors_tainted || !(method.equals("GET") || method.equals("HEAD"))) {
         headers.append("Origin: ");
-        headers.append(page_origin.view());
+        headers.append(serialized_origin());
         headers.append("\r\n");
       }
       if (opt.referrer_given) {   // what the page's Request said
@@ -366,7 +443,9 @@ bool fetch_resource(allocators::IAllocator& allocator, IPageLoader& loader, Cook
       }
     }
     const bool third_party = opt.block_third_party_cookies && has_page && !navigate && !same_site(allocator, page, current);
-    const bool send_cookies = !third_party && (navigate || opt.mode == FetchOptions::Mode::Subresource || opt.credentials == FetchOptions::Credentials::Include || (opt.credentials == FetchOptions::Credentials::SameOrigin && !hop_cross));
+    // ("same-origin" credentials go along only while the response tainting is basic: not to another origin, nor back from one)
+    const bool send_cookies = !third_party && (navigate || opt.mode == FetchOptions::Mode::Subresource || opt.credentials == FetchOptions::Credentials::Include ||
+                                               (opt.credentials == FetchOptions::Credentials::SameOrigin && !hop_cross && tainting == NetResponse::Tainting::Basic));
     if (send_cookies) {
       CookieJar::Site site = CookieJar::Site::SameSite;
       if (has_page && !same_site(allocator, page, current)) site = navigate && method.equals("GET") ? CookieJar::Site::CrossSiteNavigation : CookieJar::Site::CrossSiteRequest;
@@ -404,16 +483,27 @@ bool fetch_resource(allocators::IAllocator& allocator, IPageLoader& loader, Cook
         if (!landed_text.view().equals(url_text.view())) {
           current = static_cast<WebUrl&&>(landed);
           response->redirected = true;
+          // (what it went through on the way is not known: only where it landed counts, for the tainting and the CORS check below)
+          if (tainting == NetResponse::Tainting::Basic && is_foreign(current)) tainting = cors_mode && !unchecked ? NetResponse::Tainting::Cors : NetResponse::Tainting::Opaque;
+          String origin(allocator);
+          current.origin(&origin);
+          response->left_origin = response->left_origin || !origin.view().equals(first_origin.view());
         }
       }
     }
     StringView location;
     if (is_redirect_status(answer.status) && header_value(answer.headers.view(), "Location", &location) && !location.empty()) {
+      // (a redirect that a CORS request meets away from its origin is itself checked: the server sending it on must allow the page to follow)
+      if (cors_mode && cors_tainted && opt.redirect != FetchOptions::Redirect::Manual)
+        if (const char* why = cors_failure(answer)) [[unlikely]] return fail(why);
       if (opt.redirect == FetchOptions::Redirect::Error) [[unlikely]] return fail("Failed to fetch: the request was redirected");
       if (opt.redirect == FetchOptions::Redirect::Follow) {
         if (hop >= opt.max_redirects) [[unlikely]] return fail("Failed to fetch: too many redirects");
         WebUrl next(allocator);
         if (!WebUrl::parse(allocator, location, &current, &next)) [[unlikely]] return fail("Failed to fetch: the redirect address is not valid");
+        // (Fetch, HTTP-redirect fetch: a CORS request is not sent on to an address with a user name or password in it, unless it stays at home)
+        if (cors_mode && !unchecked && (!next.username.empty() || !next.password.empty()) && (cors_tainted || is_foreign(next))) [[unlikely]]
+          return fail("Failed to fetch: a CORS request was redirected to an address with credentials");
         if (!next.scheme.equals("http") && !next.scheme.equals("https")) [[unlikely]] return fail("Failed to fetch: the redirect is to an unsupported scheme");
         if (current.scheme.equals("https") && next.scheme.equals("http") && !is_local_host(next.host.view())) [[unlikely]] return fail("Failed to fetch: redirect from https to http");
         if (has_page && page.scheme.equals("https") && next.scheme.equals("http") && !is_local_host(next.host.view()) && !unchecked) [[unlikely]] return fail("Mixed Content: redirected to an insecure address");
@@ -421,6 +511,7 @@ bool fetch_resource(allocators::IAllocator& allocator, IPageLoader& loader, Cook
           method.assign("GET");
           keep_body = false;
         }
+        if (!current.same_origin(next) && is_foreign(current)) tainted_origin = true;
         if (!current.same_origin(next)) {   // credentials do not follow a redirect to another origin
           String kept(allocator);
           for_each_header(user_headers.view(), [&](StringView name, StringView value) {
@@ -440,14 +531,9 @@ bool fetch_resource(allocators::IAllocator& allocator, IPageLoader& loader, Cook
 
     // the answer
     const bool final_cross = is_cross(current);
-    if (final_cross && opt.mode == FetchOptions::Mode::Cors) {
-      StringView allow_origin, allow_credentials;
-      header_value(answer.headers.view(), "Access-Control-Allow-Origin", &allow_origin);
-      header_value(answer.headers.view(), "Access-Control-Allow-Credentials", &allow_credentials);
-      if (!(allow_origin.equals(page_origin.view()) || (allow_origin.equals("*") && !credentials_sent))) [[unlikely]]
-        return fail(allow_origin.empty() ? "Access to fetch has been blocked by CORS policy: no 'Access-Control-Allow-Origin' header is present on the requested resource"
-                                         : "Access to fetch has been blocked by CORS policy: the 'Access-Control-Allow-Origin' header does not match the origin of the page");
-      if (credentials_sent && !allow_credentials.equals("true")) [[unlikely]] return fail("Access to fetch has been blocked by CORS policy: credentials mode is 'include' but 'Access-Control-Allow-Credentials' is not 'true'");
+    response->tainting = tainting;
+    if ((final_cross || tainting == NetResponse::Tainting::Cors) && opt.mode == FetchOptions::Mode::Cors) {
+      if (const char* why = cors_failure(answer)) [[unlikely]] return fail(why);
       // only some headers are shown to the page
       StringView exposed;
       header_value(answer.headers.view(), "Access-Control-Expose-Headers", &exposed);
@@ -463,7 +549,7 @@ bool fetch_resource(allocators::IAllocator& allocator, IPageLoader& loader, Cook
         shown.append("\r\n");
       });
       answer.headers = static_cast<String&&>(shown);
-    } else if (final_cross && opt.mode == FetchOptions::Mode::NoCors) {
+    } else if (tainting == NetResponse::Tainting::Opaque && opt.mode == FetchOptions::Mode::NoCors) {
       response->opaque = true;
       response->status = 0;
       response->url.clear();

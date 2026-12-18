@@ -23,6 +23,7 @@
 // -Credentials, -Methods, -Headers), with only the headers the standard exposes. A cross-origin request in "no-cors" mode gets an opaque answer.
 #pragma once
 #include "Browser/CookieJar.hpp"
+#include "Browser/ElementFetch.hpp"
 #include "Browser/IPageLoader.hpp"
 #include "Browser/WebUrl.hpp"
 
@@ -59,6 +60,16 @@ struct FetchOptions {
 // Makes the request and fills `response`. False (with response->error set) when the request failed or the rules refused it; true for any answer, whatever
 // its status.
 bool fetch_resource(allocators::IAllocator& allocator, IPageLoader& loader, CookieJar& cookies, const FetchOptions& options, NetResponse* response);
+
+// The FetchOptions of an element's request (see ElementFetch.hpp) for a page of origin `page_origin` (page_origin_of()): with crossorigin a CORS request of
+// the page (credentials as the attribute says), without it the browser's own no-cors load (Subresource) with the page's origin as its initiator. What the
+// request and `page_origin` point to must outlive the options. Whether the answer is CORS-same-origin is then element_answer_clean().
+void element_fetch_options(const ElementFetch& request, StringView page_origin, FetchOptions* out);
+[[nodiscard]] bool element_answer_clean(const NetResponse& response);
+// The origin of a page at `address` as fetch_resource() measures it ("https://example.com"; "null" for a file, or another address without an origin of its own).
+void page_origin_of(allocators::IAllocator& allocator, StringView address, String* out);
+// Is `address` of the origin of the page at `page_address`? Never for a page without an origin of its own (a file: its origin is opaque).
+[[nodiscard]] bool same_origin_address(allocators::IAllocator& allocator, StringView page_address, StringView address);
 
 // Helpers for header blocks ("Name: value\r\n" lines).
 // The value of the first header called `name` (any case), blanks trimmed; false if there is none.

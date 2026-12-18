@@ -64,6 +64,14 @@ struct NetResponse {
   ByteBuffer body;
   bool redirected = false;  // a redirect was followed
   bool opaque = false;
+  // The Fetch Standard's response tainting, against the origin of the page asking (or the initiator of a Subresource): Basic when every address on
+  // the way (each redirect included) was of that origin, Cors when one was not and the request passed the CORS checks, Opaque when one was not and no
+  // check was made (no-cors, and the browser's own loads). Only a Basic or Cors answer is CORS-same-origin: a canvas that draws anything else is tainted.
+  enum class Tainting : uint8_t { Basic, Cors, Opaque };
+  Tainting tainting = Tainting::Basic;
+  // A redirect took the request to an origin other than that of the address it was made for (wherever it ended). With the address itself, this tells
+  // whether the answer is CORS-same-origin for any page, which a cache of answers shared by the pages of a window needs (see element_fetch_options()).
+  bool left_origin = false;
   // What a Clear-Site-Data header asked to be cleared (fetch_resource() already did the cookies): 1 cookies, 2 storage, 4 cache.
   uint8_t clear_site_data = 0;
 };
@@ -133,7 +141,8 @@ class IPageLoader {
     return response->body.append(page.body.view());
   }
   // The content of an address as something that is read while it is used, for a video too big to be fetched whole. Null if it is not there, or has to be fetched
-  // with exchange(). Reads may come from several threads at once; what the loader works on must outlive the source.
+  // with exchange(). It is the content of that very address: a loader that would have to follow a redirect returns null (the page decides from the address
+  // alone whether what it plays is of its own origin). Reads may come from several threads at once; what the loader works on must outlive the source.
   virtual UniquePointer<media::IByteSource> open_source(const NetRequest& request) {
     (void)request;
     return UniquePointer<media::IByteSource>();

@@ -1935,8 +1935,16 @@ ServiceWorkerHub::Intercept ServiceWorkerHub::intercept(uint32_t client, const F
     response->redirected = true;
     return Intercept::Responded;
   }
-  response->status = answer.type.view().equals("opaque") ? 0 : answer.status;
-  response->opaque = answer.type.view().equals("opaque");
+  // (Fetch, handle fetch: an opaque answer is a network error for a request that must be able to read what comes back)
+  const bool opaque_answer = answer.type.view().equals("opaque");
+  if (opaque_answer && (options.mode == FetchOptions::Mode::Cors || options.mode == FetchOptions::Mode::SameOrigin)) [[unlikely]] {
+    response->error.assign("Failed to fetch: the service worker answered a CORS request with an opaque response");
+    return Intercept::Failed;
+  }
+  response->status = opaque_answer ? 0 : answer.status;
+  response->opaque = opaque_answer;
+  // (what the page may read of it is what the worker had: an opaque answer taints a canvas it is drawn on, a CORS one does not)
+  response->tainting = opaque_answer ? NetResponse::Tainting::Opaque : answer.type.view().equals("cors") ? NetResponse::Tainting::Cors : NetResponse::Tainting::Basic;
   response->reason.assign(answer.status_text.view());
   response->url.assign(answer.url.empty() ? options.url : answer.url.view());
   response->headers.assign(answer.headers.view());

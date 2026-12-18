@@ -324,8 +324,168 @@ static void test_damaged_answers() {
   }
 }
 
+// --- Elements: what a picture, video, script or style sheet asks for (ElementFetch), and whether the answer is CORS-same-origin. Two origins: the page's,
+// https://page.example, and another, https://cdn.other (a third, https://third.other, for redirects).
+struct ElementResult {
+  bool ok = false, clean = false, left = false;
+  NetResponse::Tainting tainting = NetResponse::Tainting::Basic;
+  std::string error, body;
+};
+
+static ElementResult element(FakeLoader& loader, CookieJar& jar, const char* url, CorsSetting cors, const char* page = "https://page.example/dir/index.html") {
+  ElementFetch request;
+  request.address = url;
+  request.page_address = page;
+  request.cors = cors;
+  request.limit = 1 << 20;
+  String origin(g_alloc);
+  page_origin_of(g_alloc, page, &origin);
+  FetchOptions o;
+  element_fetch_options(request, origin.view(), &o);
+  o.now_ms = kNow;
+  NetResponse r(g_alloc);
+  ElementResult out;
+  out.ok = fetch_resource(g_alloc, loader, jar, o, &r);
+  out.clean = out.ok && element_answer_clean(r);
+  out.left = r.left_origin;
+  out.tainting = r.tainting;
+  out.error = r.error.c_str();
+  out.body.assign(reinterpret_cast<const char*>(r.body.view().data()), r.body.size());
+  return out;
+}
+
+static void test_element_requests() {
+  FakeLoader loader;
+  CookieJar jar(g_alloc);
+  jar.store("own=1; Secure; SameSite=None", url_of("https://page.example/"), kNow, false);
+  jar.store("theirs=1; Secure; SameSite=None", url_of("https://cdn.other/"), kNow, false);
+  loader.answers["GET https://page.example/pic.png"] = {200, "Content-Type: image/png\r\n", "own picture"};
+  loader.answers["GET https://cdn.other/plain.png"] = {200, "Content-Type: image/png\r\n", "their picture"};
+  loader.answers["GET https://cdn.other/open.png"] = {200, "Access-Control-Allow-Origin: *\r\nVary: Origin\r\n", "open picture"};
+  loader.answers["GET https://cdn.other/named.png"] = {200, "Access-Control-Allow-Origin: https://page.example\r\nAccess-Control-Allow-Credentials: true\r\nVary: Origin\r\n", "named picture"};
+  loader.answers["GET https://cdn.other/nocred.png"] = {200, "Access-Control-Allow-Origin: https://page.example\r\n", "no credentials"};
+
+  // same origin: clean in either mode; no Origin header on a same-origin GET, cookies go along
+  ElementResult r = element(loader, jar, "https://page.example/pic.png", CorsSetting::None);
+  CHECK(r.ok && r.clean && r.body == "own picture" && r.tainting == NetResponse::Tainting::Basic && !r.left);
+  CHECK(!has(loader.sent.back().headers, "Origin:") && has(loader.sent.back().headers, "own=1"));
+  r = element(loader, jar, "https://page.example/pic.png", CorsSetting::Anonymous);
+  CHECK(r.ok && r.clean && r.tainting == NetResponse::Tainting::Basic && has(loader.sent.back().headers, "own=1") && !has(loader.sent.back().headers, "Origin:"));
+
+  // another origin without CORS: the picture loads (the browser's own load, credentials included) but is not CORS-same-origin
+  r = element(loader, jar, "https://cdn.other/plain.png", CorsSetting::None);
+  CHECK(r.ok && !r.clean && r.body == "their picture" && r.tainting == NetResponse::Tainting::Opaque);
+  CHECK(has(loader.sent.back().headers, "theirs=1") && !has(loader.sent.back().headers, "Origin:"));
+  // ... and with crossorigin it does not load at all: no Access-Control-Allow-Origin
+  r = element(loader, jar, "https://cdn.other/plain.png", CorsSetting::Anonymous);
+  CHECK(!r.ok && !r.clean && has(r.error, "CORS") && has(loader.sent.back().headers, "Origin: https://page.example\r\n"));
+  CHECK(!has(loader.sent.back().headers, "theirs=1"));   // (anonymous: no cookies to another origin)
+
+  // another origin with CORS: clean
+  r = element(loader, jar, "https://cdn.other/open.png", CorsSetting::Anonymous);
+  CHECK(r.ok && r.clean && r.body == "open picture" && r.tainting == NetResponse::Tainting::Cors);
+  // the same answer without crossorigin is still not clean: the page did not ask for CORS
+  r = element(loader, jar, "https://cdn.other/open.png", CorsSetting::None);
+  CHECK(r.ok && !r.clean);
+
+  // use-credentials: cookies go along; "*" is not enough, the origin must be named and credentials allowed
+  r = element(loader, jar, "https://cdn.other/open.png", CorsSetting::UseCredentials);
+  CHECK(!r.ok && has(loader.sent.back().headers, "theirs=1"));
+  r = element(loader, jar, "https://cdn.other/nocred.png", CorsSetting::UseCredentials);
+  CHECK(!r.ok && has(r.error, "Credentials"));
+  r = element(loader, jar, "https://cdn.other/named.png", CorsSetting::UseCredentials);
+  CHECK(r.ok && r.clean && r.body == "named picture" && has(loader.sent.back().headers, "theirs=1") && has(loader.sent.back().headers, "Origin: https://page.example\r\n"));
+  r = element(loader, jar, "https://cdn.other/nocred.png", CorsSetting::Anonymous);   // (anonymous with the origin named: fine without credentials)
+  CHECK(r.ok && r.clean);
+
+  // data: is CORS-same-origin in both modes; a page that is a file has an opaque origin: nothing of the network is clean for it
+  r = element(loader, jar, "data:image/png;base64,AAAA", CorsSetting::None);
+  CHECK(r.ok && r.clean);
+  r = element(loader, jar, "data:image/png;base64,AAAA", CorsSetting::Anonymous);
+  CHECK(r.ok && r.clean);
+  r = element(loader, jar, "https://page.example/pic.png", CorsSetting::None, "file:///Desktop/page.html");
+  CHECK(r.ok && !r.clean);
+  r = element(loader, jar, "https://cdn.other/open.png", CorsSetting::Anonymous, "file:///Desktop/page.html");   // (Origin: null, and * allows it)
+  CHECK(r.ok && r.clean && has(loader.sent.back().headers, "Origin: null\r\n"));
+  CHECK(same_origin_address(g_alloc, "https://page.example/a/b.html", "https://page.example:443/c.png"));
+  CHECK(!same_origin_address(g_alloc, "https://page.example/", "http://page.example/c.png"));
+  CHECK(!same_origin_address(g_alloc, "file:///page.html", "file:///c.png"));
+  CHECK(same_origin_address(g_alloc, "blob:https://page.example/1234", "https://page.example/c.png"));
+}
+
+static void test_element_redirects() {
+  FakeLoader loader;
+  CookieJar jar(g_alloc);
+  // no-cors: same -> same stays clean; same -> other is not; same -> other -> same is not either (it went through another origin)
+  loader.answers["GET https://page.example/move"] = {302, "Location: /pic.png\r\n", ""};
+  loader.answers["GET https://page.example/pic.png"] = {200, "", "own picture"};
+  loader.answers["GET https://page.example/away"] = {302, "Location: https://cdn.other/plain.png\r\n", ""};
+  loader.answers["GET https://cdn.other/plain.png"] = {200, "", "their picture"};
+  loader.answers["GET https://page.example/round"] = {302, "Location: https://cdn.other/back\r\n", ""};
+  loader.answers["GET https://cdn.other/back"] = {302, "Location: https://page.example/pic.png\r\n", ""};
+  ElementResult r = element(loader, jar, "https://page.example/move", CorsSetting::None);
+  CHECK(r.ok && r.clean && !r.left);
+  r = element(loader, jar, "https://page.example/away", CorsSetting::None);
+  CHECK(r.ok && !r.clean && r.left && r.body == "their picture");
+  r = element(loader, jar, "https://page.example/round", CorsSetting::None);
+  CHECK(r.ok && !r.clean && r.left && r.body == "own picture" && r.tainting == NetResponse::Tainting::Opaque);
+  // (left_origin is about the address asked for: another origin's picture that redirects to the page's is clean for neither reason)
+  loader.answers["GET https://cdn.other/home"] = {302, "Location: https://page.example/pic.png\r\n", ""};
+  r = element(loader, jar, "https://cdn.other/home", CorsSetting::None);
+  CHECK(r.ok && !r.clean && r.left);
+
+  // CORS: a redirect to another origin taints unless that origin passes CORS
+  r = element(loader, jar, "https://page.example/away", CorsSetting::Anonymous);
+  CHECK(!r.ok && has(r.error, "CORS"));
+  loader.answers["GET https://page.example/to-open"] = {302, "Location: https://cdn.other/open.png\r\n", ""};
+  loader.answers["GET https://cdn.other/open.png"] = {200, "Access-Control-Allow-Origin: *\r\n", "open picture"};
+  loader.sent.clear();
+  r = element(loader, jar, "https://page.example/to-open", CorsSetting::Anonymous);
+  CHECK(r.ok && r.clean && r.body == "open picture" && r.tainting == NetResponse::Tainting::Cors && loader.sent.size() == 2);
+  CHECK(has(loader.sent[1].headers, "Origin: https://page.example\r\n"));   // (the page's own redirect: the origin is still the page's)
+
+  // a redirect answered by another origin is itself CORS-checked: without Access-Control-Allow-Origin it is not followed
+  loader.answers["GET https://cdn.other/hop"] = {302, "Location: https://cdn.other/open.png\r\n", ""};
+  loader.sent.clear();
+  r = element(loader, jar, "https://cdn.other/hop", CorsSetting::Anonymous);
+  CHECK(!r.ok && has(r.error, "CORS") && loader.sent.size() == 1);
+  loader.answers["GET https://cdn.other/hop"] = {302, "Location: https://cdn.other/open.png\r\nAccess-Control-Allow-Origin: *\r\n", ""};
+  r = element(loader, jar, "https://cdn.other/hop", CorsSetting::Anonymous);
+  CHECK(r.ok && r.clean);
+
+  // the tainted origin: other -> third, and from then on the page's origin is sent (and checked) as "null"
+  loader.answers["GET https://cdn.other/elsewhere"] = {302, "Location: https://third.other/pic.png\r\nAccess-Control-Allow-Origin: https://page.example\r\n", ""};
+  loader.answers["GET https://third.other/pic.png"] = {200, "Access-Control-Allow-Origin: https://page.example\r\n", "third picture"};
+  loader.sent.clear();
+  r = element(loader, jar, "https://cdn.other/elsewhere", CorsSetting::Anonymous);
+  CHECK(!r.ok && loader.sent.size() == 2 && has(loader.sent[1].headers, "Origin: null\r\n"));
+  loader.answers["GET https://third.other/pic.png"] = {200, "Access-Control-Allow-Origin: null\r\n", "third picture"};
+  r = element(loader, jar, "https://cdn.other/elsewhere", CorsSetting::Anonymous);
+  CHECK(r.ok && r.clean && r.body == "third picture");
+
+  // page -> other -> page: back at home, but tainted: the last answer needs CORS too (with the origin "null"), and no cookies go along any more
+  jar.store("own=1; Secure; SameSite=None", url_of("https://page.example/"), kNow, false);
+  loader.answers["GET https://cdn.other/back"] = {302, "Location: https://page.example/pic.png\r\nAccess-Control-Allow-Origin: *\r\n", ""};
+  loader.sent.clear();
+  r = element(loader, jar, "https://page.example/round", CorsSetting::Anonymous);
+  CHECK(!r.ok && loader.sent.size() == 3 && has(loader.sent[2].headers, "Origin: null\r\n") && !has(loader.sent[2].headers, "own=1"));
+  loader.answers["GET https://page.example/pic.png"] = {200, "Access-Control-Allow-Origin: *\r\n", "own picture"};
+  r = element(loader, jar, "https://page.example/round", CorsSetting::Anonymous);
+  CHECK(r.ok && r.clean && r.tainting == NetResponse::Tainting::Cors);
+
+  // a CORS request is not sent on to an address with a user name or password in it
+  loader.answers["GET https://cdn.other/userinfo"] = {302, "Location: https://user:secret@third.other/pic.png\r\nAccess-Control-Allow-Origin: *\r\n", ""};
+  r = element(loader, jar, "https://cdn.other/userinfo", CorsSetting::Anonymous);
+  CHECK(!r.ok && has(r.error, "credentials"));
+  // fetch() follows the same rules (a no-cors request through another origin is opaque even when it comes back)
+  Result f = run(loader, jar, "GET", "https://page.example/round", "https://page.example/dir/", "", "", FetchOptions::Mode::NoCors);
+  CHECK(f.ok && f.opaque && f.body.empty());
+}
+
 int main() {
   setvbuf(stdout, nullptr, _IONBF, 0);
+  test_element_requests();
+  test_element_redirects();
   test_same_origin();
   test_redirects();
   test_cors();
