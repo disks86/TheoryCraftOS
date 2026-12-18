@@ -3328,9 +3328,11 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
           if (graphics::register_dxg_node(dxg_kernel, *gfx11_node, shared_allocator, false, &gfx11_fell_back, &gfx11_why, ram.total_bytes() / 2)) {
             uint32_t index = dxg_adapters++;
             while (dxg_kernel.adapter(index + 1)) ++index;   // (the one just added: the last; dxg_adapters counts the same ones)
-            Entry(Level::Ok, "GPU").text("3D: the graphics engine is a Direct3D adapter (each draw is a round trip to the GPU)");
+            Entry(Level::Ok, "GPU").text("3D: the graphics engine is a Direct3D adapter (the CPU renderer draws what the engine cannot; each engine draw is a round trip)");
             uint32_t wrong = kNotRun;
+            const uint64_t engine_before = gfx11_node->gfx11_engine_draws();
             kernel::run_on_large_stack([&] { wrong = dxg_conformance(index, reference); });
+            Entry(Level::Info, "GPU").text("3D: the engine drew ").dec(gfx11_node->gfx11_engine_draws() - engine_before).text(" of the conformance draws, the CPU the rest");
             // The engine becomes the default adapter (the first one listed: what a program gets when it names none) when it drew every scene it
             // takes as the CPU renderer does, and the screen goes with it while the first adapter is the CPU renderer on the firmware's
             // framebuffer, which is this APU's display engine showing it. Not when the first one is another GPU's driver: that one drives

@@ -44,42 +44,6 @@ void destroy(allocators::IAllocator& allocator, T* object) {
   allocator.deallocate(object);
 }
 
-// A view of `bytes` bytes that lives as long as the caller keeps it (grown when a draw needs more, never shrunk).
-// SQ_TEX_CLAMP_*: wrap 0, mirror 1, clamp to the last texel 2, mirror once then the last texel 3, the border colour 6.
-// A parsed shader copied whole (TgsiShader holds Lists, so it has no copy constructor).
-bool copy_tgsi(const gcn::TgsiShader& from, gcn::TgsiShader* to) {
-  to->fragment = from.fragment;
-  to->color0_writes_all_cbufs = from.color0_writes_all_cbufs;
-  to->inputs = from.inputs, to->outputs = from.outputs, to->consts = from.consts, to->temps = from.temps, to->samplers = from.samplers;
-  for (uint32_t k = 0; k < gcn::TgsiShader::kMaxInputs; ++k)
-    to->input_semantic[k] = from.input_semantic[k], to->input_semantic_index[k] = from.input_semantic_index[k], to->input_flat[k] = from.input_flat[k];
-  for (uint32_t k = 0; k < gcn::TgsiShader::kMaxOutputs; ++k) to->output_semantic[k] = from.output_semantic[k], to->output_semantic_index[k] = from.output_semantic_index[k];
-  for (uint32_t k = 0; k < gcn::TgsiShader::kMaxSamplers; ++k) to->sampler_target[k] = from.sampler_target[k];
-  for (const gcn::TgsiInst& i : from.instructions)
-    if (!to->instructions.push_back(i)) [[unlikely]] return false;
-  for (const gcn::TgsiImmediate& i : from.immediates)
-    if (!to->immediates.push_back(i)) [[unlikely]] return false;
-  return true;
-}
-
-uint8_t wrap_mode(AddressMode mode) {
-  switch (mode) {
-    case AddressMode::Repeat: return 0;
-    case AddressMode::MirrorRepeat: return 1;
-    case AddressMode::MirrorOnce: return 3;
-    case AddressMode::ClampToBorder: return 6;
-    default: return 2;
-  }
-}
-
-bool ensure(allocators::IAllocator& allocator, ByteView* view, uint64_t bytes) {
-  if (view->size() >= bytes) return true;
-  release_view(allocator, *view);
-  *view = allocate_view<uint8_t>(allocator, bytes);
-  return view->size() >= bytes;
-}
-
-
 // --- Resources ---------------------------------------------------------------
 
 class Gfx11Buffer final : public IBuffer {
@@ -129,83 +93,20 @@ class Gfx11Image final : public IImage {
 
 class Gfx11Module final : public IShaderModule {
  public:
-  Gfx11Module(allocators::IAllocator& allocator, ShaderStage stage) : shader(allocator), stage_(stage), code_(allocator) {}
-  ShaderStage stage() const override { return stage_; }
-  const List<uint32_t>& code() const { return code_; }
-  List<uint32_t>& code() { return code_; }
-  rdna3::ShaderInfo info;
-  gcn::TgsiShader shader;   // (kept for a pixel shader that writes COLOR[0] to every target: compiled again for the pipeline's count)
-  // What each register means (the TGSI declarations): a vertex shader's outputs and a pixel shader's inputs are linked by these, not by their order.
-  uint32_t registers = 0;
-  gcn::TgsiSemantic semantic[gcn::TgsiShader::kMaxInputs > gcn::TgsiShader::kMaxOutputs ? gcn::TgsiShader::kMaxInputs : gcn::TgsiShader::kMaxOutputs] = {};
-  uint8_t semantic_index[sizeof semantic / sizeof semantic[0]] = {};
-
- private:
-  ShaderStage stage_;
-  List<uint32_t> code_;
+  explicit Gfx11Module(allocators::IAllocator& allocator) : stage_(allocator) {}
+  ShaderStage stage() const override { return stage_.stage; }
+  gfx11::Stage stage_;
 };
-
-// --- State translation ----------------------------------------------------------
-
-uint8_t blend_factor(BlendFactor f) {
-  // (graphics order: zero, one, src colour, 1 - src colour, src alpha, 1 - src alpha, dst colour, 1 - dst colour, dst alpha, 1 - dst alpha, saturate; the hardware's: dst alpha
-  // is 6, dst colour 8. The constant factors are not among them: the device does not report DeviceInfo::blend_constant, so the kernel refuses pipelines that use them.)
-  static const uint8_t kMap[11] = {0, 1, 2, 3, 4, 5, 8, 9, 6, 7, 10};
-  const uint32_t i = static_cast<uint32_t>(f);
-  return i < 11 ? kMap[i] : 1;
-}
-
-uint8_t blend_op(BlendOp op) {
-  static const uint8_t kMap[5] = {0, 1, 4, 2, 3};   // add, subtract (src - dst), reverse subtract (dst - src), min, max
-  const uint32_t i = static_cast<uint32_t>(op);
-  return i < 5 ? kMap[i] : 0;
-}
-
-hardware::Gfx11Blend translate_blend(const GraphicsPipelineDesc& d) {
-  hardware::Gfx11Blend b;
-  if (d.blend.custom) {
-    b.enable = d.blend.enable;
-    b.color_src = blend_factor(d.blend.src_color);
-    b.color_dst = blend_factor(d.blend.dst_color);
-    b.color_op = blend_op(d.blend.color_op);
-    b.alpha_src = blend_factor(d.blend.src_alpha);
-    b.alpha_dst = blend_factor(d.blend.dst_alpha);
-    b.alpha_op = blend_op(d.blend.alpha_op);
-    b.write_mask = d.blend.write_mask;
-  } else if (d.alpha_blend) {
-    b.enable = true;   // source over destination, the alpha too (src + dst * (1 - src))
-    b.color_src = 4;
-    b.color_dst = 5;
-    b.alpha_src = 1;
-    b.alpha_dst = 5;
-  }
-  return b;
-}
 
 class Gfx11Pipeline final : public IPipeline {
  public:
-  Gfx11Pipeline(allocators::IAllocator& allocator, const GraphicsPipelineDesc& desc) : desc_(desc), vertex_code_(allocator), pixel_code_(allocator) {}
-  GraphicsPipelineDesc desc_;
-  List<uint32_t> vertex_code_, pixel_code_;
-  rdna3::ShaderInfo vertex_info, pixel_info;
-  uint8_t ps_param[rdna3::abi::kMaxParams] = {};   // the vertex shader's parameter each pixel shader input slot reads (SPI_PS_INPUT_CNTL_k.OFFSET)
-  hardware::Gfx11Blend blend;
+  explicit Gfx11Pipeline(allocators::IAllocator& allocator) : program(allocator) {}
+  gfx11::Program program;
 };
 
 }  // namespace
 
 // --- The device ------------------------------------------------------------------
-
-struct Gfx11GraphicsDevice::Scratch {
-  explicit Scratch(allocators::IAllocator& a) : allocator(a) {}
-  ~Scratch() {
-    release_view(allocator, vertices);
-    for (ArrayView<uint32_t>& v : targets) release_view(allocator, v);
-  }
-  allocators::IAllocator& allocator;
-  ByteView vertices;
-  ArrayView<uint32_t> targets[hardware::kGfx11MaxTargets];   // (only for a target the scissor does not cover in full: see run_draw)
-};
 
 // Everything one draw needs from the command stream's state.
 struct Gfx11GraphicsDevice::DrawArgs {
@@ -229,7 +130,7 @@ struct Gfx11GraphicsDevice::DrawArgs {
 };
 
 Gfx11GraphicsDevice::Gfx11GraphicsDevice(allocators::IAllocator& allocator, hardware::AmdGfx11Rings& rings) : allocator_(allocator), rings_(rings) {
-  scratch_ = make<Scratch>(allocator, allocator);
+  scratch_ = make<gfx11::DrawScratch>(allocator, allocator);
 }
 
 Gfx11GraphicsDevice::~Gfx11GraphicsDevice() {
@@ -262,35 +163,11 @@ IImage* Gfx11GraphicsDevice::create_image(const ImageDesc& desc) {
 void Gfx11GraphicsDevice::destroy_image(IImage* image) { destroy(allocator_, static_cast<Gfx11Image*>(image)); }
 
 IShaderModule* Gfx11GraphicsDevice::create_shader_module(const ShaderModuleDesc& desc) {
-  if (!desc.tgsi) return nullptr;
-  gcn::TgsiShader shader(allocator_);
-  const char* error = nullptr;
-  uint32_t line = 0;
-  if (!gcn::parse_tgsi(allocator_, StringView(desc.tgsi), &shader, &error, &line)) [[unlikely]] return nullptr;
-  rdna3::Code code(allocator_);
-  rdna3::ShaderInfo info;
-  if (!rdna3::compile_tgsi(shader, code, &info, &error) || !code.ok() || info.fragment != (desc.stage == ShaderStage::Fragment)) return nullptr;
-  Gfx11Module* module = make<Gfx11Module>(allocator_, allocator_, desc.stage);
+  Gfx11Module* module = make<Gfx11Module>(allocator_, allocator_);
   if (!module) [[unlikely]] return nullptr;
-  module->info = info;
-  const bool fragment = desc.stage == ShaderStage::Fragment;
-  module->registers = fragment ? shader.inputs : shader.outputs;
-  for (uint32_t k = 0; k < module->registers; ++k) {
-    module->semantic[k] = fragment ? shader.input_semantic[k] : shader.output_semantic[k];
-    module->semantic_index[k] = fragment ? shader.input_semantic_index[k] : shader.output_semantic_index[k];
-  }
-  for (const uint32_t w : code.words())
-    if (!module->code().push_back(w)) [[unlikely]] {
-      destroy(allocator_, module);
-      return nullptr;
-    }
-  if (info.color0_broadcast) {
-    module->shader.fragment = shader.fragment;
-    module->shader.color0_writes_all_cbufs = true;
-    if (!copy_tgsi(shader, &module->shader)) [[unlikely]] {
-      destroy(allocator_, module);
-      return nullptr;
-    }
+  if (!gfx11::compile_stage(allocator_, desc.tgsi, desc.stage, &module->stage_)) {
+    destroy(allocator_, module);
+    return nullptr;
   }
   return module;
 }
@@ -299,73 +176,13 @@ void Gfx11GraphicsDevice::destroy_shader_module(IShaderModule* module) { destroy
 IPipeline* Gfx11GraphicsDevice::create_graphics_pipeline(const GraphicsPipelineDesc& desc) {
   const Gfx11Module* vs = static_cast<const Gfx11Module*>(desc.vertex_shader);
   const Gfx11Module* fs = static_cast<const Gfx11Module*>(desc.fragment_shader);
-  if (!vs || !fs || vs->stage() != ShaderStage::Vertex || fs->stage() != ShaderStage::Fragment) return nullptr;
-  if (desc.color_target_count == 0 || desc.color_target_count > hardware::kGfx11MaxTargets || desc.independent_blend || desc.texture_count > rdna3::abi::kMaxSamplers ||
-      desc.attribute_count > rdna3::abi::kMaxAttributes)
-    return nullptr;
-  // (no depth or stencil: the device has no depth images)
-  if (desc.depth_test || desc.depth_write || desc.stencil.enable) return nullptr;
-  // (the vertices are handed to the card repacked - run_draw - so an attribute may be of any format, at any offset, in any of the vertex buffer slots; not stepped by instance)
-  uint32_t locations = 0;
-  for (uint32_t i = 0; i < desc.attribute_count; ++i) {
-    const VertexAttribute& at = desc.attributes[i];
-    if (at.location >= rdna3::abi::kMaxAttributes || at.per_instance || at.slot >= kMaxVertexBuffers || static_cast<uint32_t>(at.format) >= kVertexFormatCount ||
-        (locations >> at.location & 1))
-      return nullptr;
-    const uint32_t stride = at.slot == 0 ? desc.vertex_stride : desc.slot_strides[at.slot];
-    if (stride == 0 || at.offset > stride || vertex_format_bytes(at.format) > stride - at.offset) return nullptr;
-    locations |= 1u << at.location;
-  }
-  if ((vs->info.attributes_used & ~locations) != 0) return nullptr;   // (an input of the vertex shader that nothing feeds)
-  // (a colour of the pixel shader for every target the pipeline draws into; a shader with more exports them to nothing)
-  if ((fs->info.color_outputs < desc.color_target_count && !fs->info.color0_broadcast) || (fs->info.samplers_used >> desc.texture_count) != 0) return nullptr;
-  // Each input slot of the pixel shader reads the vertex shader's parameter of the same meaning (GENERIC[n] from GENERIC[n]), wherever the two
-  // declare it; a pixel shader input the vertex shader does not write is refused.
-  uint8_t ps_param[rdna3::abi::kMaxParams] = {};
-  for (uint32_t k = 0; k < fs->registers; ++k) {
-    const uint32_t attr = fs->info.input_attribute[k];
-    if (attr == 0xFF) continue;
-    if (attr >= rdna3::abi::kMaxParams) return nullptr;
-    uint32_t param = 0xFF;
-    for (uint32_t o = 0; o < vs->registers && param == 0xFF; ++o)
-      if (vs->semantic[o] == fs->semantic[k] && vs->semantic_index[o] == fs->semantic_index[k]) param = vs->info.output_param[o];
-    if (param == 0xFF) return nullptr;
-    ps_param[attr] = static_cast<uint8_t>(param);
-  }
-  Gfx11Pipeline* p = make<Gfx11Pipeline>(allocator_, allocator_, desc);
+  if (!vs || !fs) return nullptr;
+  Gfx11Pipeline* p = make<Gfx11Pipeline>(allocator_, allocator_);
   if (!p) [[unlikely]] return nullptr;
-  for (uint32_t k = 0; k < rdna3::abi::kMaxParams; ++k) p->ps_param[k] = ps_param[k];
-  p->desc_.vertex_shader = p->desc_.fragment_shader = nullptr;   // (the code is copied: the modules may go first)
-  for (const uint32_t w : vs->code()) p->vertex_code_.push_back(w);
-  if (fs->info.color0_broadcast && desc.color_target_count > 1) {
-    // (COLOR[0] to each of the pipeline's targets: the pixel shader again, with that many exports)
-    rdna3::Code code(allocator_);
-    rdna3::ShaderInfo info;
-    const char* error = nullptr;
-    if (!rdna3::compile_tgsi(fs->shader, code, &info, &error, desc.color_target_count) || !code.ok()) [[unlikely]] {
-      destroy(allocator_, p);
-      return nullptr;
-    }
-    for (const uint32_t w : code.words()) p->pixel_code_.push_back(w);
-    if (p->pixel_code_.count() != code.size()) [[unlikely]] {
-      destroy(allocator_, p);
-      return nullptr;
-    }
-    p->pixel_info = info;
-  } else {
-    for (const uint32_t w : fs->code()) p->pixel_code_.push_back(w);
-    if (p->pixel_code_.count() != fs->code().count()) [[unlikely]] {
-      destroy(allocator_, p);
-      return nullptr;
-    }
-    p->pixel_info = fs->info;
-  }
-  if (p->vertex_code_.count() != vs->code().count()) [[unlikely]] {
+  if (!gfx11::link_program(allocator_, vs->stage_, fs->stage_, desc, &p->program)) {
     destroy(allocator_, p);
     return nullptr;
   }
-  p->vertex_info = vs->info;
-  p->blend = translate_blend(desc);
   return p;
 }
 void Gfx11GraphicsDevice::destroy_pipeline(IPipeline* pipeline) { destroy(allocator_, static_cast<Gfx11Pipeline*>(pipeline)); }
@@ -375,126 +192,48 @@ void Gfx11GraphicsDevice::destroy_command_buffer(ICommandBuffer* commands) { des
 
 // One draw on the card: the targets' contents as the starting point, read back inside the scissor.
 bool Gfx11GraphicsDevice::run_draw(const DrawArgs& a) {
-  const Gfx11Pipeline& pipe = *a.pipeline;
-  const GraphicsPipelineDesc& pd = pipe.desc_;
-  Scratch& s = *scratch_;
-  if (a.count == 0 || a.count % 3 != 0) [[unlikely]] return fail("a draw that is not a list of triangles");
-  if (pd.color_target_count > a.target_count) [[unlikely]] return fail("a pipeline of more colour targets than the pass has");
-  const uint32_t width = a.colors[0]->extent().width, height = a.colors[0]->extent().height;
-
-  Gfx11DrawRequest r;
-  r.vertex_code = ArrayView<const uint32_t>(pipe.vertex_code_.view().data(), pipe.vertex_code_.count());
-  r.pixel_code = ArrayView<const uint32_t>(pipe.pixel_code_.view().data(), pipe.pixel_code_.count());
-  r.vertex_info = pipe.vertex_info;
-  r.pixel_info = pipe.pixel_info;
-  r.width = width;
-  r.height = height;
-  r.target_count = pd.color_target_count;
-  for (uint32_t n = 0; n < r.target_count; ++n) r.targets[n] = a.colors[n]->color();
-  r.blend = pipe.blend;
-  r.cull = pd.cull_mode == CullMode::Back ? 2 : pd.cull_mode == CullMode::Front ? 1 : 0;
-  r.front_clockwise = pd.front_face == FrontFace::Clockwise;
-  r.viewport_x = a.viewport.x;
-  r.viewport_y = a.viewport.y;
-  r.viewport_width = a.viewport.width;
-  r.viewport_height = a.viewport.height;
-  r.min_depth = a.viewport.min_depth;
-  r.max_depth = a.viewport.max_depth;
-  r.scissor_x = static_cast<uint32_t>(a.scissor.x);
-  r.scissor_y = static_cast<uint32_t>(a.scissor.y);
-  r.scissor_width = a.scissor.width;
-  r.scissor_height = a.scissor.height;
-  for (uint32_t k = 0; k < rdna3::abi::kMaxParams; ++k) r.ps_param[k] = pipe.ps_param[k];   // (linked by meaning when the pipeline was made)
-  r.constants = ArrayView<const float>(a.constants, uint64_t{a.constant_rows} * 4);
-
-  // The vertices. The card gets them repacked: one record for each vertex the draw reaches, in draw order (an indexed draw's indices
-  // resolved here), with every input of the vertex shader as four 32-bit values one after the other (what the shader's input register
-  // holds: read_vertex_attribute). So the attributes may be of any VertexFormat and come from any of the vertex buffer slots.
-  ConstByteView streams[kMaxVertexBuffers];
-  uint32_t strides[kMaxVertexBuffers] = {};
-  uint64_t reachable = ~uint64_t{0};   // vertices every slot in use has
-  for (uint32_t i = 0; i < pd.attribute_count; ++i) {
-    const uint32_t slot = pd.attributes[i].slot;
-    if (strides[slot]) continue;
-    if (!a.vertex_buffers[slot]) [[unlikely]] return fail("a vertex buffer slot the pipeline reads has no buffer");
+  const gfx11::Program& program = a.pipeline->program;
+  gfx11::DrawInput in;
+  in.width = a.colors[0]->extent().width;
+  in.height = a.colors[0]->extent().height;
+  in.target_count = a.target_count;
+  for (uint32_t n = 0; n < a.target_count && n < hardware::kGfx11MaxTargets; ++n) in.targets[n] = a.colors[n]->color();
+  in.viewport = a.viewport;
+  in.scissor = a.scissor;
+  for (uint32_t i = 0; i < program.desc.attribute_count; ++i) {
+    const uint32_t slot = program.desc.attributes[i].slot;
+    if (!in.streams[slot].empty() || !a.vertex_buffers[slot]) continue;   // (a slot with nothing bound stays empty: run_draw refuses it)
     const ByteView mapped = a.vertex_buffers[slot]->map();
     ByteView region;
     if (a.vertex_offsets[slot] > mapped.size() || !mapped.try_subview(a.vertex_offsets[slot], mapped.size() - a.vertex_offsets[slot], &region)) [[unlikely]]
       return fail("the vertex buffer offset is outside the buffer");
-    streams[slot] = ConstByteView(region.data(), region.size());
-    strides[slot] = slot == 0 ? pd.vertex_stride : pd.slot_strides[slot];
-    const uint64_t records = region.size() / strides[slot];
-    if (records < reachable) reachable = records;
+    in.streams[slot] = ConstByteView(region.data(), region.size());
   }
-  if (pd.attribute_count == 0) [[unlikely]] return fail("a pipeline without vertex attributes");
-  uint32_t inputs = 0;
-  for (uint32_t location = 0; location < rdna3::abi::kMaxAttributes; ++location)
-    if (pipe.vertex_info.attributes_used >> location & 1) inputs = location + 1;
-  const uint32_t record_bytes = 16 * (inputs ? inputs : 1);
-  if (a.count > (uint64_t{32} << 20) / record_bytes || !ensure(allocator_, &s.vertices, uint64_t{a.count} * record_bytes)) [[unlikely]] return fail("out of memory");
-  ByteView index_memory;
-  const uint32_t index_size = a.index_type == IndexType::Uint16 ? 2 : 4;
-  if (a.indexed) index_memory = a.index_buffer->map();
-  {
-    ByteWriter w(s.vertices.first(uint64_t{a.count} * record_bytes));
-    for (uint32_t n = 0; n < a.count; ++n) {
-      uint64_t vertex = 0;
-      if (a.indexed) {
-        const uint64_t at = a.index_offset + uint64_t{a.first + n} * index_size;
-        if (at > index_memory.size() || index_memory.size() - at < index_size) [[unlikely]] return fail("an index beyond the index buffer");
-        uint32_t v = index_memory[at] | (uint32_t{index_memory[at + 1]} << 8);
-        if (index_size == 4) v |= (uint32_t{index_memory[at + 2]} << 16) | (uint32_t{index_memory[at + 3]} << 24);
-        const int64_t with_base = int64_t{v} + a.base_vertex;
-        if (with_base < 0 || static_cast<uint64_t>(with_base) >= reachable) [[unlikely]] return fail("an index beyond the vertex buffer");
-        vertex = static_cast<uint64_t>(with_base);
-      } else {
-        vertex = uint64_t{a.first} + n;
-        if (vertex >= reachable) [[unlikely]] return fail("a draw beyond the vertex buffer");
-      }
-      Vec4 values[rdna3::abi::kMaxAttributes] = {};
-      for (uint32_t i = 0; i < pd.attribute_count; ++i) {
-        const VertexAttribute& at = pd.attributes[i];
-        values[at.location] = read_vertex_attribute(streams[at.slot], vertex * strides[at.slot] + at.offset, at.format);
-      }
-      for (uint32_t location = 0; location < record_bytes / 16; ++location) {
-        const Vec4& value = values[location];
-        w.le32(__builtin_bit_cast(uint32_t, value.x));
-        w.le32(__builtin_bit_cast(uint32_t, value.y));
-        w.le32(__builtin_bit_cast(uint32_t, value.z));
-        w.le32(__builtin_bit_cast(uint32_t, value.w));
-      }
-    }
-    if (!w.ok()) [[unlikely]] return fail("out of memory");
+  if (a.indexed) {
+    const ByteView mapped = a.index_buffer->map();
+    ByteView region;
+    if (a.index_offset > mapped.size() || !mapped.try_subview(a.index_offset, mapped.size() - a.index_offset, &region)) [[unlikely]]
+      return fail("an index beyond the index buffer");
+    in.indices = ConstByteView(region.data(), region.size());
   }
-  r.vertices = ConstByteView(s.vertices.data(), uint64_t{a.count} * record_bytes);
-  r.vertex_stride = record_bytes;
-  r.vertex_count = a.count;
-
-  // The textures: 2D RGBA8, the rows as they are.
-  for (uint32_t u = 0; u < pd.texture_count; ++u) {
-    if (!(pipe.pixel_info.samplers_used >> u & 1)) continue;
+  in.index_type = a.index_type;
+  in.indexed = a.indexed;
+  in.count = a.count;
+  in.first = a.first;
+  in.base_vertex = a.base_vertex;
+  in.constants = ArrayView<const float>(a.constants, uint64_t{a.constant_rows} * 4);
+  for (uint32_t u = 0; u < program.desc.texture_count && u < rdna3::abi::kMaxSamplers; ++u) {
     const Gfx11Image* t = a.textures[u];
-    if (!t || t->color().empty() || !(t->usage() & kImageSampled)) [[unlikely]] return fail("a texture that is not bound");
-    hardware::Gfx11Texture& gt = r.textures[u];
-    gt.pixels = ArrayView<const uint32_t>(t->color().data(), t->color().size());
-    gt.width = t->extent().width;
-    gt.height = t->extent().height;
-    gt.linear = a.samplers[u].filter == Filter::Linear;
-    gt.wrap_u = wrap_mode(a.samplers[u].address_u);
-    gt.wrap_v = wrap_mode(a.samplers[u].address_v);
-    gt.border = static_cast<uint8_t>(a.samplers[u].border);   // (BorderColor is numbered as the sampler's border colour type)
+    if (!t || !(t->usage() & kImageSampled)) continue;   // (run_draw refuses a unit the shader samples with nothing bound)
+    in.textures[u].pixels = ArrayView<const uint32_t>(t->color().data(), t->color().size());
+    in.textures[u].width = t->extent().width;
+    in.textures[u].height = t->extent().height;
+    in.textures[u].sampler = a.samplers[u];
   }
-
-  switch (rings_.draw(r)) {
-    case hardware::AmdGfx11Rings::Error::None: break;
-    case hardware::AmdGfx11Rings::Error::NoMemory: return fail("the draw does not fit the card's draw block");
-    case hardware::AmdGfx11Rings::Error::Timeout: return fail("the card did not finish the draw");
-    default: return fail("a draw the card cannot take");
-  }
+  if (const char* why = gfx11::run_draw(rings_, *scratch_, program, in)) return fail(why);
   ++draws_;
   return true;
 }
-
 
 bool Gfx11GraphicsDevice::submit(ICommandBuffer* commands) {
   if (!commands) [[unlikely]] return false;

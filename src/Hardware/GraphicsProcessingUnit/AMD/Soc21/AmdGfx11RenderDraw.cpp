@@ -29,15 +29,20 @@ namespace {
 constexpr uint64_t kRenderTimeoutUs = 2000000;   // two seconds: a draw of a big target with heavy shaders, far above what one should take
 constexpr uint32_t kChunk = 256;                  // pixels converted at a time between the views and the window
 
-// Rows of 0xAARRGGBB pixels into the block as R, G, B, A bytes with `pitch` pixels a row.
+// Rows of 0xAARRGGBB pixels (with `rgba`: words already in R, G, B, A byte order) into the block as R, G, B, A bytes with `pitch` pixels a row.
 void put_pixels(const AmdCarveOut& memory, const AmdCarveOut::Block& block, uint64_t offset, ArrayView<const uint32_t> pixels, uint32_t width,
-                uint32_t height, uint32_t pitch) {
+                uint32_t height, uint32_t pitch, bool rgba) {
+  // (the conversion as a mask: none for words already in the card's order)
+  const uint32_t convert = rgba ? 0u : ~0u;
   uint32_t chunk[kChunk];
   for (uint32_t y = 0; y < height; ++y) {
     for (uint32_t x = 0; x < width; x += kChunk) {
       const uint32_t n = width - x < kChunk ? width - x : kChunk;
       const uint64_t from = uint64_t{y} * width + x;
-      for (uint32_t i = 0; i < n; ++i) chunk[i] = argb_to_rgba(pixels[from + i]);
+      for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t p = pixels[from + i];
+        chunk[i] = (argb_to_rgba(p) & convert) | (p & ~convert);
+      }
       memory.write_bytes(block, offset + (uint64_t{y} * pitch + x) * 4, bytes_of(chunk).subview(0, uint64_t{n} * 4));
     }
   }
@@ -45,14 +50,15 @@ void put_pixels(const AmdCarveOut& memory, const AmdCarveOut::Block& block, uint
 
 // The other way: the block's rows into the view, inside the rectangle only (the rest of the view is what the caller had).
 void get_pixels(const AmdCarveOut& memory, const AmdCarveOut::Block& block, uint64_t offset, ArrayView<uint32_t> pixels, uint32_t width, uint32_t pitch,
-                uint32_t x0, uint32_t y0, uint32_t w, uint32_t h) {
+                uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, bool rgba) {
+  const uint32_t convert = rgba ? 0u : ~0u;
   uint32_t chunk[kChunk];
   for (uint32_t y = y0; y < y0 + h; ++y) {
     for (uint32_t x = x0; x < x0 + w; x += kChunk) {
       const uint32_t n = x0 + w - x < kChunk ? x0 + w - x : kChunk;
       memory.read_bytes(block, offset + (uint64_t{y} * pitch + x) * 4, bytes_of(chunk).subview(0, uint64_t{n} * 4));
       const uint64_t to = uint64_t{y} * width + x;
-      for (uint32_t i = 0; i < n; ++i) pixels[to + i] = rgba_to_argb(chunk[i]);
+      for (uint32_t i = 0; i < n; ++i) pixels[to + i] = (rgba_to_argb(chunk[i]) & convert) | (chunk[i] & ~convert);
     }
   }
 }
@@ -78,10 +84,12 @@ AmdGfx11Rings::Error AmdGfx11Rings::draw(const Gfx11DrawRequest& r) {
   memory_.write_bytes(m, layout.table, words_as_bytes(ArrayView<const uint32_t>(table, rdna3::abi::kTableBytes / 4)));
   memory_.write_bytes(m, layout.vertices, r.vertices.subview(0, uint64_t{r.vertex_count} * r.vertex_stride));
   for (uint32_t n = 0; n < r.target_count; ++n)
-    put_pixels(memory_, m, layout.targets[n], ArrayView<const uint32_t>(r.targets[n].data(), r.targets[n].size()), r.width, r.height, layout.target_pitch);
+    put_pixels(memory_, m, layout.targets[n], ArrayView<const uint32_t>(r.targets[n].data(), r.targets[n].size()), r.width, r.height, layout.target_pitch,
+               r.target_rgba[n]);
   for (uint32_t i = 0; i < rdna3::abi::kMaxSamplers; ++i)
     if (r.pixel_info.samplers_used >> i & 1)
-      put_pixels(memory_, m, layout.textures[i], r.textures[i].pixels, r.textures[i].width, r.textures[i].height, layout.texture_pitch[i]);
+      put_pixels(memory_, m, layout.textures[i], r.textures[i].pixels, r.textures[i].width, r.textures[i].height, layout.texture_pitch[i],
+                 r.textures[i].rgba);
   const uint32_t sequence = ++render_sequence_;
   memory_.write32(m, layout.fence, sequence - 1);
 
@@ -116,7 +124,8 @@ AmdGfx11Rings::Error AmdGfx11Rings::draw(const Gfx11DrawRequest& r) {
 
   // The targets back, inside the scissor (outside it the draw changed nothing).
   for (uint32_t n = 0; n < r.target_count; ++n)
-    get_pixels(memory_, m, layout.targets[n], r.targets[n], r.width, layout.target_pitch, r.scissor_x, r.scissor_y, r.scissor_width, r.scissor_height);
+    get_pixels(memory_, m, layout.targets[n], r.targets[n], r.width, layout.target_pitch, r.scissor_x, r.scissor_y, r.scissor_width, r.scissor_height,
+               r.target_rgba[n]);
   return Error::None;
 }
 

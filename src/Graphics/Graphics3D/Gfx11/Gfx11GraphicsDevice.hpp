@@ -34,6 +34,7 @@
 #pragma once
 #include "Allocators/IAllocator.hpp"
 #include "Graphics/Graphics3D/CommandRecorder.hpp"
+#include "Graphics/Graphics3D/Gfx11/Gfx11Program.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/Soc21/AmdGfx11Rings.hpp"
 #include "Hardware/GraphicsProcessingUnit/IGraphicsProcessingUnit.hpp"
 
@@ -78,7 +79,6 @@ class Gfx11GraphicsDevice final : public IGraphicsDevice {
   void set_display(hardware::IGraphicsProcessingUnit* display) { display_ = display; }
 
  private:
-  struct Scratch;
   struct DrawArgs;
   bool run_draw(const DrawArgs& args);
   bool fail(const char* why) {
@@ -89,7 +89,7 @@ class Gfx11GraphicsDevice final : public IGraphicsDevice {
   hardware::AmdGfx11Rings& rings_;
   uint64_t draws_ = 0;
   const char* error_ = "";
-  Scratch* scratch_ = nullptr;   // (buffers kept between draws; defined in the .cpp)
+  gfx11::DrawScratch* scratch_ = nullptr;   // (room kept between draws)
   hardware::IGraphicsProcessingUnit* display_ = nullptr;
 };
 
