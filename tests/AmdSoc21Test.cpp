@@ -163,6 +163,15 @@ struct FakeGpu final : IVcnRegisters {
     uint32_t cntl = 0, doorbell = 0;
   };
   GfxQueue queues[2];
+  // The compute queue the KIQ mapped (MEC 1, pipe 0, queue 0), from its MQD; what it ran; its SET_SH_REG registers.
+  GfxQueue compute;
+  uint64_t compute_rptr = 0, compute_doorbell_seen = 0;
+  uint32_t compute_hqd_wptr = 0, direct_loads = 0;
+  uint32_t ibs = 0, fences = 0, dispatches = 0, threads_run = 0, acquires = 0;
+  bool shader_breaks = false;   // the shader's stores never land
+  bool kiq_hung = false;   // the KIQ stops for good at a compute MAP_QUEUES, as on the Framework Desktop (a driver error here)
+  std::vector<uint32_t> compute_hqd = std::vector<uint32_t>(0x40, 0);   // the compute queue's HQD registers, from CP_MQD_BASE_ADDR on
+  std::vector<uint32_t> sh = std::vector<uint32_t>(0x400, 0);
   std::vector<uint32_t> context = std::vector<uint32_t>(0x400, 0);   // SET_CONTEXT_REG's registers, from 0xa000
   int errors = 0;
 
@@ -231,6 +240,7 @@ struct FakeGpu final : IVcnRegisters {
   // GRBM_GFX_CNTL's selection.
   uint32_t selected() const { return regs[gc(Rings::kGrbmGfxCntl)]; }
   static constexpr uint32_t kKiqSelection = Rings::kKiqPipe | Rings::kKiqMe << 2 | Rings::kKiqQueue << 8;
+  static constexpr uint32_t kComputeSelection = Rings::kComputePipe | Rings::kComputeMe << 2 | Rings::kComputeQueue << 8;
   bool kiq_ready() const {
     return !mec_dead && !(regs[gc(Rings::kCpMecCntl)] & (1u << 30)) && (regs[gc(Rings::kCpHqdActive)] & 1) && (regs[gc(Rings::kRlcCpSchedulers)] & 0xFF) == 0xB8;
   }
@@ -238,7 +248,7 @@ struct FakeGpu final : IVcnRegisters {
   // The KIQ: its HQD registers as gfx_v11_0_kiq_init_register left them (only the KIQ's selection may write them), and the MQD they came from.
   // It takes SET_RESOURCES, WRITE_DATA to a register, MAP_QUEUES for gfx queues (read from their MQDs) and UNMAP_QUEUES.
   void run_kiq(uint64_t wptr) {
-    if (!kiq_ready()) return;
+    if (!kiq_ready() || kiq_hung) return;
     const uint32_t control = regs[gc(Rings::kCpHqdPqControl)];
     if (!gfxhub_ready() || !(control & (1u << 31)) || !(control & (1u << 30))) { ++errors; return; }
     const uint64_t mqd = reg64(Rings::kCpMqdBaseAddr, Rings::kCpMqdBaseAddrHi);
@@ -253,13 +263,14 @@ struct FakeGpu final : IVcnRegisters {
       if (op == 0x10 && count == 0x3FFF) continue;
       std::vector<uint32_t> body(count + 1);
       for (uint32_t& d : body) d = next();
-      if (op == Rings::kOpSetResources && count == 6 && (body[0] >> 29) == 0) {
+      if (op == Rings::kOpSetResources && count == 6 && (body[0] >> 29) == 0 && body[1] == 0 && body[2] == 0) {   // (no compute queue for the KIQ)
         ++set_resources;
       } else if (op == Rings::kOpWriteData && count == 3 && body[0] == 1u << 16 && body[1] < regs.size()) {
         regs[body[1]] = body[3];
         ++kiq_writes;
       } else if (op == Rings::kOpMapQueues && count == 5) {
         map_queue(body);
+        if (kiq_hung) return;
       } else if (op == Rings::kOpUnmapQueues && count == 4 && (body[0] & 3) == 0 && ((body[0] >> 26) & 7) == 4) {
         bool found = false;
         for (GfxQueue& q : queues) {
@@ -277,12 +288,96 @@ struct FakeGpu final : IVcnRegisters {
     }
     set_mem32(reg64(Rings::kCpHqdPqRptrReportAddr, Rings::kCpHqdPqRptrReportAddrHi), static_cast<uint32_t>(kiq_rptr));
   }
+  // The compute queue: SET_UCONFIG_REG (its ring test), ACQUIRE_MEM, INDIRECT_BUFFER and RELEASE_MEM; inside an IB, WRITE_DATA to memory,
+  // SET_SH_REG and DISPATCH_DIRECT. A dispatch runs the shader's meaning only if the program in memory is the one the assembler made.
+  void run_compute(uint64_t wptr) {
+    if (!compute.mapped || mec_dead || (regs[gc(Rings::kCpMecCntl)] & (1u << 30))) return;
+    if (!gfxhub_ready()) { ++errors; return; }
+    const uint32_t mask = (2u << (compute.cntl & 0x3F)) - 1;
+    auto next = [&]() { return mem32(compute.base + (compute_rptr++ & mask) * 4); };
+    while (compute_rptr < wptr) {
+      const uint32_t header = next();
+      if ((header >> 30) != 3) { ++errors; return; }
+      const uint32_t op = (header >> 8) & 0xFF, count = (header >> 16) & 0x3FFF;
+      if (op == 0x10 && count == 0x3FFF) continue;
+      std::vector<uint32_t> body(count + 1);
+      for (uint32_t& d : body) d = next();
+      if (op == 0x79) {
+        for (uint32_t i = 0; i < count; ++i) regs[0xc000 + body[0] + i] = body[1 + i];
+      } else if (op == Rings::kOpAcquireMem && count == 6 && body[1] == 0xFFFFFFFFu && body[6] == 0xC3B1u) {
+        ++acquires;
+      } else if (op == Rings::kOpIndirectBuffer && count == 2 && (body[2] & (1u << 23)) && (body[2] >> 24) == 0) {
+        run_ib(body[0] | uint64_t{body[1]} << 32, body[2] & 0xFFFFF);
+      } else if (op == Rings::kOpReleaseMem && count == 6 && (body[0] & 0xFF) == 0x14 && ((body[0] >> 8) & 0xF) == 5 && (body[0] & (1u << 21)) &&
+                 (body[1] >> 29) == 1) {
+        set_mem32(body[2] | uint64_t{body[3]} << 32, body[4]);
+        ++fences;
+      } else {
+        ++errors;
+        printf("  unexpected compute op %x (%u dwords)\n", op, count);
+      }
+    }
+    if (mem32(compute.wptr_addr) != static_cast<uint32_t>(wptr)) ++errors;
+    set_mem32(compute.rptr_addr, static_cast<uint32_t>(compute_rptr));
+  }
+  // What llvm-mc 19 printed for the test shader (-mcpu=gfx1151, wave32): kept here apart from the driver's own copy.
+  static constexpr uint8_t kAssembled[] = {0xff, 0x00, 0x02, 0x36, 0xff, 0x03, 0x00, 0x00, 0x03, 0x86, 0x04, 0x84, 0x04, 0x02, 0x02, 0x4a,
+                                           0x02, 0x00, 0x2c, 0xd7, 0x01, 0xff, 0x01, 0x00, 0xb1, 0x79, 0x37, 0x9e, 0x02, 0x04, 0x04, 0x3a,
+                                           0x82, 0x02, 0x06, 0x30, 0x00, 0x00, 0x6a, 0xdc, 0x03, 0x02, 0x00, 0x00, 0x00, 0x00, 0xb0, 0xbf};
+  uint32_t& shreg(Rings::Reg r) { return sh[gc(r) - Rings::kSetShRegStart]; }
+  void run_ib(uint64_t at, uint32_t dwords) {
+    ++ibs;
+    for (uint32_t i = 0; i < dwords;) {
+      const uint32_t header = mem32(at + i * 4);
+      const uint32_t op = (header >> 8) & 0xFF, count = (header >> 16) & 0x3FFF;
+      if ((header >> 30) != 3 || i + count + 2 > dwords) { ++errors; return; }
+      std::vector<uint32_t> body(count + 1);
+      for (uint32_t k = 0; k <= count; ++k) body[k] = mem32(at + (i + 1 + k) * 4);
+      i += count + 2;
+      if (op == Rings::kOpWriteData && count == 3 && body[0] == (5u << 8 | 1u << 20)) {
+        set_mem32(body[1] | uint64_t{body[2]} << 32, body[3]);
+      } else if (op == Rings::kOpSetShReg && count >= 1 && body[0] + count <= sh.size() + 1) {
+        for (uint32_t k = 0; k + 1 <= count; ++k) sh[body[0] + k] = body[1 + k];
+      } else if (op == Rings::kOpDispatchDirect && count == 3) {
+        dispatch(body[0], body[1], body[2], body[3]);
+      } else {
+        ++errors;
+        printf("  unexpected IB op %x\n", op);
+      }
+    }
+  }
+  void dispatch(uint32_t x, uint32_t y, uint32_t z, uint32_t initiator) {
+    ++dispatches;
+    const uint64_t program = (uint64_t{shreg(Rings::kComputePgmHi)} << 32 | shreg(Rings::kComputePgmLo)) << 8;
+    const uint64_t out = uint64_t{sh[gc(Rings::kComputeUserData0) + 1 - Rings::kSetShRegStart]} << 32 | shreg(Rings::kComputeUserData0);
+    const uint32_t seed = sh[gc(Rings::kComputeUserData0) + 2 - Rings::kSetShRegStart];
+    bool same = true;
+    for (uint32_t i = 0; i < sizeof(kAssembled); ++i) same &= (mem32(program + (i & ~3u)) >> ((i & 3) * 8) & 0xFF) == kAssembled[i];
+    const uint32_t rsrc1 = shreg(Rings::kComputePgmRsrc1), rsrc2 = shreg(Rings::kComputePgmRsrc2);
+    // 4 VGPRs fit granule 0 in wave32; 3 user SGPRs then the workgroup id in s3; wave32, the shader on; no scratch.
+    if (!same || (rsrc1 & 0x3F) != 0 || ((rsrc2 >> 1) & 0x1F) != 3 || !(rsrc2 & (1u << 7)) || (rsrc2 & 1) || initiator != (1u | 1u << 2 | 1u << 15) ||
+        shreg(Rings::kComputeNumThreadX) != 64 || shreg(Rings::kComputeNumThreadY) != 1 || shreg(Rings::kComputeNumThreadZ) != 1 || y != 1 || z != 1 ||
+        shreg(Rings::kComputeTmpringSize) != 0 || (program & 0xFF)) {
+      ++errors;
+      return;
+    }
+    if (shader_breaks) return;
+    for (uint32_t g = 0; g < x * 64; ++g) {
+      set_mem32(out + g * 4, (g * 0x9E3779B1u) ^ seed);
+      ++threads_run;
+    }
+  }
   void map_queue(const std::vector<uint32_t>& body) {
     const uint32_t queue = (body[0] >> 13) & 7, pipe = (body[0] >> 16) & 3, me = (body[0] >> 18) & 3, engine = (body[0] >> 26) & 7, n = body[0] >> 29;
     const uint32_t doorbell = (body[1] >> 2) & 0x3FFFFFF;
     const uint64_t mqd = body[2] | uint64_t{body[3]} << 32, wptr = body[4] | uint64_t{body[5]} << 32;
-    if (queue != 0 || pipe > 1 || me != 0 || engine != 4 || n != 1 || ((body[0] >> 4) & 3) != 0) { ++errors; return; }
     auto m = [&](uint32_t field) { return mem32(mqd + field * 4); };
+    if (me == 1) {
+      kiq_hung = true;
+      ++errors;
+      return;
+    }
+    if (queue != 0 || pipe > 1 || me != 0 || engine != 4 || n != 1 || ((body[0] >> 4) & 3) != 0) { ++errors; return; }
     using G = Rings::GfxMqd;
     if ((m(G::kMqdBase) | uint64_t{m(G::kMqdBaseHi)} << 32) != mqd || m(G::kActive) != 1 || m(G::kDoorbellControl) != (doorbell << 2 | 1u << 30) ||
         (m(G::kWptrPollLo) | uint64_t{m(G::kWptrPollHi)} << 32) != wptr || !(m(G::kQuantum) & 1) || m(G::kMqdControl) != 0x100) {
@@ -340,6 +435,13 @@ struct FakeGpu final : IVcnRegisters {
     check_doorbells();
     const uint32_t pipe = selected() & 1;
     if (dword == gc(Rings::kCpGfxHqdActive)) return queues[pipe].mapped ? 1 : 0;
+    if (selected() == kComputeSelection) {
+      if (dword == gc(Rings::kCpHqdActive)) return compute.mapped ? 1 : 0;
+      if (dword == gc(Rings::kCpHqdPqRptr)) return static_cast<uint32_t>(compute_rptr);
+      if (dword == gc(Rings::kCpHqdPqWptrLo)) return compute_hqd_wptr;
+      if (dword == gc(Rings::kCpHqdPqDoorbellControl)) return compute.doorbell << 2 | 1u << 30;
+      if (dword >= gc(Rings::kCpMqdBaseAddr) && dword <= gc(Rings::kCpHqdPqWptrHi)) return compute_hqd[dword - gc(Rings::kCpMqdBaseAddr)];
+    }
     if (dword == gc(Rings::kCpGfxHqdRptr)) return static_cast<uint32_t>(pipe ? cp1_rptr : cp0_rptr);
     return dword < regs.size() ? regs[dword] : 0xFFFFFFFFu;
   }
@@ -352,6 +454,10 @@ struct FakeGpu final : IVcnRegisters {
       if (w != kiq_polled) {
         kiq_polled = w;
         run_kiq(w);
+      }
+      if (compute.mapped) {   // (polling covers every MEC queue)
+        const uint64_t cw = mem32(compute.wptr_addr) | uint64_t{mem32(compute.wptr_addr + 4)} << 32;
+        if (cw > compute_rptr) run_compute(cw);
       }
     }
     if (!doorbell_page) return;
@@ -372,6 +478,13 @@ struct FakeGpu final : IVcnRegisters {
       if (v != seen) {
         seen = v;
         run_cp(v, pipe);
+      }
+    }
+    if (compute.mapped && in(Rings::kCpMecDoorbellRangeLower, Rings::kCpMecDoorbellRangeUpper, compute.doorbell)) {
+      memcpy(&v, doorbell_page->data() + compute.doorbell * 4, 8);
+      if (v != compute_doorbell_seen) {
+        compute_doorbell_seen = v;
+        run_compute(v);
       }
     }
     memcpy(&v, doorbell_page->data() + Rings::kSdmaDoorbellIndex * 4, 8);
@@ -397,6 +510,28 @@ struct FakeGpu final : IVcnRegisters {
       ++smu_messages;
       return;
     }
+    // The MEC's HQD registers are the selected queue's. The KIQ's are kept in `regs`; the compute queue (loaded by MAP_QUEUES) only takes its
+    // write pointer here.
+    if (dword >= gc(Rings::kCpMqdBaseAddr) && dword <= gc(Rings::kCpHqdPqWptrHi) && selected() != kKiqSelection) {
+      if (selected() != kComputeSelection) { ++errors; return; }
+      compute_hqd[dword - gc(Rings::kCpMqdBaseAddr)] = value;
+      auto q = [&](Rings::Reg r) { return compute_hqd[gc(r) - gc(Rings::kCpMqdBaseAddr)]; };
+      if (dword == gc(Rings::kCpHqdActive) && value == 1) {   // loaded through the registers (gfx_v11_0_kiq_init_register)
+        if (!(q(Rings::kCpHqdPqDoorbellControl) & (1u << 30)) || q(Rings::kCpHqdEopBaseAddr) == 0) ++errors;
+        compute = GfxQueue{true, (uint64_t{q(Rings::kCpHqdPqBaseHi)} << 32 | q(Rings::kCpHqdPqBase)) << 8,
+                           uint64_t{q(Rings::kCpHqdPqRptrReportAddrHi)} << 32 | q(Rings::kCpHqdPqRptrReportAddr),
+                           uint64_t{q(Rings::kCpHqdPqWptrPollAddrHi)} << 32 | q(Rings::kCpHqdPqWptrPollAddr),
+                           uint64_t{q(Rings::kCpMqdBaseAddrHi)} << 32 | q(Rings::kCpMqdBaseAddr), q(Rings::kCpHqdPqControl),
+                           (q(Rings::kCpHqdPqDoorbellControl) >> 2) & 0x3FFFFFF};
+        ++direct_loads;
+      }
+      if (dword == gc(Rings::kCpHqdDequeueRequest) && value == 1) compute.mapped = false;
+      if (dword == gc(Rings::kCpHqdPqWptrLo)) {
+        compute_hqd_wptr = value;
+        if (!doorbell_only) run_compute(value);
+      }
+      return;
+    }
     regs[dword] = value;
     if (dword == kGc0 + kGfxReq17) {   // a graphics hub flush: no semaphore on this hub
       regs[kGc0 + kGfxAck17] = value & 0xFFFF;
@@ -404,7 +539,6 @@ struct FakeGpu final : IVcnRegisters {
       if ((value & 0xFFFF) != 1 || !gfxhub_ready()) ++errors;
     }
     // The MEC's HQD registers are the selected queue's: only the KIQ's selection may touch them here.
-    if (dword >= gc(Rings::kCpMqdBaseAddr) && dword <= gc(Rings::kCpHqdPqWptrHi) && selected() != kKiqSelection) ++errors;
     if (dword == gc(Rings::kCpHqdPqWptrLo) && !doorbell_only) run_kiq(value);
     if (dword == gc(Rings::kCpGfxHqdWptr) && !doorbell_only) {
       if ((selected() & ~1u) != 0) ++errors;   // (ME 0, queue 0)
@@ -546,11 +680,18 @@ static void test_bring_up(const Files& f) {
   CHECK(r.kiq.value == Rings::kTestValue && r.kiq.kick == Rings::Status::Kick::Poll && r.kiq.hqd_active == 1 && r.gfx.kick == Rings::Status::Kick::Register);
   CHECK(rig.gpu.set_resources == 1 && rig.gpu.maps == 2 && rig.gpu.kiq_writes == 2 && rig.gpu.queues[0].doorbell == Rings::kGfxDoorbellIndex);
   CHECK(rig.gpu.queues[1].doorbell == Rings::kGfx1DoorbellIndex && rig.gpu.queues[0].cntl == (0x00A00000u | 13 | 11 << 8 | 1u << 29));
-  CHECK((rig.gpu.regs[gc(Rings::kRlcCpSchedulers)] & 0xFF) == 0xB8 && rig.gpu.regs[gc(Rings::kCpHqdPqControl)] == (0x00308909u | 1u << 28 | 1u << 30 | 1u << 31));
+  CHECK((rig.gpu.regs[gc(Rings::kRlcCpSchedulers)] & 0xFF) == 0xB8 && rig.gpu.regs[gc(Rings::kCpHqdPqControl)] == (0x0030890Au | 1u << 28 | 1u << 30 | 1u << 31));
   CHECK(rig.gpu.regs[gc(Rings::kCpHqdPqDoorbellControl)] == 1u << 30 && rig.gpu.regs[gc(Rings::kCpHqdEopControl)] == 8 && (rig.gpu.regs[gc(Rings::kCpPqStatus)] & 2));
   CHECK(rig.gpu.regs[gc(Rings::kCpMecDoorbellRangeUpper)] == 0x450 && rig.gpu.regs[gc(Rings::kCpRbDoorbellRangeLower)] == 0x458 && rig.gpu.regs[gc(Rings::kCpRbDoorbellRangeUpper)] == 0x7F8);
   // SET_RESOURCES, the test, then the two MAP_QUEUES with the second test: each round padded to 256 dwords.
   CHECK(rig.gpu.kiq_rptr == 768 && r.kiq.written_back == 512);
+  // The compute queue: loaded through its HQD registers from its MQD (doorbell 3 * 2), never through the KIQ; its ring test, the IB test and the dispatch, each IB between ACQUIRE_MEM and a fence;
+  // the dispatch's 256 values are the shader's, checked by the driver against its own arithmetic.
+  CHECK(r.compute_tested && r.compute.value == Rings::kTestValue && r.compute.kick == Rings::Status::Kick::Poll && r.compute.hqd_active == 1);
+  CHECK(rig.gpu.direct_loads == 1 && (r.compute_load.q_active & 1) && r.compute_load.q_control == rig.gpu.compute.cntl && r.gfx_tested);
+  CHECK(rig.gpu.compute.doorbell == Rings::kComputeDoorbellIndex && r.ib.value == Rings::kTestValue && r.ib.fence == 1 && r.dispatch.fence == 2);
+  CHECK(rig.gpu.ibs == 2 && rig.gpu.acquires == 2 && rig.gpu.fences == 2 && rig.gpu.dispatches == 1 && rig.gpu.threads_run == 256);
+  CHECK(r.dispatch.mismatches == 0 && r.dispatch.value == Rings::dispatch_value(0) && Rings::dispatch_value(0) == Rings::kDispatchSeed);
   CHECK((rig.gpu.regs[gc(Rings::kGrbmCntl)] & 0xFF) == 0xFF && (rig.gpu.regs[gc(Rings::kDbRingControl)] & 3) == 0 && (rig.gpu.regs[gc(Rings::kTcpCntl)] & 0x20000000u));
   CHECK(rig.gpu.regs[gc(Rings::kShMemConfigReg)] == 0xC00C && (rig.gpu.regs[gc(Rings::kGrbmGfxCntl)] & 0xFF) == 0);
   CHECK(rig.gpu.regs[gc(Rings::kCpMaxContext)] == 7 && rig.gpu.regs[gc(Rings::kCpDeviceId)] == 1);
@@ -567,7 +708,7 @@ static void test_bring_up(const Files& f) {
   CHECK(rig.gpu.ring_mc == 0 && !device.running());
   // Stopped: SDMA's queue off and the engine halted, the gfx queues unmapped through the KIQ, the ME, PFP and MEC halted.
   CHECK(!(rig.gpu.regs[gc(Rings::kSdmaRbCntl)] & 1) && (rig.gpu.regs[gc(Rings::kSdmaF32Cntl)] & 1) && (rig.gpu.regs[gc(Rings::kCpMeCntl)] & (1u << 26 | 1u << 28)) == (1u << 26 | 1u << 28));
-  CHECK(rig.gpu.unmaps == 2 && !rig.gpu.queues[0].mapped && !rig.gpu.queues[1].mapped && (rig.gpu.regs[gc(Rings::kCpMecCntl)] & 0x50000000u) == 0x50000000u);
+  CHECK(rig.gpu.unmaps == 2 && !rig.gpu.queues[0].mapped && !rig.gpu.queues[1].mapped && !rig.gpu.compute.mapped && (rig.gpu.regs[gc(Rings::kCpMecCntl)] & 0x50000000u) == 0x50000000u);
   CHECK(rig.gpu.errors == 0);
 }
 
@@ -603,6 +744,21 @@ static void test_failures(const Files& f) {
     CHECK(r.gfx.value == Rings::kTestSeed && r.gfx.written_back == 0 && r.gfx.kick == Rings::Status::Kick::None);
     CHECK(r.sdma_tested && r.sdma.value == Rings::kTestValue && r.sdma.kick == Rings::Status::Kick::Register && r.kiq.kick == Rings::Status::Kick::Poll);
   }
+  {  // The shader's stores never land: the fence still comes, and the dispatch test counts every value as wrong.
+    Rig rig;
+    rig.gpu.shader_breaks = true;
+    AmdGfx11Device device(rig.gpu, 0x20000, rig.table, rig.carve, &rig.clock);
+    const AmdGfx11Device::Report r = device.start(f.views(), view(f.toc), kVram);
+    CHECK(r.step == AmdGfx11Device::Step::Dispatch && r.ring_error == Rings::Error::BadState && r.dispatch.fence == 2);
+    CHECK(r.dispatch.mismatches == 256 && r.dispatch.first_mismatch == 0 && r.dispatch.value == 0xCDCDCDCDu && r.sdma_tested && r.sdma.value == Rings::kTestValue);
+  }
+  {  // The gfx CP never fetches: the compute queue, which needs only the KIQ, still runs its tests and the dispatch.
+    Rig rig;
+    rig.gpu.cp_dead = true;
+    AmdGfx11Device device(rig.gpu, 0x20000, rig.table, rig.carve, &rig.clock);
+    const AmdGfx11Device::Report r = device.start(f.views(), view(f.toc), kVram);
+    CHECK(r.step == AmdGfx11Device::Step::GfxTest && r.dispatch_tested && r.dispatch.mismatches == 0 && rig.gpu.threads_run == 256);
+  }
   {  // The MEC never fetches: the KIQ's test fails, no gfx queue is mapped, and SDMA is still tried.
     Rig rig;
     rig.gpu.mec_dead = true;
@@ -624,9 +780,10 @@ static void test_failures(const Files& f) {
     CHECK(r.step == AmdGfx11Device::Step::Done && r.doorbells && rig.gpu.errors == 0);
     CHECK(r.gfx.kick == Rings::Status::Kick::Doorbell && r.sdma.kick == Rings::Status::Kick::Doorbell && r.sdma.value == Rings::kTestValue);
     CHECK(r.kiq.kick == Rings::Status::Kick::Doorbell && rig.gpu.kiq_doorbell_seen == 768 && rig.gpu.maps == 2);
+    CHECK(r.compute.kick == Rings::Status::Kick::Doorbell && r.dispatch.mismatches == 0 && rig.gpu.threads_run == 256 && rig.gpu.compute_doorbell_seen == 768);
     CHECK(rig.gpu.gfx_doorbell_seen == 1280 && rig.gpu.gfx1_doorbell_seen == 256 && rig.gpu.sdma_doorbell_seen == 64 && rig.gpu.clear_states1 == 1);
     device.stop();
-    CHECK(rig.gpu.unmaps == 2 && rig.gpu.errors == 0);
+    CHECK(rig.gpu.unmaps == 2 && !rig.gpu.compute.mapped && rig.gpu.errors == 0);
   }
   {  // Without a doorbell page, polling and the registers are all there is: a doorbell-only engine fails the KIQ's test and SDMA's.
     Rig rig;

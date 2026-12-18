@@ -3188,7 +3188,31 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
           bases.text("graphics register bases ").hex(r.gc_base0).text(", ").hex(r.gc_base1).text("; clear state ").dec(hardware::AmdGfx11Rings::clear_state_dwords()).text(" dwords");
           ring("KIQ", r.kiq, r.step >= Step::KiqTest, r.step > Step::KiqTest);
           if (r.step >= Step::KiqTest) mec(r.kiq);
-          ring("gfx ring 0", r.gfx, r.step >= Step::GfxTest, r.step > Step::GfxTest);
+          ring("gfx ring 0", r.gfx, r.gfx_tested, r.gfx_tested && r.step != Step::GfxTest);
+          if (r.step == Step::ComputeRing || r.compute_tested) {
+            const auto& q = r.compute_load;
+            Entry cm(q.q_active & 1 ? Level::Info : Level::Warning, "GPU");
+            cm.text("compute queue (MEC 1 pipe 0, loaded through its registers): active ").hex(q.q_active).text(" base ").hex(q.q_base);
+            cm.text(" control ").hex(q.q_control).text(" MQD ").hex(q.q_mqd).text(" pointers ").dec(q.q_rptr).text("/").dec(q.q_wptr);
+          }
+          ring("compute ring", r.compute, r.compute_tested, r.compute_tested && r.compute.value == hardware::AmdGfx11Rings::kTestValue);
+          if (r.compute_tested) mec(r.compute);
+          if (r.ib_tested) {
+            const bool ok = r.ib.value == hardware::AmdGfx11Rings::kTestValue && r.ib.fence != 0;
+            Entry ib(ok ? Level::Ok : Level::Warning, "GPU");
+            ib.text("compute IB: ").text(ok ? "WRITE_DATA through an indirect buffer landed in " : "no answer after ").dec(r.ib.microseconds);
+            ib.text(" us (target ").hex(r.ib.value).text(", fence ").dec(r.ib.fence).text(")");
+          }
+          if (r.dispatch_tested) {
+            using R = hardware::AmdGfx11Rings;
+            const bool ok = r.dispatch.mismatches == 0 && r.dispatch.fence != 0 && r.step != Step::Dispatch;
+            Entry dl(ok ? Level::Ok : Level::Warning, "GPU");
+            dl.text("compute dispatch: ").dec(R::kDispatchGroups * R::kDispatchThreads).text(" shader threads in ").dec(R::kDispatchGroups);
+            dl.text(ok ? " workgroups wrote every value in " : " workgroups: ").dec(r.dispatch.microseconds).text(" us");
+            if (!ok) dl.text(", ").dec(r.dispatch.mismatches).text(" wrong (first at ").dec(r.dispatch.first_mismatch).text("), out[0] ").hex(r.dispatch.value);
+            dl.text("; fence ").dec(r.dispatch.fence).text(", GRBM_STATUS ").hex(r.dispatch.grbm_status).text(", CP_STAT ").hex(r.dispatch.cp_stat);
+            if (!ok) mec(r.dispatch);
+          }
           if (r.step >= Step::GfxTest) cp(r.gfx);
           ring("SDMA 0 ring", r.sdma, r.sdma_tested, r.sdma_tested && r.sdma.value == hardware::AmdGfx11Rings::kTestValue);
           Entry db(Level::Info, "GPU");
