@@ -4048,13 +4048,8 @@ const char kPrelude[] = R"JSPRELUDE((function (g) {
     g.dispatchEvent(e);
     return e.defaultPrevented === true;
   });
-  hide(g, '__window_error', function (text) {
-    var e = new Event('error', { cancelable: true });
-    e.message = String(text);
-    e.filename = String(g.location && g.location.href || '');
-    e.lineno = 0;
-    e.colno = 0;
-    e.error = null;
+  hide(g, '__window_error', function (text, thrown) {
+    var e = new ErrorEvent('error', { cancelable: true, message: String(text), filename: String(g.location && g.location.href || ''), lineno: 0, colno: 0, error: thrown === undefined ? null : thrown });
     g.dispatchEvent(e);
   });
   var idleHandles = {}, idleNext = 1;
@@ -4327,16 +4322,23 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
   var dom = function (message, name) { return new DOMException(message, name); };
 
   // ------------------------------------------------------------------------------------------------------------------ event handler properties
+  // (the element's, the document's and the window's handlers are kept by the browser: what a script set, else the function made of the attribute)
+  var handlerGet = __handler_get, handlerSet = __handler_set;
+  var handlerProperty = function (o, name) {
+    Object.defineProperty(o, name, { get: function () { return handlerGet(this === undefined ? g : this, name); }, set: function (v) { handlerSet(this === undefined ? g : this, name, v); },
+                                     enumerable: true, configurable: true });
+  };
+  hide(g, '__handler_property', handlerProperty);
   ['onclick', 'ondblclick', 'onmousedown', 'onmouseup', 'onmousemove', 'onmouseover', 'onmouseout', 'onmouseenter', 'onmouseleave', 'oncontextmenu', 'onwheel', 'onkeydown', 'onkeyup',
    'onkeypress', 'oninput', 'onchange', 'onfocus', 'onblur', 'onsubmit', 'onreset', 'oninvalid', 'onselect', 'onscroll', 'onload', 'onerror', 'onabort', 'ondrag', 'ondragstart', 'ondragend',
    'ondragover', 'ondragenter', 'ondragleave', 'ondrop', 'ontouchstart', 'ontouchend', 'ontouchmove', 'ontouchcancel', 'onpointerdown', 'onpointerup', 'onpointermove', 'onpointerover',
    'onpointerout', 'onpointerenter', 'onpointerleave', 'onpointercancel', 'ontransitionend', 'onanimationend', 'oncopy', 'oncut', 'onpaste', 'oncanplay', 'onplay', 'onpause', 'onended',
-   'ontimeupdate', 'onvolumechange', 'onencrypted', 'onwaitingforkey', 'onloadstart', 'onloadedmetadata', 'onloadeddata', 'oncanplaythrough', 'onplaying', 'onwaiting', 'onseeking', 'onseeked', 'ondurationchange', 'onratechange', 'onprogress', 'onsuspend', 'onstalled', 'onemptied', 'ontoggle', 'onauxclick', 'ongotpointercapture', 'onlostpointercapture'].forEach(function (name) { Object.defineProperty(EP, name, { value: null, writable: true }); });
+   'ontimeupdate', 'onvolumechange', 'onencrypted', 'onwaitingforkey', 'onloadstart', 'onloadedmetadata', 'onloadeddata', 'oncanplaythrough', 'onplaying', 'onwaiting', 'onseeking', 'onseeked', 'ondurationchange', 'onratechange', 'onprogress', 'onsuspend', 'onstalled', 'onemptied', 'ontoggle', 'onauxclick', 'ongotpointercapture', 'onlostpointercapture'].forEach(function (name) { handlerProperty(EP, name); });
   ['onerror', 'onresize', 'onhashchange', 'onpopstate', 'onmessage', 'onmessageerror', 'onstorage', 'onbeforeunload', 'onunload', 'ononline', 'onoffline', 'onfocus', 'onblur', 'onpageshow',
-   'onpagehide', 'onunhandledrejection', 'onrejectionhandled', 'onlanguagechange', 'onclick', 'onkeydown', 'onkeyup', 'oninput', 'onchange', 'onsubmit', 'onscroll', 'onwheel'].forEach(function (name) {
-    if (g[name] === undefined) g[name] = null;
+   'onpagehide', 'onunhandledrejection', 'onrejectionhandled', 'onlanguagechange', 'onclick', 'onkeydown', 'onkeyup', 'oninput', 'onchange', 'onsubmit', 'onscroll', 'onwheel', 'onload'].forEach(function (name) {
+    if (!Object.prototype.hasOwnProperty.call(g, name) || g[name] === null) handlerProperty(g, name);
   });
-  if (doc.onreadystatechange === undefined) doc.onreadystatechange = null;
+  handlerProperty(doc, 'onreadystatechange');
 
   // ------------------------------------------------------------------------------------------------------------------ Node extras
   function sameAttributes(a, b) {
@@ -8924,11 +8926,11 @@ const char kDomPrelude[] = R"JSPRELUDE((function (g) {
     // the handler properties of the document and the window that were not there
     var handlers = ('onabort onanimationcancel onanimationend onanimationiteration onanimationstart onauxclick onbeforeinput onbeforematch onbeforetoggle onblur oncancel oncanplay oncanplaythrough onchange onclick onclose oncontextlost oncontextmenu oncontextrestored oncopy oncuechange oncut ondblclick ondrag ondragend ondragenter ondragleave ondragover ondragstart ondrop ondurationchange onemptied onended onerror onfocus onformdata ongotpointercapture oninput oninvalid onkeydown onkeypress onkeyup onload onloadeddata onloadedmetadata onloadstart onlostpointercapture onmousedown onmouseenter onmouseleave onmousemove onmouseout onmouseover onmouseup onpaste onpause onplay onplaying onpointercancel onpointerdown onpointerenter onpointerleave onpointermove onpointerout onpointerover onpointerrawupdate onpointerup onprogress onratechange onreset onresize onscroll onscrollend onsecuritypolicyviolation onseeked onseeking onselect onselectionchange onselectstart onslotchange onstalled onsubmit onsuspend ontimeupdate ontoggle ontouchcancel ontouchend ontouchmove ontouchstart ontransitioncancel ontransitionend ontransitionrun ontransitionstart onvolumechange onwaiting onwebkitanimationend onwebkitanimationiteration onwebkitanimationstart onwebkittransitionend onwheel').split(' ');
     var docOnly = 'onwebkitfullscreenchange onwebkitfullscreenerror onpointerlockchange onpointerlockerror onreadystatechange onvisibilitychange onfreeze onresume onprerenderingchange'.split(' ');
-    handlers.concat(docOnly).forEach(function (n) { if (doc[n] === undefined) doc[n] = null; });
+    handlers.concat(docOnly).forEach(function (n) { if (doc[n] === undefined) __handler_property(doc, n); });
     var windowOnly = 'onafterprint onbeforeprint onbeforeunload onblur onerror onfocus onhashchange onlanguagechange onmessage onmessageerror onoffline ononline onpagehide onpageshow onpopstate onrejectionhandled onstorage onunhandledrejection onunload ongamepadconnected ongamepaddisconnected ondevicemotion ondeviceorientation ondeviceorientationabsolute onappinstalled onbeforeinstallprompt onpageswap onpagereveal'.split(' ');
-    handlers.concat(windowOnly).forEach(function (n) { if (g[n] === undefined) g[n] = null; });
-    handlers.concat(['onfullscreenchange', 'onfullscreenerror', 'onwebkitfullscreenchange', 'onwebkitfullscreenerror']).forEach(function (n) { if (!(n in EP)) Object.defineProperty(EP, n, { value: null, writable: true }); });
-    ['onfullscreenchange', 'onfullscreenerror'].forEach(function (n) { if (doc[n] === undefined) doc[n] = null; });
+    handlers.concat(windowOnly).forEach(function (n) { if (g[n] === undefined) __handler_property(g, n); });
+    handlers.concat(['onfullscreenchange', 'onfullscreenerror', 'onwebkitfullscreenchange', 'onwebkitfullscreenerror']).forEach(function (n) { if (!(n in EP)) __handler_property(EP, n); });
+    ['onfullscreenchange', 'onfullscreenerror'].forEach(function (n) { if (doc[n] === undefined) __handler_property(doc, n); });
     // createProcessingInstruction / createCDATASection: nodes of those types, over the comment and text nodes of the tree
     var CD = g.CharacterData, PIC = g.ProcessingInstruction, CDATA = g.CDATASection;
     var isName = function (s) { return /^[A-Za-z_:\u0080-￿][A-Za-z0-9_:.\-\u0080-￿]*$/.test(s); };
@@ -12736,8 +12738,8 @@ const char kFinishPrelude[] = R"JSPRELUDE((function (g) {
     names.forEach(function (n) {
       if (Object.prototype.hasOwnProperty.call(proto, n) && typeof Object.getOwnPropertyDescriptor(proto, n).set === 'function') return;
       Object.defineProperty(proto, n, {
-        get: function () { return this === proto ? undefined : null; },
-        set: function (v) { if (this === proto) throw new TypeError('Illegal invocation'); Object.defineProperty(this, n, { value: v, writable: true, enumerable: true, configurable: true }); },
+        get: function () { return this === proto ? undefined : __handler_get(this, n); },
+        set: function (v) { if (this === proto) throw new TypeError('Illegal invocation'); __handler_set(this, n, v); },
         enumerable: true, configurable: true });
     });
   };

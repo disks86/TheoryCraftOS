@@ -108,6 +108,18 @@ it is full, Up and Down count, Left, Right and Tab move between the parts.
 
 Not there: dates in other notations than year, month, day, whatever the language of the page.
 
+## Event handlers
+
+`onclick` and the other event handler properties and attributes work as HTML says (`DomBindingsEvents.cpp`, "event handlers"):
+
+- The browser keeps each handler (`__handler_get`/`__handler_set`, the accessors made by `handlerProperty` and `handlerAccessors`). Reading the property of an element
+  whose attribute is set gives the function compiled from it, at the first read or the first event, with the element, its form and the document in its scope (`evt` is the
+  argument in SVG elements). Setting the property or the attribute replaces it; a value that is not an object is `null`. A compile error is reported once and gives `null`.
+- The handler runs at the place among the listeners where it was first set, and keeps it when replaced; removing it gives the place up. Returning `false` cancels the event.
+  `window.onerror` is called with the message, the file, the line, the column and the error, and `true` cancels it; `onbeforeunload` cancels with any value.
+- The handlers of the window that `<body>` and `<frameset>` reflect (`onload`, `onerror`, `onresize`, ...) are the window's. Elements of documents without a window
+  (`DOMParser`, `createHTMLDocument`) get no handlers from their attributes.
+
 ## Pages without a script
 
 A page without a `<script>` gets a script engine all the same when an element has an `on...` attribute or a `javascript:` address (`Page::has_inline_scripts`). One without either

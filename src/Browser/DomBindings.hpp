@@ -227,6 +227,9 @@ class IDomHost {
   // Compiles the code of an on* attribute (or a javascript: address) into a function taking `event`. False (with a message sent to console) if it does not
   // compile; the function is not kept alive by this: the caller stores it where the script engine can see it.
   virtual bool compile_handler(StringView code, script::Value* function) = 0;
+  // Evaluates `source`, a script that is one function expression, into that function (the event handlers of attributes build theirs with the scope chain HTML
+  // gives them). False (with a message sent to console) if it does not compile; the function is not kept alive by this.
+  virtual bool compile_function(StringView source, script::Value* function) { (void)source; (void)function; return false; }
   // The pictures, videos and canvases of the page.
   virtual PageObjects& objects() = 0;
   // An event is on its way to an element (animations in drawings may wait for it), and what those make of an attribute (PageObjects::motion_value).

@@ -364,51 +364,333 @@ void call_listener(DomBindings::Impl& c, const Value& listener, JsObject* curren
   if (!vm.call(fn, self, &event, 1, &ignored)) report_error(c, type);
 }
 
-// The on<type> handler of a node or the window, if it has one: the property, else the attribute (compiled once).
+// --- Event handlers (HTML "event handlers") -------------------------------------------------------------------------------------
+//
+// The on<type> handlers of an element, the document and the window are kept in a hidden object of the target, __h: name -> what a script set (a function or
+// another object; null when it set null or anything that is not an object). A name that is not in there follows its content attribute: onclick="..." is
+// compiled the first time it is needed and kept, with the code it came from, in __hc (name -> [code, function or false]). Any change to the attribute (by
+// setAttribute, an Attr, the parser...) makes the handler that of the attribute again (handler_attribute_hook). Where the handler runs among the listeners
+// of its type is marked by an entry of the listener list whose function is the hidden __handler_slot object: added when a handler is first set, taken out
+// when it becomes null. A handler that came from markup before a script could add a listener has no such entry: it runs before them.
+// The handlers of other objects (XMLHttpRequest, workers...) are their own properties, as they were.
+
+// The body's and a frameset's attributes of these names are the window's handlers (HTML "Window-reflecting body element event handler set" and
+// WindowEventHandlers).
+bool window_reflected(StringView name) {
+  static const char* const kNames[] = {"onblur", "onerror", "onfocus", "onload", "onresize", "onscroll", "onafterprint", "onbeforeprint", "onbeforeunload",
+                                       "onhashchange", "onlanguagechange", "onmessage", "onmessageerror", "onoffline", "ononline", "onpagehide", "onpagereveal",
+                                       "onpageshow", "onpageswap", "onpopstate", "onrejectionhandled", "onstorage", "onunhandledrejection", "onunload",
+                                       "ongamepadconnected", "ongamepaddisconnected"};
+  for (const char* n : kNames)
+    if (name.equals(n)) return true;
+  return false;
+}
+
+bool is_body_like(const dom::Node* n) { return n && n->is_element() && !n->ns_set && (n->is_tag("body") || n->is_tag("frameset")); }
+
+// The handlers of animations are written without the second half of their events' names: onbegin for beginEvent.
+bool motion_type(StringView type) { return type == StringView("beginEvent") || type == StringView("endEvent") || type == StringView("repeatEvent"); }
+
+void handler_name(StringView type, String* name) {
+  name->append("on");
+  name->append(motion_type(type) ? type.first(type.size() - 5) : type);
+}
+
+void handler_type(StringView name, String* type) {
+  type->append(name.substr(2));
+  if (name.equals("onbegin") || name.equals("onend") || name.equals("onrepeat")) type->append("Event");
+}
+
+// Where the handler `name` of a target lives: the object whose state it is (the window for the body's window handlers) and the element whose attribute it
+// follows (nullptr: none). False when the target has no handlers of the kind kept here (an object of the page's scripts, XMLHttpRequest...).
+struct HandlerPlace {
+  JsObject* target = nullptr;
+  dom::Node* element = nullptr;
+};
+
+bool handler_place(DomBindings::Impl& c, JsObject* target, StringView name, HandlerPlace* out) {
+  Vm& vm = c.vm;
+  if (target == vm.global()) {
+    out->target = target;
+    dom::Node* body = c.doc.body();
+    out->element = window_reflected(name) && is_body_like(body) ? body : nullptr;
+    return true;
+  }
+  dom::Node* node = node_of(Value::make_object(target));
+  if (!node || static_cast<JsObject*>(node->script) != target) return false;
+  if (is_body_like(node) && window_reflected(name)) {
+    out->target = vm.global();
+    out->element = node == c.doc.body() ? node : nullptr;
+    return true;
+  }
+  out->target = target;
+  out->element = node->is_element() ? node : nullptr;
+  return true;
+}
+
+JsObject* hidden_object(Vm& vm, JsObject* target, const char* key, bool create) {
+  Value v;
+  JsString* k = vm.intern(key);
+  if (vm.get_plain(target, k, &v) && v.is_object()) return v.as_object();
+  if (!create) return nullptr;
+  JsObject* o = vm.new_object(nullptr);
+  if (!o) [[unlikely]] return nullptr;
+  vm.define(target, k, Value::make_object(o), 0);
+  return o;
+}
+
+JsObject* handler_slot(DomBindings::Impl& c) {
+  Value v;
+  return c.vm.get_plain(c.vm.global(), c.vm.intern("__handler_slot"), &v) && v.is_object() ? v.as_object() : nullptr;
+}
+
+// The listener list of a type (nullptr: none, and `create` is false).
+JsObject* listener_list(Vm& vm, JsObject* target, StringView type, bool create) {
+  JsObject* l = listeners_of(vm, target, create);
+  if (!l) return nullptr;
+  JsString* key = vm.intern(type);
+  Value list_value;
+  if (vm.get_plain(l, key, &list_value) && list_value.is_object()) return list_value.as_object();
+  if (!create) return nullptr;
+  JsObject* list = vm.new_array();
+  if (!list) [[unlikely]] return nullptr;
+  vm.define(l, key, Value::make_object(list), kWritable);
+  return list;
+}
+
+// The handler takes its place at the end of the listeners when it was not among them (HTML "activate an event handler"), or leaves them ("deactivate").
+void place_handler(DomBindings::Impl& c, JsObject* target, StringView name, bool active) {
+  Vm& vm = c.vm;
+  JsObject* slot = handler_slot(c);
+  if (!slot) [[unlikely]] return;
+  String type(vm.allocator());
+  handler_type(name, &type);
+  JsObject* list = listener_list(vm, target, type.view(), active);
+  if (!list) return;
+  for (uint32_t i = 0; i < list->length; ++i) {
+    JsObject* e = list->items[i].as_object();
+    if (!e || e->length == 0 || !e->items[0].is_object() || e->items[0].as_object() != slot) continue;
+    if (active) return;
+    for (uint32_t k = i + 1; k < list->length; ++k) list->items[k - 1] = list->items[k];
+    --list->length;
+    return;
+  }
+  if (!active) return;
+  JsObject* entry = vm.new_array(4);
+  if (!entry) [[unlikely]] return;
+  vm.array_push(entry, Value::make_object(slot));
+  vm.array_push(entry, bool_value(false));
+  vm.array_push(entry, bool_value(false));
+  vm.array_push(entry, bool_value(false));
+  vm.array_push(list, Value::make_object(entry));
+}
+
+// Compiles the attribute of a handler into a function with the scope chain HTML gives it: the element, its form owner, the document, then the global scope.
+// Its parameter is `event` (`evt` in a drawing); the window's onerror takes (event, source, lineno, colno, error).
+bool compile_attribute(DomBindings::Impl& c, dom::Node* element, StringView name, StringView code, bool window_error, Value* out) {
+  Vm& vm = c.vm;
+  String source(vm.allocator());
+  const bool svg = element->ns_set && element->ns.view().equals("http://www.w3.org/2000/svg");
+  source.append("(function () { with (arguments[0]) with (arguments[1]) with (arguments[2]) return function (");
+  source.append(window_error ? "event, source, lineno, colno, error" : svg ? "evt" : "event");
+  source.append(") {\n");
+  source.append(code);
+  source.append("\n}; })");
+  Value outer;
+  if (!c.host.compile_function(source.view(), &outer) || !Vm::is_callable(outer)) return false;
+  dom::Node* form = nullptr;
+  if (dom::is_listed_control(element) || element->is_tag("img") || element->is_tag("object")) form = dom::form_owner(element);
+  JsObject* empty = vm.new_object(nullptr);
+  if (!empty) [[unlikely]] return false;
+  const Value scopes[3] = {node_value(c, c.doc.root()), form ? node_value(c, form) : Value::make_object(empty), node_value(c, element)};
+  Value fn;
+  if (!vm.call(outer, Value(), scopes, 3, &fn)) [[unlikely]] {
+    report_error(c, name);
+    return false;
+  }
+  if (!fn.is_object()) [[unlikely]] return false;
+  vm.define(fn.as_object(), vm.intern("name"), str_value(vm, name), 0);   // (named after the attribute: onclick)
+  *out = fn;
+  return true;
+}
+
+// HTML "getting the current value of the event handler": what a script set, else the attribute's function (null when there is none, or it does not compile).
+bool handler_value(DomBindings::Impl& c, const HandlerPlace& place, StringView name, Value* out) {
+  Vm& vm = c.vm;
+  JsString* key = vm.intern(name);
+  if (JsObject* state = hidden_object(vm, place.target, "__h", false)) {
+    Value v;
+    if (vm.get_plain(state, key, &v)) {
+      *out = v;
+      return v.is_object();
+    }
+  }
+  dom::Node* element = place.element;
+  StringView code;
+  // (an element of a document that is not shown, such as one DOMParser made, has no scripting: its attributes are only text)
+  if (!element || element->owner != &c.doc || !dom::get_attribute(element, name, &code)) return false;
+  JsObject* cache = hidden_object(vm, place.target, "__hc", true);
+  if (!cache) [[unlikely]] return false;
+  Value cached;
+  if (vm.get_plain(cache, key, &cached) && cached.is_object() && cached.as_object()->length == 2) {
+    JsObject* pair = cached.as_object();
+    if (pair->items[0].is_string() && pair->items[0].as_string()->view().equals(code)) {
+      *out = pair->items[1];
+      return pair->items[1].is_object();
+    }
+  }
+  vm.hold_collector();
+  String text(vm.allocator());   // (a copy: compiling may change the tree, and with it the attribute)
+  text.append(code);
+  Value fn;
+  const bool compiled = compile_attribute(c, element, name, text.view(), place.target == vm.global() && name.equals("onerror"), &fn);
+  JsObject* pair = vm.new_array(2);
+  if (pair) {
+    vm.array_push(pair, str_value(vm, text.view()));
+    vm.array_push(pair, compiled ? fn : bool_value(false));
+    vm.define(cache, key, Value::make_object(pair), 0);
+  }
+  vm.release_collector();
+  if (!compiled) return false;   // (said once: the console has the error)
+  *out = fn;
+  return true;
+}
+
+NATIVE(handler_get) {
+  DomBindings::Impl& c = impl(vm);
+  const Value target = arg_at(args, argc, 0);
+  String name(vm.allocator());
+  if (!arg_text(vm, arg_at(args, argc, 1), &name)) return false;
+  *result = Value::make_null();
+  if (!target.is_object()) return true;
+  HandlerPlace place;
+  if (handler_place(c, target.as_object(), name.view(), &place)) {
+    Value v;
+    if (handler_value(c, place, name.view(), &v)) *result = v;
+    return true;
+  }
+  Value v;   // (another object: its own property)
+  if (vm.get_plain(target.as_object(), vm.intern(name.view()), &v) && v.is_object()) *result = v;
+  return true;
+}
+
+NATIVE(handler_set) {
+  DomBindings::Impl& c = impl(vm);
+  const Value target = arg_at(args, argc, 0);
+  String name(vm.allocator());
+  if (!arg_text(vm, arg_at(args, argc, 1), &name)) return false;
+  if (!target.is_object()) [[unlikely]] return vm.throw_error(ErrorKind::TypeError, "Illegal invocation");
+  const Value given = arg_at(args, argc, 2);
+  const Value value = given.is_object() ? given : Value::make_null();   // ([LegacyTreatNonObjectAsNull]: a string or a number is null)
+  JsString* key = vm.intern(name.view());
+  HandlerPlace place;
+  if (!handler_place(c, target.as_object(), name.view(), &place)) {
+    vm.define(target.as_object(), key, value, kDefaultFlags);
+    return true;
+  }
+  JsObject* state = hidden_object(vm, place.target, "__h", true);
+  if (!state) [[unlikely]] return vm.throw_error(ErrorKind::RangeError, "Out of memory");
+  vm.define(state, key, value, kDefaultFlags);
+  place_handler(c, place.target, name.view(), !value.is_null());
+  return true;
+}
+
+// The handler of `type` on a target, if it has one (a function or another object).
 bool inline_handler(DomBindings::Impl& c, dom::Node* node, JsObject* wrapper, StringView type, Value* out) {
+  (void)node;
   Vm& vm = c.vm;
   String name(vm.allocator());
-  name.append("on");
-  // (those of animations are written without the second half: onbegin for beginEvent)
-  const bool motion = type == StringView("beginEvent") || type == StringView("endEvent") || type == StringView("repeatEvent");
-  name.append(motion ? type.first(type.size() - 5) : type);
+  handler_name(type, &name);
+  HandlerPlace place;
+  if (handler_place(c, wrapper, name.view(), &place)) {
+    // (the body's window handlers are the window's: the event the body gets is not the window's event)
+    if (place.target != wrapper) return false;
+    if (handler_value(c, place, name.view(), out)) return true;
+  }
+  // (an on<type> that is no handler property of its interface, set as a value of the object's own, as a worker's scope does: still its handler. An accessor's
+  // value is the pair of its functions, never callable)
   Value v;
   if (vm.get_plain(wrapper, vm.intern(name.view()), &v) && Vm::is_callable(v)) {
     *out = v;
     return true;
   }
-  dom::Node* holder = node;
-  if (!holder && wrapper == vm.global()) {   // the window's handlers can be attributes of <body> (onload="...")
-    holder = c.doc.body();
-    if (!(type == StringView("load") || type == StringView("unload") || type == StringView("resize") || type == StringView("scroll") || type == StringView("hashchange") ||
-          type == StringView("popstate") || type == StringView("beforeunload") || type == StringView("pageshow") || type == StringView("pagehide")))
-      holder = nullptr;
-  }
-  StringView code;
-  if (!holder || !holder->is_element() || !dom::get_attribute(holder, name.view(), &code) || code.empty()) return false;
-  JsObject* store = holder->script ? static_cast<JsObject*>(holder->script) : wrapper;
-  String cache_name(vm.allocator());
-  cache_name.append("__attr_");
-  cache_name.append(name.view());
-  JsString* cache_key = vm.intern(cache_name.view());
-  if (vm.get_plain(store, cache_key, &v)) {
-    if (Vm::is_callable(v)) {
-      *out = v;
-      return true;
-    }
-    return false;   // (it did not compile: said once)
-  }
-  Value fn;
-  if (c.host.compile_handler(code, &fn) && Vm::is_callable(fn)) {
-    vm.define(store, cache_key, fn, 0);
-    *out = fn;
-    return true;
-  }
-  vm.define(store, cache_key, bool_value(false), 0);
   return false;
 }
 
+// An on* attribute changed: its handler is the attribute's again (or null when it is gone), in its place among the listeners.
+void handler_attribute_hook(void* context, dom::Node* element, StringView given_name) {
+  DomBindings::Impl& c = *static_cast<DomBindings::Impl*>(context);
+  Vm& vm = c.vm;
+  String name(vm.allocator());
+  for (uint64_t i = 0; i < given_name.size(); ++i) name.push_back(static_cast<char>(given_name[i] >= 'A' && given_name[i] <= 'Z' ? given_name[i] + 32 : given_name[i]));
+  JsObject* target = static_cast<JsObject*>(element->script);
+  if (is_body_like(element) && window_reflected(name.view())) {
+    if (element != c.doc.body()) return;
+    target = vm.global();
+  }
+  if (!target) return;   // (no script has seen the element: no listener, no property; the attribute is read when it is needed)
+  if (JsObject* state = hidden_object(vm, target, "__h", false)) vm.delete_property(state, vm.intern(name.view()));
+  if (JsObject* cache = hidden_object(vm, target, "__hc", false)) vm.delete_property(cache, vm.intern(name.view()));
+  place_handler(c, target, name.view(), dom::has_attribute(element, name.view()));
+}
+
+bool install_handlers(DomBindings::Impl& c) {
+  Vm& vm = c.vm;
+  JsObject* g = vm.global();
+  JsObject* slot = vm.new_object(nullptr);
+  if (!slot) [[unlikely]] return false;
+  vm.define(g, vm.intern("__handler_slot"), Value::make_object(slot), 0);
+  vm.define_native(g, "__handler_get", handler_get, 2);
+  vm.define_native(g, "__handler_set", handler_set, 3);
+  c.doc.set_handler_attribute_hook(handler_attribute_hook, &c);
+  return true;
+}
+
 enum class Phase { Capture, TargetCapture, Target, Bubble };
+
+// Calls an on<type> handler (HTML "the event handler processing algorithm"). False when stopImmediatePropagation() was called.
+bool call_handler(DomBindings::Impl& c, JsObject* current, StringView type, const Value& event, const Value& handler) {
+  Vm& vm = c.vm;
+  JsObject* e = event.as_object();
+  if (!Vm::is_callable(handler)) [[unlikely]] {   // (an object that is not a function was set: calling it fails)
+    vm.throw_error(ErrorKind::TypeError, "The event handler is not a function.");
+    report_error(c, type);
+    return !event_flag(vm, e, "__stopi");
+  }
+  // the window's onerror is called with what the error was, not with the event, when it is an ErrorEvent; then returning true says it was dealt with
+  bool error_event = false;
+  if (current == vm.global() && type == StringView("error")) {
+    Value ctor, proto;
+    if (vm.get_named(Value::make_object(vm.global()), "ErrorEvent", &ctor) && ctor.is_object() && vm.get_plain(ctor.as_object(), vm.prototype_name(), &proto) && proto.is_object())
+      for (JsObject* p = e->proto; p && !error_event; p = p->proto) error_event = p == proto.as_object();
+  }
+  Value returned;
+  bool called;
+  if (error_event) {
+    Value parts[5];
+    vm.get_named(event, "message", &parts[0]);
+    vm.get_named(event, "filename", &parts[1]);
+    vm.get_named(event, "lineno", &parts[2]);
+    vm.get_named(event, "colno", &parts[3]);
+    vm.get_named(event, "error", &parts[4]);
+    called = vm.call(handler, Value::make_object(current), parts, 5, &returned);
+  } else {
+    called = vm.call(handler, Value::make_object(current), &event, 1, &returned);
+  }
+  if (!called) {
+    report_error(c, type);
+  } else if (!returned.is_nullish()) {
+    // what it returns: false cancels (true for the window's onerror); for beforeunload any value asks
+    const bool before_unload = type == StringView("beforeunload");
+    const bool cancel = before_unload || (returned.is_bool() && Vm::to_boolean(returned) == error_event);
+    Value cancelable;
+    if (cancel && vm.get_plain(e, vm.intern("cancelable"), &cancelable) && Vm::to_boolean(cancelable)) {
+      vm.define_named(e, "defaultPrevented", bool_value(true));
+      if (before_unload && returned.is_string()) vm.define_named(e, "returnValue", returned);
+    }
+  }
+  return !event_flag(vm, e, "__stopi");
+}
 
 // Runs the listeners of `current` for this phase. Returns false when stopImmediatePropagation() was called.
 bool invoke(DomBindings::Impl& c, dom::Node* node, JsObject* current, StringView type, Phase phase, const Value& event) {
@@ -436,24 +718,6 @@ bool invoke(DomBindings::Impl& c, dom::Node* node, JsObject* current, StringView
       }
     }
   }
-  // the handler property / attribute runs with the non-capturing listeners
-  if (phase == Phase::Target || phase == Phase::Bubble) {
-    Value handler;
-    if (inline_handler(c, node, current, type, &handler)) {
-      Value returned;
-      if (!vm.call(handler, Value::make_object(current), &event, 1, &returned)) {
-        report_error(c, type);
-      } else if (!returned.is_nullish() && type != StringView("error")) {   // what an on<type> handler returns: false cancels; for beforeunload any value asks
-        Value cancelable;
-        const bool before_unload = type == StringView("beforeunload");
-        if ((before_unload || (returned.is_bool() && !Vm::to_boolean(returned))) && vm.get_plain(e, vm.intern("cancelable"), &cancelable) && Vm::to_boolean(cancelable)) {
-          vm.define_named(e, "defaultPrevented", bool_value(true));
-          if (before_unload && returned.is_string()) vm.define_named(e, "returnValue", returned);
-        }
-      }
-      if (event_flag(vm, e, "__stopi")) return false;
-    }
-  }
   // The listeners as they are now (a copy: listeners may add and remove listeners while this runs). The collector may run in the listeners, so the copy is kept
   // where it can see it - on the event, in __keep - and the list is looked up again after each one instead of kept in a variable.
   auto current_list = [&]() -> JsObject* {
@@ -462,6 +726,18 @@ bool invoke(DomBindings::Impl& c, dom::Node* node, JsObject* current, StringView
     return l && vm.get_plain(l, vm.intern(type), &list_value) && list_value.is_object() ? list_value.as_object() : nullptr;
   };
   JsObject* list = current_list();
+  JsObject* slot = handler_slot(c);
+  const bool hears_handler = phase == Phase::Target || phase == Phase::Bubble;   // (the handler runs with the listeners that do not capture)
+  if (hears_handler) {   // a handler that came from markup and has no place among the listeners yet runs before them
+    bool placed = false;
+    for (uint32_t i = 0; list && slot && i < list->length && !placed; ++i) {
+      JsObject* entry = list->items[i].as_object();
+      placed = entry && entry->length > 0 && entry->items[0].is_object() && entry->items[0].as_object() == slot;
+    }
+    Value handler;
+    if (!placed && inline_handler(c, node, current, type, &handler) && !call_handler(c, current, type, event, handler)) return false;
+    list = current_list();
+  }
   if ((!list || list->length == 0) && c.wheel_old_name && type.equals("wheel") && event_flag(vm, e, "isTrusted")) {   // nothing here listens for `wheel`: it is a mousewheel, as it was once called
     vm.define_named(e, "type", str_value(vm, "mousewheel"));
     const bool go_on = invoke(c, node, current, "mousewheel", phase, event);
@@ -485,6 +761,14 @@ bool invoke(DomBindings::Impl& c, dom::Node* node, JsObject* current, StringView
     JsObject* entry = entries->items[i].as_object();
     const bool capture = Vm::to_boolean(entry->items[1]);
     if ((phase == Phase::Capture || phase == Phase::TargetCapture) != capture) continue;
+    if (slot && entry->items[0].is_object() && entry->items[0].as_object() == slot) {   // the place of the on<type> handler
+      list = current_list();
+      bool still = false;
+      for (uint32_t k = 0; list && k < list->length && !still; ++k) still = list->items[k].as_object() == entry;
+      Value handler;
+      if (still && inline_handler(c, node, current, type, &handler)) go_on = call_handler(c, current, type, event, handler);
+      continue;
+    }
     list = current_list();
     bool still = false;
     for (uint32_t k = 0; list && k < list->length && !still; ++k) still = list->items[k].as_object() == entry;
@@ -786,6 +1070,7 @@ NATIVE(doc_create_event) {
 bool install_events(DomBindings::Impl& c) {
   Vm& vm = c.vm;
   JsObject* g = vm.global();
+  if (!install_handlers(c)) [[unlikely]] return false;
   Value target_proto;
   vm.get_named(Value::make_object(g), "__event_target_proto", &target_proto);
   JsObject* tp = target_proto.as_object();

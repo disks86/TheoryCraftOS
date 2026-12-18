@@ -661,7 +661,7 @@ void Page::run(dom::Node* script, StringView source, String* written) {
   written_.clear();
   String error(allocator_);
   const uint64_t started = env_.monotonic_us();
-  if (!engine_->run(source, &error, nullptr)) note_error(error.view());
+  if (!engine_->run(source, &error, nullptr)) script_error(error.view());   // (a syntax error too: HTML reports it at the window)
   const uint64_t took = env_.monotonic_us() - started;
   phase_.script += took;
   ++phase_.script_count;
@@ -2771,12 +2771,17 @@ dom::Document* Page::parse_document(StringView html) {
 }
 
 bool Page::compile_handler(StringView code, script::Value* function) {
-  if (!engine_) return false;
-  String source(allocator_), error(allocator_);
+  String source(allocator_);
   source.append("(function(event) {\n");
   source.append(code);
   source.append("\n})");
-  if (engine_->evaluate(source.view(), &error, function)) return true;
+  return compile_function(source.view(), function);
+}
+
+bool Page::compile_function(StringView source, script::Value* function) {
+  if (!engine_) [[unlikely]] return false;
+  String error(allocator_);
+  if (engine_->evaluate(source, &error, function)) return true;
   console(3, error.view());
   note_error(error.view());
   return false;
@@ -5101,11 +5106,11 @@ void Page::run_dedicated_worker(StringView source, bool module) {
   flush_errors();
 }
 
-// An error of a script that no listener was running for (a script as it starts, a timer). In a worker it is an error event of the scope, and then of the
-// Worker object in the page.
+// An error of a script that no listener was running for (a script as it starts, a timer): an error event of the window (window.onerror). In a worker it is
+// one of the scope, and then of the Worker object in the page.
 void Page::script_error(StringView text) {
   note_error(text);
-  if (worker_runtime_ && bindings_) {
+  if (bindings_) {
     script::Vm& vm = engine_->vm();
     if (vm.halted()) {   // (a script that was stopped for running too long: the scope can hear of it once the engine is usable again)
       vm.recover();

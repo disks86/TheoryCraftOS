@@ -548,7 +548,10 @@ DomError set_attribute(Node* e, StringView name, StringView value) {
     const bool same = old.view().equals(value);
     if (!e->attrs[static_cast<uint64_t>(i)].value.assign(value)) [[unlikely]] return DomError::OutOfMemory;
     record_attribute(e, name, &old);
-    if (same) return DomError::None;   // (writing the value it already has changes nothing on screen: no new version, so no relayout)
+    if (same) {   // (the value it already has changes nothing on screen: no new version, so no relayout; but a handler property set since is replaced)
+      if (e->owner) e->owner->handler_attribute_changed(e, name);
+      return DomError::None;
+    }
   } else {
     if (name.empty()) return DomError::HierarchyRequest;
     Attribute a(e->owner->allocator());
@@ -564,6 +567,7 @@ DomError set_attribute(Node* e, StringView name, StringView value) {
     record_attribute(e, name, nullptr);
   }
   touch_attribute(e, name);
+  if (e->owner) e->owner->handler_attribute_changed(e, name);
   return DomError::None;
 }
 
@@ -575,6 +579,7 @@ bool remove_attribute(Node* e, StringView name) {
   e->attrs.remove_at(static_cast<uint64_t>(i));
   record_attribute(e, name, &old);
   touch_attribute(e, name);
+  if (e->owner) e->owner->handler_attribute_changed(e, name);
   return true;
 }
 

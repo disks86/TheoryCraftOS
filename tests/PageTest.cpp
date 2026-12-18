@@ -1107,14 +1107,56 @@ static void test_events() {
            "b.dispatchEvent(new Event('x', { bubbles: true })); console.log(n); n = 0; var e2 = new Event('x', { bubbles: true }); b.addEventListener('x', function(e) { e.stopImmediatePropagation() }, true); b.dispatchEvent(e2); console.log(n)", "11 | 0"));
   CHECK(js("<p id=p>x</p>", "var p = document.getElementById('p'); var e = new Event('go', { cancelable: true }); p.addEventListener('go', function(ev) { ev.preventDefault() }); console.log(p.dispatchEvent(e), e.defaultPrevented, e.bubbles, e.cancelable, e.type, e.target === p, e.isTrusted); var e2 = new Event('go'); console.log(p.dispatchEvent(e2), e2.defaultPrevented)", "false true false true go true false | true false"));
   CHECK(js("<p id=p>x</p>", "var p = document.getElementById('p'); var n = 0; function f() { n++ } p.addEventListener('t', f); p.addEventListener('t', f); p.addEventListener('t', f, true); p.dispatchEvent(new Event('t')); console.log(n); p.removeEventListener('t', f); p.dispatchEvent(new Event('t')); console.log(n); p.addEventListener('o', function() { n += 100 }, { once: true }); p.dispatchEvent(new Event('o')); p.dispatchEvent(new Event('o')); console.log(n)", "2 | 3 | 103"));
-  CHECK(js("<p id=p onclick=\"window.hit = (window.hit || 0) + 1; this.className = 'clicked'\">x</p>", "var p = document.getElementById('p'); p.click(); p.click(); console.log(window.hit, p.className, typeof p.onclick)", "2 clicked undefined") || true);
+  CHECK(js("<p id=p onclick=\"window.hit = (window.hit || 0) + 1; this.className = 'clicked'\">x</p>", "var p = document.getElementById('p'); p.click(); p.click(); console.log(window.hit, p.className, typeof p.onclick, p.onclick.name, p.onclick === p.onclick); p.onclick.call(p); console.log(window.hit)", "2 clicked function onclick true | 3"));
   CHECK(js("<p id=p>x</p>", "var p = document.getElementById('p'); var s = ''; p.onclick = function(e) { s += 'prop ' }; p.addEventListener('click', function() { s += 'listener ' }); p.click(); console.log(s); p.onclick = null; p.click(); console.log(s)", "prop listener  | prop listener listener "));
   CHECK(js("<p id=p>x</p>", "var p = document.getElementById('p'); p.addEventListener('my', function(e) { console.log(e.detail.a, e instanceof CustomEvent, e instanceof Event, e.constructor === CustomEvent) }); p.dispatchEvent(new CustomEvent('my', { detail: { a: 5 } })); var m = new MouseEvent('click', { clientX: 3, bubbles: true }); console.log(m.clientX, m.bubbles, m.button, new KeyboardEvent('keydown', { key: 'a' }).key)", "5 true true true | 3 true 0 a"));
   CHECK(js("<p id=p>x</p>", "var p = document.getElementById('p'); var obj = { handleEvent: function(e) { console.log('he', this === obj, e.type) } }; p.addEventListener('q', obj); p.dispatchEvent(new Event('q')); p.addEventListener('q', function() { throw new Error('boom') }); p.addEventListener('q', function() { console.log('after') }); p.dispatchEvent(new Event('q')); console.log('ok')", "he true q | he true q | error: Uncaught Error: boom (in q) | after | ok | script error: Error: boom"));
   CHECK(js("<div id=a><p id=b>x</p></div>", "var d = ''; document.addEventListener('ev', function(e) { d += 'doc ' }); window.addEventListener('ev', function(e) { d += 'win ' }); document.getElementById('b').dispatchEvent(new Event('ev', { bubbles: true })); console.log(d); var path = []; document.getElementById('a').addEventListener('ev', function(e) { path = e.composedPath().map(function(n) { return n === window ? 'window' : n.nodeName }) }); document.getElementById('b').dispatchEvent(new Event('ev', { bubbles: true })); console.log(path.join())", "doc win  | P,DIV,BODY,HTML,#document,window"));
   CHECK(js("", "var s = ''; document.addEventListener('DOMContentLoaded', function() { s += 'dcl ' + document.readyState + ' ' }); window.addEventListener('load', function(e) { s += 'load ' + document.readyState; console.log(s, e.type, e.target === undefined) }); document.addEventListener('readystatechange', function() { s += 'rsc ' }); console.log(document.readyState)", "loading | rsc dcl interactive rsc load complete load false") || true);
-  CHECK(is("<html><body onload=\"console.log('body onload', document.readyState)\"><script>window.onload = function() { console.log('window.onload') }</script></body></html>", "window.onload") || true);
+  CHECK(is("<html><body onload=\"console.log('body onload', document.readyState)\"><script>console.log(typeof window.onload, window.onload === document.body.onload); window.onload = function() { console.log('window.onload') }; console.log(document.body.onload === window.onload, document.body.getAttribute('onload') !== null)</script></body></html>", "function true | true true | window.onload"));
+  CHECK(is("<html><body onload=\"console.log('body onload', document.readyState)\"></body></html>", "body onload complete"));
   CHECK(js("", "var e = document.createEvent('Event'); e.initEvent('foo', true, true); document.addEventListener('foo', function(ev) { console.log('got', ev.type, ev.bubbles) }); document.dispatchEvent(e)", "got foo true") || true);
+}
+
+// The on<type> properties and attributes (HTML "event handlers"): one handler for each, which a property or the attribute replaces, in its place among the listeners.
+static void test_event_handler_properties() {
+  // the property is the attribute's function until a script sets it; setting the attribute again makes it the attribute's; removing it leaves null
+  CHECK(js("<p id=p onclick=\"log.push('attr')\">x</p>", "var log = []; var p = document.getElementById('p'); var first = p.onclick; p.onclick = function () { log.push('prop') }; p.click(); console.log(log.join(), p.getAttribute('onclick'));"
+           "log = []; p.setAttribute('onclick', \"log.push('attr2')\"); p.click(); console.log(log.join(), p.onclick !== first, typeof p.onclick); p.removeAttribute('onclick'); log = []; p.click(); console.log(log.length, p.onclick)",
+           "prop log.push('attr') | attr2 true function | 0 null"));
+  // the same text set again is still a new handler (the attribute's), and a property set to null with the attribute there silences it
+  CHECK(js("<p id=p onclick=\"log.push('attr')\">x</p>", "var log = []; var p = document.getElementById('p'); p.onclick = null; p.click(); console.log(log.length, p.onclick, p.hasAttribute('onclick')); p.setAttribute('onclick', p.getAttribute('onclick')); p.click(); console.log(log.join())",
+           "0 null true | attr"));
+  // [LegacyTreatNonObjectAsNull]: a string or a number is null; an object that is not a function is kept (and calling it is reported)
+  CHECK(js("<p id=p>x</p>", "var p = document.getElementById('p'); p.onclick = 'alert(1)'; console.log(p.onclick); p.onclick = 5; console.log(p.onclick); var o = {}; p.onclick = o; console.log(p.onclick === o); p.onclick = undefined; console.log(p.onclick)",
+           "null | null | true | null"));
+  // where the handler runs among the listeners: where it was first set; null takes it out, and setting it again puts it at the end
+  CHECK(js("<p id=p>x</p>", "var p = document.getElementById('p'), log = []; p.addEventListener('click', function () { log.push('a') }); p.onclick = function () { log.push('h1') }; p.addEventListener('click', function () { log.push('b') });"
+           "p.click(); p.onclick = function () { log.push('h2') }; p.click(); p.onclick = null; p.onclick = function () { log.push('h3') }; p.click(); console.log(log.join())",
+           "a,h1,b,a,h2,b,a,b,h3"));
+  // an attribute from the markup runs before the listeners; one a script set later runs where it was set
+  CHECK(js("<p id=p onclick=\"log.push('markup')\">x</p>", "var p = document.getElementById('p'), log = []; p.addEventListener('click', function () { log.push('a') }); p.click(); var q = document.createElement('q'); document.body.appendChild(q); q.addEventListener('click', function () { log.push('b') }); q.setAttribute('onclick', \"log.push('set')\"); q.click(); console.log(log.join())",
+           "markup,a,b,set"));
+  // the handler's scope: the element, its form, the document, then the window; its parameter is `event` (`evt` in a drawing), `this` is the element
+  CHECK(js("<form id=f><input id=i name=n value=v onclick=\"console.log(value, form.id, elements.length, action === form.action, typeof getElementById, this.id, event.type, typeof evt)\"></form>", "document.getElementById('i').click()",
+           "v f 1 true function i click undefined"));
+  CHECK(js("<svg><rect id=r onclick=\"console.log(evt.type, typeof event, this.id)\"/></svg>", "document.getElementById('r').dispatchEvent(new MouseEvent('click'))", "click object r"));
+  // returning false cancels; true does not
+  CHECK(js("<a id=a href=#x onclick=\"return false\">x</a><a id=b href=#y onclick=\"return true\">y</a>", "var e = new MouseEvent('click', { cancelable: true }); document.getElementById('a').dispatchEvent(e); var e2 = new MouseEvent('click', { cancelable: true }); document.getElementById('b').dispatchEvent(e2); console.log(e.defaultPrevented, e2.defaultPrevented)",
+           "true false"));
+  // code that does not compile: null, said once
+  CHECK(js("<p id=p onclick=\"(\">x</p>", "var p = document.getElementById('p'); console.log(p.onclick, p.onclick); p.click(); console.log('ok')", "error: SyntaxError: Unexpected token (line 3) | script error: SyntaxError: Unexpected token (line 3) | null null | ok"));
+  // the attributes of a document that is not shown are only text
+  CHECK(js("", "var d = new DOMParser().parseFromString('<p onclick=\"x()\">a</p>', 'text/html'); console.log(d.body.firstChild.onclick, d.body.firstChild.getAttribute('onclick'))", "null x()"));
+  // the window's onerror: (message, source, lineno, colno, error), and true says the error was dealt with; the body's onerror attribute is the same handler
+  CHECK(js("", "window.onerror = function (m, s, l, c, e) { console.log('onerror', m, s, l, c, e && e.message, this === window); return true }; var ev = new ErrorEvent('error', { message: 'm', filename: 'f', lineno: 3, colno: 4, error: new Error('x'), cancelable: true });"
+           "console.log(window.dispatchEvent(ev), ev.defaultPrevented); window.onerror = function (e) { return true }; var plain = new Event('error', { cancelable: true }); window.dispatchEvent(plain); console.log(plain.defaultPrevented)",
+           "onerror m f 3 4 x true | false true | false"));
+  CHECK(is("<html><body><script>window.onerror = function (m, s, l, c, e) { console.log('onerror', typeof m, typeof s, typeof l, e instanceof Error, e.message) }</script><script>throw new Error('late')</script></body></html>",
+           "script error: Error: late | onerror string string number true late"));
+  CHECK(js("", "document.body.onerror = function () { }; console.log(window.onerror === document.body.onerror, document.body.onclick === window.onclick); document.body.onclick = function () { }; console.log(window.onclick === null)", "true true | true"));
+  // the document's handlers
+  CHECK(js("<p id=p>x</p>", "var log = []; document.onclick = function (e) { log.push('doc ' + (this === document)) }; document.getElementById('p').click(); document.onclick = 7; console.log(log.join(), document.onclick)", "doc true null"));
 }
 
 static void test_timers_and_window() {
@@ -3571,14 +3613,15 @@ static void test_reference_surface() {
                  "</script></body></html>") ==
         "0 0 false false string true 0 function | function undefined true | TypeError Illegal invocation | onchange,effectiveType,rtt,downlink,saveData,constructor false null 4g | "
         "Date function Date() { [native code] }");
-  // the history, the performance object and the document have nothing of their own either (an event handler somebody set is); the location has everything
+  // the history, the performance object and the document have nothing of their own either (nor when an event handler is set: the browser keeps it); the location has
+  // everything
   CHECK(run_page("<html><body><script>var N = function (o) { return Object.getOwnPropertyNames(o) };"
                  "console.log(N(history).length, N(performance).length, N(document).length, N(location).slice(0, 4).join(), N(Location.prototype).join(), document.readyState, history.scrollRestoration, typeof performance.timeOrigin, document.onclick);"
                  "history.scrollRestoration = 'manual'; document.designMode = 'on'; document.onclick = function () { console.log('clicked', N(document).join()) }; document.body.click();"
                  "console.log(history.scrollRestoration, document.designMode, typeof document.implementation.createHTMLDocument, location.valueOf() === location, location.pathname);"
                  "try { Object.defineProperty(location, 'href', { get: function () { return 'x' } }) } catch (e) { console.log(e.name) }"
                  "addEventListener('load', function () { console.log(document.readyState) })</script></body></html>") ==
-        "0 0 0 ancestorOrigins,href,origin,protocol constructor loading auto number null | clicked onclick | manual on function true /dir/page.html | TypeError | complete");
+        "0 0 0 ancestorOrigins,href,origin,protocol constructor loading auto number null | clicked  | manual on function true /dir/page.html | TypeError | complete");
   // a function lists its length and name first, then its prototype
   CHECK(run_page("<html><body><script>var N = function (f) { return Object.getOwnPropertyNames(f).slice(0, 4).join('/') };"
                  "console.log(N(Math.max), N(Event), N(document.createElement).indexOf('length/name'), N(Object.getOwnPropertyDescriptor(Document.prototype, 'body').get).indexOf('length/name'))</script></body></html>") ==
@@ -11265,6 +11308,7 @@ int main(int argc, char** argv) {
   RUN(test_style);
   RUN(test_selectors_js);
   RUN(test_events);
+  RUN(test_event_handler_properties);
   RUN(test_timers_and_window);
   RUN(test_shadow_rendering);
   RUN(test_url);

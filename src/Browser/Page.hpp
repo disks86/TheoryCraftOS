@@ -426,6 +426,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
   void worker_scope_close() override;
   bool worker_scope_blob(StringView address, String* wire) override;
   bool compile_handler(StringView code, script::Value* function) override;
+  bool compile_function(StringView source, script::Value* function) override;
   ServiceWorkerHub* service_workers() override { return sw_hub_ ? sw_hub_ : env_.service_workers(); }
   uint32_t service_worker_client() override { return sw_client_; }
   uint32_t service_worker_id() override { return sw_worker_; }

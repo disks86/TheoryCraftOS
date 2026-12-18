@@ -220,6 +220,15 @@ class Document {
     insert_context_ = context;
   }
   void inserted(Node* node);
+  // An on* attribute (onclick="...") was set, changed or removed by any means: `hook` is told, so that the event handler it stands for is replaced (HTML's
+  // "attribute change steps" of event handler content attributes). The name is as it was given.
+  void set_handler_attribute_hook(void (*hook)(void*, Node*, StringView), void* context) {
+    handler_hook_ = hook;
+    handler_context_ = context;
+  }
+  void handler_attribute_changed(Node* element, StringView name) {
+    if (handler_hook_ && name.size() > 2 && (name[0] | 0x20) == 'o' && (name[1] | 0x20) == 'n') handler_hook_(handler_context_, element, name);
+  }
   // Nodes somebody observes (a MutationObserver's targets): each record says which of them it happened in.
   void watch(Node* node) {
     for (uint64_t i = 0; i < watched_.count(); ++i)
@@ -258,6 +267,8 @@ class Document {
   LiveRanges* live_ = nullptr;
   void (*insert_hook_)(void*, Node*) = nullptr;
   void* insert_context_ = nullptr;
+  void (*handler_hook_)(void*, Node*, StringView) = nullptr;
+  void* handler_context_ = nullptr;
   void (*hook_)(void*) = nullptr;
   void* hook_context_ = nullptr;
 };
