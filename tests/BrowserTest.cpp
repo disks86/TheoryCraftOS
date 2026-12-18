@@ -28,6 +28,7 @@
 #include "Dom/HtmlBuilder.hpp"
 #include "Browser/PageLayout.hpp"
 #include "Browser/Url.hpp"
+#include "Desktop/BrowserSelfTest.hpp"
 
 using namespace browser;
 
@@ -567,7 +568,38 @@ static void test_css_box_model() {
   CHECK(layout_is("<div style='border:1px solid;margin-left:16px'>x</div>", 12, "  +--------+\n  |x       |\n  +--------+"));
 }
 
+// What the pages of the kernel's browser self-test ask for on their console (desktop::parse_browser_selftest_command): whole, cut short, and with bytes changed.
+static void test_selftest_commands() {
+  using desktop::BrowserSelfTestCommand;
+  BrowserSelfTestCommand c;
+  CHECK(desktop::parse_browser_selftest_command("click 120 45", &c) && c.kind == BrowserSelfTestCommand::Kind::Click && c.x == 120 && c.y == 45);
+  CHECK(desktop::parse_browser_selftest_command("  click -3 7 ", &c) && c.x == -3 && c.y == 7);
+  CHECK(desktop::parse_browser_selftest_command("type hi there", &c) && c.kind == BrowserSelfTestCommand::Kind::Type && c.text == StringView("hi there"));
+  CHECK(desktop::parse_browser_selftest_command("key enter", &c) && c.kind == BrowserSelfTestCommand::Kind::Enter);
+  CHECK(desktop::parse_browser_selftest_command("wheel 200 200 -10", &c) && c.kind == BrowserSelfTestCommand::Kind::Wheel && c.notches == -10);
+  for (const char* bad : {"", "click", "click 1", "click 1 2 3", "click a b", "click 1234567890 1", "type", "type Hi", "type a1", "key", "key escape",
+                          "wheel 1 2", "wheel 1 2 0", "wheel 1 2 101", "wheel 1 2 -", "jump 1 2", "click 1 2x"})
+    CHECK(!desktop::parse_browser_selftest_command(bad, &c));
+  // every cut of the good lines, and every byte of them changed: never more than the line, and never a wheel of more than 100 notches
+  for (const char* good : {"click 120 45", "type hi there", "key enter", "wheel 200 200 -10"}) {
+    const std::string line = good;
+    for (size_t cut = 0; cut <= line.size(); ++cut) {
+      const std::string part = line.substr(0, cut);
+      if (desktop::parse_browser_selftest_command(StringView(part.data(), part.size()), &c) && c.kind == BrowserSelfTestCommand::Kind::Type)
+        CHECK(c.text.size() <= part.size());
+    }
+    for (size_t at = 0; at < line.size(); ++at)
+      for (int bit = 0; bit < 8; ++bit) {
+        std::string flipped = line;
+        flipped[at] = static_cast<char>(flipped[at] ^ (1 << bit));
+        if (desktop::parse_browser_selftest_command(StringView(flipped.data(), flipped.size()), &c))
+          CHECK(c.notches >= -100 && c.notches <= 100 && c.text.size() <= flipped.size());
+      }
+  }
+}
+
 int main() {
+  test_selftest_commands();
   test_text();
   test_tables();
   test_blocks();

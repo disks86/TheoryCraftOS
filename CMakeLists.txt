@@ -1205,6 +1205,7 @@ add_executable(BOOTX64
   src/Desktop/PictureInPicture.cpp
   src/Desktop/Win32Windows.cpp
   src/Desktop/BrowserStore.cpp
+  src/Desktop/BrowserSelfTest.cpp
   src/Desktop/SessionStore.cpp
   src/Desktop/DesktopSession.cpp
   src/Desktop/NotificationLog.cpp
@@ -2324,6 +2325,10 @@ if(EXISTS "${TCOS_H5P_CORE}/js/h5p.js")
 else()
   target_sources(BOOTX64 PRIVATE src/Education/H5pCoreNone.cpp)
   message(STATUS "Education: without H5P's core library (no ${TCOS_H5P_CORE})")
+endif()
+option(TCOS_BROWSER_SELFTEST "Open the web browser's test pages when the kernel is up and drive them with the mouse and keyboard (tests/browser_qemu.sh)" OFF)
+if(TCOS_BROWSER_SELFTEST)
+  target_compile_definitions(BOOTX64 PRIVATE TCOS_BROWSER_SELFTEST)
 endif()
 set(TCOS_EDUCATION_SELFTEST "" CACHE STRING "A channel of Kolibri (its id) for Education to add, download a part of and show when the kernel is up (tests/education_qemu.sh)")
 if(TCOS_EDUCATION_SELFTEST)

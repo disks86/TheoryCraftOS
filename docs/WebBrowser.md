@@ -232,6 +232,20 @@ The decoded pictures of a page may take 24 million pixels together (`PageObjects
 A window has at most 1000 frames, those in frames included (as in Chromium), nested at most 16 deep: loading and drawing a frame runs inside of that of the page around
 it, on the same stack. Those beyond that stay empty. So does an `<iframe>` whose address is that of its own page or of one around it, as HTML asks.
 
+## Canvas files
+
+`toDataURL()` and `toBlob()` write PNG (by default and for types it does not write), JPEG (with its quality), WebP and BMP. `toBlob()` writes the file when it is
+called, and gives its callback a `Blob` of it from a task of its own, after the script that asked has ended; a canvas with a width or height of 0 gives `null` (and
+`toDataURL()` gives `data:,`). Canvases are not marked as tainted by pictures from other origins, so neither throws a `SecurityError`: an open gap.
+
+## The self-test in the kernel
+
+`tests/browser_qemu.sh` builds a kernel with `TCOS_BROWSER_SELFTEST` and runs it under QEMU (`scripts/qemu-run.py`). The kernel writes the test pages of
+`src/Desktop/BrowserSelfTest.cpp` to `/AppStore/WebBrowser/SelfTest` and opens each in a browser window, as a user would: event handlers, form controls, fixed and sticky
+boxes, `<foreignObject>` and pictures far from the window. A page checks itself with its scripts and prints `selftest: ok ...` or `selftest: fail ...`; what it needs a
+person for it asks for on its console (`selftest: do click 120 45`, `do type hi`, `do key enter`, `do wheel 200 200 -10`), and the kernel does it with the mouse and
+keyboard of the page view. A page also fails when it reports a script error, or does not end within two minutes. Nothing is fetched from the network.
+
 ## Canvas text
 
 `direction` (`ltr`, `rtl`, `inherit`) sets the order of the text and what `start` and `end` mean; `inherit` takes it from the style of the canvas element.

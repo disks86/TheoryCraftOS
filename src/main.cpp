@@ -74,6 +74,9 @@
 #include "Kernel/Paging.hpp"
 #include "CPUScheduler/Scheduler.hpp"
 #include "console.hpp"
+#ifdef TCOS_BROWSER_SELFTEST
+#include "Desktop/BrowserSelfTest.hpp"
+#endif
 #include "Hardware/Bus/SystemPciBus.hpp"
 #include "Hardware/Acpi/AcpiTables.hpp"
 #include "Hardware/Bus/Usb/UsbBus.hpp"
@@ -4414,6 +4417,25 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     };
     static EducationSelfTest education_selftest{&shared_allocator, &desktop};
     kernel::detach(kernel::spawn(&EducationSelfTest::main, &education_selftest, "education-selftest"));
+#endif
+#ifdef TCOS_BROWSER_SELFTEST
+    // The build asked for the web browser to be tried as a user uses it (tests/browser_qemu.sh): its test pages (desktop::run_browser_selftest) are opened in a
+    // browser window and driven with the mouse and the keyboard.
+    struct BrowserSelfTest {
+      allocators::IAllocator* allocator;
+      desktop::Desktop* shell;
+      filesystem::IFileSystem* files;
+      static void main(void* argument) {
+        BrowserSelfTest& t = *static_cast<BrowserSelfTest*>(argument);
+        kernel::sleep_ms(3000);      // (the desktop settles)
+        const bool passed = desktop::run_browser_selftest(*t.shell, *t.files, *t.allocator, [](StringView text) { console::puts(text); });
+        kernel::sleep_ms(1500);
+        console::puts(passed ? "browser-selftest: PASSED\n" : "browser-selftest: FAILED\n");
+        end_unattended_run(*t.shell, passed);
+      }
+    };
+    static BrowserSelfTest browser_selftest{&shared_allocator, &desktop, &explorer_files.file_system()};
+    kernel::detach(kernel::spawn(&BrowserSelfTest::main, &browser_selftest, "browser-selftest"));
 #endif
 #ifdef TCOS_PDF_SELFTEST
     // The build asked for the PDF Viewer to be tried with real files (tests/pdf_qemu.sh): every PDF of the Documents folder is opened as a double click in the
