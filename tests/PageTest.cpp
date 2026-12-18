@@ -7685,6 +7685,40 @@ static void test_foreign_object() {
   CHECK(at(20, 60) == "back");
 }
 
+// <foreignObject> is painted in its place among the shapes of its drawing, with the clips, masks and opacity around it, also where <use> shows it and in an .svg picture.
+static void test_foreign_object_painting() {
+  TestAllocator a;
+  TypingPage t(a, "<style>body{margin:0} div{width:40px;height:40px}</style><svg width=300 height=100 style='display:block'>"
+                  "<defs><clipPath id=c><rect width=10 height=10 /></clipPath><mask id=m><rect width=10 height=40 fill=white /></mask>"
+                  "<foreignObject id=tpl width=20 height=20><div style='width:20px;height:20px;background:#00f'></div></foreignObject></defs>"
+                  "<foreignObject id=under width=40 height=40><div id=red style='background:#f00'></div></foreignObject><rect x=20 y=20 width=20 height=20 fill='#0f0' />"
+                  "<g transform='translate(50 0)' clip-path='url(#c)'><foreignObject width=40 height=40><div style='background:#f00'></div></foreignObject></g>"
+                  "<foreignObject x=100 y=0 width=40 height=40 opacity=0.5><div style='background:#000'></div></foreignObject>"
+                  "<use href='#tpl' x=150 y=0 />"
+                  "<g transform='translate(200 0)' mask='url(#m)'><foreignObject width=40 height=40><div style='background:#f00'></div></foreignObject></g>"
+                  "<rect x=250 y=0 width=40 height=40 fill='#0f0' /><foreignObject x=250 y=0 width=40 height=40><div style='width:20px;height:20px;background:#f00'></div></foreignObject>"
+                  "</svg><img id=pic src=\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20'><rect width='20' height='20' fill='lime'/>"
+                  "<foreignObject width='10' height='20'><div xmlns='http://www.w3.org/1999/xhtml' style='width:10px;height:20px;background:blue'></div></foreignObject></svg>\" "
+                  "style='display:block'>");
+  t.draw();
+  WindowPixels w(a, t.picture, t.fonts, &t.page.object_painter(), 400, 300, 0);
+  CHECK(w.at(5, 5) == 0xFF0000 && w.at(30, 30) == 0x00FF00);    // (beneath the square drawn after it)
+  CHECK(w.at(55, 5) == 0xFF0000 && w.at(65, 15) == 0xFFFFFF && w.at(55, 30) == 0xFFFFFF);   // (clipped)
+  const uint32_t half = w.at(110, 10);
+  CHECK((half & 0xFF) >= 0x70 && (half & 0xFF) <= 0x90 && half == ((half & 0xFF) * 0x010101u));   // (half seen)
+  CHECK(w.at(155, 5) == 0x0000FF && w.at(175, 5) == 0xFFFFFF);   // (where <use> shows it)
+  CHECK(w.at(205, 20) == 0xFF0000 && w.at(225, 20) == 0xFFFFFF);  // (masked)
+  CHECK(w.at(255, 5) == 0xFF0000 && w.at(285, 30) == 0x00FF00);  // (over the square drawn before it)
+  CHECK(w.at(5, 110) == 0x0000FF && w.at(15, 110) == 0x00FF00);  // (in an .svg picture)
+  // what is under the pointer is still the HTML in it
+  CHECK(t.run("return document.elementFromPoint(5, 5).id") == "red");
+  // it follows changes of the drawing around it
+  (void)t.run("document.getElementById('under').setAttribute('x', 300)");
+  t.draw();
+  WindowPixels moved(a, t.picture, t.fonts, &t.page.object_painter(), 400, 300, 0);
+  CHECK(moved.at(5, 5) == 0xFFFFFF);
+}
+
 static void test_svg_geometry() {
   TestAllocator a;
   TypingPage t(a, R"HTML(<!doctype html><style>body{margin:0}#m{transform:rotate(30deg);transform-box:fill-box;transform-origin:center}</style><div style="height:40px"></div>
@@ -8274,6 +8308,29 @@ static void test_lazy_pictures_with(TestAllocator& a) {
     CHECK(c.env.fetched.size() == 16);   // (those whose top is up to 1550)
     for (int32_t y = 0; y <= 19700; y += 700) CHECK(c.to(0, y));
     CHECK(c.env.fetched.size() == 200 && c.run("console.log(Array.from(document.images).every(function (i) { return i.complete && i.naturalWidth === 8 }))") == "true\n");
+  }
+  {   // a long page of big photos, more than kMaxTotalImagePixels together: all load, those far from the window give their pixels back, and are decoded again
+    // when they come near
+    std::string photos;
+    const auto color = [](int i) { return 0x000080u | (static_cast<uint32_t>(i * 19 + 7) << 16); };
+    for (int i = 0; i < 12; ++i) photos += "<img id=p" + std::to_string(i) + " src='p" + std::to_string(i) + "' width=300 height=300><div style='height:1600px'></div>";
+    Case c(a, media, fonts, photos);
+    for (int i = 0; i < 12; ++i) c.env.blobs["http://example.com/p" + std::to_string(i)] = make_picture(a, 1600, 1600, 0xFF000000u | color(i));
+    static_assert(uint64_t{12} * 1600 * 1600 > PageObjects::kMaxTotalImagePixels && uint64_t{2} * 1600 * 1600 < PageObjects::kMaxTotalImagePixels / 2);
+    CHECK(c.draw() && c.env.fetched.size() == 12);
+    CHECK(c.run("console.log(Array.from(document.images).every(function (i) { return i.complete && i.naturalWidth === 1600 && i.naturalHeight === 1600 }), told.filter(function (t) { "
+                "return t.indexOf(':error') > 0 }).length, told.indexOf('p11:load') > 0, p11.offsetTop)") == "true 0 true 20900\n");
+    CHECK(c.page.objects().image_pixels_held() <= PageObjects::kMaxTotalImagePixels);
+    CHECK(WindowPixels(a, c.picture, fonts, &c.page.object_painter(), 400, 300, 0).at(150, 150) == color(0));
+    CHECK(c.to(0, 20900) && c.asked("p11") == 2 && c.page.objects().image_pixels_held() <= PageObjects::kMaxTotalImagePixels);
+    CHECK(WindowPixels(a, c.picture, fonts, &c.page.object_painter(), 400, 300, 20900).at(150, 150) == color(11));
+    CHECK(c.to(0, 0) && c.asked("p0") == 2 && c.asked("p5") == 1);   // (the first given back to make room is decoded again; one in between was not wanted)
+    CHECK(WindowPixels(a, c.picture, fonts, &c.page.object_painter(), 400, 300, 0).at(150, 150) == color(0));
+    CHECK(c.run("console.log(p0.naturalWidth, p11.naturalWidth, p11.complete, document.body.scrollHeight)") == "1600 1600 true 22800\n");   // (the page did not move)
+    // a script that draws a picture whose pixels were given back (p1 made room for p0) draws nothing; it is decoded again by the next sync
+    (void)c.run("window.cv = document.createElement('canvas'); cv.width = cv.height = 4; window.cx = cv.getContext('2d')");
+    CHECK(c.run("cx.drawImage(p1, 0, 0); console.log(Array.from(cx.getImageData(0, 0, 1, 1).data).join())") == "0,0,0,0\n");
+    CHECK(c.draw() && c.asked("p1") == 2 && c.run("cx.drawImage(p1, 0, 0); console.log(Array.from(cx.getImageData(0, 0, 1, 1).data).join())") == "26,0,128,255\n");
   }
   {   // without scripts, and where pages are not laid out, they load at once
     Case c(a, media, fonts, below + "<img src=one loading=lazy>", false);
@@ -11355,6 +11412,7 @@ int main(int argc, char** argv) {
   RUN(test_right_to_left_overflow);
   RUN(test_svg_motion);
   RUN(test_foreign_object);
+  RUN(test_foreign_object_painting);
   RUN(test_svg_geometry);
   RUN(test_caret_by_pointer);
   RUN(test_date_parts);

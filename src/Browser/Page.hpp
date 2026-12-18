@@ -705,6 +705,7 @@ class Page final : public script::IHost, public IDomHost, public dom::IScriptRun
     uint32_t script = 0, index = 0;      // the element's serial, its number for external()
   };
   List<Deferred> deferred_;              // scripts that wait for the end of the page
+  PartPictures part_pictures_{allocator_};   // (before objects_, which draws with them)
   PageObjects objects_;
   FramePainter painter_{allocator_, objects_};
   uint32_t errors_ = 0;

@@ -38,6 +38,10 @@ class DisplayPainter {
   // Returns false if some clip or layer could not be done exactly (the picture is still drawn).
   bool paint(graphics::IRenderer2D& renderer, const DisplayList& list, int32_t dx, int32_t dy, const graphics::Rect2D& view, ScrollOffset window = ScrollOffset());
 
+  // Draws what the group of a <foreignObject> holds (the PushTransform at `push`, whose `part` is set), without the drawing's transform: page position (0, 0) is at
+  // (dx, dy) on the target. The drawing draws the picture of it in its place (paint() leaves these groups out).
+  bool paint_part(graphics::IRenderer2D& renderer, const DisplayList& list, uint64_t push, int32_t dx, int32_t dy, const graphics::Rect2D& view);
+
   // Draws a run of text (used by paint(), and by controls that draw their own): the pen starts at x64 (1/64 px) on `baseline`.
   void draw_text(graphics::IRenderer2D& renderer, font::FontHandle font, StringView text, int32_t x64, int32_t baseline, uint32_t color, const font::ShapeOptions& options);
 

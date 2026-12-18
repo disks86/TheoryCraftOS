@@ -70,4 +70,16 @@ bool DisplayPainter::paint(graphics::IRenderer2D& r, const DisplayList& list, in
   return run(r, list, 0, list.count(), dx, dy, view_rect, 0);
 }
 
+bool DisplayPainter::paint_part(graphics::IRenderer2D& r, const DisplayList& list, uint64_t push, int32_t dx, int32_t dy, const graphics::Rect2D& view) {
+  if (push >= list.count() || list.op(push).kind != OpKind::PushTransform || list.op(push).part == 0) [[unlikely]] return false;
+  window_ = ScrollOffset();
+  resolved_.clear();
+  have_.clear();
+  r.set_blend(graphics::BlendMode::Alpha);
+  r.set_clip(view);
+  const IRect view_rect{view.x, view.y, static_cast<int32_t>(view.width), static_cast<int32_t>(view.height)};
+  const uint64_t close = list.group_end(push);
+  return run(r, list, push + 1, close < list.count() ? close : list.count(), dx, dy, view_rect, 0);
+}
+
 }  // namespace paint

@@ -238,6 +238,9 @@ struct Op {
 
   // Object
   uint8_t object_kind = 0;               // browser::ObjectKind
+  // PushTransform: the group is what a <foreignObject> holds, which its drawing draws in its place among its shapes (1 + an index into the list's table of
+  // drawing parts; 0: it is not). The painter leaves it out; the pointer still finds what is in it.
+  uint32_t part = 0;
 
   TextJoint joint = TextJoint::Break;    // Text
   font::TextOrder order = font::TextOrder::LeftToRight;   // Text: which way the run goes; its first and last letters are joined to the runs before and after it
@@ -325,10 +328,18 @@ struct FontSpec {
   }
 };
 
+// What a <foreignObject> holds, as the list has it: the group of operations of the PushTransform whose `part` names this, and the box of the element in page
+// coordinates before the drawing's transform (its corner is the corner of the picture of it).
+struct DrawingPartPlace {
+  uint32_t node = 0;   // the serial of the <foreignObject>
+  IRect box;
+  bool clips = true;   // what goes past the box is cut off (overflow)
+};
+
 class DisplayList {
  public:
   explicit DisplayList(allocators::IAllocator& allocator) : allocator_(allocator), ops_(allocator), text_(allocator), gradients_(allocator), fonts_(allocator), transforms_(allocator), filters_(allocator),
-        shadows_(allocator), shapes_(allocator), images_(allocator) {}
+        shadows_(allocator), shapes_(allocator), images_(allocator), parts_(allocator) {}
   DisplayList(const DisplayList&) = delete;
   DisplayList& operator=(const DisplayList&) = delete;
 
@@ -342,6 +353,7 @@ class DisplayList {
     shadows_.clear();
     shapes_.clear();
     images_.clear();
+    parts_.clear();
     width_ = height_ = left_ = 0;
     background_ = 0;
   }
@@ -436,6 +448,11 @@ class DisplayList {
     *index = static_cast<uint32_t>(shapes_.count());
     return shapes_.push_back(shape);
   }
+  bool add_part(const DrawingPartPlace& place, uint32_t* index) {
+    *index = static_cast<uint32_t>(parts_.count());
+    return parts_.push_back(place);
+  }
+  ArrayView<const DrawingPartPlace> parts() const { return parts_.view(); }
   bool add_image(const ImageLayerData& image, uint32_t* index) {
     *index = static_cast<uint32_t>(images_.count());
     return images_.push_back(image);
@@ -449,7 +466,7 @@ class DisplayList {
     if (other.text_.size() > UINT32_MAX - text_.size()) [[unlikely]] return false;
     const uint32_t texts = static_cast<uint32_t>(text_.size()), gradients = static_cast<uint32_t>(gradients_.count()), transforms = static_cast<uint32_t>(transforms_.count()),
                    filters = static_cast<uint32_t>(filters_.count()), shadows = static_cast<uint32_t>(shadows_.count()), shapes = static_cast<uint32_t>(shapes_.count()),
-                   images = static_cast<uint32_t>(images_.count());
+                   images = static_cast<uint32_t>(images_.count()), parts = static_cast<uint32_t>(parts_.count());
     bool ok = text_.append(other.text_.view());
     List<uint32_t> fonts(allocator_);
     for (const FontSpec& f : other.fonts_) {
@@ -460,6 +477,11 @@ class DisplayList {
     }
     ok = ok && append_all(gradients_, other.gradients_) && append_all(transforms_, other.transforms_) && append_all(filters_, other.filters_) && append_all(shadows_, other.shadows_) &&
          append_all(shapes_, other.shapes_) && append_all(images_, other.images_);
+    for (const DrawingPartPlace& place : other.parts_) {
+      DrawingPartPlace moved = place;
+      moved.node = node_of(place.node);
+      ok = ok && parts_.push_back(moved);
+    }
     uint32_t window = 0;
     if (!ok || !add_transform(Affine::translation(at.x, at.y), &window)) [[unlikely]] return false;
     for (const Op& from : other.ops_) {
@@ -469,7 +491,10 @@ class DisplayList {
       op.font = op.font < fonts.count() ? fonts[op.font] : 0;
       if (op.node) op.node = node_of(op.node);
       switch (op.kind) {
-        case OpKind::PushTransform: op.data = op.data == kWindowTransform ? window : op.data + transforms; break;
+        case OpKind::PushTransform:
+          op.data = op.data == kWindowTransform ? window : op.data + transforms;
+          if (op.part) op.part += parts;
+          break;
         case OpKind::PushFilter: op.data += filters; break;
         case OpKind::PushClipPath: op.data += shapes; break;
         case OpKind::Shadow: op.data += shadows; break;
@@ -503,6 +528,7 @@ class DisplayList {
   List<ShadowData> shadows_;
   List<ClipShape> shapes_;
   List<ImageLayerData> images_;
+  List<DrawingPartPlace> parts_;
   int32_t width_ = 0, height_ = 0, left_ = 0;
   uint32_t background_ = 0;
 };

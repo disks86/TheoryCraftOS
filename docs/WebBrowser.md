@@ -64,8 +64,15 @@ drawn (`display: none`, in `<defs>`) they go by its attributes only.
 
 **`<foreignObject>`** is a piece of the page in a drawing. `svg_parts` finds where in the drawing it is; the box builder makes a box for it, a child of the one of the `<svg>`
 (`Box::drawn`), with its content in it like any other; layout gives it the size the drawing says and the matrix to its place, and `paint::box_transform` hands that to the painter, to
-hit testing and to scripts. So forms, links and selections work in it. Its limits: it is painted over all shapes of its drawing, also those after it; a clip path, mask or filter of the
-groups around it does not reach it; and it is not drawn inside a `<use>` or in a `.svg` file used as a picture.
+hit testing and to scripts. So forms, links and selections work in it.
+
+It is painted by the drawing, in its place among the shapes. The paint builder marks the group of each such box in the display list (`Op::part`, `DisplayList::parts()`), and the
+display painter skips those groups. Before the drawings are drawn, `PartPictures` (`DrawingParts.cpp`) paints each of them on its own into a picture of the box (with what
+overflows it, unless it clips); the drawer (`SvgDrawer::foreign_object`, through `ISvgParts`) draws that picture where the `<foreignObject>` is, so the shapes after it cover it
+and the clip paths, masks, filters, opacity and animations of the groups around it apply. Where a `<use>` shows one, the same picture is drawn again. In a `.svg` file used as a
+picture, `SvgFileParts` lays the file's own HTML out once, as a page without scripts, and hands its pictures to the drawer the same way. Its limits: hit testing and
+`getBoundingClientRect()` go by the place without animations; in a `.svg` picture, pictures inside its HTML are not drawn; what overflows is cut at 4096 pixels a side; and
+`rasterize_svg` (a drawing made into a bitmap elsewhere) leaves them out.
 
 A `.svg` file used as a picture is drawn at its natural size and then scaled; a picture that moves shows its first frame in an `<image>`.
 
@@ -195,6 +202,15 @@ window does not wait for them. A frame loads at once when `loading` changes to `
 - A picture that this page has loaded already is shown at once. When `src` changes, the old picture stays until the new one is near and loaded.
 - Pictures that are not displayed or not in the document wait, and `img.decode()` waits with them. `load` and `error` are fired as for other pictures.
 - The look ahead for resources (`scan_resources`) leaves them out. They do not count towards the 128 pictures a page may load at once, but share its limit of 24 million pixels.
+
+The decoded pictures of a page may take 24 million pixels together (`PageObjects::kMaxTotalImagePixels`). On a long page of photos that is only a limit for those near the window:
+
+- While the pictures take more than half of it, `Page::look_for_lazy` tells the objects which `<img>` elements are far from the window, by the same distance as lazy loading
+  (`PageObjects::set_image_far`).
+- When a picture needs room, those that are far and that nothing else draws (a CSS background, a poster, a picture in a drawing) give their pixels back (`make_room`). A
+  picture that finds no room even then still loads: `load` is fired, and its size is kept, so the page does not move; only its pixels wait.
+- When a picture whose pixels were given back comes near (or a script draws it on a canvas), the next `sync()` fetches it again, from the browser's cache for most addresses,
+  and decodes it (`restore_pictures`). A `blob:` address that was revoked meanwhile stays blank. Drawings that move are kept.
 - A page is not held in place when pictures without a given size load above what the window shows (there is no scroll anchoring).
 
 A window has at most 1000 frames, those in frames included (as in Chromium), nested at most 16 deep: loading and drawing a frame runs inside of that of the page around

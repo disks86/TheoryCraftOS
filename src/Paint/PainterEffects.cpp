@@ -408,7 +408,7 @@ bool DisplayPainter::run(graphics::IRenderer2D& r, const DisplayList& list, uint
       case OpKind::PushFilter: {
         const uint64_t close = list.group_end(i);
         const uint64_t stop = close < end ? close : end;
-        exact = paint_group(r, list, i, stop, dx, dy, visible[depth], groups) && exact;
+        if (op.part == 0) exact = paint_group(r, list, i, stop, dx, dy, visible[depth], groups) && exact;   // (a <foreignObject>: its drawing has drawn it)
         i = stop;   // (the loop's increment steps over the pop)
         break;
       }

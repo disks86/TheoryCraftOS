@@ -17,6 +17,7 @@
  */
 
 #include "Browser/Page.hpp"
+#include "Browser/DrawingParts.hpp"
 #include "Browser/CacheStore.hpp"
 #include "Browser/ServiceWorker.hpp"
 #include "Browser/ServiceWorkerPrelude.hpp"
@@ -172,6 +173,7 @@ Page::Page(allocators::IAllocator& allocator, IPageEnvironment& environment, Str
       scroll_offsets_(allocator),
       scroll_areas_(allocator), kept_(allocator),
       scrolled_(allocator) {
+  objects_.set_part_pictures(&part_pictures_);
   objects_.set_styles(this);
   address_.assign(address);
   objects_.set_canvas_fonts(this);
@@ -1081,6 +1083,11 @@ bool Page::render_picture(PagePicture* out, font::FontSet& fonts) {
     }
     if (!ok || !load_wanted_fonts(out->list, fonts)) break;
     objects_.sync(doc_, object_environment(), base_address(), media_, this);   // (the text in drawings takes up the fonts too)
+  }
+  // what the <foreignObject>s hold, as pictures that their drawings draw in their places (they are drawn again when those change)
+  if (ok && (part_pictures_.count() != 0 || !out->list.parts().empty())) {
+    if (!part_pictures_.paint(out->list, fonts, &objects_, doc_)) [[unlikely]] note_error("Out of memory painting what is in the drawings' <foreignObject>s");
+    objects_.sync(doc_, object_environment(), base_address(), media_, this);
   }
   out->scroll_areas.clear();
   if (ok && laid_out) {
@@ -4712,6 +4719,12 @@ void Page::look_for_lazy() {
   if (!objects_.waiting_images(&waiting)) [[unlikely]] note_error("Out of memory looking for the pictures near the window");
   for (const uint32_t serial : waiting.view())
     if (near_window(serial)) objects_.image_due(serial);
+  // (while the decoded pictures take much of their room, those far from the window may give theirs back; the near ones are decoded again)
+  if (objects_.pictures_crowded()) {
+    List<uint32_t> shown(allocator_);
+    if (!objects_.shown_images(&shown)) [[unlikely]] note_error("Out of memory looking for the pictures far from the window");
+    for (const uint32_t serial : shown.view()) objects_.set_image_far(serial, !near_window(serial));
+  }
   for (const UniquePointer<Frame>& f : frames_) {
     if (f->waiting) f->due = f->due || near_window(f->serial);
     if (f->page && f->shown) f->page->look_for_lazy();

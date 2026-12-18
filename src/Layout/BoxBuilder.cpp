@@ -372,7 +372,7 @@ class Builder final : public browser::IContainerSizes {
       s.min_width = s.min_height = none;
       s.max_width = s.max_height = Length();
       s.transform_value = s.translate = s.rotate = s.scale = s.clip_path = s.mask_image = s.filter = browser::TextRef();
-      s.opacity_x1000 = static_cast<uint16_t>((part.opacity < 0 ? 0 : part.opacity > 1 ? 1 : part.opacity) * 1000 + 0.5);
+      s.opacity_x1000 = 1000;   // (the drawing draws it through its opacity, and that of the groups around it)
       s.overflow_x = s.overflow_y = part.clips ? Overflow::Hidden : Overflow::Visible;
       const auto unit = [](double v) { return static_cast<int32_t>((v < 0 ? 0 : v > 100000 ? 100000 : v) * 100 + 0.5); };
       s.width = Length::px(unit(part.width));

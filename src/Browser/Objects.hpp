@@ -50,6 +50,7 @@
 #include "Media/Eme.hpp"
 #include "Media/Mse.hpp"
 #include "Media/WebVtt.hpp"
+#include "Browser/DrawingParts.hpp"
 #include "ObjectContainer/List.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/String.hpp"
@@ -168,6 +169,13 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   [[nodiscard]] bool waiting_images(List<uint32_t>* out);
   void image_due(uint32_t serial);   // the next sync() loads it
   bool images_due();
+  // --- Pictures far from the window: while the decoded pictures take much of kMaxTotalImagePixels (pictures_crowded()), the page says which of the
+  // <img> elements that show one are far from the window (shown_images(), set_image_far()); those give their pixels back when others need the room, and are
+  // decoded again by sync() when they come near.
+  bool pictures_crowded();
+  [[nodiscard]] bool shown_images(List<uint32_t>* out);
+  void set_image_far(uint32_t serial, bool far);
+  uint64_t image_pixels_held();   // (for tests)
   struct Event {
     uint32_t serial = 0;
     const char* type = "";
@@ -201,6 +209,8 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   // Whose styles the drawings have.
   void set_styles(ISvgStyles* styles) { styles_ = styles; }
   [[nodiscard]] bool drawing_parts(const dom::Node* svg, List<DrawingPart>* out) override;
+  // The pictures of what the page's <foreignObject>s hold, painted by the page after each layout (null: they stay empty). Kept, not owned.
+  void set_part_pictures(PartPictures* pictures) { part_pictures_ = pictures; }
   void paint_object(graphics::IRenderer2D& r, uint32_t node, ObjectKind kind, int32_t x, int32_t y, uint32_t w, uint32_t h, const Rect2D& clip) override;
   bool background_image_size(uint32_t node, StringView url, int32_t* width, int32_t* height) override;
   void paint_background_image(graphics::IRenderer2D& r, uint32_t node, StringView url, int32_t x, int32_t y, uint32_t w, uint32_t h, const Rect2D& clip) override;
@@ -326,8 +336,14 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
     String url;
     media::Image image;
     UniquePointer<SvgFile> moving;   // (a drawing with animations: it is drawn again as they go on)
+    UniquePointer<SvgFileParts> moving_parts;   // (... with the pictures of its <foreignObject>s; goes before it)
     uint32_t drawings = 0;           // how often that was
     bool ok = false;
+    // A picture far from the window gives its pixels back when the pictures near it need the room (kMaxTotalImagePixels), and is decoded again when it
+    // comes near. Its size stays known meanwhile, so the page does not move.
+    bool released = false;           // loaded (`ok`), but `image` holds no pixels now
+    uint32_t width = 0, height = 0, frames = 0;   // its natural size and the frames kept, whether or not the pixels are here
+    uint64_t held = 0;               // the pixels it counts in image_pixels_
     uint64_t started_ms = 0;
   };
   struct ImageSlot {
@@ -339,6 +355,7 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
     int32_t cache = -1;
     uint8_t state = 0;           // 0 nothing to show yet, 1 loaded, 2 failed
     bool announced = false, seen = false;
+    bool far = false;            // the page said that it is far from what the window shows (its picture may be released)
     Scaled scaled;
   };
   struct VideoSlot {
@@ -385,6 +402,7 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
     uint32_t serial = 0, width = 0, height = 0;
     uint64_t version = 0;       // the version of the document it was drawn for
     uint64_t fonts = 0;         // (and ICanvasFonts::fonts_version())
+    uint64_t parts = 0;         // (and PartPictures::fingerprint())
     bool seen = false;
     UniquePointer<CanvasBitmap> bitmap;
     SvgMotion motion;
@@ -406,6 +424,7 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
     uint32_t width = 0, height = 0;
   };
 
+  PartPictures* part_pictures_ = nullptr;
   ImageSlot* find_image(uint32_t serial);
   VideoSlot* find_video(uint32_t serial);
   VideoSlot* ensure_video(uint32_t serial);   // (a script can set the volume or the rate of an element before the page has been drawn: the slot is made then)
@@ -423,6 +442,15 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   CssImage* find_css_image(StringView url);
   int32_t load_image_url(IObjectEnvironment& env, StringView url, bool* failed, bool lazy = false);
   bool has_picture(StringView url) const;   // one that was loaded and decoded is kept for this address
+  // Fetches (again) and decodes the picture of an entry (its pixels are not counted yet: `held` says how many there are). False if it could not be.
+  bool decode_entry(CachedImage& entry, IObjectEnvironment& env);
+  // Gives back the pixels of an entry that is kept (it is decoded again when wanted).
+  void release_entry(CachedImage& entry);
+  void drop_pixels(CachedImage& entry);   // (the same for one whose pixels are not counted in image_pixels_)
+  bool entry_releasable(int32_t index) const;   // only pictures far from the window that nothing else draws
+  // Releases far pictures until `pixels` more fit under kMaxTotalImagePixels. False if they do not.
+  bool make_room(uint64_t pixels, int32_t keep);
+  void restore_pictures(IObjectEnvironment& env);   // decodes again the released pictures that are wanted now
   void sync_image(dom::Node* n, IObjectEnvironment& env, StringView base, const MediaEnvironment& media, uint32_t* fetched);
   void sync_video(dom::Node* n, IObjectEnvironment& env, StringView base, const MediaEnvironment& media, uint32_t* fetched);
   // The media element algorithms; the script side and the control bar both go through them, so the events are the same.
@@ -481,6 +509,7 @@ class PageObjects final : public IObjectSource, public IObjectPainter {
   uint64_t canvas_pixels_ = 0, now_ms_ = 0;
   uint32_t fetched_images_ = 0, lazy_fetches_ = 0;
   bool lazy_images_ = false;
+  bool restore_due_ = false;   // a released picture is wanted again: the next sync() decodes it
   MediaEnvironment media_;     // of the last sync()
   uint64_t image_pixels_ = 0;   // the decoded pixels of the pictures kept (frames counted): a page of many photos stays under kMaxTotalImagePixels
   ICanvasFonts* fonts_ = nullptr;

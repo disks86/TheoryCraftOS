@@ -43,7 +43,6 @@ struct DrawingPart {
   uint32_t element = 0;             // its serial
   double matrix[6] = {1, 0, 0, 1, 0, 0};
   double width = 0, height = 0;
-  double opacity = 1;               // of the groups around it in the drawing
   bool clips = true;                // what goes past its edges is cut off ...
   bool drawing_clips = true;        // ... and what goes past those of the drawing
 };

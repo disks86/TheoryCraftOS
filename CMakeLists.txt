@@ -623,6 +623,7 @@ add_executable(BOOTX64
   src/Browser/Canvas.cpp
   src/Browser/CanvasText.cpp
   src/Browser/Objects.cpp
+  src/Browser/DrawingParts.cpp
   src/Browser/MseClip.cpp
   src/Browser/Svg.cpp
   src/Browser/SvgMotion.cpp

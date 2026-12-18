@@ -381,6 +381,15 @@ class Builder {
       Op op;
       op.kind = OpKind::PushTransform;
       failed_ |= !out_.add_transform(page, &op.data);
+      if (b.drawn) {   // (a <foreignObject>: its drawing draws what is in it, from a picture of this group)
+        DrawingPartPlace place;
+        place.node = b.node;
+        place.box = snap(ax, ay, b.width, b.height);
+        place.clips = clips(b);
+        uint32_t index = 0;
+        failed_ |= !out_.add_part(place, &index);
+        op.part = index + 1;
+      }
       e.transform_op = out_.count();
       add(op);
     }

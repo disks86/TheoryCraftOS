@@ -360,7 +360,12 @@ bool PageObjects::svg_picture(const dom::Node* element, StringView address, IObj
     }
   }
   if (at < 0) return false;
-  const media::Image& image = cache_[static_cast<uint64_t>(at)]->image;
+  CachedImage& entry = *cache_[static_cast<uint64_t>(at)];
+  if (entry.released && entry.held != 0 && make_room(entry.held, at)) {   // (given back while nothing drew it: the drawing wants it now)
+    if (decode_entry(entry, env) && entry.held <= kMaxTotalImagePixels - image_pixels_) image_pixels_ += entry.held;
+    else drop_pixels(entry);   // (not counted yet)
+  }
+  const media::Image& image = entry.image;
   *out = {image.frame(0), image.width(), image.height(), image.width()};
   return out->valid();
 }
@@ -386,7 +391,8 @@ void PageObjects::sync_svg(dom::Document& doc, dom::Node* n, ISvgStyles* styles,
   }
   slot->seen = true;
   const uint64_t fonts = fonts_ ? fonts_->fonts_version() : 0;
-  if (slot->version == doc.version() && slot->fonts == fonts && slot->bitmap) return;
+  const uint64_t parts = part_pictures_ ? part_pictures_->fingerprint(n) : 0;
+  if (slot->version == doc.version() && slot->fonts == fonts && slot->parts == parts && slot->bitmap) return;
   uint32_t w, h;
   svg_natural_size(n, &w, &h);
   if (uint64_t{w} * h > 4u << 20) return;
@@ -396,6 +402,7 @@ void PageObjects::sync_svg(dom::Document& doc, dom::Node* n, ISvgStyles* styles,
   }
   move_svg(*slot);
   slot->fonts = fonts;
+  slot->parts = parts;
   slot->width = w;
   slot->height = h;
   slot->version = doc.version();
@@ -418,7 +425,7 @@ void PageObjects::paint_svg(SvgSlot& slot, dom::Node* n, ISvgStyles* styles, IOb
   if (!bitmap || !bitmap->valid()) return;
   SvgPictures pictures(*this, env, base);
   const SvgMoment moment(allocator_, &slot.motion, styles);
-  draw_svg(n, bitmap.get(), styles, fonts_, &pictures);
+  draw_svg(n, bitmap.get(), styles, fonts_, &pictures, part_pictures_);
   slot.bitmap = util::move(bitmap);
   slot.due = slot.motion.next_change();
 }
@@ -676,8 +683,21 @@ int32_t PageObjects::load_image_url(IObjectEnvironment& env, StringView url, boo
   if (fetches >= (lazy ? kMaxLazyImages : kMaxImages * 2)) return -1;
   ++fetches;
   auto entry = UniquePointer<CachedImage>::make(allocator_, allocator_);
-  if (!entry) [[unlikely]] return -1;
-  entry->url.assign(url);
+  if (!entry || !entry->url.assign(url)) [[unlikely]] return -1;
+  if (decode_entry(*entry, env)) {
+    entry->ok = true;
+    // (no room left for it even when the pictures far from the window give theirs back: it keeps its size, and is decoded when it is near and there is room)
+    if (entry->held > kMaxTotalImagePixels - image_pixels_ && !make_room(entry->held, -1)) drop_pixels(*entry);
+    else image_pixels_ += entry->held;
+  }
+  const bool ok = entry->ok;
+  if (!cache_.push_back(util::move(entry))) [[unlikely]] return -1;
+  *failed = !ok;
+  return ok ? static_cast<int32_t>(cache_.count() - 1) : -1;
+}
+
+bool PageObjects::decode_entry(CachedImage& entry, IObjectEnvironment& env) {
+  const StringView url = entry.url.view();
   ByteBuffer bytes(allocator_);
   bool got;
   if (url.starts_with("data:")) {
@@ -688,31 +708,135 @@ int32_t PageObjects::load_image_url(IObjectEnvironment& env, StringView url, boo
   } else {
     got = env.fetch_bytes(url, kMaxImageBytes, &bytes);
   }
-  bool decoded = got && media::decode_image(bytes.view(), &entry->image);
-  if (!decoded && got && looks_like_svg(StringView(bytes.view()))) {   // (an SVG file is drawn at its own size: once, or as its animations go on)
+  if (!got) [[unlikely]] return false;
+  entry.image.clear();
+  bool decoded = media::decode_image(bytes.view(), &entry.image);
+  if (!decoded && looks_like_svg(StringView(bytes.view()))) {   // (an SVG file is drawn at its own size: once, or as its animations go on)
     auto file = UniquePointer<SvgFile>::make(allocator_, allocator_);
-    decoded = file && file->open(StringView(bytes.view()), fonts_ ? fonts_->canvas_fonts() : nullptr) && file->draw(0, &entry->image);
-    if (decoded && file->moves()) entry->moving = util::move(file);
-  }
-  if (decoded) {
-    const uint64_t pixels = uint64_t{entry->image.width()} * entry->image.height();
-    if (pixels > kMaxImagePixels) {
-      entry->image.clear();
-    } else {
-      while (entry->image.frame_count() > 1 && pixels * entry->image.frame_count() > kMaxImagePixels) entry->image.limit_frames(entry->image.frame_count() - 1);
-      const uint64_t held = pixels * entry->image.frame_count();
-      if (held > kMaxTotalImagePixels - image_pixels_) {   // (no room left for this one: it is shown as a picture that failed, not at the cost of the page)
-        entry->image.clear();
-      } else {
-        image_pixels_ += held;
-        entry->ok = !entry->image.empty();
-      }
+    font::FontSet* const set = fonts_ ? fonts_->canvas_fonts() : nullptr;
+    decoded = file && file->open(StringView(bytes.view()), set);
+    UniquePointer<SvgFileParts> parts;
+    if (decoded && (parts = UniquePointer<SvgFileParts>::make(allocator_, allocator_, *file, set))) file->set_parts(parts.get());   // (the HTML in its <foreignObject>s)
+    decoded = decoded && file->draw(0, &entry.image);
+    if (decoded && file->moves() && !entry.moving) {
+      entry.moving_parts = util::move(parts);
+      entry.moving = util::move(file);
     }
   }
-  const bool ok = entry->ok;
-  if (!cache_.push_back(util::move(entry))) [[unlikely]] return -1;
-  *failed = !ok;
-  return ok ? static_cast<int32_t>(cache_.count() - 1) : -1;
+  if (!decoded) [[unlikely]] return false;
+  const uint64_t pixels = uint64_t{entry.image.width()} * entry.image.height();
+  if (pixels > kMaxImagePixels || entry.image.empty()) [[unlikely]] {
+    entry.image.clear();
+    return false;
+  }
+  while (entry.image.frame_count() > 1 && pixels * entry.image.frame_count() > kMaxImagePixels) entry.image.limit_frames(entry.image.frame_count() - 1);
+  entry.width = entry.image.width();
+  entry.height = entry.image.height();
+  entry.frames = entry.image.frame_count();
+  entry.held = pixels * entry.frames;
+  entry.released = false;
+  return true;
+}
+
+void PageObjects::release_entry(CachedImage& entry) {
+  if (!entry.released) image_pixels_ -= entry.held <= image_pixels_ ? entry.held : image_pixels_;
+  drop_pixels(entry);
+}
+
+void PageObjects::drop_pixels(CachedImage& entry) {
+  entry.image.clear();
+  entry.released = true;
+}
+
+// Is an entry wanted where it is drawn now: by an <img> near the window, a CSS picture, a poster, or a picture in a drawing?
+bool PageObjects::entry_releasable(int32_t index) const {
+  const CachedImage& c = *cache_[static_cast<uint64_t>(index)];
+  if (!c.ok || c.released || c.moving) return false;
+  for (const auto& s : images_.view())
+    if (s->cache == index && s->state == 1 && !s->far) return false;
+  for (const auto& css : css_images_.view())
+    if (css->cache == index && css->state == 1) return false;
+  for (const auto& v : videos_.view())
+    if (v->poster_cache == index) return false;
+  for (const SvgPicture& p : svg_pictures_.view())
+    if (p.url.view().equals(c.url.view())) return false;
+  return true;
+}
+
+bool PageObjects::make_room(uint64_t pixels, int32_t keep) {
+  if (pixels > kMaxTotalImagePixels) [[unlikely]] return false;
+  for (uint64_t i = 0; i < cache_.count() && pixels > kMaxTotalImagePixels - image_pixels_; ++i) {
+    const int32_t index = static_cast<int32_t>(i);
+    if (index == keep || !entry_releasable(index)) continue;
+    release_entry(*cache_[i]);
+    for (const auto& s : images_.view())   // (the copies in the size they are shown go too)
+      if (s->cache == index) release_scaled(&s->scaled);
+  }
+  return pixels <= kMaxTotalImagePixels - image_pixels_;
+}
+
+void PageObjects::restore_pictures(IObjectEnvironment& env) {
+  if (!restore_due_) return;
+  restore_due_ = false;
+  for (uint64_t i = 0; i < cache_.count(); ++i) {
+    CachedImage& c = *cache_[i];
+    const int32_t index = static_cast<int32_t>(i);
+    if (!c.ok || !c.released || c.held == 0) continue;
+    bool wanted = false;
+    for (const auto& s : images_.view()) wanted = wanted || (s->cache == index && s->state == 1 && !s->far);
+    for (const auto& css : css_images_.view()) wanted = wanted || (css->cache == index && css->state == 1);
+    for (const auto& v : videos_.view()) wanted = wanted || v->poster_cache == index;
+    if (!wanted || !make_room(c.held, index)) continue;
+    // (fetched again: from the cache of the browser for most addresses. One that cannot be fetched or decoded any more stays blank, at its size)
+    if (!decode_entry(c, env)) [[unlikely]] {
+      c.image.clear();
+      c.released = true;
+      c.held = 0;
+      continue;
+    }
+    if (c.held > kMaxTotalImagePixels - image_pixels_) [[unlikely]] {   // (it came back bigger than it was)
+      drop_pixels(c);
+      continue;
+    }
+    image_pixels_ += c.held;
+    for (const auto& s : images_.view())
+      if (s->cache == index) {
+        release_scaled(&s->scaled);
+        mark_changed(s->serial);
+      }
+    dirty_ = true;
+  }
+}
+
+bool PageObjects::pictures_crowded() {
+  Lock lock(*this);
+  if (image_pixels_ > kMaxTotalImagePixels / 2) return true;
+  for (const auto& c : cache_.view())
+    if (c->released) return true;
+  return false;
+}
+
+bool PageObjects::shown_images(List<uint32_t>* out) {
+  Lock lock(*this);
+  out->clear();
+  for (const auto& s : images_.view())
+    if (s->state == 1 && s->cache >= 0 && !out->push_back(s->serial)) [[unlikely]] return false;
+  return true;
+}
+
+void PageObjects::set_image_far(uint32_t serial, bool far) {
+  Lock lock(*this);
+  ImageSlot* s = find_image(serial);
+  if (!s || s->far == far) return;
+  s->far = far;
+  if (far) release_scaled(&s->scaled);   // (what it is drawn with in its size is made again when it is drawn)
+  for (const auto& c : cache_.view())   // (room may have been made, or a picture is wanted again)
+    restore_due_ = restore_due_ || c->released;
+}
+
+uint64_t PageObjects::image_pixels_held() {
+  Lock lock(*this);
+  return image_pixels_;
 }
 
 bool PageObjects::canvas_font(const CanvasState& state, StringView text, CanvasFont* out) {
@@ -832,6 +956,7 @@ void PageObjects::image_due(uint32_t serial) {
 
 bool PageObjects::images_due() {
   Lock lock(*this);
+  if (restore_due_) return true;
   for (const auto& i : images_.view())
     if (i->due) return true;
   return false;
@@ -1287,6 +1412,7 @@ void PageObjects::sync(dom::Document& doc, IObjectEnvironment& env, StringView b
     release_scaled(&images_[i - 1]->scaled);
     images_.remove_at(i - 1);
   }
+  restore_pictures(env);
   for (uint64_t i = videos_.count(); i > 0; --i) {
     if (videos_[i - 1]->seen) continue;
     release_mse(*videos_[i - 1]);
@@ -1336,9 +1462,9 @@ bool PageObjects::background_image_size(uint32_t, StringView url, int32_t* width
   Lock lock(*this);
   const CssImage* c = find_css_image(url);
   if (!c || c->state != 1) return false;
-  const media::Image& image = cache_[static_cast<uint64_t>(c->cache)]->image;
-  *width = static_cast<int32_t>(image.width());
-  *height = static_cast<int32_t>(image.height());
+  const CachedImage& image = *cache_[static_cast<uint64_t>(c->cache)];
+  *width = static_cast<int32_t>(image.width);
+  *height = static_cast<int32_t>(image.height);
   return true;
 }
 
@@ -1378,6 +1504,7 @@ void PageObjects::update(uint64_t now_ms) {
     ImageSlot& s = *images_[i];
     if (s.state != 1 || s.cache < 0) continue;
     CachedImage& c = *cache_[static_cast<uint64_t>(s.cache)];
+    if (c.released) continue;   // (far from the window: drawn again when it is near)
     if (c.moving && now_ms >= c.started_ms) {
       const double at = static_cast<double>(now_ms - c.started_ms) / 1000;
       if (at >= c.moving->due() && c.moving->draw(at, &c.image)) ++c.drawings;
@@ -1478,9 +1605,9 @@ bool PageObjects::object_info(const dom::Node* element, ObjectInfo* out) {
     const ImageSlot* s = find_image(element->serial);
     out->pending = s && s->waiting && s->state == 0;
     if (s && s->state == 1 && s->cache >= 0) {
-      const media::Image& im = cache_[static_cast<uint64_t>(s->cache)]->image;
-      out->width = im.width();
-      out->height = im.height();
+      const CachedImage& im = *cache_[static_cast<uint64_t>(s->cache)];   // (its size, also while its pixels are given back)
+      out->width = im.width;
+      out->height = im.height;
       out->ready = true;
     }
     return true;
@@ -1493,9 +1620,9 @@ bool PageObjects::object_info(const dom::Node* element, ObjectInfo* out) {
       out->width = v->clip->width();
       out->height = v->clip->height();
     } else if (v && v->poster_cache >= 0) {
-      const media::Image& im = cache_[static_cast<uint64_t>(v->poster_cache)]->image;
-      out->width = im.width();
-      out->height = im.height();
+      const CachedImage& im = *cache_[static_cast<uint64_t>(v->poster_cache)];
+      out->width = im.width;
+      out->height = im.height;
     } else {
       out->width = 300;
       out->height = 150;
@@ -1790,8 +1917,8 @@ void PageObjects::image_state(const dom::Node* img, ImageState* out) {
   out->current_source.assign(s->url.view());
   if (s->state == 1 && s->cache >= 0) {
     out->complete = !s->waiting;   // (another picture is to take its place)
-    out->width = cache_[static_cast<uint64_t>(s->cache)]->image.width();
-    out->height = cache_[static_cast<uint64_t>(s->cache)]->image.height();
+    out->width = cache_[static_cast<uint64_t>(s->cache)]->width;
+    out->height = cache_[static_cast<uint64_t>(s->cache)]->height;
   } else if (s->state == 2) {
     out->complete = true;
     out->broken = true;
@@ -1807,6 +1934,11 @@ bool PageObjects::image_pixels(uint32_t serial, ImageSource* out) {
   ImageSlot* s = find_image(serial);
   if (!s || s->state != 1 || s->cache < 0) return false;
   const CachedImage& c = *cache_[static_cast<uint64_t>(s->cache)];
+  if (c.released) {   // (far from the window, its pixels given back: the next sync() decodes it again, as a script wants it)
+    restore_due_ = restore_due_ || c.held != 0;
+    s->far = false;
+    return false;
+  }
   const ArrayView<uint32_t> px = c.image.frame(image_frame(c));
   out->pixels = px;
   out->width = c.image.width();

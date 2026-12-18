@@ -213,6 +213,7 @@ class SvgDrawer final : private ISvgFilterHost {
       : bitmap_(&bitmap), root_(root), styles_(styles), glyphs_(fonts), fonts_(fonts ? fonts->canvas_fonts() : nullptr), a_(root->owner->allocator()), pattern_cache_(a_) {}
 
   void set_pictures(ISvgPictures* pictures) { pictures_ = pictures; }
+  void set_parts(ISvgParts* parts) { part_pictures_ = parts; }
 
   bool outline(const dom::Node* shape, StringView d, List<CanvasPoint>* points, List<uint32_t>* corners) {
     Path path(a_);
@@ -2643,12 +2644,9 @@ class SvgDrawer final : private ISvgFilterHost {
     if (seeking) {
       if (n == sought_) take_place(n, tag, s, depth);
       else if (is_structure(tag)) shape(n, tag, s, depth);
-    } else if (parts_) {
-      const double around = parts_opacity_;
-      parts_opacity_ *= s.opacity < 0 ? 0 : s.opacity > 1 ? 1 : s.opacity;
+    } else if (parts_) {   // (also through <use>: a <foreignObject> that only one shows is laid out where the first one shows it)
       if (tag.equals("foreignobject")) add_part(n, s);
-      else if (is_structure(tag) && !tag.equals("use")) shape(n, tag, s, depth);
-      parts_opacity_ = around;
+      else if (is_structure(tag) || tag.equals("use")) shape(n, tag, s, depth);
     } else if (probed_ && !clipping_) {
       const uint64_t before = probed_->count();
       const uint32_t held = probe_node_;
@@ -2695,8 +2693,9 @@ class SvgDrawer final : private ISvgFilterHost {
     part.element = n->serial;
     part.matrix[0] = tr_a(m), part.matrix[1] = tr_b(m), part.matrix[2] = tr_c(m), part.matrix[3] = tr_d(m), part.matrix[4] = tr_e(m), part.matrix[5] = tr_f(m);
     part.width = length_attr(n, "width", view_w_), part.height = length_attr(n, "height", view_h_);
-    part.opacity = parts_opacity_;
     part.clips = !s.overflow_shows;
+    for (const DrawingPart& seen : *parts_)
+      if (seen.element == part.element) return;
     if (part.width > 0 && part.height > 0) ok_ &= parts_->push_back(part);
   }
 
@@ -2710,9 +2709,8 @@ class SvgDrawer final : private ISvgFilterHost {
       children(n, s, depth);
       return;
     }
-    if (tag.equals("foreignobject")) {   // (what is in it is the page's affair: svg_parts)
-      const double x = length_attr(n, "x", view_w_), y = length_attr(n, "y", view_h_), w = length_attr(n, "width", view_w_), h = length_attr(n, "height", view_h_);
-      if (measuring_ && w > 0 && h > 0) measure_box(x, y, w, h);
+    if (tag.equals("foreignobject")) {
+      foreign_object(n, s);
       return;
     }
     if (tag.equals("svg")) {   // (one in the drawing: a viewport of its own)
@@ -2780,6 +2778,30 @@ class SvgDrawer final : private ISvgFilterHost {
     path->line_to(x, y + ry[0]);
     corner(0, x + rx[0], y + ry[0], kPi);
     path->close();
+  }
+
+  // <foreignObject>: what is in it is laid out by the page (svg_parts finds where), which hands back a picture of it to draw here.
+  void foreign_object(const dom::Node* n, const Look& s) {
+    const double x = length_attr(n, "x", view_w_), y = length_attr(n, "y", view_h_), w = length_attr(n, "width", view_w_), h = length_attr(n, "height", view_h_);
+    if (!(w > 0) || !(h > 0)) return;
+    if (measuring_) {
+      measure_box(x, y, w, h);
+      return;
+    }
+    if (clipping_ || probed_ || s.hidden || !part_pictures_) return;   // (the pointer finds what is in it on the page's boxes)
+    SvgPartPicture picture;
+    if (!part_pictures_->svg_part(n, &picture) || !picture.image.valid() || !(picture.width > 0) || !(picture.height > 0)) return;
+    bitmap_->save();
+    if (!s.overflow_shows) {   // (what goes past its box is cut off, as it is on the page)
+      Path& edge = bitmap_->path();
+      edge.clear();
+      edge.rect(x, y, w, h);
+      ok_ &= bitmap_->clip_path(nullptr, false);
+    }
+    CanvasState& st = bitmap_->state();
+    st.global_alpha *= s.opacity < 0 ? 0 : s.opacity > 1 ? 1 : s.opacity;
+    ok_ &= bitmap_->draw_image(picture.image, 0, 0, picture.image.width, picture.image.height, x + picture.x, y + picture.y, picture.width, picture.height);
+    bitmap_->restore();
   }
 
   // <image>
@@ -2909,6 +2931,7 @@ class SvgDrawer final : private ISvgFilterHost {
   allocators::IAllocator& a_;
   double view_w_ = 300, view_h_ = 150;
   ISvgPictures* pictures_ = nullptr;
+  ISvgParts* part_pictures_ = nullptr;
   bool ok_ = true;
   bool clipping_ = false;          // the shapes of a clip path are drawn: all of them black
   bool in_marker_ = false;
@@ -2917,7 +2940,6 @@ class SvgDrawer final : private ISvgFilterHost {
   uint32_t part_ = 0;
   bool located_ = false;
   List<DrawingPart>* parts_ = nullptr; // not drawing: looking for pieces of the page
-  double parts_opacity_ = 1;
   List<uint32_t>* probed_ = nullptr;   // not drawing: looking for what is at the first pixel
   uint32_t probe_node_ = 0;            // the element that is gone through
   bool in_use_ = false;                // (one that a <use> shows: it counts as the <use>)
@@ -3191,7 +3213,7 @@ void svg_natural_size(const dom::Node* svg, uint32_t* width, uint32_t* height, b
   *height = static_cast<uint32_t>(h < 1 ? 1 : h > 4096 ? 4096 : h);
 }
 
-bool draw_svg(const dom::Node* svg, CanvasBitmap* bitmap, ISvgStyles* styles, ICanvasFonts* fonts, ISvgPictures* pictures) {
+bool draw_svg(const dom::Node* svg, CanvasBitmap* bitmap, ISvgStyles* styles, ICanvasFonts* fonts, ISvgPictures* pictures, ISvgParts* parts) {
   const double W = bitmap->width(), H = bitmap->height();
   double vb[4], vw = W, vh = H;
   ViewMap m;
@@ -3203,6 +3225,7 @@ bool draw_svg(const dom::Node* svg, CanvasBitmap* bitmap, ISvgStyles* styles, IC
   SvgDrawer drawer(*bitmap, svg, styles, fonts);
   drawer.set_view(vw, vh);
   drawer.set_pictures(pictures);
+  drawer.set_parts(parts);
   return drawer.draw(svg);
 }
 
@@ -3340,10 +3363,17 @@ struct SvgFile::Parts {
   dom::Node* svg = nullptr;
   uint32_t width = 0, height = 0;
   double due = 0;
+  ISvgParts* pictures = nullptr;   // of its <foreignObject>s
 };
 
 SvgFile::SvgFile(allocators::IAllocator& allocator) : allocator_(allocator) {}
 SvgFile::~SvgFile() = default;
+
+dom::Document* SvgFile::document() { return parts_ ? &parts_->doc : nullptr; }
+const dom::Node* SvgFile::root() const { return parts_ ? parts_->svg : nullptr; }
+void SvgFile::set_parts(ISvgParts* parts) {
+  if (parts_) parts_->pictures = parts;
+}
 
 bool SvgFile::open(StringView text, font::FontSet* fonts) {
   if (!looks_like_svg(text)) return false;
@@ -3376,7 +3406,7 @@ bool SvgFile::draw(double seconds, media::Image* out) {
   ISvgStyles* const styles = p.styles->any() ? p.styles.get() : nullptr;
   {
     const SvgMoment moment(allocator_, &p.motion, styles);
-    if (!draw_svg(p.svg, &bitmap, styles, &p.fonts)) return false;
+    if (!draw_svg(p.svg, &bitmap, styles, &p.fonts, nullptr, p.pictures)) return false;
   }
   const ImageSource pixels = bitmap.snapshot();
   if (!pixels.valid() || ((out->width() != p.width || out->height() != p.height) && !out->create(p.width, p.height))) return false;

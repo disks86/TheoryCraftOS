@@ -64,9 +64,27 @@ class ISvgPictures {
   ~ISvgPictures() = default;
 };
 
+// What a <foreignObject> holds, laid out and painted by the page: `image` covers (x, y, width, height) in the units of the element's box (its corner is (0, 0); a
+// picture larger than the box holds what overflows it). The drawing draws it in the element's place among its shapes, through the clips, masks, filters and
+// opacity around it, as often as <use> shows it.
+struct SvgPartPicture {
+  ImageSource image;
+  double x = 0, y = 0, width = 0, height = 0;
+};
+class ISvgParts {
+ public:
+  // False if there is no picture of it (not laid out, nothing in it).
+  virtual bool svg_part(const dom::Node* foreign_object, SvgPartPicture* out) = 0;
+
+ protected:
+  ISvgParts() = default;
+  ~ISvgParts() = default;
+};
+
 // Draws the content of the <svg> onto `bitmap` (blank, any size): the viewBox is fitted into the bitmap. False if memory ran out.
 // `fonts`: for its text (null: the screen font); it hears which glyphs are drawn. `pictures`: null if it shows only those in data: addresses, as a drawing in a file does.
-bool draw_svg(const dom::Node* svg, CanvasBitmap* bitmap, ISvgStyles* styles = nullptr, ICanvasFonts* fonts = nullptr, ISvgPictures* pictures = nullptr);
+// `parts`: the pictures of its <foreignObject>s (null: they are left empty).
+bool draw_svg(const dom::Node* svg, CanvasBitmap* bitmap, ISvgStyles* styles = nullptr, ICanvasFonts* fonts = nullptr, ISvgPictures* pictures = nullptr, ISvgParts* parts = nullptr);
 // The effects of the <filter> (with the functions around its url()), <clipPath> and <mask> that the style of an HTML element names, and of the layers of its
 // mask-image; `sheet` has the style. The user space is that of the page with its origin at the corner of the border box; the element draws in `drawn`. Null if there are none, or the
 // property is to be left alone (an address that leads nowhere).
@@ -97,6 +115,11 @@ class SvgFile {
 
   // Reads the file. False if it holds no drawing.
   [[nodiscard]] bool open(StringView text, font::FontSet* fonts);
+  // The document of the drawing (after open()): its <foreignObject>s are laid out by whoever has the page's layout (SvgFileParts, DrawingParts.hpp).
+  dom::Document* document();
+  const dom::Node* root() const;
+  // The pictures of its <foreignObject>s; null: they are left empty. Kept, not owned.
+  void set_parts(ISvgParts* parts);
   bool moves() const;
   // Puts what it looks like so many seconds after its start into `out`, which is made as large as the drawing if it is not.
   [[nodiscard]] bool draw(double seconds, media::Image* out);
