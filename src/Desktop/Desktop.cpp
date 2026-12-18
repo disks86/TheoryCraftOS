@@ -61,6 +61,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
       spreadsheet_(allocator),
       word_processor_(allocator),
       presenter_(allocator),
+      video_editor_(allocator),
       pdf_viewer_(allocator),
       database_query_(allocator),
       cookie_jar_(allocator),
@@ -113,6 +114,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
       extra_sheets_(allocator),
       extra_writers_(allocator),
       extra_presenters_(allocator),
+      extra_video_editors_(allocator),
       extra_pdfs_(allocator),
       extra_queries_(allocator),
       extra_browsers_(allocator),
@@ -143,6 +145,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   start_.menu().add_item("Text Editor", {&Desktop::on_text_editor, this});
   start_.menu().add_item("Word Processor", {&Desktop::on_word_processor, this});
   start_.menu().add_item("Presenter", {&Desktop::on_presenter, this});
+  start_.menu().add_item("Video Editor", {&Desktop::on_video_editor, this});
   start_.menu().add_item("PDF Viewer", {&Desktop::on_pdf_viewer, this});
   start_.menu().add_item("Spreadsheet", {&Desktop::on_spreadsheet, this});
   start_.menu().add_item("Database", {&Desktop::on_database_query, this});
@@ -247,6 +250,7 @@ Desktop::Desktop(allocators::IAllocator& allocator, graphics::IRenderer2D& rende
   setup_spreadsheet(spreadsheet_);
   setup_word_processor(word_processor_);
   setup_presenter(presenter_);
+  setup_video_editor(video_editor_);
   setup_pdf_viewer(pdf_viewer_);
   setup_database_query(database_query_);
   setup_web_browser(web_browser_);
@@ -508,6 +512,7 @@ void Desktop::set_file_system(filesystem::IFileSystem* fs) {
     spreadsheet_.set_file_system(fs);
     word_processor_.set_file_system(fs);
     presenter_.set_file_system(fs);
+    video_editor_.set_file_system(fs);
     pdf_viewer_.set_file_system(fs);
     database_query_.set_file_system(fs);
     web_browser_.set_file_system(fs);
@@ -518,6 +523,7 @@ void Desktop::set_file_system(filesystem::IFileSystem* fs) {
     for (auto& s : extra_sheets_) s->set_file_system(fs);
     for (auto& w : extra_writers_) w->set_file_system(fs);
     for (auto& p : extra_presenters_) p->set_file_system(fs);
+    for (auto& e : extra_video_editors_) e->set_file_system(fs);
     for (auto& p : extra_pdfs_) p->set_file_system(fs);
     for (auto& q : extra_queries_) q->set_file_system(fs);
     for (auto& b : extra_browsers_) b->set_file_system(fs);
@@ -732,6 +738,16 @@ void Desktop::setup_presenter(Presenter& presenter) {
   presenter.set_color_dialog(&color_dialog_);
   presenter.set_clock(&now_us_);
   presenter.set_file_system(fs_);
+}
+
+void Desktop::setup_video_editor(VideoEditor& editor) {
+  editor.set_app_kind(kAppVideoEditor);
+  editor.set_notices(&notice_dialog_);
+  editor.set_file_dialog(&file_dialog_);
+  editor.set_color_dialog(&color_dialog_);
+  editor.set_clock(&now_us_);
+  editor.set_media_services(media_mixer_, media_codecs_, media_clock_);
+  editor.set_file_system(fs_);
 }
 
 void Desktop::setup_pdf_viewer(PdfViewer& viewer) {
@@ -1025,6 +1041,7 @@ void Desktop::on_new_tab(void* self, Control& sender) {
     case kAppSheet: d->open_spreadsheet(host); break;
     case kAppWriter: d->open_word_processor(host); break;
     case kAppPresenter: d->open_presenter(host); break;
+    case kAppVideoEditor: d->open_video_editor(host); break;
     case kAppPdf: d->open_pdf_viewer(host); break;
     case kAppDatabase: d->open_database_query(host); break;
     case kAppBrowser: d->open_web_browser(host); break;
@@ -1079,6 +1096,7 @@ void Desktop::reap_closed() {
     sweep(extra_sheets_);
     sweep(extra_writers_);
     sweep(extra_presenters_);
+    sweep(extra_video_editors_);
     // (a PDF Viewer may still be drawing a page: the same)
     for (uint64_t i = extra_pdfs_.count(); i > 0; --i) {
       if (extra_pdfs_[i - 1]->manager()) continue;
@@ -1417,6 +1435,8 @@ WordProcessor* Desktop::open_word_processor(TabFrame* into) { return open_instan
 
 Presenter* Desktop::open_presenter(TabFrame* into) { return open_instance(presenter_, extra_presenters_, &Desktop::setup_presenter, into); }
 
+VideoEditor* Desktop::open_video_editor(TabFrame* into) { return open_instance(video_editor_, extra_video_editors_, &Desktop::setup_video_editor, into); }
+
 PdfViewer* Desktop::open_pdf_viewer(TabFrame* into) { return open_instance(pdf_viewer_, extra_pdfs_, &Desktop::setup_pdf_viewer, into); }
 
 DatabaseQuery* Desktop::open_database_query(TabFrame* into) { return open_instance(database_query_, extra_queries_, &Desktop::setup_database_query, into); }
@@ -1502,6 +1522,34 @@ Presenter* Desktop::presenter_for(StringView path) {
     look(presenter_);
     for (auto& e : extra_presenters_) look(*e);
     if (!found) found = blank ? blank : open_presenter();
+    if (found) found->activate();
+  });
+  return found;
+}
+
+uint32_t Desktop::video_editor_count() const {
+  uint32_t n = video_editor_.manager() ? 1 : 0;
+  for (const auto& e : extra_video_editors_) n += e->manager() ? 1 : 0;
+  return n;
+}
+
+// The Video Editor window to open a project in: the one that already shows it, an open one with a new project nobody touched, or a new one.
+// (A media file goes into the bin of the editor in front, or of a new one.)
+VideoEditor* Desktop::video_editor_for(StringView path) {
+  VideoEditor* found = nullptr;
+  window_.locked([&] {
+    VideoEditor* blank = nullptr;
+    VideoEditor* any = nullptr;
+    auto look = [&](VideoEditor& e) {
+      if (!e.manager()) return;
+      if (!any) any = &e;
+      if (!path.empty() && e.path().equals(path)) found = &e;
+      else if (!blank && e.path().empty() && !e.modified() && !e.project().can_undo() && !e.project().can_redo()) blank = &e;
+    };
+    look(video_editor_);
+    for (auto& e : extra_video_editors_) look(*e);
+    if (!found && VideoEditor::is_media_name(path) && !VideoEditor::is_project_name(path)) found = any;
+    if (!found) found = blank ? blank : open_video_editor();
     if (found) found->activate();
   });
   return found;
@@ -2017,6 +2065,8 @@ Frame* Desktop::unsaved_frame() {
   for (auto& w : extra_writers_) look(*w, w->view().modified());
   look(presenter_, presenter_.modified());
   for (auto& p : extra_presenters_) look(*p, p->modified());
+  look(video_editor_, video_editor_.modified());
+  for (auto& e : extra_video_editors_) look(*e, e->modified());
   look(database_query_, database_query_.any_modified());
   look(bible_, bible_.note_modified());
   for (auto& q : extra_queries_) look(*q, q->any_modified());
@@ -2071,6 +2121,7 @@ void Desktop::on_text_editor(void* self, Control&) { static_cast<Desktop*>(self)
 void Desktop::on_spreadsheet(void* self, Control&) { static_cast<Desktop*>(self)->open_spreadsheet(); }
 void Desktop::on_word_processor(void* self, Control&) { static_cast<Desktop*>(self)->open_word_processor(); }
 void Desktop::on_presenter(void* self, Control&) { static_cast<Desktop*>(self)->open_presenter(); }
+void Desktop::on_video_editor(void* self, Control&) { static_cast<Desktop*>(self)->open_video_editor(); }
 void Desktop::on_pdf_viewer(void* self, Control&) { static_cast<Desktop*>(self)->open_pdf_viewer(); }
 void Desktop::on_pdf_web(void* self, Control& sender) {      // (only PDF Viewers fire this and the next one)
   auto* d = static_cast<Desktop*>(self);
@@ -2098,7 +2149,7 @@ void Desktop::on_explorer_file(void* self, Control& sender) {
 }
 
 bool Desktop::can_show(StringView name) {
-  if (Paint::is_picture_name(name) || Spreadsheet::is_sheet_name(name) || WordProcessor::is_document_name(name) || Presenter::is_presentation_name(name) || PdfViewer::is_pdf_name(name) || MediaPlayer::is_media_name(name)) return true;
+  if (Paint::is_picture_name(name) || Spreadsheet::is_sheet_name(name) || WordProcessor::is_document_name(name) || Presenter::is_presentation_name(name) || VideoEditor::is_project_name(name) || PdfViewer::is_pdf_name(name) || MediaPlayer::is_media_name(name)) return true;
   constexpr StringView kTexts[] = {".txt", ".md", ".sql", ".ini", ".log", ".xml", ".json", ".c", ".h", ".cpp", ".py", ".js", ".css"};
   for (const StringView ending : kTexts)
     if (name.size() > ending.size() && name.last(ending.size()).equals_ignore_case(ending)) return true;
@@ -2136,6 +2187,10 @@ void Desktop::open_file(StringView file) {
   }
   if (Presenter::is_presentation_name(file)) {   // PowerPoint presentations open in Presenter
     if (Presenter* presenter = presenter_for(file)) presenter->open_file(file);
+    return;
+  }
+  if (VideoEditor::is_project_name(file)) {   // video projects open in the Video Editor
+    if (VideoEditor* editor = video_editor_for(file)) editor->open_file(file);
     return;
   }
   if (PdfViewer::is_pdf_name(file)) {

@@ -25,6 +25,7 @@
 #include "Desktop/Spreadsheet.hpp"
 #include "Desktop/WordProcessor.hpp"
 #include "Desktop/Presenter.hpp"
+#include "Desktop/VideoEditor.hpp"
 
 // "<Type> <number> - <Application>": the title of a document that has no file yet (7.1).
 static bool editors_new_title(StringView title, const char* type, const char* application) {
@@ -260,9 +261,120 @@ static void ui_guide_presenter() {
   CHECK(a.live == 0);
 }
 
+static void ui_guide_video_editor() {
+  TestAllocator a;
+  {
+    filesystem::RamFileSystem fs(a);
+    kernel::Clipboard cb(a);
+    Screen screen(a, 1280, 800);
+    Theme theme;
+    Window w(a, screen.renderer, theme, {1280, 800});
+    w.set_clipboard(&cb);
+    WindowManager mgr(a);
+    mgr.set_dock(DockStyle::Fill);
+    w.add(&mgr);
+    NoticeDialog notices(a);
+    desktop::FileDialog dlg(a);
+    dlg.set_file_system(&fs);
+    {
+      desktop::VideoEditor app(a);
+      app.set_notices(&notices);
+      CHECK(mgr.add_window(&app));
+      layout_checked(w);
+      MenuBar& bar = app.menu_bar();
+      const videoedit::Project& project = app.project();
+      // The title names the project first; the menus are the standard ones in the standard order, each with access keys, ending in Help > About.
+      CHECK(editors_new_title(app.title(), "Project", "Video Editor"));
+      CHECK(standard_menu_order(bar) && menus_have_access_keys(app, bar) && help_menu_ends_in_about(bar, "Video Editor"));
+      CHECK(bar.find_item("File", "Exit") && !bar.find_item("File", "Close"));
+      Menu* edit = bar.menu(1);
+      CHECK(edit->item(0)->text.view().equals("Undo") && edit->item(1)->text.view().equals("Redo") && bar.find_item("Edit", "Delete")->shortcut.view().equals("Del"));
+      // Commands that need more input end in "...", the others do not.
+      CHECK(bar.find_item("File", "Open...") && bar.find_item("File", "Save As...") && bar.find_item("File", "Export...") && bar.find_item("Media", "Add Media...") &&
+            bar.find_item("Media", "New Title...") && bar.find_item("Media", "New Color Clip...") && bar.find_item("File", "Save") && bar.find_item("Clip", "Split Clip") &&
+            bar.find_item("Timeline", "Add Video Track"));
+      // What cannot work is disabled, not answered with a message.
+      bar.open_menu(1);
+      w.close_popup();
+      CHECK(!editors_item_enabled(bar, "Edit", "Undo") && !editors_item_enabled(bar, "Edit", "Redo") && !editors_item_enabled(bar, "Edit", "Cut") && !editors_item_enabled(bar, "Edit", "Copy") &&
+            !editors_item_enabled(bar, "Edit", "Paste") && !editors_item_enabled(bar, "Edit", "Delete") && !editors_item_enabled(bar, "Clip", "Split Clip") &&
+            !editors_item_enabled(bar, "File", "Export...") && !editors_item_enabled(bar, "File", "Stop Export") && !editors_item_enabled(bar, "Timeline", "Play") &&
+            !editors_item_enabled(bar, "Media", "Rename") && !editors_item_enabled(bar, "Media", "Remove from Project"));
+      CHECK(!choose(w, bar, "File", "Open...") && !choose(w, bar, "File", "Save As...") && !choose(w, bar, "Media", "Add Media...") && !choose(w, bar, "File", "Export...") && !notices.showing());
+      ctrl(w, 'o');
+      CHECK(!notices.showing() && !dlg.showing());
+      app.set_file_system(&fs);
+      app.set_file_dialog(&dlg);
+      // Everything on the tool bar is in a menu too, under the name the bar's button has (with "..." when it asks for more).
+      for (uint32_t i = 0; i < desktop::VideoEditor::kToolCount; ++i) {
+        ToolButton& tool = app.tool(i);
+        const std::string name(tool.name().data(), tool.name().size());
+        const std::string more = name + "...";
+        bool found = false;
+        for (uint32_t m = 0; m < bar.menu_count(); ++m) {
+          const StringView title = bar.menu(m)->title();
+          const std::string menu(title.data(), title.size());
+          found |= bar.find_item(menu.c_str(), name.c_str()) != nullptr || bar.find_item(menu.c_str(), more.c_str()) != nullptr;
+        }
+        CHECK(!name.empty() && found);
+      }
+      // The keyboard alone: the timeline has the keyboard to start with; tracks are added and removed from the menus, and undone.
+      CHECK(app.timeline().focused());
+      const uint32_t tracks = project.track_count();
+      CHECK(choose(w, bar, "Timeline", "Add Video Track") && project.track_count() == tracks + 1 && app.modified());
+      ctrl(w, 'z');
+      CHECK(project.track_count() == tracks);
+      CHECK(choose(w, bar, "Edit", "Redo") && project.track_count() == tracks + 1);
+      // Removing a track does not ask: the status bar says that Undo brings it back.
+      CHECK(choose(w, bar, "Timeline", "Remove Track") && project.track_count() == tracks && !notices.showing());
+      // The tool bar's buttons take the keyboard and Space, say what they are in the status bar, and give the keyboard back to the timeline.
+      w.set_focus(&app.tool(ToolGlyph::GoToEnd));
+      CHECK(app.status_label().text().equals("Go to End (End)"));
+      press(w, key::kSpace);
+      CHECK(app.timeline().focused());
+      alt(w, 'f');
+      CHECK(bar.open_menu_index() == 0);
+      press(w, key::kEscape);
+      CHECK(bar.open_menu_index() == -1);
+      // F6 goes around the parts of the window: the bin, the timeline, the properties, the tool bar.
+      press(w, key::kF1 + 5);
+      CHECK(app.bin().focused() || app.timeline().focused() || app.property(0).focused() || app.tool(0).focused());
+      // New with unsaved changes asks Save / Don't Save / Cancel; Esc leaves everything as it was.
+      gui::MessageDialog& ask = app.save_question();
+      CHECK(choose(w, bar, "File", "New") && ask.showing());
+      CHECK(ask.accept_button().text().equals("Save") && ask.alternate_button().text().equals("Don't Save") && ask.decline_button().text().equals("Cancel"));
+      press(w, key::kEscape);
+      CHECK(!ask.showing() && app.modified());
+      // Save needs a name first: Save As offers the project's name as a .tcvideo file.
+      ctrl(w, 's');
+      CHECK(dlg.showing() && dlg.mode() == desktop::FileDialog::Mode::Save && dlg.title().equals("Save As") && dlg.name_box().text().substr(dlg.name_box().text().size() - 8).equals(".tcvideo"));
+      dlg.name_box().set_text("holiday.tcvideo");
+      dlg.ok_button().click();
+      CHECK(app.title().equals("holiday.tcvideo - Video Editor") && app.status_label().text().equals("Saved \"holiday.tcvideo\".") && !app.modified());
+      // Messages are whole sentences that name the file and say what to do.
+      CHECK(!app.open_file("/gone.tcvideo") && notices.showing() && notices.kind() == NoticeKind::Error &&
+            notices.message().equals("\"gone.tcvideo\" could not be opened. It is no longer there. It may have been moved, renamed or deleted."));
+      notices.ok_button().click();
+      CHECK(choose(w, bar, "Help", "About Video Editor") && notices.showing() && notices.kind() == NoticeKind::Information && notices.title().equals("About Video Editor"));
+      notices.ok_button().click();
+      // Closing with unsaved changes asks; Cancel keeps the frame, Don't Save closes it.
+      CHECK(choose(w, bar, "Timeline", "Add Audio Track") && app.modified());
+      app.close();
+      CHECK(app.manager() == &mgr && ask.showing());
+      press(w, key::kEscape);
+      CHECK(app.manager() == &mgr && !ask.showing());
+      CHECK(choose(w, bar, "File", "Exit") && ask.showing());
+      ask.alternate_button().click();
+      CHECK(app.manager() == nullptr);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 static void ui_guide_editors() {
   ui_guide_word_processor();
   ui_guide_presenter();
+  ui_guide_video_editor();
   // --- Text editor ---------------------------------------------------------------------------------------------------------------------------
   TestAllocator a;
   {

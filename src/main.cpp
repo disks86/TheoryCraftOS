@@ -114,6 +114,12 @@
 #include "Utility/ByteText.hpp"
 #include "Desktop/AppMan/KernelSetupHost.hpp"
 #include "Desktop/Desktop.hpp"
+#ifdef TCOS_VIDEO_EDITOR_SELFTEST
+#include "Media/AudioCodecs.hpp"
+#include "Media/Mp4.hpp"
+#include "Media/VideoFiles.hpp"
+#include "VideoEditor/Export.hpp"
+#endif
 #include "Graphics/Graphics3D/WebGlAccelerator.hpp"
 #include "Graphics/GraphicsPool.hpp"
 #include "Graphics/SystemDxg.hpp"
@@ -4408,6 +4414,121 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     };
     static PdfSelfTest pdf_selftest{pdf_wait, &shared_allocator, &desktop, &explorer_files.file_system()};
     kernel::detach(kernel::spawn(&PdfSelfTest::main, &pdf_selftest, "pdf-selftest"));
+#endif
+#ifdef TCOS_VIDEO_EDITOR_SELFTEST
+    // The build asked for the Video Editor to be tried in the real kernel (tests/video_editor_qemu.sh): a clip and a sound made here go into a new project,
+    // which is played (its own thread and the mixer) and exported as an MP4 video (its own thread), which is then read back; the project is saved and
+    // opened again. The line "shown" is for a picture.
+    struct VideoEditorSelfTest {
+      allocators::IAllocator* allocator;
+      desktop::Desktop* shell;
+      filesystem::IFileSystem* files;
+      static void say(StringView a, StringView b = StringView(), StringView c = StringView()) {
+        console::puts("video-editor-selftest: ");
+        for (StringView part : {a, b, c}) console::puts(part);
+        console::puts("\n");
+      }
+      bool put(StringView path, ConstByteView bytes) const {
+        UniquePointer<filesystem::IFile> file;
+        uint64_t written = 0;
+        return files->open_file(path, filesystem::OpenMode::CreateTruncate, &file) == filesystem::Status::Ok && file->write(0, bytes, &written) == filesystem::Status::Ok &&
+               written == bytes.size() && file->flush() == filesystem::Status::Ok;
+      }
+      // Three seconds of a 320 x 240 video at 25 frames a second (each frame a little redder) and of a quiet tone.
+      bool make_media() const {
+        media::Image clip(*allocator);
+        if (!clip.create(320, 240, 75)) return false;
+        for (uint32_t f = 0; f < 75; ++f) {
+          for (uint32_t& p : clip.frame(f)) p = 0xFF000000u | (40 + 2 * f) << 16 | 90 << 8 | 60;
+          clip.set_delay_ms(f, 40);
+        }
+        ByteBuffer y4m(*allocator), wav(*allocator);
+        media::AudioData sound(*allocator);
+        audio::StreamFormat format;
+        format.sample_rate = 48000;
+        format.channels = 2;
+        if (!media::encode_y4m(clip, &y4m) || !sound.create(format, 3 * 48000)) return false;
+        uint32_t phase = 0;
+        for (uint64_t i = 0; i + 1 < sound.samples().size(); i += 2, phase = (phase + 1) % 109) {   // (a square wave of about 440 Hz, softly)
+          const int16_t v = phase < 55 ? 1500 : -1500;
+          sound.samples()[i] = v;
+          sound.samples()[i + 1] = v;
+        }
+        return media::encode_wav(sound, &wav) && put("/Desktop/Video/selftest-clip.y4m", y4m.view()) && put("/Desktop/Video/selftest-tone.wav", wav.view());
+      }
+      bool run() const {
+        kernel::sleep_ms(3000);
+        filesystem::DirectoryEntry entry;
+        if (files->stat(filesystem::layout::kVideo, &entry) != filesystem::Status::Ok) (void)files->create_directory(filesystem::layout::kVideo);
+        if (!make_media()) return say("the media could not be made"), false;
+        desktop::VideoEditor* editor = shell->open_video_editor();
+        if (!editor) return say("no window"), false;
+        desktop::VideoEditor& e = *editor;
+        kernel::sleep_ms(1000);
+        const uint32_t clip = e.add_media_file("/Desktop/Video/selftest-clip.y4m");
+        const uint32_t tone = e.add_media_file("/Desktop/Video/selftest-tone.wav");
+        if (!clip || !tone) return say("the media were refused: ", e.status_label().text()), false;
+        if (!e.insert_media(clip)) return say("the clip did not go onto the timeline"), false;
+        e.go_to(0);
+        if (!e.insert_media(tone)) return say("the sound did not go onto the timeline"), false;
+        e.go_to(0);
+        kernel::sleep_ms(500);
+        say("shown: the project");
+        // Playing: the playhead moves on its own while the window is drawn.
+        e.play();
+        if (!e.playing()) return say("it did not play"), false;
+        kernel::sleep_ms(1500);
+        int64_t at = 0;
+        shell->window().locked([&] { at = e.timeline().playhead(); });
+        e.pause();
+        console::puts("  played to frame "), console::put_dec(at), console::puts("\n");
+        if (at < 10) return say("the playhead did not move"), false;
+        // Exporting, on the export's own thread.
+        videoedit::ExportSettings settings;
+        const uint64_t start = hardware::uptime_us();
+        if (!e.start_export("/Desktop/Video/selftest.mp4", settings, false)) return say("the export did not start: ", e.status_label().text()), false;
+        for (uint32_t i = 0; i < 1200 && e.exporting(); ++i) kernel::sleep_ms(100);
+        if (e.exporting()) return say("the export did not end"), false;
+        console::puts("  exported frames: "), console::put_dec(e.exported_frames()), console::puts(", milliseconds: "),
+            console::put_dec(static_cast<int64_t>((hardware::uptime_us() - start) / 1000)), console::puts("\n");
+        const int64_t frames = e.project().duration();   // (3 seconds at the project's frame rate)
+        if (e.export_status() != videoedit::ExportStatus::Ok || frames <= 0 || e.exported_frames() != frames)
+          return say("the export failed: ", videoedit::export_status_text(e.export_status())), false;
+        // The video is read back: a picture track of every frame, of the project's size, and AAC sound.
+        {
+          UniquePointer<filesystem::IFile> file;
+          if (files->open_file("/Desktop/Video/selftest.mp4", filesystem::OpenMode::Read, &file) != filesystem::Status::Ok) return say("the video is not there"), false;
+          ByteBuffer bytes(*allocator);
+          uint64_t got = 0;
+          if (!bytes.append_unwritten(file->size()) || file->read(0, bytes.writable_view(), &got) != filesystem::Status::Ok || got != bytes.size())
+            return say("the video could not be read"), false;
+          media::Mp4File mp4(*allocator);
+          const media::Mp4Track* picture = mp4.open(bytes.view()) ? mp4.find(media::Mp4TrackKind::Video) : nullptr;
+          const media::Mp4Track* sound = picture ? mp4.find(media::Mp4TrackKind::Audio) : nullptr;
+          const videoedit::ProjectSettings& s = e.project().settings();
+          if (!picture || !sound || picture->sample_count != static_cast<uint64_t>(frames) || picture->width != s.width || picture->height != s.height || sound->object_type != 0x40)
+            return say("the video is not what was exported"), false;
+          console::puts("  bytes: "), console::put_dec(static_cast<int64_t>(bytes.size())), console::puts("\n");
+        }
+        // Saved and opened again.
+        if (!e.save_file("/Desktop/Video/selftest.tcvideo") || e.modified()) return say("the project was not saved"), false;
+        if (!e.new_project() || !e.open_file("/Desktop/Video/selftest.tcvideo") || e.project().media_count() != 2 || e.project().duration() != frames)
+          return say("the project did not come back"), false;
+        e.go_to(40);
+        kernel::sleep_ms(1500);
+        say("shown: the project again");
+        return true;
+      }
+      static void main(void* argument) {
+        VideoEditorSelfTest& t = *static_cast<VideoEditorSelfTest*>(argument);
+        const bool passed = t.run();
+        kernel::sleep_ms(1000);
+        say(passed ? "PASSED" : "FAILED");
+        end_unattended_run(*t.shell, passed);
+      }
+    };
+    static VideoEditorSelfTest video_editor_selftest{&shared_allocator, &desktop, &explorer_files.file_system()};
+    kernel::detach(kernel::spawn(&VideoEditorSelfTest::main, &video_editor_selftest, "video-editor-selftest"));
 #endif
 #ifdef TCOS_VPN_SELFTEST
     // The build asked for the VPN's whole path to be tried (tests/vpn_qemu.sh): a WireGuard configuration for the test server on this machine's

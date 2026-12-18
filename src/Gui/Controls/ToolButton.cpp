@@ -25,7 +25,8 @@ namespace gui {
 StringView ToolButton::name() const {
   static constexpr StringView kNames[] = {"Bold", "Italic", "Underline", "Strikethrough", "Align Left", "Center", "Align Right", "Justify", "Bulleted List", "Numbered List", "Decrease Indent", "Increase Indent",
                                           "New Slide", "Text Box", "Rectangle", "Ellipse", "Line", "Start from Beginning",
-                                          "New Connection", "New Query", "Open", "Save", "Run Statement", "Run Script", "Stop", "Refresh"};
+                                          "New Connection", "New Query", "Open", "Save", "Run Statement", "Run Script", "Stop", "Refresh",
+                                          "Add Media", "Play", "Go to Start", "Previous Frame", "Next Frame", "Go to End", "Split Clip", "Export"};
   const uint32_t index = static_cast<uint32_t>(icon_);
   return index < sizeof(kNames) / sizeof(kNames[0]) ? kNames[index] : StringView();
 }
@@ -174,6 +175,50 @@ void ToolButton::paint(Painter& painter) {
       bar(11, 1, 1, 5);
       bar(12, 2, 1, 3);
       bar(13, 3, 1, 1);
+      break;
+    case ToolGlyph::AddMedia:   // a strip of film with a plus at its corner
+      painter.outline({x + 1, y + 4, 10, 10}, color);
+      for (int32_t row = 0; row < 4; ++row) {
+        bar(2, 5 + row * 2 + row / 2, 1);
+        bar(9, 5 + row * 2 + row / 2, 1);
+      }
+      bar(11, 3, 5);
+      bar(13, 1, 1, 5);
+      break;
+    case ToolGlyph::VideoPlay:   // a triangle that points right; two bars while it plays
+      if (checked_) {
+        bar(4, 3, 3, 10);
+        bar(9, 3, 3, 10);
+      } else {
+        for (int32_t i = 0; i < 6; ++i) bar(4 + i, 2 + i, 1, 12 - 2 * i);
+      }
+      break;
+    case ToolGlyph::GoToStart:   // a bar, and a triangle that points to it
+      bar(3, 3, 2, 10);
+      for (int32_t i = 0; i < 5; ++i) bar(6 + i, 8 - i, 1, 2 * i + 1);
+      bar(11, 3, 1, 11);
+      break;
+    case ToolGlyph::PreviousFrame:   // a small triangle that points left, and a bar after it
+      for (int32_t i = 0; i < 4; ++i) bar(4 + i, 8 - i, 1, 2 * i + 1);
+      bar(10, 4, 2, 9);
+      break;
+    case ToolGlyph::NextFrame:   // a bar, and a small triangle that points right
+      bar(4, 4, 2, 9);
+      for (int32_t i = 0; i < 4; ++i) bar(8 + i, 5 + i, 1, 7 - 2 * i);
+      break;
+    case ToolGlyph::GoToEnd:   // a triangle that points to a bar
+      bar(4, 3, 1, 11);
+      for (int32_t i = 0; i < 5; ++i) bar(5 + i, 4 + i, 1, 9 - 2 * i);
+      bar(11, 3, 2, 10);
+      break;
+    case ToolGlyph::SplitClip:   // a clip cut through by a line
+      painter.outline({x + 1, y + 5, 14, 7}, color);
+      bar(7, 1, 2, 15);
+      break;
+    case ToolGlyph::Export:   // an arrow out of a box
+      painter.outline({x + 1, y + 3, 8, 10}, color);
+      bar(5, 7, 9, 2);
+      for (int32_t i = 0; i < 3; ++i) bar(11 + i, 5 + i, 1, 6 - 2 * i);
       break;
   }
   if (focused() && bounds_.width > 6 && bounds_.height > 6) painter.focus_frame({3, 3, bounds_.width - 6, bounds_.height - 6});

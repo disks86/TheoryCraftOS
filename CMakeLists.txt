@@ -692,6 +692,10 @@ add_executable(BOOTX64
   src/Presentation/SlidePainter.cpp
   src/Presentation/Xml.cpp
   src/Presentation/Pptx.cpp
+  src/VideoEditor/Project.cpp
+  src/VideoEditor/Media.cpp
+  src/VideoEditor/Render.cpp
+  src/VideoEditor/Export.cpp
   src/Document/Xps/XpsColor.cpp
   src/Document/Xps/XpsImage.cpp
   src/Document/Xps/XpsPackage.cpp
@@ -1184,6 +1188,8 @@ add_executable(BOOTX64
   src/Desktop/WordProcessor.cpp
   src/Desktop/PdfViewer.cpp
   src/Desktop/Presenter.cpp
+  src/Desktop/VideoEditor.cpp
+  src/Desktop/VideoEditorDialogs.cpp
   src/Desktop/DatabaseConnectionDialog.cpp
   src/Desktop/DatabaseNavigator.cpp
   src/Desktop/DatabaseQuery.cpp
@@ -1253,6 +1259,8 @@ add_executable(BOOTX64
   src/Gui/Controls/SlideView.cpp
   src/Gui/Controls/SlideList.cpp
   src/Gui/Controls/SlideShowView.cpp
+  src/Gui/Controls/TimelineView.cpp
+  src/Gui/Controls/VideoMonitor.cpp
   src/Gui/Controls/ColorPicker.cpp
   src/Gui/Controls/DatePicker.cpp
   src/Gui/Controls/ScrollBar.cpp
@@ -1286,6 +1294,7 @@ add_executable(BOOTX64
   src/Media/BrotliTables.cpp
   src/Media/Zlib.cpp
   src/Media/Zip.cpp
+  src/Media/Mp4Writer.cpp
   src/Media/CompoundFile.cpp
   src/Media/CompoundFileWriter.cpp
   src/Media/Cabinet.cpp
@@ -2311,6 +2320,10 @@ endif()
 set(TCOS_EDUCATION_SELFTEST "" CACHE STRING "A channel of Kolibri (its id) for Education to add, download a part of and show when the kernel is up (tests/education_qemu.sh)")
 if(TCOS_EDUCATION_SELFTEST)
   target_compile_definitions(BOOTX64 PRIVATE "TCOS_EDUCATION_SELFTEST=\"${TCOS_EDUCATION_SELFTEST}\"")
+endif()
+option(TCOS_VIDEO_EDITOR_SELFTEST "Make a clip and a sound when the kernel is up, edit them in the Video Editor, play and export them (tests/video_editor_qemu.sh)" OFF)
+if(TCOS_VIDEO_EDITOR_SELFTEST)
+  target_compile_definitions(BOOTX64 PRIVATE TCOS_VIDEO_EDITOR_SELFTEST)
 endif()
 option(TCOS_PDF_SELFTEST "Open every PDF file of the Documents folder in the PDF Viewer when the kernel is up, and look through it (tests/pdf_qemu.sh)" OFF)
 if(TCOS_PDF_SELFTEST)

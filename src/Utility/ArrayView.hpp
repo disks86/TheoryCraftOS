@@ -168,6 +168,11 @@ inline ConstByteView words_as_bytes(ArrayView<const uint32_t> words) {
   return ConstByteView(reinterpret_cast<const uint8_t*>(words.data()), words.size() * 4);
 }
 
+// 16-bit samples as their bytes (in memory order: little-endian PCM on the machines this runs on). Safe for the same reasons.
+inline ConstByteView samples_as_bytes(ArrayView<const int16_t> samples) {
+  return ConstByteView(reinterpret_cast<const uint8_t*>(samples.data()), samples.size() * 2);
+}
+
 // The characters of a NUL-terminated string (without the NUL) as bytes. The
 // string must really be terminated; the view is only as long as its text.
 inline ConstByteView text_bytes(const char* text) {

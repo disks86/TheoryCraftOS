@@ -28,6 +28,7 @@ enum class ToolGlyph : uint8_t {
   Bold, Italic, Underline, Strike, AlignLeft, AlignCenter, AlignRight, Justify, Bullets, Numbers, Outdent, Indent,   // text (the word processor's format bar)
   NewSlide, TextBox, Rectangle, Ellipse, Line, Play,                                                                   // slides (the presentation program's tool bar)
   NewConnection, NewQuery, Open, Save, RunStatement, RunScript, Stop, Refresh,                                          // databases (the database browser's tool bar)
+  AddMedia, VideoPlay, GoToStart, PreviousFrame, NextFrame, GoToEnd, SplitClip, Export,                                 // video (the video editor's tool bar; VideoPlay shows Pause while checked)
 };
 
 class ToolButton : public Control {

@@ -51,6 +51,11 @@
 #include "Desktop/Notepad.hpp"
 #include "Desktop/WordProcessor.hpp"
 #include "Desktop/Presenter.hpp"
+#include "Desktop/VideoEditor.hpp"
+#include "Gui/Controls/TimelineView.hpp"
+#include "Media/Mp4.hpp"
+#include "Media/VideoFiles.hpp"
+#include "Media/AudioCodecs.hpp"
 #include "Proofing/ProofingService.hpp"
 #include "Media/AudioData.hpp"
 #include "Media/ImageCodecs.hpp"
@@ -3075,7 +3080,7 @@ static void test_display_settings_entry() {
     using desktop::HardwareGroup;
     Screen screen(a, 800, 600);
     desktop::Desktop d(a, screen.renderer, nullptr, nullptr);
-    CHECK(d.start_button().menu().item_count() == 31);   // Explorer, Computer Manager, Text Editor, Word Processor, Presenter, PDF Viewer, Spreadsheet, Database, Web Browser, Terminal, Calculator, Calendar, To-Do, File Transfer, Remote Desktop, VPN Connections, App Manager, Assistant, Maps, Bible, Knowledge Base, Paint, Media Player, Video Viewer, 3D Test, Notifications, Install TheoryCraftOS..., About, a line, Shut Down
+    CHECK(d.start_button().menu().item_count() == 32);   // Explorer, Computer Manager, Text Editor, Word Processor, Presenter, Video Editor, PDF Viewer, Spreadsheet, Database, Web Browser, Terminal, Calculator, Calendar, To-Do, File Transfer, Remote Desktop, VPN Connections, App Manager, Assistant, Maps, Bible, Knowledge Base, Paint, Media Player, Video Viewer, 3D Test, Notifications, Install TheoryCraftOS..., About, a line, Shut Down
     FakeInventory inv(a);
     inv.list.add(HardwareGroup::Displays, "Monitor A", "HDMI-1");
     d.set_hardware_inventory(&inv);
@@ -5651,6 +5656,258 @@ static void test_word_processor() {
 
 // Presenter (docs/Presenter.md): the slide view, the list of slides and the slide show (gui::SlideView, gui::SlideList, gui::SlideShowView),
 // and the application around them - menus, tool bar, notes, colours, printing, .pptx files.
+// --- Video Editor --------------------------------------------------------------------------------------------------------------------
+
+static void ve_put_bytes(filesystem::IFileSystem& fs, const char* path, ConstByteView bytes) {
+  UniquePointer<filesystem::IFile> file;
+  uint64_t written = 0;
+  CHECK(fs.open_file(path, filesystem::OpenMode::CreateTruncate, &file) == filesystem::Status::Ok);
+  CHECK(file && file->write(0, bytes, &written) == filesystem::Status::Ok && written == bytes.size());
+}
+
+static bool read_all(filesystem::IFileSystem& fs, const char* path, ByteBuffer* out) {
+  UniquePointer<filesystem::IFile> file;
+  if (fs.open_file(path, filesystem::OpenMode::Read, &file) != filesystem::Status::Ok) return false;
+  uint64_t got = 0;
+  const uint64_t size = file->size();
+  return out->append_unwritten(size) && file->read(0, out->writable_view(), &got) == filesystem::Status::Ok && got == size;
+}
+
+static void test_video_editor() {
+  TestAllocator a;
+  {
+    FakeDevice dev;
+    audio::AudioMixer mixer(dev, a);
+    CHECK(mixer.initialize());
+    NoPci pci;
+    hardware::SystemVideoCodecs codecs(pci, a);
+    codecs.initialize();
+    FixedClock clock;
+    filesystem::RamFileSystem fs(a);
+    CHECK(fs.create_directory("/Desktop") == filesystem::Status::Ok && fs.create_directory("/Desktop/Video") == filesystem::Status::Ok);
+    // A 30-frame video, 64 x 48 at 25 frames a second (each frame a flat colour), and two seconds of sound.
+    {
+      media::Image clip(a);
+      CHECK(clip.create(64, 48, 30));
+      for (uint32_t f = 0; f < 30; ++f) {
+        for (uint32_t& p : clip.frame(f)) p = 0xFF000000u | (20 + 8 * f) << 16 | 64 << 8 | 32;
+        clip.set_delay_ms(f, 40);
+      }
+      ByteBuffer y4m(a);
+      CHECK(media::encode_y4m(clip, &y4m));
+      ve_put_bytes(fs, "/Desktop/Video/clip.y4m", y4m.view());
+      media::AudioData sound(a);
+      audio::StreamFormat f;
+      f.sample_rate = 48000;
+      f.channels = 2;
+      CHECK(sound.create(f, 96000));
+      for (int16_t& v : sound.samples()) v = 3000;
+      ByteBuffer wav(a);
+      CHECK(media::encode_wav(sound, &wav));
+      ve_put_bytes(fs, "/Desktop/Video/tone.wav", wav.view());
+      ve_put_bytes(fs, "/Desktop/Video/junk.mp4", ConstByteView(reinterpret_cast<const uint8_t*>("not a video at all"), 18));
+    }
+    Screen screen(a, 1280, 800);
+    Theme theme;
+    Window w(a, screen.renderer, theme, {1280, 800});
+    WindowManager mgr(a);
+    mgr.set_dock(DockStyle::Fill);
+    w.add(&mgr);
+    NoticeDialog notices(a);
+    desktop::FileDialog dlg(a);
+    dlg.set_file_system(&fs);
+    desktop::ColorDialog colors(a);
+    uint64_t now = 1000000;
+    namespace ve = videoedit;
+    using gui::ToolGlyph;
+    {
+      desktop::VideoEditor app(a);
+      app.set_notices(&notices);
+      app.set_clock(&now);
+      CHECK(mgr.add_window(&app));
+      w.layout();
+      w.render();
+      MenuBar& bar = app.menu_bar();
+      TimelineView& tl = app.timeline();
+      const ve::Project& project = app.project();
+      auto label = [](Label& l) { return std::string(l.text().data(), l.text().size()); };
+      auto enabled = [&](const char* menu, const char* item) { const MenuItem* i = bar.find_item(menu, item); return i && i->enabled(); };
+      auto checked = [&](const char* menu, const char* item) { const MenuItem* i = bar.find_item(menu, item); return i && i->checked(); };
+      auto refresh_menus = [&] { bar.open_menu(0); w.close_popup(); };
+      const std::string title(app.title().data(), app.title().size());
+      CHECK(title.rfind("Project ", 0) == 0 && title.size() > 15 && title.substr(title.size() - 15) == " - Video Editor");
+
+      // A new project: two video and two audio tracks, nothing in them; without a disk nothing can be opened, added or exported.
+      CHECK(project.track_count() >= 2 && project.media_count() == 0 && project.duration() == 0 && !app.modified() && tl.focused());
+      refresh_menus();
+      CHECK(!enabled("File", "Open...") && !enabled("Media", "Add Media...") && !enabled("File", "Export...") && !enabled("Edit", "Undo") &&
+            !enabled("Clip", "Split Clip") && enabled("Timeline", "Add Video Track") && checked("View", "Snap to Cuts"));
+      CHECK(!app.tool(ToolGlyph::Export).enabled() && !app.tool(ToolGlyph::SplitClip).enabled() && !app.tool(ToolGlyph::VideoPlay).enabled());
+      for (uint32_t i = 0; i < desktop::VideoEditor::kPropertyCount; ++i) CHECK(!app.property(i).enabled());
+      app.set_file_system(&fs);
+      app.set_file_dialog(&dlg);
+      app.set_color_dialog(&colors);
+      app.set_media_services(&mixer, &codecs, &clock);
+      // (a small project: the frames are rendered quickly under the sanitizers)
+      ve::ProjectSettings small = project.settings();
+      small.width = 128;
+      small.height = 96;
+      small.fps_num = 25;
+      small.fps_den = 1;
+      CHECK(app.project_for_test().set_settings(small) == ve::Status::Ok);
+      app.project_for_test().mark_saved();
+      refresh_menus();
+      CHECK(enabled("File", "Open...") && enabled("Media", "Add Media...") && !enabled("File", "Export..."));
+
+      // Media: a file that is not media is refused with a notice; the video and the sound go into the bin.
+      CHECK(app.add_media_file("/Desktop/Video/junk.mp4") == 0 && project.media_count() == 0 && notices.showing() && notices.kind() == NoticeKind::Error &&
+            notices.message().equals("\"junk.mp4\" is not a video, sound or picture the editor can read."));
+      notices.ok_button().click();
+      CHECK(app.add_media_file("/Desktop/Video/missing.mp4") == 0 && notices.showing());
+      notices.ok_button().click();
+      CHECK(!notices.showing() && app.effectively_enabled());
+      const uint32_t video = app.add_media_file("/Desktop/Video/clip.y4m");
+      const uint32_t sound = app.add_media_file("/Desktop/Video/tone.wav");
+      CHECK(video && sound && project.media_count() == 2 && app.bin().item_count() == 2 && app.bin().selected_item() == 1);
+      CHECK(app.add_media_file("/Desktop/Video/clip.y4m") == video && project.media_count() == 2);   // (the same file again: the one in the bin)
+      const ve::MediaItem* item = project.find_media(video);
+      CHECK(item && item->kind == ve::MediaKind::Video && item->width == 64 && item->height == 48);
+
+      // Enter in the bin puts the selected media at the playhead.
+      w.set_focus(&app.bin());
+      app.bin().select_item(0);
+      press(w, key::kEnter);
+      CHECK(project.duration() == 30 && tl.selected_clip() != 0 && app.modified());
+      const uint32_t first = tl.selected_clip();
+      uint32_t track = 0, index = 0;
+      CHECK(project.find_clip(first, &track, &index) && project.track(track).kind == ve::TrackKind::Video);
+      refresh_menus();
+      // (the playhead is on the clip's first frame: there is nothing to split there)
+      CHECK(enabled("Edit", "Undo") && enabled("File", "Export...") && !enabled("Clip", "Split Clip") && app.tool(ToolGlyph::VideoPlay).enabled());
+      // The clip's properties can be changed, but for its volume (the video has no sound) and the transition's length (it has none).
+      for (uint32_t i = 0; i < desktop::VideoEditor::kPropertyCount; ++i) CHECK(app.property(i).enabled() == (i != 9 && i != 12));
+      // The monitor shows the frame under the playhead: frame 10 is red 20 + 80.
+      app.go_to(10);
+      const graphics::Surface& shown = app.preview();
+      CHECK(tl.playhead() == 10 && shown.width >= 16 && shown.height >= 12 && shown.width * 3 / 4 >= shown.height - 2 && shown.width * 3 / 4 <= shown.height + 2);
+      const uint32_t middle = shown.row(static_cast<int32_t>(shown.height / 2))[shown.width / 2];
+      CHECK(((middle >> 16) & 0xFF) > 85 && ((middle >> 16) & 0xFF) < 115);
+      CHECK(label(app.time_label()).find("00:00:00:10") != std::string::npos);
+
+      // Split at the playhead (Ctrl+K), from the keyboard alone; undo puts the clip back in one piece.
+      refresh_menus();
+      CHECK(enabled("Clip", "Split Clip") && app.tool(ToolGlyph::SplitClip).enabled());
+      w.set_focus(&tl);
+      press(w, key::kA + 10, hardware::modifier::kControl);
+      CHECK(project.track(track).clips.count() == 2 && project.duration() == 30);
+      press(w, key::kA + 25, hardware::modifier::kControl);
+      CHECK(project.track(track).clips.count() == 1);
+      press(w, key::kA + 25, hardware::modifier::kControl | hardware::modifier::kShift);
+      CHECK(project.track(track).clips.count() == 2);
+      press(w, key::kA + 25, hardware::modifier::kControl);
+      tl.select_clip(first);
+
+      // Properties: the opacity box changes the clip's effects, as one undo step.
+      gui::SpinBox& opacity = app.property(2);
+      opacity.set_value(50);
+      const ve::Clip* clip = project.clip(first);
+      CHECK(clip && clip->fx.opacity == 50);
+      CHECK(choose(w, bar, "Edit", "Undo"));
+      clip = project.clip(first);
+      CHECK(clip && clip->fx.opacity == 100 && opacity.value() == 100);
+
+      // Copy and paste: the copy goes to the playhead, after the first clip.
+      app.go_to(30);
+      CHECK(choose(w, bar, "Edit", "Copy") && choose(w, bar, "Edit", "Paste"));
+      CHECK(project.duration() == 60 && tl.selected_clip() != first);
+      const uint32_t pasted = tl.selected_clip();
+      // Delete the copy; a ripple delete of a clip with something after it closes the gap.
+      CHECK(choose(w, bar, "Edit", "Delete") && project.duration() == 30 && !project.clip(pasted));
+      CHECK(choose(w, bar, "Edit", "Undo") && project.clip(pasted));
+      tl.select_clip(first);
+      press(w, key::kDelete, hardware::modifier::kShift);
+      CHECK(!project.clip(first) && project.duration() == 30);
+      const ve::Clip* moved = project.clip(pasted);
+      CHECK(moved && moved->position == 0);
+      CHECK(choose(w, bar, "Edit", "Undo") && project.clip(first));
+
+      // The zone: I and O at the playhead.
+      app.go_to(5);
+      w.set_focus(&tl);
+      press(w, key::kA + 8);
+      app.go_to(15);
+      press(w, key::kA + 14);
+      CHECK(tl.has_zone() && tl.zone_in() == 5 && tl.zone_out() == 15);
+      // A guide (G) at the playhead.
+      press(w, key::kA + 6);
+      CHECK(project.guide_count() == 1 && project.guide(0).frame == 15);
+
+      // The sound on an audio track: Enter in the bin with the sound selected.
+      app.go_to(0);
+      app.bin().select_item(1);
+      w.set_focus(&app.bin());
+      press(w, key::kEnter);
+      const uint32_t tone = tl.selected_clip();
+      CHECK(project.find_clip(tone, &track, &index) && project.track(track).kind == ve::TrackKind::Audio);
+
+      // Titles and colours go into the bin too.
+      CHECK(choose(w, bar, "Media", "New Title..."));
+      CHECK(app.title_dialog().showing());
+      w.set_focus(&app.title_dialog().text_box());
+      type_text(w, "Hello");
+      press(w, key::kEnter, hardware::modifier::kControl);   // (Enter in the text is a new line; Ctrl+Enter is OK)
+      CHECK(!app.title_dialog().showing() && app.title_dialog().accepted());
+      CHECK(project.media_count() == 3 && project.media_at(2).kind == ve::MediaKind::Title && project.media_at(2).text.view().equals("Hello"));
+
+      // Playing: without threads the frames are made as the monitor asks for them; the playhead moves with the clock.
+      app.go_to(0);
+      press(w, key::kSpace);
+      CHECK(app.playing() && app.tool(ToolGlyph::VideoPlay).checked());
+      for (int i = 0; i < 6; ++i) {
+        clock.now += 200000;
+        static_cast<void>(app.pull_playback());
+      }
+      CHECK(tl.playhead() > 0);
+      press(w, key::kSpace);
+      CHECK(!app.playing() && !app.tool(ToolGlyph::VideoPlay).checked());
+
+      // Save and open again.
+      CHECK(app.save_file("/Desktop/Video/cut.tcvideo") && !app.modified());
+      const std::string saved(app.title().data(), app.title().size());
+      CHECK(saved == "cut.tcvideo - Video Editor");
+      CHECK(app.new_project() && project.media_count() == 0);
+      CHECK(app.open_file("/Desktop/Video/cut.tcvideo") && project.media_count() == 3 && project.duration() == 60 && project.guide_count() == 1 && !app.modified());
+
+      // Export: the zone only, as MP4. Without threads it runs to the end at once.
+      ve::ExportSettings settings;
+      settings.format = ve::ExportFormat::Mp4;
+      settings.quality = 60;
+      settings.sound = true;
+      tl.set_zone_in(5);
+      tl.set_zone_out(15);
+      CHECK(app.start_export("/Desktop/Video/cut.mp4", settings, true));
+      CHECK(!app.exporting() && app.export_status() == ve::ExportStatus::Ok && app.exported_frames() == 10);
+      ByteBuffer exported(a);
+      CHECK(read_all(fs, "/Desktop/Video/cut.mp4", &exported));
+      media::Mp4File mp4(a);
+      CHECK(mp4.open(exported.view()));
+      const media::Mp4Track* picture = mp4.find(media::Mp4TrackKind::Video);
+      const media::Mp4Track* audio = mp4.find(media::Mp4TrackKind::Audio);
+      CHECK(picture && picture->width == 128 && picture->height == 96 && picture->sample_count == 10 && audio && audio->sample_rate == 48000);
+      // An export over the project file is refused.
+      CHECK(!app.start_export("/Desktop/Video/cut.tcvideo", settings, false));
+
+      // The window describes itself, and the timeline names its tracks and clips.
+      gui::ControlDescription d(a);
+      tl.describe(&d);
+      CHECK(d.kind.equals("timeline"));
+      mgr.remove_window(&app);
+    }
+    codecs.shutdown();
+  }
+  CHECK(a.live == 0);
+}
+
 static void test_presenter() {
   TestAllocator a;
   {
@@ -8314,7 +8571,7 @@ static void test_video_viewer() {
       }
     } sources;
     d.set_video_sources(&sources);
-    CHECK(d.start_button().menu().item_count() == 31);
+    CHECK(d.start_button().menu().item_count() == 32);
     d.open_video_viewer();
     desktop::VideoViewer& v = d.video_viewer();
     CHECK(v.manager() && v.source_list().item_count() == 2 && v.source_list().selected_index() == 0 && sources.watching == 5);
@@ -11140,6 +11397,7 @@ int main() {
   test_print_and_color_flows();
   test_word_processor();
   test_presenter();
+  test_video_editor();
   test_app_menus();
   test_context_menu_control();
   test_text_context_menus();
