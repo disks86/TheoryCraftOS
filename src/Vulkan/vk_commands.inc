@@ -5,7 +5,7 @@
 enum {
   C_BEGIN_PASS = 1, C_NEXT_SUBPASS, C_END_PASS, C_BIND_PIPE, C_BIND_VB, C_BIND_IB, C_BIND_SETS, C_PUSH, C_VIEWPORT, C_SCISSOR, C_DRAW, C_DRAW_INDEXED, C_COPY_BUF, C_COPY_BUF2IMG,
   C_COPY_IMG2BUF, C_COPY_IMG, C_BLIT, C_CLEAR_COLOR, C_CLEAR_DS, C_CLEAR_ATT, C_FILL, C_UPDATE, C_EXEC, C_RESOLVE, C_DISPATCH, C_DISPATCH_INDIRECT, C_TIMESTAMP, C_RESET_QUERIES,
-  C_COPY_QUERIES
+  C_COPY_QUERIES, C_SET_LINE_WIDTH, C_SET_DEPTH_BIAS, C_SET_BLEND_CONSTANTS, C_SET_DEPTH_BOUNDS, C_SET_STENCIL, C_SET_EVENT, C_RESET_EVENT, C_WAIT_EVENTS
 };
 /* The bind points: graphics and compute have pipelines and descriptor sets of their own. */
 enum { BP_GRAPHICS = 0, BP_COMPUTE = 1 };
@@ -22,6 +22,7 @@ typedef struct CmdBuf {
   Cmd *cmds;
   uint32_t n, cap;
   bool failed;
+  VkResult error;
   struct CmdPool *pool;
 } CmdBuf;
 
@@ -35,6 +36,7 @@ static void cmdbuf_reset(CmdBuf *cb) {
   for (uint32_t i = 0; i < cb->n; ++i) vk_free(cb->cmds[i].p);
   cb->n = 0;
   cb->failed = false;
+  cb->error = VK_SUCCESS;
 }
 
 static Cmd *record(VkCommandBuffer buffer, uint32_t op) {
@@ -123,7 +125,11 @@ VKAPI VkResult VKAPI_CALL vkBeginCommandBuffer(VkCommandBuffer buffer, const VkC
   cmdbuf_reset((CmdBuf *)buffer);
   return VK_SUCCESS;
 }
-VKAPI VkResult VKAPI_CALL vkEndCommandBuffer(VkCommandBuffer buffer) { return ((CmdBuf *)buffer)->failed ? VK_ERROR_OUT_OF_HOST_MEMORY : VK_SUCCESS; }
+VKAPI VkResult VKAPI_CALL vkEndCommandBuffer(VkCommandBuffer buffer) {
+  CmdBuf *cb = (CmdBuf *)buffer;
+  if (cb->failed) return VK_ERROR_OUT_OF_HOST_MEMORY;
+  return cb->error;
+}
 VKAPI VkResult VKAPI_CALL vkResetCommandBuffer(VkCommandBuffer buffer, VkCommandBufferResetFlags flags) {
   (void)flags;
   cmdbuf_reset((CmdBuf *)buffer);
@@ -178,22 +184,55 @@ VKAPI void VKAPI_CALL vkCmdPushConstants(VkCommandBuffer b, VkPipelineLayout lay
   c->p = keep(b, values, size);
 }
 VKAPI void VKAPI_CALL vkCmdSetViewport(VkCommandBuffer b, uint32_t first, uint32_t count, const VkViewport *v) {
-  if (first != 0 || count < 1) return;
+  CmdBuf *cb = (CmdBuf *)b;
+  if (count == 0) return;
+  if (first >= 16 || count > 16 - first || (count > 1 && !(cb->dev->pd->caps.features2 & FEAT2_VIEWPORTS))) {
+    if (!cb->error) cb->error = VK_ERROR_FEATURE_NOT_PRESENT;
+    return;
+  }
   Cmd *c = record(b, C_VIEWPORT);
-  c->p = keep(b, v, sizeof(VkViewport));
+  c->a = first, c->n = count;
+  c->p = keep(b, v, sizeof(VkViewport) * count);
 }
 VKAPI void VKAPI_CALL vkCmdSetScissor(VkCommandBuffer b, uint32_t first, uint32_t count, const VkRect2D *r) {
-  if (first != 0 || count < 1) return;
+  CmdBuf *cb = (CmdBuf *)b;
+  if (count == 0) return;
+  if (first >= 16 || count > 16 - first || (count > 1 && !(cb->dev->pd->caps.features2 & FEAT2_VIEWPORTS))) {
+    if (!cb->error) cb->error = VK_ERROR_FEATURE_NOT_PRESENT;
+    return;
+  }
   Cmd *c = record(b, C_SCISSOR);
-  c->p = keep(b, r, sizeof(VkRect2D));
+  c->a = first, c->n = count;
+  c->p = keep(b, r, sizeof(VkRect2D) * count);
 }
-VKAPI void VKAPI_CALL vkCmdSetLineWidth(VkCommandBuffer b, float w) { (void)b, (void)w; }
-VKAPI void VKAPI_CALL vkCmdSetDepthBias(VkCommandBuffer b, float a, float c, float d) { (void)b, (void)a, (void)c, (void)d; }
-VKAPI void VKAPI_CALL vkCmdSetBlendConstants(VkCommandBuffer b, const float c[4]) { (void)b, (void)c; }
-VKAPI void VKAPI_CALL vkCmdSetDepthBounds(VkCommandBuffer b, float lo, float hi) { (void)b, (void)lo, (void)hi; }
-VKAPI void VKAPI_CALL vkCmdSetStencilCompareMask(VkCommandBuffer b, VkStencilFaceFlags f, uint32_t m) { (void)b, (void)f, (void)m; }
-VKAPI void VKAPI_CALL vkCmdSetStencilWriteMask(VkCommandBuffer b, VkStencilFaceFlags f, uint32_t m) { (void)b, (void)f, (void)m; }
-VKAPI void VKAPI_CALL vkCmdSetStencilReference(VkCommandBuffer b, VkStencilFaceFlags f, uint32_t m) { (void)b, (void)f, (void)m; }
+VKAPI void VKAPI_CALL vkCmdSetLineWidth(VkCommandBuffer b, float w) {
+  Cmd *c = record(b, C_SET_LINE_WIDTH);
+  c->a = fbits(w);
+}
+VKAPI void VKAPI_CALL vkCmdSetDepthBias(VkCommandBuffer b, float a, float c, float d) {
+  Cmd *cmd = record(b, C_SET_DEPTH_BIAS);
+  cmd->a = fbits(a), cmd->b = fbits(c), cmd->c = fbits(d);
+}
+VKAPI void VKAPI_CALL vkCmdSetBlendConstants(VkCommandBuffer b, const float c[4]) {
+  Cmd *cmd = record(b, C_SET_BLEND_CONSTANTS);
+  cmd->p = keep(b, c, sizeof(float) * 4);
+}
+VKAPI void VKAPI_CALL vkCmdSetDepthBounds(VkCommandBuffer b, float lo, float hi) {
+  Cmd *cmd = record(b, C_SET_DEPTH_BOUNDS);
+  cmd->a = fbits(lo), cmd->b = fbits(hi);
+}
+VKAPI void VKAPI_CALL vkCmdSetStencilCompareMask(VkCommandBuffer b, VkStencilFaceFlags f, uint32_t m) {
+  Cmd *cmd = record(b, C_SET_STENCIL);
+  cmd->a = f, cmd->b = m, cmd->c = 0;
+}
+VKAPI void VKAPI_CALL vkCmdSetStencilWriteMask(VkCommandBuffer b, VkStencilFaceFlags f, uint32_t m) {
+  Cmd *cmd = record(b, C_SET_STENCIL);
+  cmd->a = f, cmd->b = m, cmd->c = 1;
+}
+VKAPI void VKAPI_CALL vkCmdSetStencilReference(VkCommandBuffer b, VkStencilFaceFlags f, uint32_t m) {
+  Cmd *cmd = record(b, C_SET_STENCIL);
+  cmd->a = f, cmd->b = m, cmd->c = 2;
+}
 VKAPI void VKAPI_CALL vkCmdDraw(VkCommandBuffer b, uint32_t vertices, uint32_t instances, uint32_t first_vertex, uint32_t first_instance) {
   Cmd *c = record(b, C_DRAW);
   c->a = vertices, c->b = instances, c->c = first_vertex, c->d = first_instance;
@@ -204,11 +243,13 @@ VKAPI void VKAPI_CALL vkCmdDrawIndexed(VkCommandBuffer b, uint32_t indices, uint
 }
 VKAPI void VKAPI_CALL vkCmdDrawIndirect(VkCommandBuffer b, VkBuffer buffer, VkDeviceSize offset, uint32_t count, uint32_t stride) {
   (void)buffer, (void)offset, (void)count, (void)stride;
-  ((CmdBuf *)b)->failed = true;
+  CmdBuf *cb = (CmdBuf *)b;
+  if (!cb->error) cb->error = VK_ERROR_FEATURE_NOT_PRESENT;
 }
 VKAPI void VKAPI_CALL vkCmdDrawIndexedIndirect(VkCommandBuffer b, VkBuffer buffer, VkDeviceSize offset, uint32_t count, uint32_t stride) {
   (void)buffer, (void)offset, (void)count, (void)stride;
-  ((CmdBuf *)b)->failed = true;
+  CmdBuf *cb = (CmdBuf *)b;
+  if (!cb->error) cb->error = VK_ERROR_FEATURE_NOT_PRESENT;
 }
 VKAPI void VKAPI_CALL vkCmdDispatch(VkCommandBuffer b, uint32_t x, uint32_t y, uint32_t z) {
   Cmd *c = record(b, C_DISPATCH);
@@ -243,15 +284,16 @@ VKAPI void VKAPI_CALL vkCmdCopyImage(VkCommandBuffer b, VkImage src, VkImageLayo
   c->p = keep(b, regions, sizeof(VkImageCopy) * count);
 }
 VKAPI void VKAPI_CALL vkCmdBlitImage(VkCommandBuffer b, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, uint32_t count, const VkImageBlit *regions, VkFilter filter) {
-  (void)sl, (void)dl, (void)filter;
+  (void)sl, (void)dl;
   Cmd *c = record(b, C_BLIT);
-  c->a = (uint64_t)(uintptr_t)src, c->b = (uint64_t)(uintptr_t)dst, c->n = count;
+  c->a = (uint64_t)(uintptr_t)src, c->b = (uint64_t)(uintptr_t)dst, c->n = count, c->d = (uint64_t)filter;
   c->p = keep(b, regions, sizeof(VkImageBlit) * count);
 }
 VKAPI void VKAPI_CALL vkCmdResolveImage(VkCommandBuffer b, VkImage src, VkImageLayout sl, VkImage dst, VkImageLayout dl, uint32_t count, const VkImageResolve *regions) {
-  (void)sl, (void)dl, (void)count, (void)regions;
+  (void)sl, (void)dl;
   Cmd *c = record(b, C_RESOLVE);
-  c->a = (uint64_t)(uintptr_t)src, c->b = (uint64_t)(uintptr_t)dst;
+  c->a = (uint64_t)(uintptr_t)src, c->b = (uint64_t)(uintptr_t)dst, c->n = count;
+  c->p = keep(b, regions, sizeof(VkImageResolve) * count);
 }
 VKAPI void VKAPI_CALL vkCmdClearColorImage(VkCommandBuffer b, VkImage image, VkImageLayout layout, const VkClearColorValue *color, uint32_t count, const VkImageSubresourceRange *ranges) {
   (void)layout;
@@ -263,16 +305,21 @@ VKAPI void VKAPI_CALL vkCmdClearColorImage(VkCommandBuffer b, VkImage image, VkI
   memcpy((uint8_t *)c->p + sizeof(VkClearColorValue), ranges, sizeof(VkImageSubresourceRange) * count);
 }
 VKAPI void VKAPI_CALL vkCmdClearDepthStencilImage(VkCommandBuffer b, VkImage image, VkImageLayout layout, const VkClearDepthStencilValue *value, uint32_t count, const VkImageSubresourceRange *ranges) {
-  (void)layout, (void)count, (void)ranges;
+  (void)layout;
   Cmd *c = record(b, C_CLEAR_DS);
-  c->a = (uint64_t)(uintptr_t)image;
-  c->p = keep(b, value, sizeof *value);
+  c->a = (uint64_t)(uintptr_t)image, c->n = count;
+  c->p = keep(b, NULL, sizeof(VkClearDepthStencilValue) + sizeof(VkImageSubresourceRange) * count);
+  if (!c->p) return;
+  memcpy(c->p, value, sizeof(VkClearDepthStencilValue));
+  memcpy((uint8_t *)c->p + sizeof(VkClearDepthStencilValue), ranges, sizeof(VkImageSubresourceRange) * count);
 }
 VKAPI void VKAPI_CALL vkCmdClearAttachments(VkCommandBuffer b, uint32_t count, const VkClearAttachment *atts, uint32_t nrects, const VkClearRect *rects) {
-  (void)nrects, (void)rects;
   Cmd *c = record(b, C_CLEAR_ATT);
-  c->n = count;
-  c->p = keep(b, atts, sizeof(VkClearAttachment) * count);
+  c->n = count, c->a = nrects;
+  c->p = keep(b, NULL, sizeof(VkClearAttachment) * count + sizeof(VkClearRect) * nrects);
+  if (!c->p) return;
+  memcpy(c->p, atts, sizeof(VkClearAttachment) * count);
+  memcpy((uint8_t *)c->p + sizeof(VkClearAttachment) * count, rects, sizeof(VkClearRect) * nrects);
 }
 VKAPI void VKAPI_CALL vkCmdFillBuffer(VkCommandBuffer b, VkBuffer dst, VkDeviceSize offset, VkDeviceSize size, uint32_t data) {
   Cmd *c = record(b, C_FILL);
@@ -290,11 +337,20 @@ VKAPI void VKAPI_CALL vkCmdPipelineBarrier(VkCommandBuffer b, VkPipelineStageFla
                                            const VkBufferMemoryBarrier *bb, uint32_t ni, const VkImageMemoryBarrier *ib) {
   (void)b, (void)s, (void)d, (void)f, (void)nm, (void)m, (void)nb, (void)bb, (void)ni, (void)ib;   /* (every command has run before the next starts) */
 }
-VKAPI void VKAPI_CALL vkCmdSetEvent(VkCommandBuffer b, VkEvent e, VkPipelineStageFlags s) { (void)b, (void)e, (void)s; }
-VKAPI void VKAPI_CALL vkCmdResetEvent(VkCommandBuffer b, VkEvent e, VkPipelineStageFlags s) { (void)b, (void)e, (void)s; }
+VKAPI void VKAPI_CALL vkCmdSetEvent(VkCommandBuffer b, VkEvent e, VkPipelineStageFlags s) {
+  (void)s;
+  record(b, C_SET_EVENT)->a = (uint64_t)(uintptr_t)e;
+}
+VKAPI void VKAPI_CALL vkCmdResetEvent(VkCommandBuffer b, VkEvent e, VkPipelineStageFlags s) {
+  (void)s;
+  record(b, C_RESET_EVENT)->a = (uint64_t)(uintptr_t)e;
+}
 VKAPI void VKAPI_CALL vkCmdWaitEvents(VkCommandBuffer b, uint32_t n, const VkEvent *e, VkPipelineStageFlags s, VkPipelineStageFlags d, uint32_t nm, const VkMemoryBarrier *m, uint32_t nb,
                                       const VkBufferMemoryBarrier *bb, uint32_t ni, const VkImageMemoryBarrier *ib) {
-  (void)b, (void)n, (void)e, (void)s, (void)d, (void)nm, (void)m, (void)nb, (void)bb, (void)ni, (void)ib;
+  (void)s, (void)d, (void)nm, (void)m, (void)nb, (void)bb, (void)ni, (void)ib;
+  Cmd *c = record(b, C_WAIT_EVENTS);
+  c->n = n;
+  c->p = keep(b, e, sizeof(VkEvent) * n);
 }
 VKAPI void VKAPI_CALL vkCmdBeginQuery(VkCommandBuffer b, VkQueryPool p, uint32_t q, VkQueryControlFlags f) { (void)b, (void)p, (void)q, (void)f; }
 VKAPI void VKAPI_CALL vkCmdEndQuery(VkCommandBuffer b, VkQueryPool p, uint32_t q) { (void)b, (void)p, (void)q; }
@@ -347,12 +403,26 @@ typedef struct Exec {
   Buf *ib;
   uint64_t ib_off;
   uint32_t ib_type;
-  VkViewport vp;
-  VkRect2D sc;
-  bool vp_set, sc_set;
+  VkViewport vp[16];
+  VkRect2D sc[16];
+  bool vp_set[16], sc_set[16];
+  uint32_t vp_high, sc_high;
+  bool line_width_set;
+  float line_width;
+  bool depth_bias_set;
+  float depth_bias_constant, depth_bias_clamp, depth_bias_slope;
+  bool blend_constants_set;
+  float blend_constants[4];
+  bool depth_bounds_set;
+  float depth_bounds_min, depth_bounds_max;
+  bool depth_bounds_on;
+  uint32_t stencil_compare_mask[2], stencil_write_mask[2], stencil_reference[2];
+  bool stencil_compare_set[2], stencil_write_set[2], stencil_reference_set[2];
+  KMT_HANDLE bound_pipe;
   bool dirty_pipe, dirty_state, dirty_vb, dirty_ib;
   uint32_t topology_sent;
   bool failed;
+  VkResult error;
 } Exec;
 
 static uint32_t *stream_words(Exec *x, uint32_t n) {
@@ -369,13 +439,8 @@ static bool packet(Exec *x, uint32_t op, const uint32_t *payload, uint32_t n) {
   for (uint32_t i = 0; i < n; ++i) w[i + 1] = payload[i];
   return true;
 }
-static uint32_t fbits(float f) {
-  union { float f; uint32_t u; } v;
-  v.f = f;
-  return v.u;
-}
 enum { OP_BEGIN_PASS = 1, OP_END_PASS, OP_BIND_PIPELINE, OP_BIND_VB, OP_BIND_IB, OP_PUSH, OP_BIND_TEXTURE, OP_VIEWPORT, OP_SCISSOR, OP_DRAW, OP_DRAW_INDEXED, OP_COPY, OP_MIPMAPS, OP_TOPOLOGY,
-       OP_DRAW_INSTANCED, OP_DRAW_INDEXED_INSTANCED, OP_BEGIN_QUERY, OP_END_QUERY, OP_BIND_UAV, OP_DISPATCH, OP_RESOLVE };
+       OP_DRAW_INSTANCED, OP_DRAW_INDEXED_INSTANCED, OP_BEGIN_QUERY, OP_END_QUERY, OP_BIND_UAV, OP_DISPATCH, OP_RESOLVE, OP_SET_DEPTH_BOUNDS = 56 };
 #define NO_ALLOC 0xFFFFFFFFu
 
 /* The index of an allocation in the stream's allocation list. */
@@ -419,6 +484,8 @@ static void flush(Exec *x) {
   x->stream_open = false;
   x->dirty_pipe = x->dirty_state = x->dirty_vb = x->dirty_ib = true;
   x->topology_sent = 0xFFFFFFFFu;
+  x->bound_pipe = 0;
+  x->depth_bounds_on = false;
 }
 
 static bool ensure_room(Exec *x, uint32_t words) {
@@ -703,6 +770,60 @@ static uint32_t map_topology(uint32_t t) {
   }
 }
 
+static void pipeline_key(const Pipe *p, const uint32_t *w, uint32_t *key) {
+  key[0] = p->off_bias_constant ? w[p->off_bias_constant] : 0;
+  key[1] = p->off_bias_slope ? w[p->off_bias_slope] : 0;
+  key[2] = p->off_bias_clamp ? w[p->off_bias_clamp] : 0;
+  for (uint32_t i = 0; i < 4; ++i) key[3 + i] = w[p->off_blend_constants + i];
+  key[7] = w[p->off_compare_mask];
+  key[8] = w[p->off_write_mask];
+  key[9] = w[p->off_reference];
+  key[10] = p->off_back_compare_mask ? w[p->off_back_compare_mask] : 0;
+  key[11] = p->off_back_write_mask ? w[p->off_back_write_mask] : 0;
+  key[12] = p->off_back_reference ? w[p->off_back_reference] : 0;
+}
+
+/* The kernel pipeline for the dynamic state of this draw: the base pipeline when none of the pipeline's dynamic states differs, else a cached variant. */
+static KMT_HANDLE pipeline_for_draw(Exec *x, Pipe *p) {
+  if (!p || !p->npipe_words) return p ? p->pipe : 0;
+  uint32_t w[PIPE_WORDS_MAX];
+  memcpy(w, p->pipe_words, p->npipe_words * 4);
+  if (p->dyn_depth_bias && x->depth_bias_set) {
+    if (p->off_bias_constant) w[p->off_bias_constant] = fbits(x->depth_bias_constant);
+    if (p->off_bias_slope) w[p->off_bias_slope] = fbits(x->depth_bias_slope);
+    if (p->off_bias_clamp) w[p->off_bias_clamp] = fbits(x->depth_bias_clamp);
+  }
+  if (p->dyn_blend_constants && x->blend_constants_set)
+    for (uint32_t i = 0; i < 4; ++i) w[p->off_blend_constants + i] = fbits(x->blend_constants[i]);
+  if (p->dyn_stencil_compare) {
+    if (x->stencil_compare_set[0]) w[p->off_compare_mask] = x->stencil_compare_mask[0] & 0xFF;
+    if (x->stencil_compare_set[1] && p->off_back_compare_mask) w[p->off_back_compare_mask] = x->stencil_compare_mask[1] & 0xFF;
+  }
+  if (p->dyn_stencil_write) {
+    if (x->stencil_write_set[0]) w[p->off_write_mask] = x->stencil_write_mask[0] & 0xFF;
+    if (x->stencil_write_set[1] && p->off_back_write_mask) w[p->off_back_write_mask] = x->stencil_write_mask[1] & 0xFF;
+  }
+  if (p->dyn_stencil_ref) {
+    if (x->stencil_reference_set[0]) w[p->off_reference] = x->stencil_reference[0] & 0xFF;
+    if (x->stencil_reference_set[1] && p->off_back_reference) w[p->off_back_reference] = x->stencil_reference[1] & 0xFF;
+  }
+  uint32_t key[13], base[13];
+  pipeline_key(p, w, key);
+  pipeline_key(p, p->pipe_words, base);
+  if (memcmp(key, base, sizeof key) == 0) return p->pipe;
+  for (uint32_t i = 0; i < p->nvariants; ++i)
+    if (memcmp(p->variants[i].key, key, sizeof key) == 0) return p->variants[i].handle;
+  if (p->nvariants >= 8) return 0;
+  uint32_t req[PIPE_WORDS_MAX];
+  memcpy(req, w, p->npipe_words * 4);
+  if (!STATUS_OK(kmt_escape(p->dev, req, p->npipe_words * 4)) || !req[0]) return 0;
+  PipeVariant *v = &p->variants[p->nvariants++];
+  memcpy(v->key, key, sizeof key);
+  v->handle = req[0];
+  (void)x;
+  return v->handle;
+}
+
 static void do_draw(Exec *x, uint32_t count, uint32_t instances, uint32_t first, int vertex_offset, uint32_t first_instance, bool indexed) {
   Pipe *p = x->pipe;
   if (!p || !x->rp || count == 0 || instances == 0) return;
@@ -745,10 +866,16 @@ static void do_draw(Exec *x, uint32_t count, uint32_t instances, uint32_t first,
     if (!gathered) return;
   }
   /* state */
-  if (x->dirty_pipe) {
-    uint32_t h = p->pipe;
+  KMT_HANDLE pipe_handle = pipeline_for_draw(x, p);
+  if (!pipe_handle) {
+    if (!x->error) x->error = VK_ERROR_FEATURE_NOT_PRESENT;
+    return;
+  }
+  if (x->dirty_pipe || x->bound_pipe != pipe_handle) {
+    uint32_t h = pipe_handle;
     packet(x, OP_BIND_PIPELINE, &h, 1);
     x->dirty_pipe = false;
+    x->bound_pipe = pipe_handle;
     x->dirty_state = true;
   }
   if (x->dirty_state) {
@@ -771,16 +898,73 @@ static void do_draw(Exec *x, uint32_t count, uint32_t instances, uint32_t first,
     x->dirty_state = false;
   }
   {
-    VkViewport vp = p->dyn_viewport || x->vp_set ? x->vp : p->viewport;
-    if (!x->vp_set && !p->dyn_viewport) vp = p->viewport;
-    if (vp.width == 0 && vp.height == 0 && x->fb) vp.x = 0, vp.y = 0, vp.width = (float)x->fb->w, vp.height = (float)x->fb->h, vp.minDepth = 0, vp.maxDepth = 1;
-    uint32_t payload[6] = {fbits(vp.x), fbits(vp.y), fbits(vp.width), fbits(vp.height), fbits(vp.minDepth), fbits(vp.maxDepth)};
-    packet(x, OP_VIEWPORT, payload, 6);
-    VkRect2D sc = (p->dyn_scissor || x->sc_set) ? x->sc : p->scissor;
-    if (!x->sc_set && !p->dyn_scissor) sc = p->scissor;
-    if (sc.extent.width == 0 && sc.extent.height == 0 && x->fb) sc.offset.x = sc.offset.y = 0, sc.extent.width = x->fb->w, sc.extent.height = x->fb->h;
-    uint32_t sp[4] = {(uint32_t)sc.offset.x, (uint32_t)sc.offset.y, sc.extent.width, sc.extent.height};
-    packet(x, OP_SCISSOR, sp, 4);
+    VkViewport vps[16];
+    uint32_t vpc = 0;
+    if (p->dyn_viewport) {
+      vpc = MAX(x->vp_high, p->viewport_count);
+      if (vpc == 0) vpc = 1;
+      for (uint32_t i = 0; i < vpc; ++i) {
+        if (x->vp_set[i]) vps[i] = x->vp[i];
+        else if (i < p->viewport_count) vps[i] = p->viewports[i];
+        else memset(&vps[i], 0, sizeof vps[i]);
+      }
+    } else {
+      vpc = p->viewport_count ? p->viewport_count : 1;
+      for (uint32_t i = 0; i < vpc; ++i) vps[i] = i < p->viewport_count ? p->viewports[i] : (VkViewport){0};
+    }
+    if (vpc > 1 && !(x->caps->features2 & FEAT2_VIEWPORTS)) {
+      if (!x->error) x->error = VK_ERROR_FEATURE_NOT_PRESENT;
+      return;
+    }
+    for (uint32_t i = 0; i < vpc; ++i)
+      if (vps[i].width == 0 && vps[i].height == 0 && x->fb) vps[i].x = 0, vps[i].y = 0, vps[i].width = (float)x->fb->w, vps[i].height = (float)x->fb->h, vps[i].minDepth = 0, vps[i].maxDepth = 1;
+    uint32_t vp_words[16 * 6];
+    for (uint32_t i = 0; i < vpc; ++i) {
+      uint32_t *q = vp_words + i * 6;
+      q[0] = fbits(vps[i].x), q[1] = fbits(vps[i].y), q[2] = fbits(vps[i].width), q[3] = fbits(vps[i].height), q[4] = fbits(vps[i].minDepth), q[5] = fbits(vps[i].maxDepth);
+    }
+    packet(x, OP_VIEWPORT, vp_words, 6 * vpc);
+    VkRect2D scs[16];
+    uint32_t scc = 0;
+    if (p->dyn_scissor) {
+      scc = MAX(x->sc_high, p->scissor_count);
+      if (scc == 0) scc = 1;
+      for (uint32_t i = 0; i < scc; ++i) {
+        if (x->sc_set[i]) scs[i] = x->sc[i];
+        else if (i < p->scissor_count) scs[i] = p->scissors[i];
+        else memset(&scs[i], 0, sizeof scs[i]);
+      }
+    } else {
+      scc = p->scissor_count ? p->scissor_count : 1;
+      for (uint32_t i = 0; i < scc; ++i) scs[i] = i < p->scissor_count ? p->scissors[i] : (VkRect2D){0};
+    }
+    if (scc > 1 && !(x->caps->features2 & FEAT2_VIEWPORTS)) {
+      if (!x->error) x->error = VK_ERROR_FEATURE_NOT_PRESENT;
+      return;
+    }
+    for (uint32_t i = 0; i < scc; ++i)
+      if (scs[i].extent.width == 0 && scs[i].extent.height == 0 && x->fb) scs[i].offset.x = scs[i].offset.y = 0, scs[i].extent.width = x->fb->w, scs[i].extent.height = x->fb->h;
+    uint32_t sc_words[16 * 4];
+    for (uint32_t i = 0; i < scc; ++i) {
+      uint32_t *q = sc_words + i * 4;
+      q[0] = (uint32_t)scs[i].offset.x, q[1] = (uint32_t)scs[i].offset.y, q[2] = scs[i].extent.width, q[3] = scs[i].extent.height;
+    }
+    packet(x, OP_SCISSOR, sc_words, 4 * scc);
+  }
+  if (p->depth_bounds_enable) {
+    if (!(x->caps->features2 & FEAT2_DEPTH_BOUNDS)) {
+      if (!x->error) x->error = VK_ERROR_FEATURE_NOT_PRESENT;
+      return;
+    }
+    float lo = p->dyn_depth_bounds && x->depth_bounds_set ? x->depth_bounds_min : 0.0f;
+    float hi = p->dyn_depth_bounds && x->depth_bounds_set ? x->depth_bounds_max : 1.0f;
+    uint32_t bp[3] = {1, fbits(lo), fbits(hi)};
+    packet(x, OP_SET_DEPTH_BOUNDS, bp, 3);
+    x->depth_bounds_on = true;
+  } else if (x->depth_bounds_on) {
+    uint32_t bp[3] = {0, fbits(0.0f), fbits(1.0f)};
+    packet(x, OP_SET_DEPTH_BOUNDS, bp, 3);
+    x->depth_bounds_on = false;
   }
   uint32_t topo = map_topology(p->topology);
   if (topo != x->topology_sent) {
@@ -890,7 +1074,7 @@ static void exec_copy_image(const VkImageCopy *r, Img *src, Img *dst) {
   kmt_unlock(src->dev, src->alloc);
 }
 
-static void exec_blit(const VkImageBlit *r, Img *src, Img *dst) {
+static void exec_blit(const VkImageBlit *r, Img *src, Img *dst, VkFilter filter) {
   if (src->is_depth || dst->is_depth || src->bpp != dst->bpp || src == dst) return;
   uint32_t sp, dp;
   uint8_t *s = level_pointer(src, r->srcSubresource.mipLevel, false, &sp);
@@ -900,21 +1084,64 @@ static void exec_blit(const VkImageBlit *r, Img *src, Img *dst) {
     kmt_unlock(src->dev, src->alloc);
     return;
   }
+  uint32_t slw = level_extent(src->w, r->srcSubresource.mipLevel), slh = level_extent(src->h, r->srcSubresource.mipLevel);
+  uint32_t dlw = level_extent(dst->w, r->dstSubresource.mipLevel), dlh = level_extent(dst->h, r->dstSubresource.mipLevel);
   int sx0 = r->srcOffsets[0].x, sy0 = r->srcOffsets[0].y, sx1 = r->srcOffsets[1].x, sy1 = r->srcOffsets[1].y;
   int dx0 = r->dstOffsets[0].x, dy0 = r->dstOffsets[0].y, dx1 = r->dstOffsets[1].x, dy1 = r->dstOffsets[1].y;
   int dw = dx1 - dx0, dh = dy1 - dy0, sw = sx1 - sx0, sh = sy1 - sy0;
-  uint32_t lw = level_extent(dst->w, r->dstSubresource.mipLevel), lh = level_extent(dst->h, r->dstSubresource.mipLevel);
-  uint32_t slw = level_extent(src->w, r->srcSubresource.mipLevel), slh = level_extent(src->h, r->srcSubresource.mipLevel);
-  for (int y = 0; y < (dh < 0 ? -dh : dh); ++y)
-    for (int xx = 0; xx < (dw < 0 ? -dw : dw); ++xx) {
-      int dxp = dw < 0 ? dx0 - 1 - xx : dx0 + xx, dyp = dh < 0 ? dy0 - 1 - y : dy0 + y;
-      int fx = (int)(((long long)(2 * xx + 1) * (sw < 0 ? -sw : sw)) / (2 * (dw < 0 ? -dw : dw))), fy = (int)(((long long)(2 * y + 1) * (sh < 0 ? -sh : sh)) / (2 * (dh < 0 ? -dh : dh)));
-      int sxp = sw < 0 ? sx0 - 1 - fx : sx0 + fx, syp = sh < 0 ? sy0 - 1 - fy : sy0 + fy;
-      if (dxp < 0 || dyp < 0 || (uint32_t)dxp >= lw || (uint32_t)dyp >= lh || sxp < 0 || syp < 0 || (uint32_t)sxp >= slw || (uint32_t)syp >= slh) continue;
-      uint8_t *px = d + (uint64_t)dyp * dp + (uint64_t)dxp * dst->bpp;
-      memcpy(px, s + (uint64_t)syp * sp + (uint64_t)sxp * src->bpp, src->bpp);
-      if (src->swap_rb != dst->swap_rb && src->bpp == 4) swap_rb_pixels(px, 1);
-    }
+  if (dw == 0 || dh == 0) {
+    kmt_unlock(dst->dev, dst->alloc);
+    kmt_unlock(src->dev, src->alloc);
+    return;
+  }
+  uint32_t layers = r->srcSubresource.layerCount < r->dstSubresource.layerCount ? r->srcSubresource.layerCount : r->dstSubresource.layerCount;
+  if (layers == 0) layers = 1;
+  uint32_t bpp = src->bpp;
+  for (uint32_t layer = 0; layer < layers; ++layer) {
+    uint32_t sl = r->srcSubresource.baseArrayLayer + layer, dl = r->dstSubresource.baseArrayLayer + layer;
+    if (src->kind == 2 && sl >= src->layers) break;
+    if (dst->kind == 2 && dl >= dst->layers) break;
+    const uint8_t *sbase = s + (uint64_t)sl * slh * sp;
+    uint8_t *dbase = d + (uint64_t)dl * dlh * dp;
+    for (int y = 0; y < (dh < 0 ? -dh : dh); ++y)
+      for (int xx = 0; xx < (dw < 0 ? -dw : dw); ++xx) {
+        int dxp = dw < 0 ? dx0 - 1 - xx : dx0 + xx, dyp = dh < 0 ? dy0 - 1 - y : dy0 + y;
+        if (dxp < 0 || dyp < 0 || (uint32_t)dxp >= dlw || (uint32_t)dyp >= dlh) continue;
+        int adw = dw < 0 ? -dw : dw, adh = dh < 0 ? -dh : dh, asw = sw < 0 ? -sw : sw, ash = sh < 0 ? -sh : sh;
+        uint8_t *px = dbase + (uint64_t)dyp * dp + (uint64_t)dxp * bpp;
+        if (filter == VK_FILTER_LINEAR && bpp == 4) {
+          float tx = (xx + 0.5f) / adw, ty = (y + 0.5f) / adh;
+          float u = sx0 + (sw < 0 ? (1.0f - tx) * asw : tx * asw) - 0.5f;
+          float v = sy0 + (sh < 0 ? (1.0f - ty) * ash : ty * ash) - 0.5f;
+          int ix = (int)(u < 0 ? u - 1 : u), iy = (int)(v < 0 ? v - 1 : v);
+          float fx = u - ix, fy = v - iy;
+          int x0 = ix, y0 = iy, x1 = ix + 1, y1 = iy + 1;
+          if (x0 < 0) x0 = 0;
+          if (y0 < 0) y0 = 0;
+          if (x0 >= (int)slw) x0 = (int)slw - 1;
+          if (y0 >= (int)slh) y0 = (int)slh - 1;
+          if (x1 < 0) x1 = 0;
+          if (y1 < 0) y1 = 0;
+          if (x1 >= (int)slw) x1 = (int)slw - 1;
+          if (y1 >= (int)slh) y1 = (int)slh - 1;
+          const uint8_t *p00 = sbase + (uint64_t)y0 * sp + (uint64_t)x0 * bpp;
+          const uint8_t *p10 = sbase + (uint64_t)y0 * sp + (uint64_t)x1 * bpp;
+          const uint8_t *p01 = sbase + (uint64_t)y1 * sp + (uint64_t)x0 * bpp;
+          const uint8_t *p11 = sbase + (uint64_t)y1 * sp + (uint64_t)x1 * bpp;
+          for (uint32_t c = 0; c < bpp; ++c) {
+            float v0 = p00[c] * (1 - fx) + p10[c] * fx, v1 = p01[c] * (1 - fx) + p11[c] * fx;
+            float out = v0 * (1 - fy) + v1 * fy;
+            px[c] = (uint8_t)(out < 0 ? 0 : out > 255 ? 255 : (int)(out + 0.5f));
+          }
+        } else {
+          int fx = (int)(((long long)(2 * xx + 1) * asw) / (2 * adw)), fy = (int)(((long long)(2 * y + 1) * ash) / (2 * adh));
+          int sxp = sw < 0 ? sx0 - 1 - fx : sx0 + fx, syp = sh < 0 ? sy0 - 1 - fy : sy0 + fy;
+          if (sxp < 0 || syp < 0 || (uint32_t)sxp >= slw || (uint32_t)syp >= slh) continue;
+          memcpy(px, sbase + (uint64_t)syp * sp + (uint64_t)sxp * bpp, bpp);
+        }
+        if (src->swap_rb != dst->swap_rb && bpp == 4) swap_rb_pixels(px, 1);
+      }
+  }
   kmt_unlock(dst->dev, dst->alloc);
   kmt_unlock(src->dev, src->alloc);
 }
@@ -956,9 +1183,16 @@ static void exec_clear_color(const Img *img_c, const void *payload, uint32_t nra
     for (uint32_t l = ranges[r].baseMipLevel; l < ranges[r].baseMipLevel + levels && l < img->mips; ++l) {
       uint8_t *p = kmt_lock(img->dev, img->alloc, l, LOCK_DISCARD);
       if (!p) continue;
-      uint32_t layers = img->kind == 1 ? img->depth : img->kind == 3 ? 6 : img->kind == 2 ? img->layers : 1;
-      uint64_t n = (uint64_t)level_extent(img->w, l) * level_extent(img->h, l) * layers;
-      for (uint64_t i = 0; i < n; ++i) memcpy(p + i * img->bpp, pixel, img->bpp);
+      uint32_t total_layers = img->kind == 1 ? img->depth : img->kind == 3 ? 6 : img->kind == 2 ? img->layers : 1;
+      uint32_t first_layer = ranges[r].baseArrayLayer;
+      uint32_t layer_count = ranges[r].layerCount == VK_REMAINING_ARRAY_LAYERS ? total_layers - first_layer : ranges[r].layerCount;
+      if (first_layer >= total_layers) { kmt_unlock(img->dev, img->alloc); continue; }
+      if (layer_count > total_layers - first_layer) layer_count = total_layers - first_layer;
+      uint64_t plane = (uint64_t)level_extent(img->w, l) * level_extent(img->h, l) * img->bpp;
+      for (uint32_t ly = 0; ly < layer_count; ++ly) {
+        uint8_t *lp = p + (uint64_t)(first_layer + ly) * plane;
+        for (uint64_t i = 0; i < plane; i += img->bpp) memcpy(lp + i, pixel, img->bpp);
+      }
       kmt_unlock(img->dev, img->alloc);
     }
   }
@@ -981,6 +1215,47 @@ static bool gpu_clear_color(Exec *x, Img *img, const VkClearColorValue *color, c
   return true;
 }
 
+/* A resolve region on the CPU: the samples of the source subresource averaged into the destination region. */
+static void exec_resolve_region(const VkImageResolve *r, Img *src, Img *dst) {
+  if (src->is_depth || dst->is_depth || src->bpp != dst->bpp) return;
+  uint32_t sp, dp;
+  uint8_t *s = level_pointer(src, r->srcSubresource.mipLevel, false, &sp);
+  if (!s) return;
+  uint8_t *d = level_pointer(dst, r->dstSubresource.mipLevel, true, &dp);
+  if (!d) {
+    kmt_unlock(src->dev, src->alloc);
+    return;
+  }
+  uint32_t slw = level_extent(src->w, r->srcSubresource.mipLevel), slh = level_extent(src->h, r->srcSubresource.mipLevel);
+  uint32_t dlw = level_extent(dst->w, r->dstSubresource.mipLevel), dlh = level_extent(dst->h, r->dstSubresource.mipLevel);
+  uint32_t samples = src->samples ? src->samples : 1;
+  uint32_t layers = r->srcSubresource.layerCount < r->dstSubresource.layerCount ? r->srcSubresource.layerCount : r->dstSubresource.layerCount;
+  if (layers == 0) layers = 1;
+  uint64_t splane = (uint64_t)slw * slh * src->bpp;
+  uint64_t dplane = (uint64_t)dlw * dlh * dst->bpp;
+  for (uint32_t ly = 0; ly < layers; ++ly) {
+    uint32_t sl = r->srcSubresource.baseArrayLayer + ly, dl = r->dstSubresource.baseArrayLayer + ly;
+    const uint8_t *sbase = s + (uint64_t)sl * samples * splane;
+    uint8_t *dbase = d + (uint64_t)dl * dplane;
+    for (uint32_t y = 0; y < r->extent.height; ++y) {
+      uint32_t sy = (uint32_t)r->srcOffset.y + y, dy = (uint32_t)r->dstOffset.y + y;
+      if (sy >= slh || dy >= dlh) continue;
+      for (uint32_t x = 0; x < r->extent.width; ++x) {
+        uint32_t sx = (uint32_t)r->srcOffset.x + x, dx = (uint32_t)r->dstOffset.x + x;
+        if (sx >= slw || dx >= dlw) continue;
+        uint8_t *out = dbase + (uint64_t)dy * dp + (uint64_t)dx * dst->bpp;
+        for (uint32_t c = 0; c < dst->bpp; ++c) {
+          uint32_t sum = 0;
+          for (uint32_t sm = 0; sm < samples; ++sm) sum += sbase[(uint64_t)sm * splane + (uint64_t)sy * sp + (uint64_t)sx * src->bpp + c];
+          out[c] = (uint8_t)((sum + samples / 2) / samples);
+        }
+      }
+    }
+  }
+  kmt_unlock(dst->dev, dst->alloc);
+  kmt_unlock(src->dev, src->alloc);
+}
+
 static void run_cmds(Exec *x, CmdBuf *cb);
 
 static void exec_one(Exec *x, const Cmd *c) {
@@ -993,7 +1268,6 @@ static void exec_one(Exec *x, const Cmd *c) {
       x->nclears = c->n;
       x->subpass = 0;
       memset(x->attachment_used, 0, sizeof x->attachment_used);
-      x->vp_set = x->sc_set = false;
       if (!x->rp || !x->fb || x->rp->nsub == 0) break;
       for (uint32_t i = 0; i < x->fb->nview; ++i) image_sync_up(x->fb->view[i]->img);
       begin_stream_pass(x);
@@ -1064,12 +1338,66 @@ static void exec_one(Exec *x, const Cmd *c) {
       if (c->a + c->n <= sizeof x->push) memcpy(x->push + c->a, c->p, c->n);
       x->dirty_state = true;
       break;
-    case C_VIEWPORT:
-      x->vp = *(const VkViewport *)c->p, x->vp_set = true;
+    case C_VIEWPORT: {
+      const VkViewport *v = c->p;
+      for (uint32_t i = 0; i < c->n && c->a + i < 16; ++i) x->vp[c->a + i] = v[i], x->vp_set[c->a + i] = true;
+      if (c->a + c->n > x->vp_high) x->vp_high = c->a + c->n;
       break;
-    case C_SCISSOR:
-      x->sc = *(const VkRect2D *)c->p, x->sc_set = true;
+    }
+    case C_SCISSOR: {
+      const VkRect2D *r = c->p;
+      for (uint32_t i = 0; i < c->n && c->a + i < 16; ++i) x->sc[c->a + i] = r[i], x->sc_set[c->a + i] = true;
+      if (c->a + c->n > x->sc_high) x->sc_high = c->a + c->n;
       break;
+    }
+    case C_SET_LINE_WIDTH:
+      memcpy(&x->line_width, &c->a, 4), x->line_width_set = true;
+      break;
+    case C_SET_DEPTH_BIAS:
+      memcpy(&x->depth_bias_constant, &c->a, 4), memcpy(&x->depth_bias_clamp, &c->b, 4), memcpy(&x->depth_bias_slope, &c->c, 4), x->depth_bias_set = true;
+      break;
+    case C_SET_BLEND_CONSTANTS:
+      memcpy(x->blend_constants, c->p, sizeof x->blend_constants), x->blend_constants_set = true;
+      break;
+    case C_SET_DEPTH_BOUNDS:
+      memcpy(&x->depth_bounds_min, &c->a, 4), memcpy(&x->depth_bounds_max, &c->b, 4), x->depth_bounds_set = true;
+      break;
+    case C_SET_STENCIL: {
+      uint32_t faces = (uint32_t)c->a, value = (uint32_t)c->b, kind = (uint32_t)c->c;
+      for (uint32_t face = 0; face < 2; ++face)
+        if (faces & (face == 0 ? VK_STENCIL_FACE_FRONT_BIT : VK_STENCIL_FACE_BACK_BIT)) {
+          if (kind == 0) x->stencil_compare_mask[face] = value, x->stencil_compare_set[face] = true;
+          else if (kind == 1) x->stencil_write_mask[face] = value, x->stencil_write_set[face] = true;
+          else x->stencil_reference[face] = value, x->stencil_reference_set[face] = true;
+        }
+      break;
+    }
+    case C_SET_EVENT: {
+      bool reopen = x->stream_open;
+      if (reopen) end_stream_pass(x);
+      flush(x);
+      if (c->a) *(uint32_t *)(uintptr_t)c->a = 1;
+      if (reopen && x->rp) begin_stream_pass(x);
+      break;
+    }
+    case C_RESET_EVENT: {
+      bool reopen = x->stream_open;
+      if (reopen) end_stream_pass(x);
+      flush(x);
+      if (c->a) *(uint32_t *)(uintptr_t)c->a = 0;
+      if (reopen && x->rp) begin_stream_pass(x);
+      break;
+    }
+    case C_WAIT_EVENTS: {
+      bool reopen = x->stream_open;
+      if (reopen) end_stream_pass(x);
+      flush(x);
+      VkEvent *events = c->p;
+      for (uint32_t i = 0; i < c->n; ++i)
+        if (events[i]) while (!__atomic_load_n((uint32_t *)events[i], __ATOMIC_ACQUIRE)) vk_os_sleep_ns(1000);
+      if (reopen && x->rp) begin_stream_pass(x);
+      break;
+    }
     case C_DRAW:
       do_draw(x, (uint32_t)c->a, (uint32_t)c->b, (uint32_t)c->c, 0, (uint32_t)c->d, false);
       break;
@@ -1102,17 +1430,32 @@ static void exec_one(Exec *x, const Cmd *c) {
     }
     case C_BLIT: {
       flush(x);
-      for (uint32_t i = 0; i < c->n; ++i) exec_blit(&((const VkImageBlit *)c->p)[i], (Img *)(uintptr_t)c->a, (Img *)(uintptr_t)c->b);
+      for (uint32_t i = 0; i < c->n; ++i) exec_blit(&((const VkImageBlit *)c->p)[i], (Img *)(uintptr_t)c->a, (Img *)(uintptr_t)c->b, (VkFilter)c->d);
       break;
     }
     case C_RESOLVE: {
       Img *src = (Img *)(uintptr_t)c->a, *dst = (Img *)(uintptr_t)c->b;
-      int di = alloc_index(x, dst->alloc), si = alloc_index(x, src->alloc);
-      if (di >= 0 && si >= 0) {
-        uint32_t payload[2] = {(uint32_t)di, (uint32_t)si};
-        packet(x, OP_RESOLVE, payload, 2);
-        flush(x);
+      const VkImageResolve *regions = c->p;
+      bool whole = c->n == 1 && regions[0].srcOffset.x == 0 && regions[0].srcOffset.y == 0 && regions[0].srcOffset.z == 0 && regions[0].dstOffset.x == 0 && regions[0].dstOffset.y == 0 &&
+                   regions[0].dstOffset.z == 0 && regions[0].srcSubresource.mipLevel == 0 && regions[0].dstSubresource.mipLevel == 0 && regions[0].srcSubresource.baseArrayLayer == 0 &&
+                   regions[0].dstSubresource.baseArrayLayer == 0 && regions[0].srcSubresource.layerCount == 1 && regions[0].dstSubresource.layerCount == 1 && regions[0].extent.width == src->w &&
+                   regions[0].extent.height == src->h && regions[0].extent.width == dst->w && regions[0].extent.height == dst->h;
+      if (whole) {
+        int di = alloc_index(x, dst->alloc), si = alloc_index(x, src->alloc);
+        if (di >= 0 && si >= 0) {
+          uint32_t payload[2] = {(uint32_t)di, (uint32_t)si};
+          packet(x, OP_RESOLVE, payload, 2);
+          flush(x);
+          dst->gpu_written = true;
+          break;
+        }
       }
+      if (src->is_depth || dst->is_depth) {
+        if (!x->error) x->error = VK_ERROR_FEATURE_NOT_PRESENT;
+        break;
+      }
+      flush(x);
+      for (uint32_t i = 0; i < c->n; ++i) exec_resolve_region(&regions[i], src, dst);
       break;
     }
     case C_CLEAR_COLOR: {
@@ -1124,14 +1467,41 @@ static void exec_one(Exec *x, const Cmd *c) {
       break;
     }
     case C_CLEAR_DS: {
-      /* A depth image has no CPU view: a pass that only clears it. */
+      /* A depth image has no CPU view: a pass for each requested level and layer range clears it. */
       Img *img = (Img *)(uintptr_t)c->a;
       const VkClearDepthStencilValue *v = c->p;
+      const VkImageSubresourceRange *ranges = (const VkImageSubresourceRange *)((const uint8_t *)c->p + sizeof(VkClearDepthStencilValue));
       int idx = alloc_index(x, img->alloc);
       if (idx < 0) break;
-      uint32_t payload[9] = {NO_ALLOC, (uint32_t)idx, 6, 0, 0, 0, 0, fbits(v->depth), v->stencil};
-      packet(x, OP_BEGIN_PASS, payload, 9);
-      packet(x, OP_END_PASS, NULL, 0);
+      uint32_t total_layers = img->kind == 1 ? img->depth : img->kind == 3 ? 6 : img->kind == 2 ? img->layers : 1;
+      for (uint32_t r = 0; r < c->n; ++r) {
+        uint32_t levels = ranges[r].levelCount == VK_REMAINING_MIP_LEVELS ? img->mips - ranges[r].baseMipLevel : ranges[r].levelCount;
+        uint32_t first_layer = ranges[r].baseArrayLayer;
+        uint32_t layer_count = ranges[r].layerCount == VK_REMAINING_ARRAY_LAYERS ? total_layers - first_layer : ranges[r].layerCount;
+        if (first_layer >= total_layers) continue;
+        if (layer_count > total_layers - first_layer) layer_count = total_layers - first_layer;
+        for (uint32_t l = ranges[r].baseMipLevel; l < ranges[r].baseMipLevel + levels && l < img->mips; ++l) {
+          bool layered = img->kind != 0 || layer_count > 1 || first_layer != 0;
+          bool leveled = l != 0 || img->mips > 1;
+          if (layered && !(x->caps->features2 & FEAT2_LAYERED_TARGETS)) { if (!x->error) x->error = VK_ERROR_FEATURE_NOT_PRESENT; continue; }
+          if (leveled && !(x->caps->features2 & FEAT2_MIPMAPPED_LAYERS)) { if (!x->error) x->error = VK_ERROR_FEATURE_NOT_PRESENT; continue; }
+          uint32_t payload[24];
+          uint32_t n = 0;
+          payload[n++] = NO_ALLOC, payload[n++] = (uint32_t)idx, payload[n++] = 6 | (layered ? 8u : 0u) | (leveled ? 16u : 0u);
+          for (int k = 0; k < 4; ++k) payload[n++] = 0;
+          payload[n++] = fbits(v->depth), payload[n++] = v->stencil;
+          if (layered) {
+            payload[n++] = 0, payload[n++] = 1;
+            payload[n++] = first_layer, payload[n++] = layer_count;
+          }
+          if (leveled) {
+            payload[n++] = 0;
+            payload[n++] = l;
+          }
+          packet(x, OP_BEGIN_PASS, payload, n);
+          packet(x, OP_END_PASS, NULL, 0);
+        }
+      }
       img->gpu_written = true;
       flush(x);
       break;
@@ -1139,35 +1509,82 @@ static void exec_one(Exec *x, const Cmd *c) {
     case C_CLEAR_ATT: {
       if (!x->rp || !x->fb) break;
       const VkClearAttachment *a = c->p;
+      const VkClearRect *rects = (const VkClearRect *)((const uint8_t *)c->p + sizeof(VkClearAttachment) * c->n);
       const Subpass *sp = &x->rp->sub[x->subpass];
-      uint32_t flags = 0;
-      float color[4] = {0, 0, 0, 0}, depth = 1.0f;
-      uint32_t stencil = 0;
-      for (uint32_t i = 0; i < c->n; ++i) {
-        if (a[i].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
-          flags |= 1;
-          for (int k = 0; k < 4; ++k) color[k] = a[i].clearValue.color.float32[k];
-        }
-        if (a[i].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) flags |= 2, depth = a[i].clearValue.depthStencil.depth;
-        if (a[i].aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) flags |= 4, stencil = a[i].clearValue.depthStencil.stencil;
-      }
-      /* The whole render area: the pass begins again, clearing, over what is in the images. */
       end_stream_pass(x);
-      uint32_t colors[4] = {NO_ALLOC, NO_ALLOC, NO_ALLOC, NO_ALLOC}, depth_idx = NO_ALLOC, nextra = 0;
-      for (uint32_t k = 0; k < sp->ncolor; ++k) {
-        int idx = sp->color[k] < x->fb->nview ? alloc_index(x, x->fb->view[sp->color[k]]->img->alloc) : -1;
-        colors[k] = idx < 0 ? NO_ALLOC : (uint32_t)idx;
-        if (colors[k] != NO_ALLOC && k > 0) nextra = k;
+      flush(x);
+      for (uint32_t i = 0; i < c->n; ++i) {
+        for (uint32_t ri = 0; ri < c->a; ++ri) {
+          const VkRect2D *rect = &rects[ri].rect;
+          if (rect->extent.width == 0 || rect->extent.height == 0) continue;
+          uint32_t first_layer = rects[ri].baseArrayLayer, layer_count = rects[ri].layerCount;
+          if (a[i].aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
+            if (a[i].colorAttachment >= sp->ncolor) continue;
+            uint32_t att = sp->color[a[i].colorAttachment];
+            if (att >= x->fb->nview) continue;
+            View *view = x->fb->view[att];
+            Img *img = view->img;
+            if (img->is_depth) continue;
+            uint8_t pixel[16];
+            clear_pixel(img, &a[i].clearValue.color, pixel);
+            uint32_t lw = level_extent(img->w, view->base_mip), lh = level_extent(img->h, view->base_mip);
+            uint32_t pitch;
+            uint8_t *base = kmt_lock(img->dev, img->alloc, view->base_mip, 0);
+            if (!base) { if (!x->error) x->error = VK_ERROR_FEATURE_NOT_PRESENT; continue; }
+            pitch = lw * img->bpp;
+            uint32_t total_layers = img->kind == 1 ? img->depth : img->kind == 3 ? 6 : img->kind == 2 ? img->layers : 1;
+            for (uint32_t ly = 0; ly < layer_count; ++ly) {
+              uint32_t layer = view->base_layer + first_layer + ly;
+              if (layer >= total_layers) break;
+              for (uint32_t y = 0; y < rect->extent.height; ++y) {
+                int iy = rect->offset.y + (int)y;
+                if (iy < 0 || (uint32_t)iy >= lh) continue;
+                for (uint32_t xx = 0; xx < rect->extent.width; ++xx) {
+                  int ix = rect->offset.x + (int)xx;
+                  if (ix < 0 || (uint32_t)ix >= lw) continue;
+                  uint8_t *px = base + (uint64_t)layer * lh * pitch + (uint64_t)iy * pitch + (uint64_t)ix * img->bpp;
+                  memcpy(px, pixel, img->bpp);
+                }
+              }
+            }
+            kmt_unlock(img->dev, img->alloc);
+            img->gpu_written = true;
+          }
+          if ((a[i].aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) && sp->depth != 0xFFFFFFFFu && sp->depth < x->fb->nview) {
+            View *view = x->fb->view[sp->depth];
+            Img *img = view->img;
+            if (!img->is_depth) continue;
+            uint32_t lw = level_extent(img->w, view->base_mip), lh = level_extent(img->h, view->base_mip);
+            uint8_t *base = kmt_lock(img->dev, img->alloc, view->base_mip, 0);
+            if (!base) { if (!x->error) x->error = VK_ERROR_FEATURE_NOT_PRESENT; continue; }
+            uint32_t pitch = lw * img->bpp;
+            uint32_t total_layers = img->kind == 1 ? img->depth : img->kind == 3 ? 6 : img->kind == 2 ? img->layers : 1;
+            for (uint32_t ly = 0; ly < layer_count; ++ly) {
+              uint32_t layer = view->base_layer + first_layer + ly;
+              if (layer >= total_layers) break;
+              for (uint32_t y = 0; y < rect->extent.height; ++y) {
+                int iy = rect->offset.y + (int)y;
+                if (iy < 0 || (uint32_t)iy >= lh) continue;
+                for (uint32_t xx = 0; xx < rect->extent.width; ++xx) {
+                  int ix = rect->offset.x + (int)xx;
+                  if (ix < 0 || (uint32_t)ix >= lw) continue;
+                  uint8_t *px = base + (uint64_t)layer * lh * pitch + (uint64_t)iy * pitch + (uint64_t)ix * img->bpp;
+                  if (img->dfmt == DF_D32F) {
+                    if (a[i].aspectMask & VK_IMAGE_ASPECT_DEPTH_BIT) memcpy(px, &a[i].clearValue.depthStencil.depth, 4);
+                  } else if (img->dfmt == DF_D24S8) {
+                    uint32_t depth_bits = a[i].clearValue.depthStencil.depth <= 0 ? 0 : a[i].clearValue.depthStencil.depth >= 1 ? 0xFFFFFFu : (uint32_t)(a[i].clearValue.depthStencil.depth * 16777215.0f + 0.5f);
+                    uint32_t v = depth_bits | ((uint32_t)(a[i].clearValue.depthStencil.stencil & 0xFF) << 24);
+                    memcpy(px, &v, 4);
+                  }
+                }
+              }
+            }
+            kmt_unlock(img->dev, img->alloc);
+            img->gpu_written = true;
+          }
+        }
       }
-      if (sp->depth != 0xFFFFFFFFu && sp->depth < x->fb->nview) {
-        int idx = alloc_index(x, x->fb->view[sp->depth]->img->alloc);
-        depth_idx = idx < 0 ? NO_ALLOC : (uint32_t)idx;
-      }
-      uint32_t payload[12] = {colors[0], depth_idx, flags, fbits(color[0]), fbits(color[1]), fbits(color[2]), fbits(color[3]), fbits(depth), stencil, colors[1], colors[2], colors[3]};
-      packet(x, OP_BEGIN_PASS, payload, 9 + nextra);
-      x->stream_open = true;
-      x->dirty_pipe = x->dirty_state = x->dirty_vb = x->dirty_ib = true;
-      x->topology_sent = 0xFFFFFFFFu;
+      begin_stream_pass(x);
       break;
     }
     case C_FILL: {
@@ -1220,6 +1637,8 @@ static void run_cmds(Exec *x, CmdBuf *cb) {
 }
 
 static VkResult submit_cmdbuf(Device *d, CmdBuf *cb) {
+  if (cb->failed) return VK_ERROR_OUT_OF_HOST_MEMORY;
+  if (cb->error != VK_SUCCESS) return cb->error;
   Exec *x = vk_alloc(sizeof(Exec));
   if (!x) return VK_ERROR_OUT_OF_HOST_MEMORY;
   x->d = d, x->caps = &d->pd->caps;
@@ -1229,9 +1648,9 @@ static VkResult submit_cmdbuf(Device *d, CmdBuf *cb) {
   end_stream_pass(x);
   flush(x);
   for (uint32_t i = 0; i < x->ntemps; ++i) kmt_free(d, x->temps[i]);
-  bool failed = x->failed || cb->failed;
+  VkResult result = cb->error != VK_SUCCESS ? cb->error : x->error != VK_SUCCESS ? x->error : (x->failed || cb->failed) ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
   vk_free(x);
-  return failed ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+  return result;
 }
 
 VKAPI VkResult VKAPI_CALL vkQueueSubmit(VkQueue queue, uint32_t count, const VkSubmitInfo *submits, VkFence fence) {

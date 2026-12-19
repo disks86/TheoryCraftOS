@@ -5,6 +5,11 @@ static uint32_t put_words(uint32_t *w, uint32_t n, uint32_t v) {
   w[n] = v;
   return n + 1;
 }
+static uint32_t fbits(float f) {
+  union { float f; uint32_t u; } v;
+  v.f = f;
+  return v.u;
+}
 
 static bool create_kernel_shader(Device *d, const uint8_t *dxbc, uint32_t bytes, uint32_t stage, KMT_HANDLE *out) {
   uint32_t padded = (bytes + 3) & ~3u;
@@ -200,6 +205,10 @@ static uint32_t blend_factor(VkBlendFactor f, bool *bad) {
     case VK_BLEND_FACTOR_DST_ALPHA: return 8;
     case VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA: return 9;
     case VK_BLEND_FACTOR_SRC_ALPHA_SATURATE: return 10;
+    case VK_BLEND_FACTOR_CONSTANT_COLOR: return 11;
+    case VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR: return 12;
+    case VK_BLEND_FACTOR_CONSTANT_ALPHA: return 13;
+    case VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA: return 14;
     default: *bad = true; return 1;
   }
 }
@@ -331,7 +340,46 @@ static VkResult create_one_pipeline(Device *d, const VkGraphicsPipelineCreateInf
     goto fail;
   }
   p->topology = ci->pInputAssemblyState->topology;
-  uint32_t words[192];
+  if (ci->pViewportState && ci->pViewportState->viewportCount > 1 && !(caps->features2 & FEAT2_VIEWPORTS)) {
+    why = "more than one viewport";
+    result = VK_ERROR_FEATURE_NOT_PRESENT;
+    goto fail;
+  }
+  if (ci->pViewportState && ci->pViewportState->scissorCount > 1 && !(caps->features2 & FEAT2_VIEWPORTS)) {
+    why = "more than one scissor";
+    result = VK_ERROR_FEATURE_NOT_PRESENT;
+    goto fail;
+  }
+  p->depth_bounds_enable = ds && ds->depthBoundsTestEnable;
+  if (p->depth_bounds_enable && !(caps->features2 & FEAT2_DEPTH_BOUNDS)) {
+    why = "depth bounds test";
+    result = VK_ERROR_FEATURE_NOT_PRESENT;
+    goto fail;
+  }
+  if (ci->pDynamicState)
+    for (uint32_t i = 0; i < ci->pDynamicState->dynamicStateCount; ++i)
+      switch (ci->pDynamicState->pDynamicStates[i]) {
+        case VK_DYNAMIC_STATE_VIEWPORT: p->dyn_viewport = true; break;
+        case VK_DYNAMIC_STATE_SCISSOR: p->dyn_scissor = true; break;
+        case VK_DYNAMIC_STATE_LINE_WIDTH: p->dyn_line_width = true; break;
+        case VK_DYNAMIC_STATE_DEPTH_BIAS: p->dyn_depth_bias = true; break;
+        case VK_DYNAMIC_STATE_BLEND_CONSTANTS: p->dyn_blend_constants = true; break;
+        case VK_DYNAMIC_STATE_DEPTH_BOUNDS: p->dyn_depth_bounds = true; break;
+        case VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK: p->dyn_stencil_compare = true; break;
+        case VK_DYNAMIC_STATE_STENCIL_WRITE_MASK: p->dyn_stencil_write = true; break;
+        case VK_DYNAMIC_STATE_STENCIL_REFERENCE: p->dyn_stencil_ref = true; break;
+        default: break;
+      }
+  p->line_width = rs->lineWidth;
+  if (ci->pViewportState && ci->pViewportState->pViewports && ci->pViewportState->viewportCount) {
+    p->viewport_count = MIN(ci->pViewportState->viewportCount, 16u);
+    for (uint32_t i = 0; i < p->viewport_count; ++i) p->viewports[i] = ci->pViewportState->pViewports[i];
+  }
+  if (ci->pViewportState && ci->pViewportState->pScissors && ci->pViewportState->scissorCount) {
+    p->scissor_count = MIN(ci->pViewportState->scissorCount, 16u);
+    for (uint32_t i = 0; i < p->scissor_count; ++i) p->scissors[i] = ci->pViewportState->pScissors[i];
+  }
+  uint32_t *words = p->pipe_words;
   uint32_t n = 0;
   n = put_words(words, n, 2);   /* CreatePipeline */
   n = put_words(words, n, p->vs);
@@ -360,18 +408,22 @@ static VkResult create_one_pipeline(Device *d, const VkGraphicsPipelineCreateInf
     n = put_words(words, n, a < p->nattrs ? p->out_offset[a] : 0);
   }
   bool stencil = ds && ds->stencilTestEnable && (caps->flags & CAP_STENCIL);
+  uint32_t front_compare_mask = stencil ? ds->front.compareMask & 0xFF : 0xFF;
+  uint32_t front_write_mask = stencil ? ds->front.writeMask & 0xFF : 0xFF;
+  uint32_t front_reference = stencil ? ds->front.reference & 0xFF : 0;
+  uint32_t back_compare = stencil ? ds->back.compareOp : 7, back_fail = stencil ? ds->back.failOp : 0, back_depth_fail = stencil ? ds->back.depthFailOp : 0, back_pass = stencil ? ds->back.passOp : 0;
+  uint32_t back_compare_mask = stencil ? ds->back.compareMask & 0xFF : 0xFF, back_write_mask = stencil ? ds->back.writeMask & 0xFF : 0xFF, back_reference = stencil ? ds->back.reference & 0xFF : 0;
   n = put_words(words, n, stencil ? 1 : 0);
   n = put_words(words, n, stencil ? ds->front.compareOp : 7);
   n = put_words(words, n, stencil ? ds->front.failOp : 0);
   n = put_words(words, n, stencil ? ds->front.depthFailOp : 0);
   n = put_words(words, n, stencil ? ds->front.passOp : 0);
-  n = put_words(words, n, stencil ? ds->front.compareMask & 0xFF : 0xFF);
-  n = put_words(words, n, stencil ? ds->front.writeMask & 0xFF : 0xFF);
-  n = put_words(words, n, stencil ? ds->front.reference & 0xFF : 0);
-  p->stencil_ref = stencil ? ds->front.reference & 0xFF : 0;
-  /* (attributes past the fourth go in the escape's last optional part, so every part before it is written then too) */
-  const bool more_attributes = p->nattrs > 4;
-  if (more_attributes || has_blend_state || p->color_targets > 1 || attr_flags || (depth_test && ds->depthCompareOp != VK_COMPARE_OP_LESS_OR_EQUAL && ds->depthCompareOp != VK_COMPARE_OP_LESS)) {
+  p->off_compare_mask = n, n = put_words(words, n, front_compare_mask);
+  p->off_write_mask = n, n = put_words(words, n, front_write_mask);
+  p->off_reference = n, n = put_words(words, n, front_reference);
+  p->stencil_ref = front_reference;
+  /* (the optional part is always written in full: the dynamic states patch its words, and the rasterizer tag follows the blend constants) */
+  {
     uint32_t compare = depth_test ? ds->depthCompareOp : VK_COMPARE_OP_LESS_OR_EQUAL;
     if (!has_blend_state && compare == VK_COMPARE_OP_LESS) compare = VK_COMPARE_OP_LESS_OR_EQUAL;   /* (the device only has "less or equal"; the difference is the pixels of equal depth) */
     bool bad = false;
@@ -391,29 +443,62 @@ static VkResult create_one_pipeline(Device *d, const VkGraphicsPipelineCreateInf
       result = VK_ERROR_FEATURE_NOT_PRESENT;
       goto fail;
     }
-    if (p->color_targets > 1 || more_attributes) {
-      n = put_words(words, n, p->color_targets);
-      n = put_words(words, n, 0);   /* independent blending: no */
-      for (uint32_t t = 0; t < 27; ++t) n = put_words(words, n, 0);
+    n = put_words(words, n, p->color_targets);
+    n = put_words(words, n, 0);   /* independent blending: no */
+    for (uint32_t t = 0; t < 27; ++t) n = put_words(words, n, 0);
+    n = put_words(words, n, 0);   /* multisample */
+    n = put_words(words, n, 0);   /* geometry shader */
+    n = put_words(words, n, 0);   /* hull and domain shader */
+    n = put_words(words, n, 0);
+    n = put_words(words, n, 0);   /* stream output entries */
+    n = put_words(words, n, p->nattrs > 4 ? p->nattrs - 4 : 0);
+    for (uint32_t a = 4; a < p->nattrs; ++a) {
+      n = put_words(words, n, p->attrs[a].location);
+      n = put_words(words, n, p->out_format[a]);   /* (format | slot << 8: all from the one vertex buffer) */
+      n = put_words(words, n, p->out_offset[a]);
     }
-    if (more_attributes) {
-      n = put_words(words, n, 0);   /* multisample */
-      n = put_words(words, n, 0);   /* geometry shader */
-      n = put_words(words, n, 0);   /* hull and domain shader */
-      n = put_words(words, n, 0);
-      n = put_words(words, n, 0);   /* stream output entries */
-      n = put_words(words, n, p->nattrs - 4);
-      for (uint32_t a = 4; a < p->nattrs; ++a) {
-        n = put_words(words, n, p->attrs[a].location);
-        n = put_words(words, n, p->out_format[a]);   /* (format | slot << 8: all from the one vertex buffer) */
-        n = put_words(words, n, p->out_offset[a]);
+    n = put_words(words, n, attr_flags >> 4);   /* per instance: the others */
+    n = put_words(words, n, 0);                 /* the slots of the first four */
+    n = put_words(words, n, 0);                 /* strides of more slots */
+    n = put_words(words, n, 0);                 /* blend states of targets 4 .. 7 */
+    p->off_blend_constants = n;
+    for (uint32_t c = 0; c < 4; ++c) {
+      float v = cb ? cb->blendConstants[c] : 0.0f;
+      if (v != v) {
+        why = "a NaN blend constant";
+        result = VK_ERROR_INITIALIZATION_FAILED;
+        goto fail;
       }
-      n = put_words(words, n, attr_flags >> 4);   /* per instance: the others */
-      n = put_words(words, n, 0);                 /* the slots of the first four */
-      n = put_words(words, n, 0);                 /* strides of more slots */
-      n = put_words(words, n, 0);                 /* blend states of targets 4 .. 7 */
+      n = put_words(words, n, fbits(v));
+    }
+    const bool need_raster = rs->depthBiasEnable || stencil || p->dyn_depth_bias || p->dyn_stencil_compare || p->dyn_stencil_write || p->dyn_stencil_ref;
+    if (need_raster) {
+      if (!(caps->features2 & FEAT2_RASTERIZER_STATE)) {
+        why = "depth bias or stencil state";
+        result = VK_ERROR_FEATURE_NOT_PRESENT;
+        goto fail;
+      }
+      n = put_words(words, n, 0x31545352u);   /* kPipelineRasterTag ('RST1') */
+      n = put_words(words, n, 16);
+      n = put_words(words, n, 0);   /* fill mode solid */
+      n = put_words(words, n, 1);   /* depth clip */
+      p->off_bias_constant = n, n = put_words(words, n, fbits(rs->depthBiasEnable ? rs->depthBiasConstantFactor : 0.0f));
+      p->off_bias_slope = n, n = put_words(words, n, fbits(rs->depthBiasEnable ? rs->depthBiasSlopeFactor : 0.0f));
+      p->off_bias_clamp = n, n = put_words(words, n, fbits(rs->depthBiasEnable ? rs->depthBiasClamp : 0.0f));
+      n = put_words(words, n, 0);   /* depth bias unorm bits: float depth */
+      n = put_words(words, n, stencil ? 1 : 0);   /* separate back stencil */
+      n = put_words(words, n, back_compare);
+      n = put_words(words, n, back_fail);
+      n = put_words(words, n, back_depth_fail);
+      n = put_words(words, n, back_pass);
+      p->off_back_compare_mask = n, n = put_words(words, n, back_compare_mask);
+      p->off_back_write_mask = n, n = put_words(words, n, back_write_mask);
+      n = put_words(words, n, 0);   /* logic operation off */
+      n = put_words(words, n, 0);   /* logic op */
+      p->off_back_reference = n, n = put_words(words, n, back_reference);
     }
   }
+  p->npipe_words = n;
   if (!STATUS_OK(kmt_escape(d, words, n * 4))) {
     why = "the adapter refused the pipeline";
     result = VK_ERROR_FEATURE_NOT_PRESENT;
@@ -421,13 +506,7 @@ static VkResult create_one_pipeline(Device *d, const VkGraphicsPipelineCreateInf
   }
   p->pipe = words[0];
   if (!p->pipe) goto fail;
-  if (ci->pViewportState && ci->pViewportState->pViewports && ci->pViewportState->viewportCount) p->viewport = ci->pViewportState->pViewports[0];
-  if (ci->pViewportState && ci->pViewportState->pScissors && ci->pViewportState->scissorCount) p->scissor = ci->pViewportState->pScissors[0];
-  if (ci->pDynamicState)
-    for (uint32_t i = 0; i < ci->pDynamicState->dynamicStateCount; ++i) {
-      if (ci->pDynamicState->pDynamicStates[i] == VK_DYNAMIC_STATE_VIEWPORT) p->dyn_viewport = true;
-      if (ci->pDynamicState->pDynamicStates[i] == VK_DYNAMIC_STATE_SCISSOR) p->dyn_scissor = true;
-    }
+  words[0] = 2;   /* (the template keeps CreatePipeline as its operation word for dynamic variants) */
   for (uint32_t s = 0; s < 2; ++s) spv_close(stages[s].m);
   *out = p;
   return VK_SUCCESS;
@@ -525,6 +604,9 @@ VKAPI void VKAPI_CALL vkDestroyPipeline(VkDevice device, VkPipeline pipeline, co
   (void)alloc;
   if (!p) return;
   uint32_t req[2];
+  for (uint32_t i = 0; i < p->nvariants; ++i) {
+    req[0] = 4, req[1] = p->variants[i].handle, kmt_escape((Device *)device, req, 8);
+  }
   if (p->pipe) req[0] = 4, req[1] = p->pipe, kmt_escape((Device *)device, req, 8);   /* DestroyPipeline */
   if (p->vs) req[0] = 3, req[1] = p->vs, kmt_escape((Device *)device, req, 8);       /* DestroyShader */
   if (p->fs) req[0] = 3, req[1] = p->fs, kmt_escape((Device *)device, req, 8);

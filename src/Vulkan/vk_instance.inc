@@ -184,6 +184,7 @@ static void load_adapters(Instance *in) {
     pd->caps.device_kind = w[27];
     pd->caps.vendor_id = w[28] ? w[28] : 0x10005;
     pd->caps.device_id = w[29];
+    if (get32(query, 16) >= 124) pd->caps.features2 = w[30];
     uint8_t seg[24];
     memset(query, 0, sizeof query);
     memset(seg, 0, sizeof seg);
@@ -288,7 +289,7 @@ VKAPI void VKAPI_CALL vkGetPhysicalDeviceProperties(VkPhysicalDevice physical, V
   l->maxDrawIndexedIndexValue = 0xFFFFFFFFu;
   l->maxDrawIndirectCount = 1;
   l->maxSamplerLodBias = 2.0f, l->maxSamplerAnisotropy = 1.0f;
-  l->maxViewports = 1;
+  l->maxViewports = (c->features2 & FEAT2_VIEWPORTS) ? 16 : 1;
   l->maxViewportDimensions[0] = l->maxViewportDimensions[1] = dim;
   l->viewportBoundsRange[0] = -2.0f * dim, l->viewportBoundsRange[1] = 2.0f * dim - 1;
   l->minMemoryMapAlignment = 64;
@@ -327,6 +328,9 @@ VKAPI void VKAPI_CALL vkGetPhysicalDeviceFeatures(VkPhysicalDevice physical, VkP
   f->fragmentStoresAndAtomics = (pd->caps.features & FEAT_FRAGMENT_STORES) != 0;
   f->vertexPipelineStoresAndAtomics = (pd->caps.features & FEAT_VERTEX_STORES) != 0;
   f->largePoints = VK_FALSE;
+  f->multiViewport = (pd->caps.features2 & FEAT2_VIEWPORTS) != 0;
+  f->depthBounds = (pd->caps.features2 & FEAT2_DEPTH_BOUNDS) != 0;
+  f->wideLines = VK_FALSE;
   f->robustBufferAccess = VK_FALSE;
 }
 

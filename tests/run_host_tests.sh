@@ -651,6 +651,8 @@ for t in "${WANTED[@]}"; do
       build_and_run D3dLegacyTest tests/D3dLegacyTest.cpp ;;
     FfStagesTest) build_and_run FfStagesTest tests/FfStagesTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Math/FloatMath.cpp src/Kernel/Dxgkrnl/*.cpp src/Hardware/VideoCodec/Dxva/*.cpp src/Hardware/VideoCodec/VideoProcess.cpp src/Hardware/VideoCodec/Software/*.cpp src/Hardware/VideoCodec/ColorConvert.cpp src/Hardware/VideoCodec/VideoFrameBuffer.cpp src/Hardware/VideoCodec/VideoTypes.cpp src/Crypto/Crypto.cpp \
                    src/Graphics/Graphics3D/BuiltinShaders.cpp src/Graphics/Graphics3D/Software/*.cpp src/Graphics/Graphics2D/Software/*.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp ;;
+    VulkanDriverTest) gcc -std=gnu11 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -I src/Vulkan -Wall -Wextra -Wno-unused-parameter -Wno-unused-function -c tests/VulkanDriverTest.c -o "$out/VulkanDriverTest.o"
+                      build_and_run VulkanDriverTest "$out/VulkanDriverTest.o" ;;
     VulkanShaderTest) mkdir -p "$out/vk"
                 # the translator is C (src/Vulkan/spirv.inc, freestanding); the test links it as an object
                 echo '#include "spirv.inc"' > "$out/vk/spirv_host.c"

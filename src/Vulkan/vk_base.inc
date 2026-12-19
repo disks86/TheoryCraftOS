@@ -34,9 +34,15 @@ typedef struct Caps {
   uint32_t max_texture_dimension, max_vertex_attributes, max_varyings, max_texture_units, max_push_constant_bytes, max_vertex_stride, flags, features;
   char name[64];
   uint32_t sample_counts, device_kind, vendor_id, device_id;
+  uint32_t features2, features3, features4;
 } Caps;
 
-enum { CAP_ACCELERATED = 1, CAP_STENCIL = 2, CAP_MIPMAPS = 4, CAP_TEXTURES = 8, CAP_PROGRAMMABLE_VERTEX = 16, CAP_PROGRAMMABLE_PIXEL = 32 };
+enum { CAP_ACCELERATED = 1, CAP_STENCIL = 2, CAP_MIPMAPS = 4, CAP_TEXTURES = 8, CAP_PROGRAMMABLE_VERTEX = 16, CAP_PROGRAMMABLE_PIXEL = 32, CAP_BLEND_CONSTANT = 64 };
+/* graphics::DeviceFeature2 bits (src/Graphics/Graphics3D/IGraphicsDevice.hpp) */
+enum {
+  FEAT2_LAYERED_TARGETS = 1u << 1, FEAT2_DEPTH_TEXTURES = 1u << 2, FEAT2_RASTERIZER_STATE = 1u << 7, FEAT2_VIEWPORTS = 1u << 12,
+  FEAT2_MIPMAPPED_LAYERS = 1u << 23, FEAT2_DEPTH_COPIES = 1u << 24, FEAT2_SAMPLE_COPIES = 1u << 29, FEAT2_DEPTH_BOUNDS = 1u << 30
+};
 /* graphics::DeviceFeature bits (src/Graphics/Graphics3D/IGraphicsDevice.hpp) */
 enum {
   FEAT_BLEND_STATE = 1u << 0, FEAT_TEXEL_ACCESS = 1u << 1, FEAT_SYSTEM_INPUTS = 1u << 2, FEAT_INSTANCING = 1u << 3, FEAT_LINES = 1u << 4, FEAT_MULTIPLE_TARGETS = 1u << 5, FEAT_FLOAT_FORMATS = 1u << 6,
@@ -253,6 +259,11 @@ typedef struct VtxAttr {
   VkFormat format;
 } VtxAttr;
 
+#define PIPE_WORDS_MAX 256
+typedef struct PipeVariant {
+  uint32_t key[13];
+  KMT_HANDLE handle;
+} PipeVariant;
 typedef struct Pipe {
   Device *dev;
   PipeLayout *layout;
@@ -265,9 +276,21 @@ typedef struct Pipe {
   uint32_t out_offset[MAX_ATTRIBUTES];
   uint32_t out_format[MAX_ATTRIBUTES];      /* graphics::VertexFormat: Float1 .. Float4 */
   uint32_t topology;
-  bool dyn_viewport, dyn_scissor;
-  VkViewport viewport;
-  VkRect2D scissor;
+  bool dyn_viewport, dyn_scissor, dyn_line_width, dyn_depth_bias, dyn_blend_constants, dyn_depth_bounds;
+  bool dyn_stencil_compare, dyn_stencil_write, dyn_stencil_ref;
+  VkViewport viewports[16];
+  VkRect2D scissors[16];
+  uint32_t viewport_count, scissor_count;
+  float line_width;
+  bool depth_bounds_enable;
+  uint32_t pipe_words[PIPE_WORDS_MAX];
+  uint32_t npipe_words;
+  uint32_t off_compare_mask, off_write_mask, off_reference;
+  uint32_t off_blend_constants;
+  uint32_t off_bias_constant, off_bias_slope, off_bias_clamp;
+  uint32_t off_back_compare_mask, off_back_write_mask, off_back_reference;
+  PipeVariant variants[8];
+  uint32_t nvariants;
   CbSlot cb[16];
   uint32_t ncb;
   TexUnit unit[SP_MAX_UNITS];
