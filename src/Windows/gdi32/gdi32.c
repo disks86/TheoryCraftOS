@@ -38,17 +38,23 @@
 /* A 32-bit program's gdi32.dll (docs/Wow64.md): the services are called through INT 2E with the arguments widened, and are cdecl here whatever the
  * prototypes say (GDI_CALL below), because the one piece of code that makes the call does not know how many arguments to take off the stack. */
 #include "../tcos_wow64_win32k.h"
-WOW_WIN32K_CODE(_gdi_service, "  cmpl $0xC0000002, %eax\n  jne 2f\n  xorl %eax, %eax\n2:\n");
+WOW_WIN32K_CODE(_gdi_service, "  cmpl $0xC0000002, %eax\n  jne 2f\n  call _gdi_service_not_implemented\n2:\n");
 WOW_WIN32K_CODE(_dxg_service, "");
 #define GDI_SERVICE(name) WOW_WIN32K_STUB(name, NT_SERVICE_##name, _gdi_service);
 #define DXG_SERVICE(name) WOW_WIN32K_STUB(name, NT_SERVICE_##name, _dxg_service);
 #else
 #define GDI_SERVICE(name)                                                                                                                                     \
-  __asm__(".text\n.globl " #name "\n" #name ":\n mov %rcx, %r10\n mov $" GDI_STR(NT_SERVICE_##name) ", %eax\n syscall\n cmp $0xC0000002, %eax\n jne 1f\n xor %eax, %eax\n1: ret\n");
+  __asm__(".text\n.globl " #name "\n" #name ":\n mov %rcx, %r10\n mov $" GDI_STR(NT_SERVICE_##name) ", %eax\n syscall\n cmp $0xC0000002, %eax\n jne 1f\n sub $8, %rsp\n call gdi_service_not_implemented\n add $8, %rsp\n1: ret\n");
 /* The Direct3D thunks (D3DKMT*) pass the status of the kernel on as it is: a service the kernel does not implement is STATUS_NOT_IMPLEMENTED, not success. */
 #define DXG_SERVICE(name)                                                                                                                                     \
   __asm__(".text\n.globl " #name "\n" #name ":\n mov %rcx, %r10\n mov $" GDI_STR(NT_SERVICE_##name) ", %eax\n syscall\n ret\n");
 #endif
+/* A GDI service the kernel does not implement (STATUS_NOT_IMPLEMENTED): fail the call and set the last error Windows sets for a call that cannot be made, instead of
+ * handing back a silent 0 that a caller cannot tell from FALSE or NULL with the last error left as it was. Called from the service stubs above. */
+__attribute__((used)) unsigned long long gdi_service_not_implemented(void) {
+  SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+  return 0;
+}
 #define GDI_STR(x) GDI_STR2(x)
 #define GDI_STR2(x) #x
 

@@ -107,6 +107,11 @@ build_one() {
       [ "$1" = d3dcompiler_47 ] && result=0x80004001      # (E_NOTIMPL: no HLSL compiler here; see CMakeLists.txt)
       [ "$1" = mfplat ] && result=0x80004001      # (E_NOTIMPL for the exports of Media Foundation that are not implemented; see CMakeLists.txt)
       [ "$1" = mf ] && result=0x80004001
+      [ "$1" = d2d1 ] && result=0x80004001      # (E_NOTIMPL; the exports with another failure value have it in stubs/d2d1.inc)
+      [ "$1" = d3d12 ] && result=0x80004001      # (E_NOTIMPL; see CMakeLists.txt and stubs/d3d12.inc)
+      [ "$1" = dxgi ] && result=0x80004001      # (E_NOTIMPL; see CMakeLists.txt and stubs/dxgi.inc)
+      [ "$1" = dwmapi ] && result=0x80004001      # (E_NOTIMPL; see CMakeLists.txt and stubs/dwmapi.inc)
+      [ "$1" = gdiplus ] && result=6      # (GpStatus::NotImplemented; see CMakeLists.txt and stubs/gdiplus.inc)
       if [ -f "$w/$1/$1.c" ]; then build "$1" 0x6a000000 $result "$w/$1/$1.c" $(lib $imports)
       else build "$1" 0x6a000000 $result
       fi ;;
