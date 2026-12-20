@@ -779,7 +779,14 @@ void GlApi::glBeginQuery(GLenum target, GLuint id) { glBeginQueryIndexed(target,
 void GlApi::glEndQuery(GLenum target) { gl_.end_query(target); }
 void GlApi::glGetQueryiv(GLenum target, GLenum pname, UserPtr params) { glGetQueryIndexediv(target, 0, pname, params); }
 // (the index: the vertex stream of GL_PRIMITIVES_GENERATED and GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN; 0 for the others)
+namespace {
+bool query_target_valid(uint32_t target) {
+  return target == GL_SAMPLES_PASSED || target == GL_ANY_SAMPLES_PASSED || target == GL_ANY_SAMPLES_PASSED_CONSERVATIVE || target == GL_TIME_ELAPSED ||
+         target == GL_PRIMITIVES_GENERATED || target == GL_TRANSFORM_FEEDBACK_PRIMITIVES_WRITTEN || target == GL_TIMESTAMP;
+}
+}  // namespace
 void GlApi::glBeginQueryIndexed(GLenum target, GLuint index, GLuint id) {
+  if (!query_target_valid(target) || target == GL_TIMESTAMP) { error(GL_INVALID_ENUM); return; }
   if (!id || !query_names_.known(id)) { error(GL_INVALID_OPERATION); return; }
   uint32_t object = query_names_.object(id);
   if (!object) {
@@ -790,6 +797,7 @@ void GlApi::glBeginQueryIndexed(GLenum target, GLuint index, GLuint id) {
 }
 void GlApi::glEndQueryIndexed(GLenum target, GLuint index) { gl_.end_query(target, index); }
 void GlApi::glGetQueryIndexediv(GLenum target, GLuint index, GLenum pname, UserPtr params) {
+  if (!query_target_valid(target)) { error(GL_INVALID_ENUM); return; }
   if (index >= 4) { error(GL_INVALID_VALUE); return; }
   int32_t out = 0;
   if (pname == GL_CURRENT_QUERY) out = static_cast<int32_t>(query_names_.name_of(gl_.current_query(target, index)));
@@ -797,27 +805,37 @@ void GlApi::glGetQueryIndexediv(GLenum target, GLuint index, GLenum pname, UserP
   else { error(GL_INVALID_ENUM); return; }
   write_values(params, &out, 1);
 }
-void GlApi::query_result_get(uint32_t id, uint32_t pname, uint64_t* out) {
+// GL 3.3: the result of a query counter (GL_TIMESTAMP), in nanoseconds.
+void GlApi::glQueryCounter(GLuint id, GLenum target) {
+  if (target != GL_TIMESTAMP) { error(GL_INVALID_ENUM); return; }
+  if (!id || !query_names_.known(id)) { error(GL_INVALID_VALUE); return; }
+  uint32_t object = query_names_.object(id);
+  if (!object) {
+    object = gl_.create_query();
+    query_names_.set(id, object);
+  }
+  gl_.query_counter(object, target);
+}
+bool GlApi::query_result_get(uint32_t id, uint32_t pname, uint64_t* out) {
   const uint32_t object = query_names_.object(id);
-  double v = 0;
-  if (!object || !gl_.query_result(object, pname, &v)) { error(GL_INVALID_OPERATION); return; }
-  *out = static_cast<uint64_t>(v);
+  if (!object) { error(GL_INVALID_OPERATION); return false; }
+  return gl_.query_result(object, pname, out);
 }
 void GlApi::glGetQueryObjectiv(GLuint id, GLenum pname, UserPtr params) {
   uint64_t v = 0;
-  query_result_get(id, pname, &v);
+  if (!query_result_get(id, pname, &v)) return;
   const int32_t out = static_cast<int32_t>(v);
   write_values(params, &out, 1);
 }
 void GlApi::glGetQueryObjectuiv(GLuint id, GLenum pname, UserPtr params) {
   uint64_t v = 0;
-  query_result_get(id, pname, &v);
+  if (!query_result_get(id, pname, &v)) return;
   const uint32_t out = static_cast<uint32_t>(v);
   write_values(params, &out, 1);
 }
 void GlApi::glGetQueryObjecti64v(GLuint id, GLenum pname, UserPtr params) {
   uint64_t v = 0;
-  query_result_get(id, pname, &v);
+  if (!query_result_get(id, pname, &v)) return;
   write_values(params, &v, 1);
 }
 void GlApi::glGetQueryObjectui64v(GLuint id, GLenum pname, UserPtr params) { glGetQueryObjecti64v(id, pname, params); }

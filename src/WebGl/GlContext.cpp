@@ -17,6 +17,7 @@
  */
 
 // The GL object tables and state machine (see GlContext.hpp): buffers, textures, framebuffers, programs, state.
+#include "Kernel/Delay.hpp"
 #include "WebGl/GlContext.hpp"
 #include "WebGl/GlCompressed.hpp"
 #include "WebGl/GlPixels.hpp"
@@ -199,6 +200,8 @@ void GlContext::delete_object(uint32_t kind, uint32_t id) {
         }
         for (auto& at : default_vao_.attribs) if (at.buffer == id) at.buffer = 0;
         for (auto& bb : ubo_bindings_) if (bb.buffer == id) bb = BufferBinding();
+        for (auto& bb : tf_bindings_) if (bb.buffer == id) bb = BufferBinding();
+        if (tf_buffer_ == id) tf_buffer_ = 0;
       }
       break;
     case 't':
@@ -1241,38 +1244,66 @@ bool GlContext::get_vertex_attrib(uint32_t index, uint32_t pname, double* out, u
 
 // --- Queries -----------------------------------------------------------------------------------------------------------------------------------------------
 
-// The query of each kind that may be active: 0 any samples passed, 1 conservative, 2 the others (time elapsed ...); the primitive queries per stream in prim_queries_.
-static uint32_t query_slot(uint32_t target) { return target == 0x8C2F ? 0 : (target == 0x8D6A ? 1 : 2); }
+// The query targets desktop GL 3.3 has. The primitive queries have a per-stream slot; the others one each.
 static bool primitive_query(uint32_t target) { return target == 0x8C87 || target == 0x8C88; }
+static uint32_t query_slot(uint32_t target) {
+  switch (target) {
+    case 0x8914: return 0;      // GL_SAMPLES_PASSED
+    case 0x8C2F: return 1;      // GL_ANY_SAMPLES_PASSED
+    case 0x8D6A: return 2;      // GL_ANY_SAMPLES_PASSED_CONSERVATIVE
+    case 0x88BF: return 3;      // GL_TIME_ELAPSED
+    default: return 0xFFFFFFFFu;
+  }
+}
+static bool known_query_target(uint32_t target) { return query_slot(target) != 0xFFFFFFFFu || primitive_query(target); }
+static uint64_t now_ns() { return hardware::uptime_us() * 1000ull; }
 
 void GlContext::begin_query(uint32_t target, uint32_t id, uint32_t index) {
-  QueryObj* q = query_at(id);
-  if (!q) { set_error(INVALID_OPERATION); return; }
+  if (!known_query_target(target)) { set_error(INVALID_ENUM); return; }
   if (index >= 4 || (index && !primitive_query(target))) { set_error(INVALID_VALUE); return; }
+  QueryObj* q = query_at(id);
+  if (!q || q->active) { set_error(INVALID_OPERATION); return; }
   uint32_t& active = primitive_query(target) ? prim_queries_[target == 0x8C88][index] : query_active_[query_slot(target)];
   if (active) { set_error(INVALID_OPERATION); return; }
   q->target = target;
   q->active = true;
   q->ended = false;
   q->result = 0;
+  q->start = target == 0x88BF ? now_ns() : 0;      // GL_TIME_ELAPSED
   active = id;
 }
 
 void GlContext::end_query(uint32_t target, uint32_t index) {
-  if (index >= 4) { set_error(INVALID_VALUE); return; }
+  if (!known_query_target(target)) { set_error(INVALID_ENUM); return; }
+  if (index >= 4 || (index && !primitive_query(target))) { set_error(INVALID_VALUE); return; }
   uint32_t& active = primitive_query(target) ? prim_queries_[target == 0x8C88][index] : query_active_[query_slot(target)];
   QueryObj* q = query_at(active);
-  if (!q) { set_error(INVALID_OPERATION); return; }
+  if (!q || q->target != target) { set_error(INVALID_OPERATION); return; }
   q->active = false;
   q->ended = true;
+  if (target == 0x88BF) {      // GL_TIME_ELAPSED
+    const uint64_t now = now_ns();
+    q->result = now >= q->start ? now - q->start : 0;
+  }
   active = 0;
 }
 
-bool GlContext::query_result(uint32_t id, uint32_t pname, double* out) {
+void GlContext::query_counter(uint32_t id, uint32_t target) {
+  if (target != 0x8E28) { set_error(INVALID_ENUM); return; }      // GL_TIMESTAMP
+  QueryObj* q = query_at(id);
+  if (!q) { set_error(INVALID_VALUE); return; }
+  if (q->active) { set_error(INVALID_OPERATION); return; }
+  q->target = target;
+  q->result = now_ns();
+  q->ended = true;
+}
+
+bool GlContext::query_result(uint32_t id, uint32_t pname, uint64_t* out) {
   QueryObj* q = query_at(id);
   if (!q) { set_error(INVALID_OPERATION); return false; }
-  if (pname == 0x8867) *out = q->ended ? 1 : 0;
-  else *out = static_cast<double>(q->result);
+  if (pname == 0x8867) *out = q->ended ? 1 : 0;      // GL_QUERY_RESULT_AVAILABLE
+  else if (pname == 0x8866) *out = q->result;        // GL_QUERY_RESULT
+  else { set_error(INVALID_ENUM); return false; }
   return true;
 }
 

@@ -29,8 +29,13 @@
 #include "OpenGl/GlSurface.hpp"
 #include "OpenGl/GlClient.h"
 #include "OpenGl/generated/GlEnums.inc"
+#include "Kernel/Delay.hpp"
 
 using opengl::ContextConfig; using opengl::ContextRequest; using opengl::GlApi; using opengl::GlService; using opengl::GlStatus; using opengl::GlSurface; using opengl::IClientMemory; using opengl::ShareGroup; using opengl::SurfaceConfig; using opengl::SurfaceRequest;
+
+// A clock the query tests control (the weak one in KernelStubs returns 0).
+static uint64_t g_test_uptime_us = 0;
+namespace hardware { uint64_t uptime_us() { return g_test_uptime_us; } }
 
 static int g_failed = 0, g_checks = 0;
 #define CHECK(...) do { ++g_checks; if (!(__VA_ARGS__)) { printf("FAILED line %d: %s\n", __LINE__, #__VA_ARGS__); ++g_failed; } } while (0)
@@ -994,6 +999,196 @@ static void test_gl3_commands() {
 }
 
 // Desktop GLSL with the compatibility built-ins, fed by the fixed-function state.
+
+static void test_gl33_packed_and_queries() {
+  Fixture f;
+  // Packed immediate vertices and colours: 2_10_10_10 unsigned, components in [0, 1]; scale the unit quad to the window.
+  const auto upack = [](uint32_t x, uint32_t y, uint32_t z, uint32_t w) { return x | (y << 10) | (z << 20) | (w << 30); };
+  const auto spack = [](int32_t x, int32_t y, int32_t z, int32_t w) {
+    return (static_cast<uint32_t>(x) & 1023u) | ((static_cast<uint32_t>(y) & 1023u) << 10) | ((static_cast<uint32_t>(z) & 1023u) << 20) | ((static_cast<uint32_t>(w) & 3u) << 30);
+  };
+  glClearColor(0, 0, 0, 1);
+  glClear(GL_COLOR_BUFFER_BIT);
+  glScalef(W, H, 1.0f);
+  glBegin(GL_TRIANGLES);
+  glColorP3ui(GL_UNSIGNED_INT_2_10_10_10_REV, upack(1023, 0, 0, 3));
+  glVertexP2ui(GL_UNSIGNED_INT_2_10_10_10_REV, upack(0, 0, 0, 0));
+  glVertexP2ui(GL_UNSIGNED_INT_2_10_10_10_REV, upack(1023, 0, 0, 0));
+  glVertexP2ui(GL_UNSIGNED_INT_2_10_10_10_REV, upack(0, 1023, 0, 0));
+  glEnd();
+  glScalef(1.0f / W, 1.0f / H, 1.0f);
+  CHECK(near(pixel(10, 10), 255, 0, 0));
+  // The current values of the remaining packed fixed-function commands.
+  const GLuint color[1] = {upack(1023, 0, 1023, 3)};
+  glColorP3uiv(GL_UNSIGNED_INT_2_10_10_10_REV, color);
+  GLfloat cur[4] = {};
+  glGetFloatv(GL_CURRENT_COLOR, cur);
+  CHECK(cur[0] == 1.0f && cur[1] == 0.0f && cur[2] == 1.0f && cur[3] == 1.0f);
+  glColorP4ui(GL_UNSIGNED_INT_2_10_10_10_REV, upack(0, 1023, 0, 0));
+  glGetFloatv(GL_CURRENT_COLOR, cur);
+  CHECK(cur[0] == 0.0f && cur[1] == 1.0f && cur[2] == 0.0f && cur[3] == 0.0f);
+  glSecondaryColorP3ui(GL_UNSIGNED_INT_2_10_10_10_REV, upack(1023, 0, 0, 3));
+  glGetFloatv(GL_CURRENT_SECONDARY_COLOR, cur);
+  CHECK(cur[0] == 1.0f && cur[1] == 0.0f && cur[2] == 0.0f);
+  glNormalP3ui(GL_INT_2_10_10_10_REV, spack(511, -511, 0, 0));
+  glGetFloatv(GL_CURRENT_NORMAL, cur);
+  CHECK(cur[0] == 1.0f && cur[1] == -1.0f && cur[2] == 0.0f);
+  glTexCoordP2ui(GL_UNSIGNED_INT_2_10_10_10_REV, upack(1023, 0, 0, 0));
+  glMultiTexCoordP1ui(GL_TEXTURE1, GL_UNSIGNED_INT_2_10_10_10_REV, upack(1023, 0, 0, 0));
+  const GLuint multi[1] = {upack(0, 1023, 0, 0)};
+  glMultiTexCoordP2uiv(GL_TEXTURE2, GL_UNSIGNED_INT_2_10_10_10_REV, multi);
+  glTexCoordP3ui(GL_UNSIGNED_INT_2_10_10_10_REV, upack(1023, 0, 1023, 0));
+  glTexCoordP4ui(GL_UNSIGNED_INT_2_10_10_10_REV, upack(1023, 0, 0, 3));
+  glSecondaryColorP3uiv(GL_UNSIGNED_INT_2_10_10_10_REV, color);
+  const GLuint normal[1] = {spack(0, 511, 0, 0)};
+  glNormalP3uiv(GL_INT_2_10_10_10_REV, normal);
+  CHECK(glGetError() == GL_NO_ERROR);
+  glColorP3ui(GL_FLOAT, 0);
+  CHECK(glGetError() == GL_INVALID_ENUM);
+  glVertexP3ui(0x1234, 0);
+  CHECK(glGetError() == GL_INVALID_ENUM);
+  // Packed generic vertex attributes: normalized and raw, signed and unsigned.
+  glVertexAttribP4ui(2, GL_UNSIGNED_INT_2_10_10_10_REV, GL_TRUE, upack(1023, 0, 1023, 3));
+  GLfloat attr[4] = {};
+  glGetVertexAttribfv(2, GL_CURRENT_VERTEX_ATTRIB, attr);
+  CHECK(attr[0] == 1.0f && attr[1] == 0.0f && attr[2] == 1.0f && attr[3] == 1.0f);
+  const GLuint raw[1] = {spack(-512, 511, 0, -2)};
+  glVertexAttribP4uiv(2, GL_INT_2_10_10_10_REV, GL_FALSE, raw);
+  glGetVertexAttribfv(2, GL_CURRENT_VERTEX_ATTRIB, attr);
+  CHECK(attr[0] == -512.0f && attr[1] == 511.0f && attr[2] == 0.0f && attr[3] == -2.0f);
+  glVertexAttribP3ui(2, GL_UNSIGNED_INT_2_10_10_10_REV, GL_TRUE, upack(1023, 1023, 0, 0));
+  glGetVertexAttribfv(2, GL_CURRENT_VERTEX_ATTRIB, attr);
+  CHECK(attr[0] == 1.0f && attr[1] == 1.0f && attr[2] == 0.0f && attr[3] == 1.0f);
+  const GLuint p3[1] = {upack(0, 0, 1023, 0)};
+  glVertexAttribP3uiv(2, GL_UNSIGNED_INT_2_10_10_10_REV, GL_TRUE, p3);
+  glVertexAttribP2ui(2, GL_UNSIGNED_INT_2_10_10_10_REV, GL_TRUE, upack(1023, 1023, 0, 0));
+  glVertexAttribP1ui(2, GL_UNSIGNED_INT_2_10_10_10_REV, GL_TRUE, upack(1023, 0, 0, 0));
+  glVertexAttribP1uiv(2, GL_UNSIGNED_INT_2_10_10_10_REV, GL_TRUE, color);
+  glVertexAttribP2uiv(2, GL_UNSIGNED_INT_2_10_10_10_REV, GL_TRUE, multi);
+  glVertexAttribP4uiv(2, GL_UNSIGNED_INT_2_10_10_10_REV, GL_TRUE, color);
+  glGetVertexAttribfv(2, GL_CURRENT_VERTEX_ATTRIB, attr);
+  CHECK(attr[0] == 1.0f && attr[1] == 0.0f && attr[2] == 1.0f && attr[3] == 1.0f);
+  glVertexAttribP1ui(2, GL_FLOAT, GL_TRUE, 0);
+  CHECK(glGetError() == GL_INVALID_ENUM);
+
+  // Query counters and elapsed time (in the test clock: microseconds -> nanoseconds).
+  GLuint query = 0;
+  glGenQueries(1, &query);
+  g_test_uptime_us = 1000;
+  glBeginQuery(GL_TIME_ELAPSED, query);
+  GLint current_query = 0;
+  glGetQueryiv(GL_TIME_ELAPSED, GL_CURRENT_QUERY, &current_query);      // (flushes the begin at this clock)
+  CHECK(current_query == static_cast<GLint>(query));
+  g_test_uptime_us += 7;
+  glEndQuery(GL_TIME_ELAPSED);
+  GLint bits = 0;
+  glGetQueryiv(GL_TIME_ELAPSED, GL_QUERY_COUNTER_BITS, &bits);
+  CHECK(bits == 64);
+  glGetQueryiv(GL_TIMESTAMP, GL_QUERY_COUNTER_BITS, &bits);
+  CHECK(bits == 64);
+  GLuint64 elapsed = 0, available = 0;
+  glGetQueryObjectui64v(query, GL_QUERY_RESULT, &elapsed);
+  glGetQueryObjectui64v(query, GL_QUERY_RESULT_AVAILABLE, &available);
+  CHECK(elapsed == 7000 && available == 1);
+  g_test_uptime_us = 1234567;
+  glQueryCounter(query, GL_TIMESTAMP);
+  GLuint64 stamp = 0;
+  glGetQueryObjectui64v(query, GL_QUERY_RESULT, &stamp);
+  CHECK(stamp == 1234567000ull);
+  GLint64 stamp_i64 = 0;
+  glGetQueryObjecti64v(query, GL_QUERY_RESULT_AVAILABLE, &stamp_i64);
+  CHECK(stamp_i64 == 1);
+  GLint64 global_stamp = 0;
+  glGetInteger64v(GL_TIMESTAMP, &global_stamp);
+  CHECK(global_stamp == 1234567000ll);
+  glQueryCounter(query, GL_SAMPLES_PASSED);
+  CHECK(glGetError() == GL_INVALID_ENUM);
+  glQueryCounter(0, GL_TIMESTAMP);
+  CHECK(glGetError() == GL_INVALID_VALUE);
+  glDeleteQueries(1, &query);
+
+  // Indexed 64-bit state: uniform and transform feedback buffer bindings, and the indexed blend state.
+  GLuint buffer = 0;
+  glGenBuffers(1, &buffer);
+  glBindBuffer(GL_UNIFORM_BUFFER, buffer);
+  glBufferData(GL_UNIFORM_BUFFER, 64, nullptr, GL_DYNAMIC_DRAW);
+  glBindBufferRange(GL_UNIFORM_BUFFER, 1, buffer, 8, 16);
+  GLint64 binding64 = 0, start64 = 0, size64 = 0;
+  glGetInteger64i_v(GL_UNIFORM_BUFFER_BINDING, 1, &binding64);
+  glGetInteger64i_v(GL_UNIFORM_BUFFER_START, 1, &start64);
+  glGetInteger64i_v(GL_UNIFORM_BUFFER_SIZE, 1, &size64);
+  CHECK(binding64 == static_cast<GLint64>(buffer) && start64 == 8 && size64 == 16);
+  GLint binding32 = 0, start32 = 0, size32 = 0;
+  glGetIntegeri_v(GL_UNIFORM_BUFFER_BINDING, 1, &binding32);
+  glGetIntegeri_v(GL_UNIFORM_BUFFER_START, 1, &start32);
+  glGetIntegeri_v(GL_UNIFORM_BUFFER_SIZE, 1, &size32);
+  CHECK(binding32 == static_cast<GLint>(buffer) && start32 == 8 && size32 == 16);
+  glBindBufferRange(GL_TRANSFORM_FEEDBACK_BUFFER, 2, buffer, 0, 32);
+  glGetInteger64i_v(GL_TRANSFORM_FEEDBACK_BUFFER_BINDING, 2, &binding64);
+  glGetInteger64i_v(GL_TRANSFORM_FEEDBACK_BUFFER_START, 2, &start64);
+  glGetInteger64i_v(GL_TRANSFORM_FEEDBACK_BUFFER_SIZE, 2, &size64);
+  CHECK(binding64 == static_cast<GLint64>(buffer) && start64 == 0 && size64 == 32);
+  glBlendFunci(1, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+  GLint blend_src = 0, blend_dst = 0;
+  glGetIntegeri_v(GL_BLEND_SRC_RGB, 1, &blend_src);
+  glGetIntegeri_v(GL_BLEND_DST_ALPHA, 1, &blend_dst);
+  CHECK(blend_src == GL_SRC_ALPHA && blend_dst == GL_ONE_MINUS_SRC_ALPHA);
+  glGetIntegeri_v(0x1234, 0, &blend_src);
+  CHECK(glGetError() == GL_INVALID_ENUM);
+  glGetInteger64i_v(GL_UNIFORM_BUFFER_START, 99, &start64);
+  CHECK(glGetError() == GL_INVALID_VALUE);
+  glDeleteBuffers(1, &buffer);
+
+  // Fragment data indices and dual-source blending.
+  const char* vs = "#version 330\nlayout(location=0) in vec2 pos;\nvoid main(){ gl_Position = vec4(pos, 0.0, 1.0); }\n";
+  const char* fs = "#version 330\nout vec4 a;\nout vec4 b;\nvoid main(){ a = vec4(1.0, 1.0, 1.0, 1.0); b = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+  GLuint p = build(vs, fs);
+  CHECK(p != 0);
+  glBindFragDataLocationIndexed(p, 0, 0, "a");
+  glBindFragDataLocationIndexed(p, 0, 1, "b");
+  glLinkProgram(p);
+  GLint ok = 0;
+  glGetProgramiv(p, GL_LINK_STATUS, &ok);
+  CHECK(ok == GL_TRUE);
+  CHECK(glGetFragDataIndex(p, "a") == 0 && glGetFragDataIndex(p, "b") == 1);
+  CHECK(glGetFragDataLocation(p, "a") == 0 && glGetFragDataLocation(p, "b") == 0);
+  CHECK(glGetProgramResourceLocationIndex(p, GL_PROGRAM_OUTPUT, "a") == 0 && glGetProgramResourceLocationIndex(p, GL_PROGRAM_OUTPUT, "b") == 1);
+  glBindFragDataLocationIndexed(p, 0, 2, "a");
+  CHECK(glGetError() == GL_INVALID_VALUE);
+  glBindFragDataLocationIndexed(p, 0, 0, "gl_FragColor");
+  CHECK(glGetError() == GL_INVALID_OPERATION);
+  glBindFragDataLocationIndexed(9999, 0, 0, "a");
+  CHECK(glGetError() == GL_INVALID_VALUE);
+  glGetFragDataIndex(9999, "a");
+  CHECK(glGetError() == GL_INVALID_VALUE);
+  GLint max_dual = 0;
+  glGetIntegerv(GL_MAX_DUAL_SOURCE_DRAW_BUFFERS, &max_dual);
+  CHECK(max_dual >= 1);
+  glUseProgram(p);
+  const float quad[] = {-1, -1, 1, -1, -1, 1, 1, -1, 1, 1, -1, 1};
+  glClearColor(0, 0, 0, 1);
+  glClear(GL_COLOR_BUFFER_BIT);
+  glEnable(GL_BLEND);
+  glBlendFunc(GL_SRC1_COLOR, GL_ZERO);
+  glEnableVertexAttribArray(0);
+  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, quad);
+  glDrawArrays(GL_TRIANGLES, 0, 6);
+  glDisableVertexAttribArray(0);
+  glDisable(GL_BLEND);
+  glBlendFunc(GL_ONE, GL_ZERO);
+  glUseProgram(0);
+  CHECK(near(pixel(30, 30), 255, 0, 0));
+  glDeleteProgram(p);
+  // An unlinked program and a non-output name.
+  p = glCreateProgram();
+  CHECK(glGetFragDataIndex(p, "a") == -1 && glGetError() == GL_INVALID_OPERATION);
+  glDeleteProgram(p);
+  p = build(vs, fs);
+  CHECK(glGetFragDataIndex(p, "missing") == -1);
+  glDeleteProgram(p);
+  CHECK(glGetError() == GL_NO_ERROR);
+}
+
 static void test_desktop_glsl() {
   Fixture f;
   const GLuint p = build("#version 120\nvarying vec4 tint;\nvoid main(){ gl_Position = gl_ModelViewProjectionMatrix * gl_Vertex; gl_FrontColor = gl_Color; tint = vec4(gl_MultiTexCoord0.xy, 0.0, 1.0); }\n",
@@ -3210,6 +3405,7 @@ int main() {
   test_glsl_program();
   test_sixteen_texture_units();
   test_gl3_commands();
+  test_gl33_packed_and_queries();
   test_desktop_glsl();
   test_several_shaders_per_stage();
   test_geometry_and_tessellation();

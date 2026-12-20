@@ -94,7 +94,7 @@ uint8_t logic_apply(uint32_t mode, uint8_t s, uint8_t d) {
   }
 }
 
-float blend_factor(uint32_t f, const float src[4], const float dst[4], const float cc[4], int comp, bool alpha_channel) {
+float blend_factor(uint32_t f, const float src[4], const float dst[4], const float cc[4], const float src1[4], int comp, bool alpha_channel) {
   switch (f) {
     case 0: return 0;
     case 1: return 1;
@@ -111,6 +111,10 @@ float blend_factor(uint32_t f, const float src[4], const float dst[4], const flo
     case 0x8002: return 1 - cc[alpha_channel ? 3 : comp];
     case 0x8003: return cc[3];
     case 0x8004: return 1 - cc[3];
+    case 0x88F9: return src1[alpha_channel ? 3 : comp];      // GL_SRC1_COLOR
+    case 0x88FA: return 1 - src1[alpha_channel ? 3 : comp];      // GL_ONE_MINUS_SRC1_COLOR
+    case 0x8589: return src1[3];      // GL_SRC1_ALPHA
+    case 0x88FB: return 1 - src1[3];      // GL_ONE_MINUS_SRC1_ALPHA
     default: return 1;
   }
 }
@@ -344,6 +348,7 @@ struct FragmentPipeline final : gpu::IFragmentSink {
   void write_colors(const gpu::Fragment& f, uint32_t x, uint32_t y) {
     const uint32_t* pr = fm.private_region();
     for (const ProgramObj::Output& o : p.outputs) {
+      if (o.index != 0) continue;      // index 1 is only the second blending source
       for (uint32_t bi = 0; bi < kMaxDrawBuffers; ++bi) {
         if (!t.color[bi]) continue;
         const bool target_for_output = p.frag_writes_all ? true : (static_cast<uint32_t>(o.location) == bi || (bi == 1 && t.is_default && o.location == 0));
@@ -380,15 +385,26 @@ struct FragmentPipeline final : gpu::IFragmentSink {
           } else {
             for (int k = 0; k < 4; ++k) dst[k] = u2f(raw[k]);
           }
+          // The second source of dual-source blending (the output bound with index 1 to this draw buffer).
+          float src1[4] = {0, 0, 0, 1};
+          for (const ProgramObj::Output& o1 : p.outputs) {
+            if (o1.index != 1 || o1.location != o.location) continue;
+            const uint32_t n = o1.type.rows;
+            for (uint32_t k = 0; k < 4; ++k) {
+              const uint32_t lane = k < n ? pr[o1.slot + k] : (k == 3 ? (o1.type.base == shader::Base::Float ? f2u(1.0f) : 1u) : 0u);
+              src1[k] = o1.type.base == shader::Base::Float ? u2f(lane) : static_cast<float>(static_cast<int32_t>(lane));
+            }
+            break;
+          }
           float res[4] = {src[0], src[1], src[2], src[3]};
           if (blend_on && !ds.logic_op) {
-            if (fi->store == Store::U8x4) for (int k = 0; k < 4; ++k) src[k] = clamp01(src[k]);
+            if (fi->store == Store::U8x4) for (int k = 0; k < 4; ++k) { src[k] = clamp01(src[k]); src1[k] = clamp01(src1[k]); }
             float out[4];
             for (int k = 0; k < 3; ++k) {
-              const float sf = blend_factor(sr, src, dst, c.blend_color_, k, false), df = blend_factor(dr, src, dst, c.blend_color_, k, false);
+              const float sf = blend_factor(sr, src, dst, c.blend_color_, src1, k, false), df = blend_factor(dr, src, dst, c.blend_color_, src1, k, false);
               out[k] = eq_rgb == 0x8007 ? (src[k] < dst[k] ? src[k] : dst[k]) : eq_rgb == 0x8008 ? (src[k] > dst[k] ? src[k] : dst[k]) : blend_op(eq_rgb, src[k] * sf, dst[k] * df);
             }
-            const float sfa = blend_factor(sa, src, dst, c.blend_color_, 3, true), dfa = blend_factor(da, src, dst, c.blend_color_, 3, true);
+            const float sfa = blend_factor(sa, src, dst, c.blend_color_, src1, 3, true), dfa = blend_factor(da, src, dst, c.blend_color_, src1, 3, true);
             out[3] = eq_a == 0x8007 ? (src[3] < dst[3] ? src[3] : dst[3]) : eq_a == 0x8008 ? (src[3] > dst[3] ? src[3] : dst[3]) : blend_op(eq_a, src[3] * sfa, dst[3] * dfa);
             for (int k = 0; k < 4; ++k) res[k] = out[k];
           }
@@ -439,7 +455,16 @@ void read_attrib(const VertexAttrib& at, const uint8_t* base, uint32_t comps, bo
     }
     for (int i = 0; i < 4; ++i) {
       if (want_int) out[i] = static_cast<uint32_t>(c[i]);
-      else if (at.normalized) out[i] = f2u(at.type == 0x8368 ? c[i] / (i == 3 ? 3.0f : 1023.0f) : (c[i] < 0 ? -1.0f : 1.0f) * 0 + c[i] / (i == 3 ? 1.0f : 511.0f));
+      else if (at.normalized) {
+        float f;
+        if (at.type == 0x8368) f = c[i] / (i == 3 ? 3.0f : 1023.0f);
+        else {
+          f = c[i] / (i == 3 ? 1.0f : 511.0f);
+          if (f < -1.0f) f = -1.0f;
+          else if (f > 1.0f) f = 1.0f;
+        }
+        out[i] = f2u(f);
+      }
       else out[i] = f2u(static_cast<float>(c[i]));
     }
     return;

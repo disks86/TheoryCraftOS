@@ -432,7 +432,7 @@ struct ProgramObj {
   List<UniquePointer<AttribInfo>> attribs;
   List<VaryingLink> links;
   List<uint32_t> vs_shared, fs_shared;
-  struct Bound { String name; int32_t loc; explicit Bound(allocators::IAllocator& a) : name(a), loc(0) {} };
+  struct Bound { String name; int32_t loc; int32_t index; explicit Bound(allocators::IAllocator& a) : name(a), loc(0), index(0) {} };
   List<UniquePointer<Bound>> bound_attribs;
   List<UniquePointer<Bound>> bound_outputs;      // glBindFragDataLocation: fragment outputs by name, used at the next link
   List<int32_t> block_bindings;        // per block of vs/fs (by index in the merged list)
@@ -454,7 +454,7 @@ struct ProgramObj {
   };
   List<UniquePointer<TfResource>> tf_resources;
   uint32_t nvar = 0;
-  struct Output { int32_t location; uint32_t slot; shader::Type type; };
+  struct Output { int32_t location; uint32_t slot; shader::Type type; uint8_t index; };
   List<Output> outputs;                // fragment outputs
   bool frag_writes_all = false;       // gl_FragColor broadcasts to every draw buffer (legacy)
   bool validate_ok = true;
@@ -583,6 +583,7 @@ struct Vao {
 struct QueryObj {
   uint32_t target = 0;
   uint64_t result = 0;
+  uint64_t start = 0;      // timestamp of GL_TIME_ELAPSED's begin, in nanoseconds
   bool active = false, ended = false;
 };
 
@@ -897,7 +898,7 @@ class GlContext final : public shader::ITextureHost {
   StringView program_log(uint32_t id);
   void bind_attrib_location(uint32_t program, uint32_t index, StringView name);
   // glBindFragDataLocation (desktop GL 3.0): the colour number a fragment output without layout(location) gets at the next link.
-  void bind_frag_data_location(uint32_t program, uint32_t color, StringView name);
+  void bind_frag_data_location(uint32_t program, uint32_t color, StringView name, uint32_t index = 0);
   int32_t get_attrib_location(uint32_t program, StringView name);
   uint32_t attached_shaders(uint32_t program, uint32_t* out, uint32_t max);
   void release_if_unattached(uint32_t shader);
@@ -912,6 +913,7 @@ class GlContext final : public shader::ITextureHost {
   uint32_t get_uniform_block_index(uint32_t program, StringView name);
   void uniform_block_binding(uint32_t program, uint32_t block, uint32_t binding);
   int32_t get_frag_data_location(uint32_t program, StringView name);
+  int32_t get_frag_data_index(uint32_t program, StringView name);
   void framebuffer_texture_layered(uint32_t target, uint32_t attachment, uint32_t tex, int32_t level);
   uint32_t uniform_block_count(uint32_t program) const;
   bool uniform_block_info(uint32_t program, uint32_t block, uint32_t pname, double* out);
@@ -974,7 +976,8 @@ class GlContext final : public shader::ITextureHost {
   // `index`: the vertex stream of a primitive query (glBeginQueryIndexed); 0 for the others.
   void begin_query(uint32_t target, uint32_t id, uint32_t index = 0);
   void end_query(uint32_t target, uint32_t index = 0);
-  bool query_result(uint32_t id, uint32_t pname, double* out);
+  void query_counter(uint32_t id, uint32_t target);
+  bool query_result(uint32_t id, uint32_t pname, uint64_t* out);
   uint32_t current_query(uint32_t target, uint32_t index = 0) const;
 
   // --- misc queries

@@ -1334,8 +1334,10 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc) {
   limits.colors = al.image_colors ? al.image_colors : 1;
   TgsiStages stages;
   List<TgsiOutput> outputs(a_);
-  for (const ProgramObj::Output& o : p.outputs)
+  for (const ProgramObj::Output& o : p.outputs) {
+    if (o.index != 0) return false;      // dual-source blending output: the CPU draws it
     if (!outputs.push_back(TgsiOutput{o.slot, o.location})) [[unlikely]] return false;
+  }
   stages.outputs = outputs.view();
   stages.gs = p.extra[kStageGeometry] ? p.extra[kStageGeometry]->module.get() : nullptr;
   stages.tcs = p.extra[kStageTessControl] ? p.extra[kStageTessControl]->module.get() : nullptr;

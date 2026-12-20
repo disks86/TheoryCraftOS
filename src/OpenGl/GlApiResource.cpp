@@ -169,9 +169,9 @@ bool GlApi::resource_at(uint32_t object, uint32_t iface, uint32_t index, Resourc
       out->type = gl_.uniform_gl_type(g->type.element());
       out->array_size = g->type.array ? g->type.array : 1;
       out->location = g->location >= 0 ? g->location : 0;
-      for (const webgl::ProgramObj::Output& o : p->outputs)
-        if (o.slot == g->slot) { out->location = o.location; break; }
       out->location_index = 0;
+      for (const webgl::ProgramObj::Output& o : p->outputs)
+        if (o.slot == g->slot) { out->location = o.location; out->location_index = o.index; break; }
       out->stages = kFragment;
       return true;
     }
@@ -381,6 +381,18 @@ uint64_t GlApi::glGetProgramResourceLocationIndex(GLuint program, GLenum program
 // GL 3.0's query of the same: a fragment output's location.
 uint64_t GlApi::glGetFragDataLocation(GLuint program, UserPtr name) {
   return glGetProgramResourceLocation(program, GL_PROGRAM_OUTPUT, name);
+}
+
+// GL 3.3: the fragment output's dual-source blending index (0 or 1), or -1.
+uint64_t GlApi::glGetFragDataIndex(GLuint program, UserPtr name) {
+  const uint64_t none = static_cast<uint64_t>(-1);
+  const uint32_t object = program_object(program);
+  if (!object) { error(GL_INVALID_VALUE); return none; }
+  const webgl::ProgramObj* p = gl_.program(object);
+  if (!p || !p->linked) { error(GL_INVALID_OPERATION); return none; }
+  String want(a_);
+  if (!read_string(name, -1, &want)) { error(GL_INVALID_VALUE); return none; }
+  return static_cast<uint64_t>(static_cast<int64_t>(gl_.get_frag_data_index(object, want.view())));
 }
 
 }  // namespace opengl

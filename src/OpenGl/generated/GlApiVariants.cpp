@@ -35,6 +35,10 @@ void GlApi::glColor4ui(GLuint red, GLuint green, GLuint blue, GLuint alpha) { se
 void GlApi::glColor4uiv(ArrayView<const GLuint> v) { set_color(static_cast<float>(v[0] / 4294967295.0), static_cast<float>(v[1] / 4294967295.0), static_cast<float>(v[2] / 4294967295.0), static_cast<float>(v[3] / 4294967295.0)); }
 void GlApi::glColor4us(GLushort red, GLushort green, GLushort blue, GLushort alpha) { set_color(static_cast<float>(red) / 65535.0f, static_cast<float>(green) / 65535.0f, static_cast<float>(blue) / 65535.0f, static_cast<float>(alpha) / 65535.0f); }
 void GlApi::glColor4usv(ArrayView<const GLushort> v) { set_color(static_cast<float>(v[0]) / 65535.0f, static_cast<float>(v[1]) / 65535.0f, static_cast<float>(v[2]) / 65535.0f, static_cast<float>(v[3]) / 65535.0f); }
+void GlApi::glColorP3ui(GLenum type, GLuint color) { packed_color(3, type, color); }
+void GlApi::glColorP3uiv(GLenum type, ArrayView<const GLuint> color) { packed_color(3, type, color[0]); }
+void GlApi::glColorP4ui(GLenum type, GLuint color) { packed_color(4, type, color); }
+void GlApi::glColorP4uiv(GLenum type, ArrayView<const GLuint> color) { packed_color(4, type, color[0]); }
 void GlApi::glEdgeFlag(GLboolean flag) { set_edge(flag != 0); }
 void GlApi::glEdgeFlagv(ArrayView<const GLboolean> flag) { set_edge(flag[0] != 0); }
 void GlApi::glEvalCoord1d(GLdouble u) { eval_coord1(static_cast<float>(u)); }
@@ -91,6 +95,14 @@ void GlApi::glMultiTexCoord4i(GLenum target, GLint s, GLint t, GLint r, GLint q)
 void GlApi::glMultiTexCoord4iv(GLenum target, ArrayView<const GLint> v) { set_texcoord(target - 0x84C0u, static_cast<float>(v[0]), static_cast<float>(v[1]), static_cast<float>(v[2]), static_cast<float>(v[3])); }
 void GlApi::glMultiTexCoord4s(GLenum target, GLshort s, GLshort t, GLshort r, GLshort q) { set_texcoord(target - 0x84C0u, static_cast<float>(s), static_cast<float>(t), static_cast<float>(r), static_cast<float>(q)); }
 void GlApi::glMultiTexCoord4sv(GLenum target, ArrayView<const GLshort> v) { set_texcoord(target - 0x84C0u, static_cast<float>(v[0]), static_cast<float>(v[1]), static_cast<float>(v[2]), static_cast<float>(v[3])); }
+void GlApi::glMultiTexCoordP1ui(GLenum texture, GLenum type, GLuint coords) { packed_texcoord(texture - 0x84C0u, 1, type, coords); }
+void GlApi::glMultiTexCoordP1uiv(GLenum texture, GLenum type, ArrayView<const GLuint> coords) { packed_texcoord(texture - 0x84C0u, 1, type, coords[0]); }
+void GlApi::glMultiTexCoordP2ui(GLenum texture, GLenum type, GLuint coords) { packed_texcoord(texture - 0x84C0u, 2, type, coords); }
+void GlApi::glMultiTexCoordP2uiv(GLenum texture, GLenum type, ArrayView<const GLuint> coords) { packed_texcoord(texture - 0x84C0u, 2, type, coords[0]); }
+void GlApi::glMultiTexCoordP3ui(GLenum texture, GLenum type, GLuint coords) { packed_texcoord(texture - 0x84C0u, 3, type, coords); }
+void GlApi::glMultiTexCoordP3uiv(GLenum texture, GLenum type, ArrayView<const GLuint> coords) { packed_texcoord(texture - 0x84C0u, 3, type, coords[0]); }
+void GlApi::glMultiTexCoordP4ui(GLenum texture, GLenum type, GLuint coords) { packed_texcoord(texture - 0x84C0u, 4, type, coords); }
+void GlApi::glMultiTexCoordP4uiv(GLenum texture, GLenum type, ArrayView<const GLuint> coords) { packed_texcoord(texture - 0x84C0u, 4, type, coords[0]); }
 void GlApi::glNormal3b(GLbyte nx, GLbyte ny, GLbyte nz) { set_normal(static_cast<float>(2 * nx + 1) / 255.0f, static_cast<float>(2 * ny + 1) / 255.0f, static_cast<float>(2 * nz + 1) / 255.0f); }
 void GlApi::glNormal3bv(ArrayView<const GLbyte> v) { set_normal(static_cast<float>(2 * v[0] + 1) / 255.0f, static_cast<float>(2 * v[1] + 1) / 255.0f, static_cast<float>(2 * v[2] + 1) / 255.0f); }
 void GlApi::glNormal3d(GLdouble nx, GLdouble ny, GLdouble nz) { set_normal(static_cast<float>(nx), static_cast<float>(ny), static_cast<float>(nz)); }
@@ -101,6 +113,8 @@ void GlApi::glNormal3i(GLint nx, GLint ny, GLint nz) { set_normal(static_cast<fl
 void GlApi::glNormal3iv(ArrayView<const GLint> v) { set_normal(static_cast<float>((2.0 * v[0] + 1.0) / 4294967295.0), static_cast<float>((2.0 * v[1] + 1.0) / 4294967295.0), static_cast<float>((2.0 * v[2] + 1.0) / 4294967295.0)); }
 void GlApi::glNormal3s(GLshort nx, GLshort ny, GLshort nz) { set_normal(static_cast<float>(2 * nx + 1) / 65535.0f, static_cast<float>(2 * ny + 1) / 65535.0f, static_cast<float>(2 * nz + 1) / 65535.0f); }
 void GlApi::glNormal3sv(ArrayView<const GLshort> v) { set_normal(static_cast<float>(2 * v[0] + 1) / 65535.0f, static_cast<float>(2 * v[1] + 1) / 65535.0f, static_cast<float>(2 * v[2] + 1) / 65535.0f); }
+void GlApi::glNormalP3ui(GLenum type, GLuint coords) { packed_normal(type, coords); }
+void GlApi::glNormalP3uiv(GLenum type, ArrayView<const GLuint> coords) { packed_normal(type, coords[0]); }
 void GlApi::glProgramUniform1dv(GLuint program, GLint location, GLsizei count, UserPtr value) { const uint32_t saved = begin_program_uniform(program); uniform_values(location, 'f', 1, 1, count, value, false, true); end_program_uniform(saved); }
 void GlApi::glProgramUniform1f(GLuint program, GLint location, GLfloat v0) { const uint32_t lanes[1] = {__builtin_bit_cast(uint32_t, v0)}; const uint32_t saved = begin_program_uniform(program); uniform_scalars(location, 'f', 1, lanes); end_program_uniform(saved); }
 void GlApi::glProgramUniform1fv(GLuint program, GLint location, GLsizei count, UserPtr value) { const uint32_t saved = begin_program_uniform(program); uniform_values(location, 'f', 1, 1, count, value, false, false); end_program_uniform(saved); }
@@ -195,6 +209,8 @@ void GlApi::glSecondaryColor3ui(GLuint red, GLuint green, GLuint blue) { set_sec
 void GlApi::glSecondaryColor3uiv(ArrayView<const GLuint> v) { set_secondary(static_cast<float>(v[0] / 4294967295.0), static_cast<float>(v[1] / 4294967295.0), static_cast<float>(v[2] / 4294967295.0)); }
 void GlApi::glSecondaryColor3us(GLushort red, GLushort green, GLushort blue) { set_secondary(static_cast<float>(red) / 65535.0f, static_cast<float>(green) / 65535.0f, static_cast<float>(blue) / 65535.0f); }
 void GlApi::glSecondaryColor3usv(ArrayView<const GLushort> v) { set_secondary(static_cast<float>(v[0]) / 65535.0f, static_cast<float>(v[1]) / 65535.0f, static_cast<float>(v[2]) / 65535.0f); }
+void GlApi::glSecondaryColorP3ui(GLenum type, GLuint color) { packed_secondary_color(type, color); }
+void GlApi::glSecondaryColorP3uiv(GLenum type, ArrayView<const GLuint> color) { packed_secondary_color(type, color[0]); }
 void GlApi::glTexCoord1d(GLdouble s) { set_texcoord(0, static_cast<float>(s), 0.0f, 0.0f, 1.0f); }
 void GlApi::glTexCoord1dv(ArrayView<const GLdouble> v) { set_texcoord(0, static_cast<float>(v[0]), 0.0f, 0.0f, 1.0f); }
 void GlApi::glTexCoord1f(GLfloat s) { set_texcoord(0, static_cast<float>(s), 0.0f, 0.0f, 1.0f); }
@@ -227,6 +243,14 @@ void GlApi::glTexCoord4i(GLint s, GLint t, GLint r, GLint q) { set_texcoord(0, s
 void GlApi::glTexCoord4iv(ArrayView<const GLint> v) { set_texcoord(0, static_cast<float>(v[0]), static_cast<float>(v[1]), static_cast<float>(v[2]), static_cast<float>(v[3])); }
 void GlApi::glTexCoord4s(GLshort s, GLshort t, GLshort r, GLshort q) { set_texcoord(0, static_cast<float>(s), static_cast<float>(t), static_cast<float>(r), static_cast<float>(q)); }
 void GlApi::glTexCoord4sv(ArrayView<const GLshort> v) { set_texcoord(0, static_cast<float>(v[0]), static_cast<float>(v[1]), static_cast<float>(v[2]), static_cast<float>(v[3])); }
+void GlApi::glTexCoordP1ui(GLenum type, GLuint coords) { packed_texcoord(0, 1, type, coords); }
+void GlApi::glTexCoordP1uiv(GLenum type, ArrayView<const GLuint> coords) { packed_texcoord(0, 1, type, coords[0]); }
+void GlApi::glTexCoordP2ui(GLenum type, GLuint coords) { packed_texcoord(0, 2, type, coords); }
+void GlApi::glTexCoordP2uiv(GLenum type, ArrayView<const GLuint> coords) { packed_texcoord(0, 2, type, coords[0]); }
+void GlApi::glTexCoordP3ui(GLenum type, GLuint coords) { packed_texcoord(0, 3, type, coords); }
+void GlApi::glTexCoordP3uiv(GLenum type, ArrayView<const GLuint> coords) { packed_texcoord(0, 3, type, coords[0]); }
+void GlApi::glTexCoordP4ui(GLenum type, GLuint coords) { packed_texcoord(0, 4, type, coords); }
+void GlApi::glTexCoordP4uiv(GLenum type, ArrayView<const GLuint> coords) { packed_texcoord(0, 4, type, coords[0]); }
 void GlApi::glUniform1dv(GLint location, GLsizei count, UserPtr value) { uniform_values(location, 'f', 1, 1, count, value, false, true); }
 void GlApi::glUniform1f(GLint location, GLfloat v0) { const uint32_t lanes[1] = {__builtin_bit_cast(uint32_t, v0)}; uniform_scalars(location, 'f', 1, lanes); }
 void GlApi::glUniform1fv(GLint location, GLsizei count, UserPtr value) { uniform_values(location, 'f', 1, 1, count, value, false, false); }
@@ -361,6 +385,20 @@ void GlApi::glVertexAttribL3d(GLuint index, GLdouble x, GLdouble y, GLdouble z) 
 void GlApi::glVertexAttribL3dv(GLuint index, ArrayView<const GLdouble> v) { set_attrib_double(index, v[0], v[1], v[2], 1.0); }
 void GlApi::glVertexAttribL4d(GLuint index, GLdouble x, GLdouble y, GLdouble z, GLdouble w) { set_attrib_double(index, x, y, z, w); }
 void GlApi::glVertexAttribL4dv(GLuint index, ArrayView<const GLdouble> v) { set_attrib_double(index, v[0], v[1], v[2], v[3]); }
+void GlApi::glVertexAttribP1ui(GLuint index, GLenum type, GLboolean normalized, GLuint value) { packed_attrib(index, 1, type, normalized, value); }
+void GlApi::glVertexAttribP1uiv(GLuint index, GLenum type, GLboolean normalized, ArrayView<const GLuint> value) { packed_attrib(index, 1, type, normalized, value[0]); }
+void GlApi::glVertexAttribP2ui(GLuint index, GLenum type, GLboolean normalized, GLuint value) { packed_attrib(index, 2, type, normalized, value); }
+void GlApi::glVertexAttribP2uiv(GLuint index, GLenum type, GLboolean normalized, ArrayView<const GLuint> value) { packed_attrib(index, 2, type, normalized, value[0]); }
+void GlApi::glVertexAttribP3ui(GLuint index, GLenum type, GLboolean normalized, GLuint value) { packed_attrib(index, 3, type, normalized, value); }
+void GlApi::glVertexAttribP3uiv(GLuint index, GLenum type, GLboolean normalized, ArrayView<const GLuint> value) { packed_attrib(index, 3, type, normalized, value[0]); }
+void GlApi::glVertexAttribP4ui(GLuint index, GLenum type, GLboolean normalized, GLuint value) { packed_attrib(index, 4, type, normalized, value); }
+void GlApi::glVertexAttribP4uiv(GLuint index, GLenum type, GLboolean normalized, ArrayView<const GLuint> value) { packed_attrib(index, 4, type, normalized, value[0]); }
+void GlApi::glVertexP2ui(GLenum type, GLuint value) { packed_vertex(2, type, value); }
+void GlApi::glVertexP2uiv(GLenum type, ArrayView<const GLuint> value) { packed_vertex(2, type, value[0]); }
+void GlApi::glVertexP3ui(GLenum type, GLuint value) { packed_vertex(3, type, value); }
+void GlApi::glVertexP3uiv(GLenum type, ArrayView<const GLuint> value) { packed_vertex(3, type, value[0]); }
+void GlApi::glVertexP4ui(GLenum type, GLuint value) { packed_vertex(4, type, value); }
+void GlApi::glVertexP4uiv(GLenum type, ArrayView<const GLuint> value) { packed_vertex(4, type, value[0]); }
 void GlApi::glWindowPos2d(GLdouble x, GLdouble y) { window_pos(static_cast<float>(x), static_cast<float>(y), 0.0f); }
 void GlApi::glWindowPos2dv(ArrayView<const GLdouble> v) { window_pos(static_cast<float>(v[0]), static_cast<float>(v[1]), 0.0f); }
 void GlApi::glWindowPos2f(GLfloat x, GLfloat y) { window_pos(static_cast<float>(x), static_cast<float>(y), 0.0f); }

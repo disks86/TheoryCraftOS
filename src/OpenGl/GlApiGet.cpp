@@ -21,6 +21,7 @@
 #include "OpenGl/GlApi.hpp"
 #include "OpenGl/GlSurface.hpp"
 #include "OpenGl/generated/GlEnums.inc"
+#include "Kernel/Delay.hpp"
 
 namespace opengl {
 
@@ -31,14 +32,14 @@ const char* const kExtensions[] = {
     "GL_ARB_shadow", "GL_ARB_point_parameters", "GL_ARB_point_sprite", "GL_ARB_occlusion_query", "GL_ARB_occlusion_query2", "GL_ARB_vertex_array_object", "GL_ARB_framebuffer_object", "GL_ARB_map_buffer_range",
     "GL_ARB_copy_buffer", "GL_ARB_draw_elements_base_vertex", "GL_ARB_draw_instanced", "GL_ARB_instanced_arrays", "GL_ARB_base_instance", "GL_ARB_sampler_objects", "GL_ARB_buffer_storage", "GL_ARB_texture_storage",
     "GL_ARB_uniform_buffer_object", "GL_ARB_program_interface_query", "GL_ARB_tessellation_shader", "GL_ARB_texture_non_power_of_two", "GL_ARB_texture_rectangle", "GL_ARB_texture_compression", "GL_ARB_texture_float", "GL_ARB_texture_rg", "GL_ARB_half_float_pixel", "GL_ARB_half_float_vertex",
-    "GL_ARB_seamless_cube_map", "GL_ARB_explicit_attrib_location", "GL_ARB_provoking_vertex", "GL_ARB_draw_buffers", "GL_ARB_draw_buffers_blend", "GL_ARB_blend_func_extended_unavailable_placeholder",
+    "GL_ARB_seamless_cube_map", "GL_ARB_explicit_attrib_location", "GL_ARB_provoking_vertex", "GL_ARB_draw_buffers", "GL_ARB_draw_buffers_blend", "GL_ARB_blend_func_extended",
     "GL_EXT_abgr", "GL_EXT_bgra", "GL_EXT_blend_color", "GL_EXT_blend_minmax", "GL_EXT_blend_subtract", "GL_EXT_blend_func_separate", "GL_EXT_draw_range_elements", "GL_EXT_multi_draw_arrays", "GL_EXT_packed_pixels",
     "GL_EXT_packed_depth_stencil", "GL_EXT_rescale_normal", "GL_EXT_secondary_color", "GL_EXT_separate_specular_color", "GL_EXT_stencil_wrap", "GL_EXT_texture_edge_clamp", "GL_EXT_texture3D", "GL_EXT_texture_env_add", "GL_EXT_texture_env_combine",
     "GL_EXT_texture_filter_anisotropic", "GL_EXT_texture_compression_s3tc", "GL_EXT_texture_sRGB", "GL_EXT_framebuffer_object", "GL_EXT_framebuffer_blit", "GL_EXT_vertex_array", "GL_EXT_fog_coord", "GL_EXT_polygon_offset", "GL_EXT_texture_object",
     "GL_NV_blend_square", "GL_SGIS_generate_mipmap", "GL_SGIS_texture_edge_clamp", "GL_SGIS_texture_lod", "GL_IBM_texture_mirrored_repeat"};
 constexpr uint32_t kExtensionCount = sizeof(kExtensions) / sizeof(kExtensions[0]) - 0;
 
-bool real_extension(const char* e) { return StringView(e) != StringView("GL_ARB_blend_func_extended_unavailable_placeholder"); }
+bool real_extension(const char* e) { return StringView(e) != StringView("GL_ARB_blend_func_extended"); }
 // What an OpenGL ES context (EGL) reports: the ES names of what the engine does beyond ES 3.0's core.
 const char* const kEsExtensions[] = {
     "GL_OES_element_index_uint", "GL_OES_texture_npot", "GL_OES_rgb8_rgba8", "GL_OES_depth24", "GL_OES_packed_depth_stencil", "GL_OES_depth_texture", "GL_OES_standard_derivatives",
@@ -407,8 +408,8 @@ bool GlApi::get_values(uint32_t pname, double* out, uint32_t* count, uint32_t* k
     case GL_MAP2_GRID_SEGMENTS: out[0] = fx_.grid2_n; out[1] = fx_.grid2_m; *count = 2; return true;
     case GL_PRIMITIVE_RESTART_INDEX: return one(gl_.desktop.restart_index);
     case GL_PROVOKING_VERTEX: return one(gl_.desktop.first_vertex_convention ? GL_FIRST_VERTEX_CONVENTION : GL_LAST_VERTEX_CONVENTION);
-    case GL_MAX_DUAL_SOURCE_DRAW_BUFFERS: return one(0);
-    case GL_TIMESTAMP: return one(0);
+    case GL_MAX_DUAL_SOURCE_DRAW_BUFFERS: return one(1);
+    case GL_TIMESTAMP: return one(static_cast<double>(hardware::uptime_us() * 1000ull));
     default: break;
   }
   bool enabled = false;
@@ -443,6 +444,11 @@ void GlApi::glGetIntegerv(GLenum pname, UserPtr data) {
   write_values(data, out, n);
 }
 void GlApi::glGetInteger64v(GLenum pname, UserPtr data) {
+  if (pname == GL_TIMESTAMP) {
+    const uint64_t t = hardware::uptime_us() * 1000ull;
+    write_values(data, &t, 1);
+    return;
+  }
   double v[16];
   uint32_t n = 0, kind = 0;
   if (!get_values(pname, v, &n, &kind)) return;
@@ -464,15 +470,57 @@ void GlApi::glGetDoublev(GLenum pname, UserPtr data) {
   if (!get_values(pname, v, &n, &kind)) return;
   write_values(data, v, n);
 }
-void GlApi::glGetIntegeri_v(GLenum target, GLuint index, UserPtr data) {
-  int32_t out = 0;
+// The indexed state glGetIntegeri_v and glGetInteger64i_v read.
+bool GlApi::get_indexed_values(uint32_t target, uint32_t index, uint64_t* out, uint32_t* count) {
+  *count = 1;
+  const auto buffer_binding = [&](const webgl::BufferBinding& b, uint32_t which) {
+    out[0] = which == 0 ? group_->buffers.name_of(b.buffer) : (which == 1 ? b.offset : b.size);
+  };
   switch (target) {
-    case GL_UNIFORM_BUFFER_BINDING: if (index >= webgl::kMaxUniformBindings) { error(GL_INVALID_VALUE); return; } out = static_cast<int32_t>(group_->buffers.name_of(gl_.ubo_bindings_[index].buffer)); break;
-    case GL_UNIFORM_BUFFER_START: if (index >= webgl::kMaxUniformBindings) { error(GL_INVALID_VALUE); return; } out = static_cast<int32_t>(gl_.ubo_bindings_[index].offset); break;
-    case GL_UNIFORM_BUFFER_SIZE: if (index >= webgl::kMaxUniformBindings) { error(GL_INVALID_VALUE); return; } out = static_cast<int32_t>(gl_.ubo_bindings_[index].size); break;
-    default: error(GL_INVALID_ENUM); return;
+    case GL_UNIFORM_BUFFER_BINDING: case GL_UNIFORM_BUFFER_START: case GL_UNIFORM_BUFFER_SIZE:
+      if (index >= webgl::kMaxUniformBindings) { error(GL_INVALID_VALUE); return false; }
+      buffer_binding(gl_.ubo_bindings_[index], target == GL_UNIFORM_BUFFER_BINDING ? 0 : (target == GL_UNIFORM_BUFFER_START ? 1 : 2));
+      return true;
+    case GL_TRANSFORM_FEEDBACK_BUFFER_BINDING: case GL_TRANSFORM_FEEDBACK_BUFFER_START: case GL_TRANSFORM_FEEDBACK_BUFFER_SIZE:
+      if (index >= 4) { error(GL_INVALID_VALUE); return false; }
+      buffer_binding(gl_.tf_bindings_[index], target == GL_TRANSFORM_FEEDBACK_BUFFER_BINDING ? 0 : (target == GL_TRANSFORM_FEEDBACK_BUFFER_START ? 1 : 2));
+      return true;
+    case GL_BLEND_SRC_RGB: case GL_BLEND_SRC_ALPHA: case GL_BLEND_DST_RGB: case GL_BLEND_DST_ALPHA: case GL_BLEND_EQUATION_RGB: case GL_BLEND_EQUATION_ALPHA: {
+      if (index >= webgl::kMaxDrawBuffers) { error(GL_INVALID_VALUE); return false; }
+      const webgl::DesktopState::BufferBlend& b = gl_.desktop.blend[index];
+      if (target == GL_BLEND_SRC_RGB) out[0] = gl_.desktop.per_buffer_blend ? b.sr : (index == 0 ? gl_.blend_sr_ : b.sr);
+      else if (target == GL_BLEND_SRC_ALPHA) out[0] = gl_.desktop.per_buffer_blend ? b.sa : (index == 0 ? gl_.blend_sa_ : b.sa);
+      else if (target == GL_BLEND_DST_RGB) out[0] = gl_.desktop.per_buffer_blend ? b.dr : (index == 0 ? gl_.blend_dr_ : b.dr);
+      else if (target == GL_BLEND_DST_ALPHA) out[0] = gl_.desktop.per_buffer_blend ? b.da : (index == 0 ? gl_.blend_da_ : b.da);
+      else if (target == GL_BLEND_EQUATION_RGB) out[0] = gl_.desktop.per_buffer_blend ? b.eq_rgb : (index == 0 ? gl_.blend_eq_rgb_ : b.eq_rgb);
+      else out[0] = gl_.desktop.per_buffer_blend ? b.eq_a : (index == 0 ? gl_.blend_eq_a_ : b.eq_a);
+      return true;
+    }
+    case GL_COLOR_WRITEMASK: {
+      if (index >= webgl::kMaxDrawBuffers) { error(GL_INVALID_VALUE); return false; }
+      const uint8_t m = gl_.desktop.color_mask[index];
+      *count = 4;
+      for (int k = 0; k < 4; ++k) out[k] = (m >> k) & 1;
+      return true;
+    }
+    default: error(GL_INVALID_ENUM); return false;
   }
-  write_values(data, &out, 1);
+}
+void GlApi::glGetIntegeri_v(GLenum target, GLuint index, UserPtr data) {
+  uint64_t v[4] = {};
+  uint32_t n = 0;
+  if (!get_indexed_values(target, index, v, &n)) return;
+  int32_t out[4] = {};
+  for (uint32_t i = 0; i < n; ++i) out[i] = static_cast<int32_t>(v[i]);
+  write_values(data, out, n);
+}
+void GlApi::glGetInteger64i_v(GLenum target, GLuint index, UserPtr data) {
+  uint64_t v[4] = {};
+  uint32_t n = 0;
+  if (!get_indexed_values(target, index, v, &n)) return;
+  int64_t out[4] = {};
+  for (uint32_t i = 0; i < n; ++i) out[i] = static_cast<int64_t>(v[i]);
+  write_values(data, out, n);
 }
 void GlApi::glGetBooleani_v(GLenum target, GLuint index, UserPtr data) {
   if (target == GL_COLOR_WRITEMASK && index < webgl::kMaxDrawBuffers) {

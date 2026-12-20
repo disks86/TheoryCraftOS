@@ -197,6 +197,15 @@ void GlApi::glBindFragDataLocation(GLuint program, GLuint color, UserPtr name) {
   if (!read_string(name, -1, &s)) { error(GL_INVALID_VALUE); return; }
   gl_.bind_frag_data_location(p, color, s.view());
 }
+// GL 3.3: like glBindFragDataLocation, with the output's dual-source blending index (0 or 1).
+void GlApi::glBindFragDataLocationIndexed(GLuint program, GLuint colorNumber, GLuint index, UserPtr name) {
+  const uint32_t p = program_object(program);
+  if (!p) { error(GL_INVALID_VALUE); return; }
+  if (colorNumber >= webgl::kMaxDrawBuffers || index > 1) { error(GL_INVALID_VALUE); return; }
+  String s(a_);
+  if (!read_string(name, -1, &s)) { error(GL_INVALID_VALUE); return; }
+  gl_.bind_frag_data_location(p, colorNumber, s.view(), index);
+}
 uint64_t GlApi::glGetAttribLocation(GLuint program, UserPtr name) {
   const uint32_t p = program_object(program);
   if (!p) { error(GL_INVALID_VALUE); return static_cast<uint64_t>(-1); }

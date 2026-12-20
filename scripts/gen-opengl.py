@@ -309,6 +309,28 @@ def variant_body(c):
     m = re.match(r"^glEvalCoord2(d|f)v?$", n)
     if m:
         return "eval_coord2(%s)" % ", ".join(as_float(x) for x in values_of(c))
+    # Packed vertex commands (GL 3.3): the packed unsigned integer holds 1..4 normalised components.
+    m = re.match(r"^glVertexP([234])(?:ui|uiv)$", n)
+    if m:
+        return "packed_vertex(%s, %s, %s)" % (m.group(1), c.params[0].name, values_of(c, 1)[-1])
+    m = re.match(r"^glColorP([34])(?:ui|uiv)$", n)
+    if m:
+        return "packed_color(%s, %s, %s)" % (m.group(1), c.params[0].name, values_of(c, 1)[-1])
+    m = re.match(r"^glSecondaryColorP3(?:ui|uiv)$", n)
+    if m:
+        return "packed_secondary_color(%s, %s)" % (c.params[0].name, values_of(c, 1)[-1])
+    m = re.match(r"^glNormalP3(?:ui|uiv)$", n)
+    if m:
+        return "packed_normal(%s, %s)" % (c.params[0].name, values_of(c, 1)[-1])
+    m = re.match(r"^glTexCoordP([1234])(?:ui|uiv)$", n)
+    if m:
+        return "packed_texcoord(0, %s, %s, %s)" % (m.group(1), c.params[0].name, values_of(c, 1)[-1])
+    m = re.match(r"^glMultiTexCoordP([1234])(?:ui|uiv)$", n)
+    if m:
+        return "packed_texcoord(%s - 0x84C0u, %s, %s, %s)" % (c.params[0].name, m.group(1), c.params[1].name, values_of(c, 2)[-1])
+    m = re.match(r"^glVertexAttribP([1234])(?:ui|uiv)$", n)
+    if m:
+        return "packed_attrib(%s, %s, %s, %s, %s)" % (c.params[0].name, m.group(1), c.params[1].name, c.params[2].name, values_of(c, 3)[-1])
     m = re.match(r"^glVertexAttrib([1234])(d|f|s)v?$", n)
     if m:
         v = [as_float(x) for x in values_of(c, 1)]

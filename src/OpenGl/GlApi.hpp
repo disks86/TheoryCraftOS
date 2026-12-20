@@ -249,6 +249,13 @@ class GlApi {
   void set_attrib(uint32_t index, float x, float y, float z, float w);
   void set_attrib_int(uint32_t index, int32_t x, int32_t y, int32_t z, int32_t w, bool is_unsigned);
   void set_attrib_double(uint32_t index, double x, double y, double z, double w);
+  // Packed vertex commands (GlApiPacked.cpp): validate the packed type and unpack its components.
+  void packed_vertex(uint32_t comps, GLenum type, GLuint value);
+  void packed_color(uint32_t comps, GLenum type, GLuint value);
+  void packed_secondary_color(GLenum type, GLuint value);
+  void packed_normal(GLenum type, GLuint value);
+  void packed_texcoord(uint32_t unit, uint32_t comps, GLenum type, GLuint value);
+  void packed_attrib(uint32_t index, uint32_t comps, GLenum type, GLboolean normalized, GLuint value);
   void raster_pos(float x, float y, float z, float w);
   void window_pos(float x, float y, float z);
   void rect(float x1, float y1, float x2, float y2);
@@ -423,7 +430,8 @@ class GlApi {
 
   // Other
   void map_get(uint32_t target, uint32_t query, UserPtr at, uint32_t kind);
-  void query_result_get(uint32_t id, uint32_t pname, uint64_t* out);
+  bool query_result_get(uint32_t id, uint32_t pname, uint64_t* out);
+  bool get_indexed_values(uint32_t target, uint32_t index, uint64_t* out, uint32_t* count);
   bool ensure_feedback();
   uint32_t name_stack_depth() const;
   uint32_t feedback_capacity() const;

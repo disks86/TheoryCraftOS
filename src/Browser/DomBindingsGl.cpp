@@ -674,8 +674,8 @@ NATIVE(gl_call) {
     case op_beginQuery: gl.begin_query(a.u32(0), a.u32(1)); break;
     case op_endQuery: gl.end_query(a.u32(0)); break;
     case op_getQueryParameter: {
-      double d;
-      if (gl.query_result(a.u32(0), a.u32(1), &d)) *result = num_value(d);
+      uint64_t d = 0;
+      if (gl.query_result(a.u32(0), a.u32(1), &d)) *result = num_value(static_cast<double>(d));
       break;
     }
     case op_getQuery: *result = num_value(gl.current_query(a.u32(0))); break;

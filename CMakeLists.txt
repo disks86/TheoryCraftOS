@@ -583,6 +583,7 @@ add_executable(BOOTX64
   src/OpenGl/GlApiGet.cpp
   src/OpenGl/GlApiImmediate.cpp
   src/OpenGl/GlApiMisc.cpp
+  src/OpenGl/GlApiPacked.cpp
   src/OpenGl/GlApiPixels.cpp
   src/OpenGl/GlApiProgram.cpp
   src/OpenGl/GlApiResource.cpp
