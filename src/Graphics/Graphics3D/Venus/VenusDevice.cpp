@@ -89,6 +89,7 @@ VenusDevice::~VenusDevice() {
   }
   slots_.clear();
   free_memory(&feedback_);
+  free_memory(&zero_constant_);
   for (uint32_t i = 0; i < spare_buffer_count_; ++i) free_memory(&spare_buffers_[i]);
   spare_buffer_count_ = 0, spare_buffer_bytes_ = 0;
   for (StageBlock& b : stage_blocks_) free_memory(&b.memory);
@@ -118,7 +119,9 @@ bool VenusDevice::initialize() {
   bool made = vk().AllocateCommandBuffers(device(), &ai, buffers) == VK_SUCCESS;
   if (made && vk().CreateFence(device(), &fci, nullptr, &fence_) != VK_SUCCESS) fence_ = nullptr, made = false;
   made = made && make_memory(4096, 0, &feedback_);
+  made = made && make_memory(kMaxBoundConstantBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, &zero_constant_);
   if (!made || !staging(kStagingStart)) {
+    free_memory(&zero_constant_);
     free_memory(&feedback_);
     if (fence_) vk().DestroyFence(device(), fence_, nullptr);
     fence_ = nullptr;
@@ -216,6 +219,8 @@ DeviceInfo VenusDevice::info() const {
   if (c.large_points) i.features3 |= kFeature3PointSize;
   // (a point fill: VK_POLYGON_MODE_POINT, fillModeNonSolid, with the point size written - CompileOptions::write_point_size)
   if (c.fill_mode_non_solid) i.features3 |= kFeature3PolygonModes;
+  // (bound constant buffers: each stage's cb0 .. cb13 as uniform buffers of its own, CONST[n + 1] in the TGSI; an unbound slot reads the device's buffer of zeros)
+  i.features3 |= kFeature3BoundConstantBuffers;
   // (robustBufferAccess: an index that names a vertex past the end of a vertex buffer reads zeros or bytes of that same buffer - each is a VkBuffer of its own -, so
   // nobody has to read a draw's indices first to see that they stay inside)
   if (c.robust_buffer_access) i.features3 |= kFeature3BoundedVertexReads;
@@ -552,9 +557,9 @@ VkDescriptorPool VenusDevice::descriptor_pool() {
   // A pool of many sets of every kind; pipelines take their sets from the newest and a new pool is made when it is full (VenusPipeline.cpp).
   static constexpr uint32_t kSets = 1024;
   const VkDescriptorPoolSize sizes[] = {
-      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, kSets},         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kSets * 16}, {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, kSets * 4},
-      {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kSets * 8},             {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kSets * 4},           {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, kSets * 4},
-      {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kSets * 4},              {VK_DESCRIPTOR_TYPE_SAMPLER, kSets * 4},
+      {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, kSets},         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kSets * 8},          {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kSets * 16},
+      {VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, kSets * 4},       {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kSets * 8},          {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, kSets * 4},
+      {VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, kSets * 4},       {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, kSets * 4},           {VK_DESCRIPTOR_TYPE_SAMPLER, kSets * 4},
   };
   VkDescriptorPoolCreateInfo ci = vk_struct<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
   ci.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;

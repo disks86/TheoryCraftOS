@@ -278,7 +278,7 @@ struct VenusEncoding {
   // What the command buffer was last told, so that a draw sends only what differs from the draw before it (a scene's draws mostly repeat the viewport, the
   // stencil reference, the vertex buffers and often every binding of the descriptor set). Forgotten - forget_sent() - when the command buffer is begun anew,
   // or the recording drew something of its own into it.
-  static constexpr uint32_t kMaxWrites = 1 + 2 * tgsi::kMaxUnits + tgsi::kMaxStages * (tgsi::kMaxTexelViews + tgsi::kMaxStorage + tgsi::kMaxImages);
+  static constexpr uint32_t kMaxWrites = 1 + 2 * tgsi::kMaxUnits + tgsi::kMaxStages * (tgsi::kMaxBoundConstantBuffers + tgsi::kMaxTexelViews + tgsi::kMaxStorage + tgsi::kMaxImages);
   using SentWrite = VenusSetWrite;
   struct Sent {
     bool viewports = false;
@@ -606,11 +606,25 @@ class VenusCommands final : public ICommandBuffer, private VenusEncoding {
     }
     if (!live()) return;
     if (!buffer) {
-      (void)VENUS_SUBMIT_FAILED;
+      // (an unbound bound constant buffer: its descriptor reads zeros; another storage slot may not be unbound)
+      if (!constant_buffer_slot_of(slot)) {
+        (void)VENUS_SUBMIT_FAILED;
+        return;
+      }
+      storage_[slot] = {nullptr, 0, 0};
       return;
     }
     storage_[slot] = {static_cast<VenusBuffer*>(buffer), offset, size > 0xFFFFFFFFu ? 0xFFFFFFFFu : size};
     note_buffer(storage_[slot].buffer);
+  }
+  void bind_constant_buffer(ShaderStage stage, uint32_t slot, IBuffer* buffer, uint64_t offset, uint64_t size) override {
+    if (static_cast<uint32_t>(stage) >= kShaderStageCount || slot >= kMaxBoundConstantBuffers || offset % kConstantBufferOffsetAlignment || size % 16 || size > kMaxBoundConstantBytes ||
+        (!buffer && (offset || size))) {
+      ok_ = false;
+      return;
+    }
+    if (!live()) return;
+    bind_storage_buffer(constant_buffer_slot(stage, slot), buffer, offset, size);
   }
   void bind_storage_image(uint32_t slot, IImage* image, const StorageImageView& view) override {
     if (slot >= kMaxStorageImages) {
@@ -1219,6 +1233,23 @@ bool VenusCommands::bind_resources(VenusPipeline& p, VenusPipeline::Variant& v, 
   // each stage's storage, through its module's numbering
   for (uint32_t s = 0; s < v.stage_count; ++s) {
     const TgsiBindings& tb = v.stage_module[s]->desc().tgsi_bindings;
+    for (uint32_t cbn = 0; cbn < tgsi::kMaxBoundConstantBuffers; ++cbn) {
+      if (!(v.constant_buffer_mask[s] >> cbn & 1)) continue;
+      write(tgsi::binding_bound_constant(s, cbn), VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+      const uint32_t slot = tb.constant_buffer_base + cbn;
+      if (!constant_buffer_slot_of(slot)) [[unlikely]] return VENUS_SUBMIT_FAILED;
+      const uint32_t rows = tb.constant_rows[cbn];
+      if (!rows || rows > tgsi::kMaxConstantRows) [[unlikely]] return VENUS_SUBMIT_FAILED;
+      const BoundStorage& c = storage_[slot];
+      if (c.buffer && c.size) {
+        buffer_infos[n - 1] = {c.buffer->buffer(), c.offset, c.size};
+      } else {
+        // (nothing bound: a buffer of zeros of the declared size)
+        const VkBuffer zero = d_.zero_constant_buffer();
+        if (!zero) [[unlikely]] return VENUS_SUBMIT_FAILED;
+        buffer_infos[n - 1] = {zero, 0, uint64_t{rows} * 16};
+      }
+    }
     for (uint32_t k = 0; k < tgsi::kMaxTexelViews; ++k) {
       if (!(v.texel_mask[s] >> k & 1)) continue;
       write(tgsi::binding_texel(s, k), VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);

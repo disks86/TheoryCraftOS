@@ -459,7 +459,8 @@ tgsi::ValueType format_value_type(uint32_t vk_format) {
 bool options_key(const tgsi::CompileOptions& o, ByteBuffer* key) {
   bool ok = true;
   auto put = [&](uint32_t v) { ok = key->put32(v) && ok; };
-  put(o.stage_slot), put(o.constant_rows);
+  put(o.stage_slot), put(o.constant_rows), put(o.bound_constant_buffers);
+  for (uint32_t n = 0; n < tgsi::kMaxBoundConstantBuffers; ++n) put(o.bound_constant_rows[n]);
   for (tgsi::ValueType t : o.sview_type) put(static_cast<uint32_t>(t));
   for (tgsi::ValueType t : o.image_type) put(static_cast<uint32_t>(t));
   for (tgsi::ValueType t : o.attribute_type) put(static_cast<uint32_t>(t));
@@ -568,6 +569,8 @@ bool VenusPipeline::make(Variant& v) {
     o.constant_rows = kVenusConstantRows;
     o.system_row = kVenusSystemRow;
     o.stage_slot = s;
+    o.bound_constant_buffers = m.desc().tgsi_bindings.constant_buffers;
+    for (uint32_t n = 0; n < tgsi::kMaxBoundConstantBuffers; ++n) o.bound_constant_rows[n] = m.desc().tgsi_bindings.constant_rows[n];
     for (uint32_t u = 0; u < tgsi::kMaxUnits; ++u) o.sview_type[u] = static_cast<tgsi::ValueType>(v.key.unit_type[u]);
     for (uint32_t k = 0; k < tgsi::kMaxTexelViews; ++k) o.sview_type[tgsi::kMaxUnits + k] = static_cast<tgsi::ValueType>(v.key.texel_type[s][k]);
     // (an image nothing is bound to - at the pipeline's creation, or a slot left empty - is given a format its accesses take: R32_UINT where it has atomics, which
@@ -668,6 +671,7 @@ bool VenusPipeline::make(Variant& v) {
     const tgsi::CompileResult& r = *found;
     v.unit_mask |= r.sview_mask & 0xFFFFu, v.sampler_mask |= r.sampler_mask & 0xFFFFu;
     v.texel_mask[s] = r.sview_mask >> tgsi::kMaxUnits;
+    v.constant_buffer_mask[s] = r.constant_buffers;
     v.storage_mask[s] = r.storage_mask, v.image_mask[s] = r.image_mask;
     v.constants |= r.constants;
     for (uint32_t k = 0; k < tgsi::kMaxImages; ++k)
@@ -687,7 +691,7 @@ bool VenusPipeline::make(Variant& v) {
   }
   // The descriptor set layout: what the stages use, every stage seeing all of it.
   if (ok) {
-    static constexpr uint32_t kMaxBindings = 1 + 2 * tgsi::kMaxUnits + tgsi::kMaxStages * (tgsi::kMaxTexelViews + tgsi::kMaxStorage + tgsi::kMaxImages);
+    static constexpr uint32_t kMaxBindings = 1 + 2 * tgsi::kMaxUnits + tgsi::kMaxStages * (tgsi::kMaxBoundConstantBuffers + tgsi::kMaxTexelViews + tgsi::kMaxStorage + tgsi::kMaxImages);
     VkDescriptorSetLayoutBinding bindings[kMaxBindings];
     uint32_t n = 0;
     const VkShaderStageFlags all = compute_ ? VK_SHADER_STAGE_COMPUTE_BIT : VK_SHADER_STAGE_ALL_GRAPHICS;
@@ -698,6 +702,8 @@ bool VenusPipeline::make(Variant& v) {
       if (v.sampler_mask >> u & 1) add(tgsi::kBindingSampler + u, VK_DESCRIPTOR_TYPE_SAMPLER);
     }
     for (uint32_t s = 0; s < count; ++s) {
+      for (uint32_t n = 0; n < tgsi::kMaxBoundConstantBuffers; ++n)
+        if (v.constant_buffer_mask[s] >> n & 1) add(tgsi::binding_bound_constant(s, n), VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
       for (uint32_t k = 0; k < tgsi::kMaxTexelViews; ++k)
         if (v.texel_mask[s] >> k & 1) add(tgsi::binding_texel(s, k), VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
       for (uint32_t k = 0; k < tgsi::kMaxStorage; ++k)

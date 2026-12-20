@@ -209,20 +209,15 @@ static void compile_all() {
     o.shared_bytes = 32768;
     graphics::tgsi::CompileResult r(a);
     ++g_checks;
-    // (a Direct3D text with bound constant buffers - DCL CONST[n][...], n >= 1: kFeature3BoundConstantBuffers - is never given to Venus, which does not report the feature yet:
-    // the translator takes constant buffer 0 only. It must refuse such a text, not compile it wrong; docs/Direct3DKernelMode.md, "Bound constant buffers".)
+    // (the Direct3D layer's bound constant buffers: DCL CONST[n + 1][0 .. rows - 1] is cb<n> of kFeature3BoundConstantBuffers, a uniform block at its own binding)
     bool bound_constants = false;
-    for (const char* at = strstr(t.tgsi.c_str(), "DCL CONST["); at; at = strstr(at + 1, "DCL CONST[")) {
-      const char* after = at + 10;
-      while (*after >= '0' && *after <= '9') ++after;
-      bound_constants |= after[0] == ']' && after[1] == '[';
-    }
-    if (bound_constants && t.where.compare(0, 3, "d3d") == 0) {
-      const bool refused = !graphics::tgsi::compile_spirv(p, o, &r) && strstr(r.error.c_str(), "constant buffers other than 0");
-      if (!refused) printf("FAILED %s #%zu: a text with bound constant buffers was not refused\n", t.where.c_str(), i), ++g_failed;
-      ++bound_constant_texts;
-      continue;
-    }
+    for (const graphics::tgsi::Declaration& d : p.declarations)
+      if (d.file == graphics::tgsi::File::Const && d.dimension != 0 && d.dimension <= graphics::kMaxBoundConstantBuffers) {
+        const uint32_t n = d.dimension - 1;
+        o.bound_constant_buffers |= static_cast<uint16_t>(1u << n);
+        if (d.last + 1 > o.bound_constant_rows[n]) o.bound_constant_rows[n] = static_cast<uint16_t>(d.last + 1);
+        bound_constants = true;
+      }
     if (!graphics::tgsi::compile_spirv(p, o, &r)) {
       printf("FAILED compile %s #%zu line %u: %s\n", t.where.c_str(), i, r.line, r.error.c_str());
       ++g_failed;
@@ -231,6 +226,10 @@ static void compile_all() {
       continue;
     }
     ++compiled;
+    if (bound_constants) {
+      ++bound_constant_texts;
+      if (r.constant_buffers == 0) printf("FAILED %s #%zu: bound constant buffers declared but not reported\n", t.where.c_str(), i), ++g_failed;
+    }
     const std::string base = dir + "/" + std::to_string(i);
     FILE* f = fopen((base + ".tgsi").c_str(), "w");
     if (f) fputs(t.tgsi.c_str(), f), fclose(f);
@@ -252,7 +251,7 @@ static void compile_all() {
       printf("\n");
     }
   }
-  printf("compiled %d of %zu, %d valid; %d with bound constant buffers refused (Venus has no kFeature3BoundConstantBuffers)\n", compiled, g_texts.size(), valid, bound_constant_texts);
+  printf("compiled %d of %zu, %d valid; %d with bound constant buffers\n", compiled, g_texts.size(), valid, bound_constant_texts);
   CHECK(bound_constant_texts >= 1);
 }
 
@@ -391,6 +390,26 @@ static void test_hand_written() {
               "FRAG\nDCL IN[0], GENERIC[0], PERSPECTIVE\nDCL OUT[0], COLOR\nDCL SAMP[0]\nDCL SVIEW[0], 2D, FLOAT\nDCL TEMP[0..1]\nIMM[0] UINT32 {0, 0, 0, 0}\n  0: TEX TEMP[0], IN[0], SAMP[0], 2D\n"
               "  1: TXL TEMP[1], IN[0], SAMP[0], 2D\n  2: TG4 TEMP[1], IN[0], IMM[0].xxxx, SAMP[0], 2D\n  3: ADD OUT[0], TEMP[0], TEMP[1]\n  4: END\n",
               ou);
+  // Bound constant buffers (kFeature3BoundConstantBuffers): CONST[n + 1] is cb<n> of the stage, declared with its rows; push constants stay CONST[0]; relative indices
+  // past the rows read zero.
+  graphics::tgsi::CompileOptions ob;
+  ob.bound_constant_buffers = 0x3;
+  ob.bound_constant_rows[0] = 4;
+  ob.bound_constant_rows[1] = 8;
+  compile_one("bound constant buffers",
+              "VERT\nDCL IN[0]\nDCL CONST[0..0]\nDCL CONST[1][0..3]\nDCL CONST[2][0..7]\nDCL OUT[0], POSITION\nDCL OUT[1], GENERIC[0]\nDCL TEMP[0..1]\nDCL ADDR[0]\n"
+              "IMM[0] UINT32 {1, 0, 0, 0}\n  0: MOV OUT[0], IN[0]\n  1: MOV TEMP[0], CONST[0]\n  2: ADD TEMP[0], TEMP[0], CONST[1][3]\n  3: UARL ADDR[0].x, IMM[0].xxxx\n"
+              "  4: MAD TEMP[0], CONST[2][ADDR[0].x+1], IN[0].xxxx, TEMP[0]\n  5: MOV OUT[1], TEMP[0]\n  6: END\n",
+              ob);
+  compile_one("bound constant buffer not configured",
+              "VERT\nDCL IN[0]\nDCL CONST[2][0..3]\nDCL OUT[0], POSITION\n  0: MOV OUT[0], IN[0]\n  1: MOV OUT[0], CONST[2][1]\n  2: END\n",
+              graphics::tgsi::CompileOptions{}, false);
+  compile_one("bound constant past its rows",
+              "VERT\nDCL IN[0]\nDCL CONST[1][0..3]\nDCL OUT[0], POSITION\n  0: MOV OUT[0], IN[0]\n  1: MOV OUT[0], CONST[1][4]\n  2: END\n",
+              ob, false);
+  compile_one("bound constant buffer past the last",
+              "VERT\nDCL IN[0]\nDCL CONST[15][0..0]\nDCL OUT[0], POSITION\n  0: MOV OUT[0], IN[0]\n  1: END\n",
+              ob, false);
   compile_one("unknown opcode", "VERT\n  0: FROB TEMP[0], IN[0]\n  1: END\n", o, false);
   compile_one("no end", "VERT\nDCL TEMP[0]\n  0: MOV TEMP[0], TEMP[0]\n", o, false);
 }

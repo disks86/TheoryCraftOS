@@ -26,6 +26,7 @@
 // The resources are one descriptor set (set 0). Texture units are the same numbers in every stage; the storage the Direct3D layer numbers densely per shader
 // (BUFFER[k], IMAGE[k], the typed buffer views SVIEW[16 + k]: IGraphicsDevice.hpp's TgsiBindings) has bindings of each stage's own (stage_slot):
 //   kBindingConstants                     a uniform buffer: CONST[n] is its 16-byte row n (the push constants, then from row 256 the samplers' comparison rows)
+//   binding_bound_constant(stage, n)      CONST[n + 1], a bound constant buffer (the stage's cb<n>: TgsiBindings::constant_buffers)
 //   kBindingTexture + u, u < 16           SVIEW[u], a sampled image (texture unit u)
 //   kBindingSampler + u                   SAMP[u]
 //   binding_texel(stage, k)               SVIEW[16 + k], a uniform texel buffer
@@ -43,12 +44,14 @@
 namespace graphics::tgsi {
 
 constexpr uint32_t kMaxSviews = 32, kMaxUnits = 16, kMaxTexelViews = 16, kMaxStorage = 64, kMaxImages = 32, kMaxConstantRows = 4096, kMaxStages = 5;
+constexpr uint32_t kMaxBoundConstantBuffers = 14;   // (graphics::kMaxBoundConstantBuffers: cb0 .. cb13 of a stage)
 constexpr uint32_t kBindingConstants = 0;
 constexpr uint32_t kBindingTexture = 1;      // .. 16
 constexpr uint32_t kBindingSampler = 17;     // .. 32
 constexpr uint32_t binding_texel(uint32_t stage, uint32_t k) { return 40 + stage * kMaxTexelViews + k; }      // 40 .. 119
 constexpr uint32_t binding_storage(uint32_t stage, uint32_t k) { return 120 + stage * kMaxStorage + k; }      // 120 .. 439
 constexpr uint32_t binding_image(uint32_t stage, uint32_t k) { return 440 + stage * kMaxImages + k; }         // 440 .. 599
+constexpr uint32_t binding_bound_constant(uint32_t stage, uint32_t n) { return 600 + stage * kMaxBoundConstantBuffers + n; }   // 600 .. 669
 constexpr uint32_t kMaxStreamOutput = 64;
 
 // The type a texture, an image or an attribute holds (what the shader's sampled type must be: Vulkan wants it to match the format).
@@ -67,6 +70,9 @@ struct CompileOptions {
   uint32_t stage_slot = 0;
   // The constant buffer's rows (the declared CONST range is checked against it): the push constants, the samplers' comparisons and the pass's samples (kDeviceConstantRegisters).
   uint32_t constant_rows = 977;   // (graphics::kDeviceConstantRegisters: 960 rows of push constants, 16 of the samplers' comparisons, the pass's samples; VenusPipeline.cpp checks)
+  // The bound constant buffers (CONST[n + 1]) the pipeline's stage has (bit n): TgsiBindings::constant_buffers, and the rows each is declared with.
+  uint16_t bound_constant_buffers = 0;
+  uint16_t bound_constant_rows[kMaxBoundConstantBuffers] = {};
   // SVIEW / IMAGE / vertex attribute / colour output value types (from what is bound or the pipeline's formats).
   ValueType sview_type[kMaxSviews] = {};
   ValueType image_type[kMaxImages] = {};
@@ -137,6 +143,7 @@ struct CompileResult {
   uint32_t sview_mask = 0, sampler_mask = 0;   // bit u: SVIEW[u] / SAMP[u]
   uint64_t storage_mask = 0, image_mask = 0;   // bit k: BUFFER[k] / IMAGE[k]
   bool constants = false;
+  uint16_t constant_buffers = 0;               // bit n: CONST[n + 1] is used
   bool image_buffer[kMaxImages] = {};          // IMAGE[k] is a texel buffer
   bool sview_buffer[kMaxSviews] = {};          // SVIEW[u] is a texel buffer
   bool sview_multisampled[kMaxSviews] = {};

@@ -265,6 +265,7 @@ class Compiler {
   uint32_t distance_pointer(uint32_t storage, uint32_t var, bool per_vertex, uint32_t v, uint32_t el);
   // resources
   uint32_t constants_ = 0, constants_type_ = 0;
+  uint32_t bound_constant_vars_[kMaxBoundConstantBuffers] = {};
   uint32_t sview_var_[kMaxSviews] = {}, sview_type_[kMaxSviews] = {};
   Target sview_target_[kMaxSviews] = {};
   uint32_t samp_var_[kMaxSviews] = {};
@@ -856,8 +857,29 @@ bool Compiler::declare() {
         if (!declare_sv(d)) return false;
         break;
       case File::Const:
-        if (d.dimension != 0) [[unlikely]] return fail("constant buffers other than 0", d.line);
-        if (d.last >= o_.constant_rows) [[unlikely]] return fail("constants past the constant buffer", d.line);
+        if (d.dimension != 0) {
+          // (a bound constant buffer: CONST[n + 1][0 .. rows - 1], the stage's cb<n>, a uniform block of its own)
+          if (d.dimension > kMaxBoundConstantBuffers) [[unlikely]] return fail("a constant buffer past the last", d.line);
+          const uint32_t n = d.dimension - 1;
+          if (!(o_.bound_constant_buffers >> n & 1)) [[unlikely]] return fail("a constant buffer the pipeline has not configured", d.line);
+          const uint32_t rows = o_.bound_constant_rows[n];
+          if (!rows || d.first != 0 || d.last >= rows) [[unlikely]] return fail("constants past the constant buffer", d.line);
+          if (!bound_constant_vars_[n]) {
+            const uint32_t arr = b_.id();
+            b_.op(Builder::kGlobals, OpTypeArray, {arr, u4_, b_.c_uint(rows)});
+            b_.decorate(arr, DecArrayStride, {16});
+            const uint32_t st = b_.id();
+            b_.op(Builder::kGlobals, OpTypeStruct, {st, arr});
+            b_.decorate(st, DecBlock);
+            b_.member_decorate(st, 0, DecOffset, {0});
+            bound_constant_vars_[n] = b_.global(Uniform, st);
+            b_.decorate(bound_constant_vars_[n], DecDescriptorSet, {0});
+            b_.decorate(bound_constant_vars_[n], DecBinding, {binding_bound_constant(o_.stage_slot, n)});
+          }
+          r_.constant_buffers |= static_cast<uint16_t>(1u << n);
+        } else if (d.last >= o_.constant_rows) {
+          [[unlikely]] return fail("constants past the constant buffer", d.line);
+        }
         break;
       case File::Sview:
         if (d.last >= kMaxSviews) [[unlikely]] return fail("SVIEW past the last unit", d.line);
@@ -1160,7 +1182,26 @@ uint32_t Compiler::raw(const Operand& o) {
       return b_.c_uvec4(p_.immediates[static_cast<uint64_t>(o.index.value)].bits);
     }
     case File::Const: {
-      if (o.two_dimensional && (o.dimension.indirect || o.dimension.value != 0)) return fail("constant buffers other than 0"), zero4();
+      if (o.two_dimensional && (o.dimension.indirect || o.dimension.value != 0)) {
+        // (a bound constant buffer: CONST[n + 1][index], n + 1 the declared buffer)
+        if (o.dimension.indirect || o.dimension.value < 0 || static_cast<uint32_t>(o.dimension.value) > kMaxBoundConstantBuffers) [[unlikely]]
+          return fail("a constant buffer that does not exist"), zero4();
+        const uint32_t n = static_cast<uint32_t>(o.dimension.value) - 1;
+        if (!(o_.bound_constant_buffers >> n & 1) || !bound_constant_vars_[n] || !o_.bound_constant_rows[n]) [[unlikely]]
+          return fail("a constant buffer the shader did not declare"), zero4();
+        const uint32_t rows = o_.bound_constant_rows[n];
+        r_.constant_buffers |= static_cast<uint16_t>(1u << n);
+        if (!o.index.indirect && (o.index.value < 0 || static_cast<uint32_t>(o.index.value) >= rows)) return fail("a constant past the buffer"), zero4();
+        const uint32_t idx = index_value(o.index);
+        if (!o.index.indirect) return load(u4_, chain(Uniform, u4_, bound_constant_vars_[n], {b_.c_int(0), idx}));
+        // (a relative index past the declared rows reads zero, as Direct3D wants)
+        const uint32_t below = emit(OpSLessThan, bool_, {idx, b_.c_int(static_cast<int32_t>(rows))});
+        const uint32_t above = emit(OpSGreaterThanEqual, bool_, {idx, b_.c_int(0)});
+        const uint32_t inside = emit(OpLogicalAnd, bool_, {below, above});
+        const uint32_t safe = select(i_, inside, idx, b_.c_int(0));
+        const uint32_t value = load(u4_, chain(Uniform, u4_, bound_constant_vars_[n], {b_.c_int(0), safe}));
+        return select(u4_, inside, value, zero4());
+      }
       r_.constants = true;
       const uint32_t idx = index_value(o.index);
       if (!o.index.indirect && (o.index.value < 0 || static_cast<uint32_t>(o.index.value) >= o_.constant_rows)) return fail("a constant past the buffer"), zero4();

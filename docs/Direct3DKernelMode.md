@@ -1484,13 +1484,16 @@ far from Direct3D 11's fourteen 64 KiB constant buffers a stage, or OpenGL 3.3's
   has 14 uniform blocks a stage besides the default one (`virgl_caps_v1::max_uniform_blocks` >= 15). Open points: the host's GL decides what a relative index past the declared
   size, or a binding smaller than the declared block, reads (the interpreter's zero is Direct3D's; Mesa's drivers clamp uniform buffer reads to the buffer), and the host's
   `GL_MAX_UNIFORM_BLOCK_SIZE` is taken to be 64 KiB, as on Mesa and the desktop drivers - virgl's caps do not say it, so a host with 16 KiB would refuse larger declarations.
-- **Venus does not have it yet.** Its TGSI to SPIR-V translator takes constant buffer 0 only (a uniform block at one binding of the push constants' descriptor set); bound
-  buffers need a uniform-buffer descriptor for each stage and slot in the pipeline layout and the descriptor writes in `VenusSubmit`. Until then the Venus device does not report the
-  bit and such shaders are refused there; the other hardware adapters (SVGA3D, Intel Gen9, the Raspberry Pi, AMD and NVIDIA's) do not report it either.
+- **Venus.** The TGSI to SPIR-V translator declares `CONST[n + 1][0..rows - 1]` as a uniform block of its own at `binding_bound_constant(stage, n)` (a descriptor in the same set
+  as the push constants, one per stage and bound buffer that stage declares); `CONST[n + 1][i]` reads row `i`, a relative index past the declared rows reads zero. The pipeline layout
+  has a `VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER` binding for each and `VenusSubmit` writes them from `storage_[constant_buffer_base + n]`; a slot with nothing bound binds the device's
+  64 KiB buffer of zeros, and `VenusCommands::bind_constant_buffer` records the binding in that storage slot. The Venus device reports `kFeature3BoundConstantBuffers` on every host;
+  the other hardware adapters (SVGA3D, Intel Gen9, the Raspberry Pi, AMD and NVIDIA's) do not report it.
 - **Tests.** `DxgkrnlTest` `test_bound_constant_buffers` (the interpreter with constant and relative indices, zeros past the end and with nothing bound, 64 KiB buffers, the
   TGSI text and bindings; through the kernel a vertex and a pixel shader with bound and push constants together, rebinding and unbinding between draws, a copy into the buffer
-  inside a stream, every refusal, truncated and bit-flipped packets and escapes, an adapter without the feature), and the conformance scene "Direct3D 11 bound constant buffer,
-  indexed (DXBC)", which draws ps_cbuf.dxbc with its cb0 bound on virgl against the CPU renderer.
+  inside a stream, every refusal, truncated and bit-flipped packets and escapes, an adapter without the feature), `TgsiSpirvTest` (the Direct3D layer's bound constant texts compile and
+  pass spirv-val, beside the hand-written refusals), and the conformance scene "Direct3D 11 bound constant buffer, indexed (DXBC)", which draws ps_cbuf.dxbc with its cb0 bound on virgl
+  and Venus against the CPU renderer.
 
 ### Feature levels 11_1 and up
 

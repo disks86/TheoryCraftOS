@@ -319,6 +319,7 @@ class VenusPipeline final : public IPipeline {
     // the resources the shaders use (bit masks over tgsi's numbering; storage per stage)
     uint32_t unit_mask = 0, sampler_mask = 0;
     uint32_t texel_mask[tgsi::kMaxStages] = {};
+    uint16_t constant_buffer_mask[tgsi::kMaxStages] = {};
     uint64_t storage_mask[tgsi::kMaxStages] = {}, image_mask[tgsi::kMaxStages] = {}, image_buffer_mask[tgsi::kMaxStages] = {};
     const VenusShaderModule* stage_module[tgsi::kMaxStages] = {};   // (whose TgsiBindings number the stage's storage)
     uint32_t stage_count = 0;

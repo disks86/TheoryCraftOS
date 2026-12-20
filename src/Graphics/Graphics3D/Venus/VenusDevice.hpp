@@ -151,6 +151,8 @@ class VenusDevice final : public IGraphicsDevice {
   bool format_supports(VkFormat f, VkFormatFeatureFlags features) const;
   // Whether images of a 96-bit format are kept as 128-bit ones (the host has no optimal images of it).
   bool widened_96(Format f) const;
+  // A buffer of zeros as large as a bound constant buffer may be: what an unbound bound constant buffer reads (Direct3D's zeros).
+  VkBuffer zero_constant_buffer() const { return zero_constant_.buffer; }
   // Pipelines, descriptor sets (a new pool; the newest one, nullptr before the first)
   VkDescriptorPool descriptor_pool();
   VkDescriptorPool descriptor_pool_current();
@@ -362,6 +364,7 @@ class VenusDevice final : public IGraphicsDevice {
   kernel::Mutex queue_lock_;          // the queue, run_once's command buffer, the slots' states and the device's memory window
   List<UniquePointer<VenusSlot>> slots_;         // (made as recordings need them, kMaxSlots at most, and kept; under the queue's lock)
   VenusMemory feedback_;                         // its first word: the number of the last submit whose commands have run (written by the GPU)
+  VenusMemory zero_constant_;                    // (kFeature3BoundConstantBuffers: unbound slots read it)
   uint64_t last_submitted_ = 0;                  // the number of the last submit the host was given (under the queue's lock)
   uint64_t note_stamps_ = 0;
   uint64_t submit_serial_ = 0, done_serial_ = 0; // the last submit's number, and the last one known to be through (read without the lock: atomic)

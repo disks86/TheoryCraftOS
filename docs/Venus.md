@@ -168,8 +168,9 @@ compositor, the windows of Wayland and X11 clients, and the Vulkan driver's Dire
   compares those limits too. The GPU works while the CPU records the next list. The device's format properties are asked
   for once when it opens (`VenusContext::format_properties`). Each pass, dispatch and storing draw is fenced off by a full memory barrier (what GL gives virgl
   implicitly). Constants go into the slot's chunks of constant blocks (8 MiB each, up to eight, made as recordings need them) bound with a dynamic offset (960 rows of push block, then the samplers' comparison rows, the rasterizer's row and
-  the system row: more than any push constant range); of each block only the rows the pipeline's stages declare (`declared_constant_rows`, shared with virgl) and the
-  device's rows are written. A recording that fills all eight chunks, or finds the host out of descriptor sets, runs what it has at that point (`flush_midway`) and goes on. Queries are segmented per kind as on virgl (one query of a kind at a time), timestamps are
+  the system row: more than any push constant range); of each block only the rows the pipeline's stages declare (`declared_constant_rows`, shared with virgl) and the device's rows are written. Bound constant buffers (`kFeature3BoundConstantBuffers`: TGSI's `CONST[n + 1]`, the Direct3D layer's and OpenGL's uniform blocks) are uniform-buffer
+  descriptors of their own per stage and slot (`binding_bound_constant`), written from the storage slot `constant_buffer_base + n` (a zero buffer where nothing is bound). A recording
+  that fills all eight chunks, or finds the host out of descriptor sets, runs what it has at that point (`flush_midway`) and goes on. Queries are segmented per kind as on virgl (one query of a kind at a time), timestamps are
   host ticks times `timestampPeriod`; stream output is transform feedback whose counter is seeded with the binding's offset, so appends across draws and pipelines work;
   resolves are vkCmdResolveImage (through a scratch image and a blit when the formats differ), a rendering resolve from sample 0 for depth, and an internal TGSI pipeline
   for the least or greatest sample.
