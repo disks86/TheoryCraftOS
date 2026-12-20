@@ -14,8 +14,8 @@ pkg-config --exists dbus-1 || { echo "skipped (no libdbus headers)"; exit 0; }
 # (one work folder per checkout: the objects of another worktree must not be taken for this one's)
 work=${TMPDIR:-/tmp}/tcos-dbusemu-$(printf %s "$PWD" | cksum | cut -d" " -f1)
 mkdir -p "$work/obj"
-sources=(tests/EmulationRun.cpp src/Emulation/*.cpp src/Process/*.cpp src/Crypto/*.cpp src/Executable/*.cpp src/FileSystem/FileSystemTypes.cpp src/FileSystem/Ram/*.cpp src/FileSystem/ChangeWatch.cpp
-         src/Kernel/Sync.cpp tests/KernelStubs.cpp $(ls src/DBus/*.cpp | grep -v ProgramActivator))
+sources=(tests/EmulationRun.cpp src/Emulation/*.cpp src/Process/*.cpp src/Network/PhysicalRoute.cpp src/Network/Dns/AddressText.cpp src/Crypto/*.cpp src/Executable/*.cpp src/FileSystem/FileSystemTypes.cpp src/FileSystem/Ram/*.cpp src/FileSystem/ChangeWatch.cpp
+         src/Kernel/Sync.cpp tests/KernelStubs.cpp src/Font/*.cpp src/Media/Brotli*.cpp src/Media/Zlib.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp $(ls src/DBus/*.cpp | grep -v ProgramActivator))
 flags="-std=c++20 -O1 -pthread -I src -w -DTCOS_EMU_DBUS"
 objs=()
 jobs=()

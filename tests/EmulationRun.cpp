@@ -34,6 +34,8 @@
 #include "Process/UserProgram.hpp"
 #include "Process/Objects.hpp"
 #include "Process/ProgramEnvironment.hpp"
+#include "Process/WindowsFonts.hpp"
+#include "Font/SystemFontService.hpp"
 #include "Executable/ExecutableKind.hpp"
 #include "FileSystem/Ram/RamFileSystem.hpp"
 #include "FileSystem/SystemLayout.hpp"
@@ -368,6 +370,9 @@ int main(int argc, char** argv) {
 #endif
   Sync osync; process::ObjectManager objects(osync); process::set_system_objects(&objects);      // (before the program: its sections go back to the manager when it is destroyed)
   objects.set_allocator(&a);
+  // NtTcosFont (DirectWrite and GDI+ text) uses the same bundled system fonts as the OS kernel.
+  font::SystemFontService system_fonts(a);
+  process::windowsabi::set_font_service(&system_fonts);
   process::UserProgram p(a, 100, h);
   p.set_file_system(&fs);
   p.set_library_provider(&libs);
