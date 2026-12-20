@@ -25,7 +25,8 @@
 #include <windows.h>
 #include <winternl.h>
 #pragma GCC diagnostic ignored "-Wattributes"      /* (this library defines the wgl* functions wingdi.h declares as imports) */
-#define GLAPI
+#define GLAPI __declspec(dllexport)
+#define EXPORT __declspec(dllexport)
 #define APIENTRY WINAPI
 #include "../../OpenGl/GlClient.h"
 #define GL_COMPILE 0x1300
@@ -204,8 +205,8 @@ static ULONG create_context(HDC dc, ULONG share, ULONG major, ULONG minor, ULONG
   return (ULONG)r.result;
 }
 
-HGLRC WINAPI wglCreateContext(HDC dc) { return (HGLRC)(ULONG_PTR)create_context(dc, 0, 3, 3, 0); }
-HGLRC WINAPI wglCreateLayerContext(HDC dc, int layer) { return layer == 0 ? wglCreateContext(dc) : NULL; }
+EXPORT HGLRC WINAPI wglCreateContext(HDC dc) { return (HGLRC)(ULONG_PTR)create_context(dc, 0, 3, 3, 0); }
+EXPORT HGLRC WINAPI wglCreateLayerContext(HDC dc, int layer) { return layer == 0 ? wglCreateContext(dc) : NULL; }
 
 static BOOL make_current(HDC dc, HDC read_dc, HGLRC rc) {
   ThreadGl *t = thread_gl();
@@ -243,14 +244,14 @@ static BOOL make_current(HDC dc, HDC read_dc, HGLRC rc) {
   return TRUE;
 }
 
-BOOL WINAPI wglMakeCurrent(HDC dc, HGLRC rc) {
+EXPORT BOOL WINAPI wglMakeCurrent(HDC dc, HGLRC rc) {
   if (!rc && !dc && !thread_gl()->context) { SetLastError(ERROR_INVALID_HANDLE); return FALSE; }
   if (!rc && !thread_gl()->context) return TRUE;      /* (with a DC and nothing current: nothing to do) */
   return make_current(dc, dc, rc);
 }
 static BOOL WINAPI wglMakeContextCurrentARB(HDC draw, HDC read, HGLRC rc) { return make_current(draw, read, rc); }
 
-BOOL WINAPI wglDeleteContext(HGLRC rc) {
+EXPORT BOOL WINAPI wglDeleteContext(HGLRC rc) {
   if (!rc) return FALSE;
   ThreadGl *t = thread_gl();
   if (t->context == (ULONG)(ULONG_PTR)rc) make_current(NULL, NULL, NULL);
@@ -265,11 +266,11 @@ BOOL WINAPI wglDeleteContext(HGLRC rc) {
   return TRUE;
 }
 
-HGLRC WINAPI wglGetCurrentContext(void) { return (HGLRC)(ULONG_PTR)thread_gl()->context; }
-HDC WINAPI wglGetCurrentDC(void) { return thread_gl()->dc; }
+EXPORT HGLRC WINAPI wglGetCurrentContext(void) { return (HGLRC)(ULONG_PTR)thread_gl()->context; }
+EXPORT HDC WINAPI wglGetCurrentDC(void) { return thread_gl()->dc; }
 static HDC WINAPI wglGetCurrentReadDCARB(void) { return thread_gl()->read_dc; }
 
-BOOL WINAPI wglShareLists(HGLRC source, HGLRC target) {
+EXPORT BOOL WINAPI wglShareLists(HGLRC source, HGLRC target) {
   TcosGlRequest r;
   memset(&r, 0, sizeof(r));
   r.op = OP_SHARE_LISTS;
@@ -279,7 +280,7 @@ BOOL WINAPI wglShareLists(HGLRC source, HGLRC target) {
   return gl_call(&r) >= 0;
 }
 
-BOOL WINAPI wglCopyContext(HGLRC source, HGLRC target, UINT mask) {
+EXPORT BOOL WINAPI wglCopyContext(HGLRC source, HGLRC target, UINT mask) {
   SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
   return FALSE;
 }
@@ -324,10 +325,10 @@ static BOOL present(HDC dc, ULONG op) {
   return TRUE;
 }
 
-BOOL WINAPI wglSwapBuffers(HDC dc) { return present(dc, OP_SWAP); }
-BOOL WINAPI wglSwapLayerBuffers(HDC dc, UINT planes) { return (planes & WGL_SWAP_MAIN_PLANE) ? wglSwapBuffers(dc) : TRUE; }
+EXPORT BOOL WINAPI wglSwapBuffers(HDC dc) { return present(dc, OP_SWAP); }
+EXPORT BOOL WINAPI wglSwapLayerBuffers(HDC dc, UINT planes) { return (planes & WGL_SWAP_MAIN_PLANE) ? wglSwapBuffers(dc) : TRUE; }
 
-DWORD WINAPI wglSwapMultipleBuffers(UINT count, const WGLSWAP *swaps) {
+EXPORT DWORD WINAPI wglSwapMultipleBuffers(UINT count, const WGLSWAP *swaps) {
   DWORD done = 0;
   for (UINT i = 0; i < count && i < 32; ++i)
     if (wglSwapLayerBuffers(swaps[i].hdc, swaps[i].uiFlags)) done |= 1u << i;
@@ -363,16 +364,16 @@ static BOOL WINAPI wglSwapIntervalEXT(int interval) {
 static int WINAPI wglGetSwapIntervalEXT(void) { return swap_interval; }
 
 /* ---- Pixel formats: gdi32's (the display's formats). */
-int WINAPI wglChoosePixelFormat(HDC dc, const PIXELFORMATDESCRIPTOR *pfd) { return ChoosePixelFormat(dc, pfd); }
-int WINAPI wglDescribePixelFormat(HDC dc, int format, UINT size, PIXELFORMATDESCRIPTOR *pfd) { return DescribePixelFormat(dc, format, size, pfd); }
-int WINAPI wglGetPixelFormat(HDC dc) { return GetPixelFormat(dc); }
-BOOL WINAPI wglSetPixelFormat(HDC dc, int format, const PIXELFORMATDESCRIPTOR *pfd) { return SetPixelFormat(dc, format, pfd); }
+EXPORT int WINAPI wglChoosePixelFormat(HDC dc, const PIXELFORMATDESCRIPTOR *pfd) { return ChoosePixelFormat(dc, pfd); }
+EXPORT int WINAPI wglDescribePixelFormat(HDC dc, int format, UINT size, PIXELFORMATDESCRIPTOR *pfd) { return DescribePixelFormat(dc, format, size, pfd); }
+EXPORT int WINAPI wglGetPixelFormat(HDC dc) { return GetPixelFormat(dc); }
+EXPORT BOOL WINAPI wglSetPixelFormat(HDC dc, int format, const PIXELFORMATDESCRIPTOR *pfd) { return SetPixelFormat(dc, format, pfd); }
 
 /* No overlay or underlay planes. */
-BOOL WINAPI wglDescribeLayerPlane(HDC dc, int format, int plane, UINT size, LAYERPLANEDESCRIPTOR *lpd) { return FALSE; }
-int WINAPI wglGetLayerPaletteEntries(HDC dc, int plane, int start, int count, COLORREF *colors) { return 0; }
-int WINAPI wglSetLayerPaletteEntries(HDC dc, int plane, int start, int count, const COLORREF *colors) { return 0; }
-BOOL WINAPI wglRealizeLayerPalette(HDC dc, int plane, BOOL realize) { return FALSE; }
+EXPORT BOOL WINAPI wglDescribeLayerPlane(HDC dc, int format, int plane, UINT size, LAYERPLANEDESCRIPTOR *lpd) { return FALSE; }
+EXPORT int WINAPI wglGetLayerPaletteEntries(HDC dc, int plane, int start, int count, COLORREF *colors) { return 0; }
+EXPORT int WINAPI wglSetLayerPaletteEntries(HDC dc, int plane, int start, int count, const COLORREF *colors) { return 0; }
+EXPORT BOOL WINAPI wglRealizeLayerPalette(HDC dc, int plane, BOOL realize) { return FALSE; }
 
 /* ---- WGL_ARB_create_context, WGL_ARB_pixel_format, WGL_ARB_extensions_string ... */
 #define WGL_CONTEXT_MAJOR_VERSION_ARB 0x2091
@@ -549,7 +550,7 @@ static int name_compare(const char *a, const char *b) {
   return (unsigned char)*a - (unsigned char)*b;
 }
 
-PROC WINAPI wglGetProcAddress(LPCSTR name) {
+EXPORT PROC WINAPI wglGetProcAddress(LPCSTR name) {
   if (!name || (ULONG_PTR)name < 0x10000) return NULL;
   size_t lo = 0, hi = sizeof(g_procs) / sizeof(g_procs[0]);
   while (lo < hi) {
@@ -562,7 +563,7 @@ PROC WINAPI wglGetProcAddress(LPCSTR name) {
     if (name_compare(g_wgl_procs[i].name, name) == 0) return g_wgl_procs[i].proc;
   return NULL;
 }
-PROC WINAPI wglGetDefaultProcAddress(LPCSTR name) { return wglGetProcAddress(name); }
+EXPORT PROC WINAPI wglGetDefaultProcAddress(LPCSTR name) { return wglGetProcAddress(name); }
 
 /* ---- Font display lists: one list per character, its glyph as a bitmap that moves the raster position by the advance. The glyph comes from GDI's outline service
  * (GGO_BITMAP); when that has nothing, the character is drawn with TextOut into a DIB section and its advance measured with GetTextExtentPoint32. */
@@ -668,11 +669,11 @@ static BOOL use_font_bitmaps(HDC dc, DWORD first, DWORD count, DWORD base, BOOL 
   }
   return TRUE;
 }
-BOOL WINAPI wglUseFontBitmapsA(HDC dc, DWORD first, DWORD count, DWORD base) { return use_font_bitmaps(dc, first, count, base, FALSE); }
-BOOL WINAPI wglUseFontBitmapsW(HDC dc, DWORD first, DWORD count, DWORD base) { return use_font_bitmaps(dc, first, count, base, TRUE); }
+EXPORT BOOL WINAPI wglUseFontBitmapsA(HDC dc, DWORD first, DWORD count, DWORD base) { return use_font_bitmaps(dc, first, count, base, FALSE); }
+EXPORT BOOL WINAPI wglUseFontBitmapsW(HDC dc, DWORD first, DWORD count, DWORD base) { return use_font_bitmaps(dc, first, count, base, TRUE); }
 /* (outlines as polygons are not made: the programs that ask get FALSE, as from a driver without them) */
-BOOL WINAPI wglUseFontOutlinesA(HDC dc, DWORD first, DWORD count, DWORD base, FLOAT deviation, FLOAT extrusion, int format, LPGLYPHMETRICSFLOAT gm) { SetLastError(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
-BOOL WINAPI wglUseFontOutlinesW(HDC dc, DWORD first, DWORD count, DWORD base, FLOAT deviation, FLOAT extrusion, int format, LPGLYPHMETRICSFLOAT gm) { SetLastError(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+EXPORT BOOL WINAPI wglUseFontOutlinesA(HDC dc, DWORD first, DWORD count, DWORD base, FLOAT deviation, FLOAT extrusion, int format, LPGLYPHMETRICSFLOAT gm) { SetLastError(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
+EXPORT BOOL WINAPI wglUseFontOutlinesW(HDC dc, DWORD first, DWORD count, DWORD base, FLOAT deviation, FLOAT extrusion, int format, LPGLYPHMETRICSFLOAT gm) { SetLastError(ERROR_CALL_NOT_IMPLEMENTED); return FALSE; }
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
   if (reason == DLL_PROCESS_ATTACH) {
