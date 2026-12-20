@@ -18,28 +18,6 @@
 
 /* gdiplus.dll: the software rasteriser and the drawing primitives (fills, strokes, images). Included by gdiplus.c. */
 
-/* Small float helpers (the DLL is linked without a C library or libm). */
-static float gp_fabsf(float x) { return x < 0.0f ? -x : x; }
-static float gp_floorf(float x) {
-  if (x > 1.0e9f || x < -1.0e9f) return x;
-  int i = (int)x;
-  if ((float)i > x) --i;
-  return (float)i;
-}
-static float gp_ceilf(float x) {
-  if (x > 1.0e9f || x < -1.0e9f) return x;
-  int i = (int)x;
-  if ((float)i < x) ++i;
-  return (float)i;
-}
-static float gp_sqrtf(float x) {
-  if (!(x > 0.0f)) return 0.0f;
-  float r = x;
-  for (int i = 0; i < 24; ++i) r = 0.5f * (r + x / r);
-  return r;
-}
-static float gp_minf(float a, float b) { return a < b ? a : b; }
-static float gp_maxf(float a, float b) { return a > b ? a : b; }
 
 static BOOL gfx_aa(GpGraphics *g) {
   return g->smoothing_mode == SmoothingModeHighQuality || g->smoothing_mode == SmoothingModeAntiAlias || g->smoothing_mode == SmoothingModeAntiAlias8x8;
@@ -53,36 +31,54 @@ static GpStatus brush_color(GpBrush *brush, ARGB *color) {
   return GP_OK;
 }
 
-/* ---- filled rectangles and ellipses ---- */
-static GpStatus fill_rect_impl(GpGraphics *g, GpBrush *brush, REAL x, REAL y, REAL w, REAL h) {
-  if (!g || g->kind != 2 || !brush) return GP_INVALID_PARAMETER;
-  ARGB color;
-  GpStatus st = brush_color(brush, &color);
-  if (st != GP_OK) return st;
-  if (!(w > 0.0f) || !(h > 0.0f)) return GP_OK;
+/* Transform world-space points into device coordinates for the rasteriser. */
+static GpStatus make_device_points(GpGraphics *g, const GpPointF *pts, INT32 count, GpPointF **out) {
+  GpPointF *dev = mem_alloc((size_t)(count > 0 ? count : 1) * sizeof(*dev));
+  if (!dev) return GP_OUT_OF_MEMORY;
+  GpMatrix m;
+  graphics_world_to_device(g, &m);
+  for (INT32 i = 0; i < count; ++i) mat_apply(&m, pts[i].X, pts[i].Y, &dev[i].X, &dev[i].Y);
+  *out = dev;
+  return GP_OK;
+}
+static BOOL gfx_identity_transform(GpGraphics *g) {
+  GpMatrix m;
+  graphics_world_to_device(g, &m);
+  return mat_is_identity(&m);
+}
+
+/* Fill one flattened path (already in device coordinates). */
+static GpStatus fill_flatpath_device(GpGraphics *g, ARGB color, const FlatPath *fp) {
+  GpRectF b;
+  flat_bounds(fp, &b);
+  if (b.Width <= 0.0f && b.Height <= 0.0f) return GP_OK;
   const float shift = gfx_shift(g);
-  const float x0 = x + shift, y0 = y + shift, x1 = x0 + w, y1 = y0 + h;
   INT32 bx0, by0, bx1, by1;
-  pixel_bbox_std(x0, y0, x1, y1, &bx0, &by0, &bx1, &by1);
+  pixel_bbox_std(b.X + shift, b.Y + shift, b.X + b.Width + shift, b.Y + b.Height + shift, &bx0, &by0, &bx1, &by1);
   Target t;
-  st = target_begin(&t, g, bx0, by0, bx1, by1);
+  GpStatus st = target_begin(&t, g, bx0, by0, bx1, by1);
   if (st != GP_OK) return st;
   if (!t.active) return GP_OK;
   const BOOL aa = gfx_aa(g);
+  const int n = aa ? gfx_aa_n(g) : 1;
   for (INT32 py = t.by; py < t.by + t.bh; ++py) {
     for (INT32 px = t.bx; px < t.bx + t.bw; ++px) {
       if (!gfx_pixel_visible(g, px, py)) continue;
       UINT32 cov = 0;
       if (aa) {
-        const float ox = gp_minf((float)(px + 1), x1) - gp_maxf((float)px, x0);
-        const float oy = gp_minf((float)(py + 1), y1) - gp_maxf((float)py, y0);
-        if (ox > 0.0f && oy > 0.0f) {
-          const float a = ox * oy;
-          if (a >= 1.0f) cov = 255; else cov = (UINT32)(a * 255.0f + 0.5f);
+        int inside = 0;
+        for (int sy = 0; sy < n; ++sy) {
+          const float yy = (float)py + (sy + 0.5f) / (float)n - shift;
+          for (int sx = 0; sx < n; ++sx) {
+            const float xx = (float)px + (sx + 0.5f) / (float)n - shift;
+            if (flat_contains(fp, xx, yy)) ++inside;
+          }
         }
+        const UINT32 total = (UINT32)(n * n);
+        cov = ((UINT32)inside * 255u + total / 2u) / total;
       } else {
-        const float cx = (float)px + 0.5f, cy = (float)py + 0.5f;
-        if (cx >= x0 && cx < x1 && cy >= y0 && cy < y1) cov = 255;
+        const float xx = (float)px + 0.5f - shift, yy = (float)py + 0.5f - shift;
+        if (flat_contains(fp, xx, yy)) cov = 255;
       }
       if (cov) target_blend(&t, px, py, color, cov);
     }
@@ -90,8 +86,65 @@ static GpStatus fill_rect_impl(GpGraphics *g, GpBrush *brush, REAL x, REAL y, RE
   target_finish(&t);
   return GP_OK;
 }
+static GpStatus fill_path_impl(GpGraphics *g, GpBrush *brush, GpPath *path) {
+  if (!g || g->kind != 2 || !brush || !path || path->kind != 3) return GP_INVALID_PARAMETER;
+  ARGB color;
+  GpStatus st = brush_color(brush, &color);
+  if (st != GP_OK) return st;
+  FlatPath fp;
+  if (!path_flatten(path, &fp)) return GP_OUT_OF_MEMORY;
+  GpMatrix wd;
+  graphics_world_to_device(g, &wd);
+  for (int c = 0; c < fp.n; ++c)
+    for (INT32 i = 0; i < fp.v[c].count; ++i) {
+      float x, y;
+      mat_apply(&wd, fp.v[c].pts[i].X, fp.v[c].pts[i].Y, &x, &y);
+      fp.v[c].pts[i].X = x; fp.v[c].pts[i].Y = y;
+    }
+  st = fill_flatpath_device(g, color, &fp);
+  flat_free(&fp);
+  return st;
+}
+
+/* ---- filled rectangles and ellipses ---- */
+static GpStatus fill_rect_impl(GpGraphics *g, GpBrush *brush, REAL x, REAL y, REAL w, REAL h) {
+  if (!g || g->kind != 2 || !brush) return GP_INVALID_PARAMETER;
+  ARGB color;
+  GpStatus st = brush_color(brush, &color);
+  if (st != GP_OK) return st;
+  if (!(w > 0.0f) || !(h > 0.0f)) return GP_OK;
+  const GpPointF pts[4] = { { x, y }, { x + w, y }, { x + w, y + h }, { x, y + h } };
+  GpPointF *dev = NULL;
+  st = make_device_points(g, pts, 4, &dev);
+  if (st != GP_OK) return st;
+  GpPath *path = NULL;
+  st = GdipCreatePath(FillModeAlternate, &path);
+  if (st == GP_OK) {
+    path->fill_mode = FillModeAlternate;
+    path_push(path, PathPointTypeStart, dev[0].X, dev[0].Y);
+    path_push(path, PathPointTypeLine, dev[1].X, dev[1].Y);
+    path_push(path, PathPointTypeLine, dev[2].X, dev[2].Y);
+    path_push(path, (BYTE)(PathPointTypeLine | PathPointTypeCloseSubpath), dev[3].X, dev[3].Y);
+    FlatPath fp;
+    if (path_flatten(path, &fp)) { st = fill_flatpath_device(g, color, &fp); flat_free(&fp); }
+    else st = GP_OUT_OF_MEMORY;
+    path_free(path);
+  }
+  mem_free(dev);
+  return st;
+}
 
 static GpStatus fill_ellipse_impl(GpGraphics *g, GpBrush *brush, REAL x, REAL y, REAL w, REAL h) {
+  if (!g || g->kind != 2 || !brush) return GP_INVALID_PARAMETER;
+  if (!gfx_identity_transform(g)) {
+    GpPath *p = NULL;
+    GpStatus st = GdipCreatePath(FillModeAlternate, &p);
+    if (st != GP_OK) return st;
+    st = GdipAddPathEllipse(p, x, y, w, h);
+    if (st == GP_OK) st = fill_path_impl(g, brush, p);
+    path_free(p);
+    return st;
+  }
   if (!g || g->kind != 2 || !brush) return GP_INVALID_PARAMETER;
   ARGB color;
   GpStatus st = brush_color(brush, &color);
@@ -166,47 +219,53 @@ static GpStatus fill_polygon_impl(GpGraphics *g, GpBrush *brush, const GpPointF 
   GpStatus st = brush_color(brush, &color);
   if (st != GP_OK) return st;
   if (count < 3) return GP_OK;
+  GpPointF *dev = NULL;
+  st = make_device_points(g, pts, count, &dev);
+  if (st != GP_OK) return st;
   const float shift = gfx_shift(g);
-  float xmin = pts[0].X, ymin = pts[0].Y, xmax = pts[0].X, ymax = pts[0].Y;
+  float xmin = dev[0].X, ymin = dev[0].Y, xmax = dev[0].X, ymax = dev[0].Y;
   for (INT32 i = 1; i < count; ++i) {
-    if (pts[i].X < xmin) xmin = pts[i].X;
-    if (pts[i].Y < ymin) ymin = pts[i].Y;
-    if (pts[i].X > xmax) xmax = pts[i].X;
-    if (pts[i].Y > ymax) ymax = pts[i].Y;
+    if (dev[i].X < xmin) xmin = dev[i].X;
+    if (dev[i].Y < ymin) ymin = dev[i].Y;
+    if (dev[i].X > xmax) xmax = dev[i].X;
+    if (dev[i].Y > ymax) ymax = dev[i].Y;
   }
   INT32 bx0, by0, bx1, by1;
   pixel_bbox_std(xmin + shift, ymin + shift, xmax + shift, ymax + shift, &bx0, &by0, &bx1, &by1);
   Target t;
   st = target_begin(&t, g, bx0, by0, bx1, by1);
-  if (st != GP_OK) return st;
-  if (!t.active) return GP_OK;
-  const BOOL aa = gfx_aa(g);
-  const int n = aa ? gfx_aa_n(g) : 1;
-  const BOOL winding = (INT32)mode == FillModeWinding;
-  for (INT32 py = t.by; py < t.by + t.bh; ++py) {
-    for (INT32 px = t.bx; px < t.bx + t.bw; ++px) {
-      if (!gfx_pixel_visible(g, px, py)) continue;
-      UINT32 cov = 0;
-      if (aa) {
-        int inside = 0;
-        for (int sy = 0; sy < n; ++sy) {
-          const float yy = (float)py + (sy + 0.5f) / (float)n - shift;
-          for (int sx = 0; sx < n; ++sx) {
-            const float xx = (float)px + (sx + 0.5f) / (float)n - shift;
-            if (polygon_contains(pts, count, xx, yy, winding)) ++inside;
+  if (st == GP_OK && t.active) {
+    const BOOL aa = gfx_aa(g);
+    const int n = aa ? gfx_aa_n(g) : 1;
+    const BOOL winding = (INT32)mode == FillModeWinding;
+    for (INT32 py = t.by; py < t.by + t.bh; ++py) {
+      for (INT32 px = t.bx; px < t.bx + t.bw; ++px) {
+        if (!gfx_pixel_visible(g, px, py)) continue;
+        UINT32 cov = 0;
+        if (aa) {
+          int inside = 0;
+          for (int sy = 0; sy < n; ++sy) {
+            const float yy = (float)py + (sy + 0.5f) / (float)n - shift;
+            for (int sx = 0; sx < n; ++sx) {
+              const float xx = (float)px + (sx + 0.5f) / (float)n - shift;
+              if (polygon_contains(dev, count, xx, yy, winding)) ++inside;
+            }
           }
+          const UINT32 total = (UINT32)(n * n);
+          cov = ((UINT32)inside * 255u + total / 2u) / total;
+        } else {
+          const float xx = (float)px + 0.5f - shift, yy = (float)py + 0.5f - shift;
+          if (polygon_contains(dev, count, xx, yy, winding)) cov = 255;
         }
-        const UINT32 total = (UINT32)(n * n);
-        cov = ((UINT32)inside * 255u + total / 2u) / total;
-      } else {
-        const float xx = (float)px + 0.5f - shift, yy = (float)py + 0.5f - shift;
-        if (polygon_contains(pts, count, xx, yy, winding)) cov = 255;
+        if (cov) target_blend(&t, px, py, color, cov);
       }
-      if (cov) target_blend(&t, px, py, color, cov);
     }
+    target_finish(&t);
+  } else if (st == GP_OK && t.active) {
+    target_finish(&t);
   }
-  target_finish(&t);
-  return GP_OK;
+  mem_free(dev);
+  return st;
 }
 
 /* ---- strokes: lines, polylines, rectangles, ellipses, polygon outlines ---- */
@@ -348,13 +407,22 @@ static BOOL stroke_contains(const SegVec *sv, const JoinVec *jv, float px, float
 
 static float pen_width_pixels(GpGraphics *g, GpPen *pen) {
   float w = pen->width;
+  if ((INT32)pen->unit == UnitPixel) return w;
+  if ((INT32)pen->unit == UnitWorld) {
+    GpMatrix wd;
+    graphics_world_to_device(g, &wd);
+    const float det = gp_fabsf(wd.m[0] * wd.m[3] - wd.m[1] * wd.m[2]);
+    return w * gp_sqrtf(det);
+  }
   switch (pen->unit) {
     case UnitPoint: w *= g->dpi_x / 72.0f; break;
     case UnitInch: w *= g->dpi_x; break;
     case UnitDocument: w *= g->dpi_x / 300.0f; break;
     case UnitMillimeter: w *= g->dpi_x / 25.4f; break;
-    default: break;       /* World, Display, Pixel: one unit is one pixel here */
+    default: break;
   }
+  if ((INT32)pen->unit == UnitDisplay) w *= g->page_scale;
+  else w *= g->page_scale;
   return w;
 }
 
@@ -379,7 +447,13 @@ static GpStatus stroke_draw(GpGraphics *g, GpPen *pen, const GpPointF *pts_in, I
   float *px = mem_alloc((size_t)count * sizeof(float));
   float *py = mem_alloc((size_t)count * sizeof(float));
   if (!px || !py) { if (px) mem_free(px); if (py) mem_free(py); return GP_OUT_OF_MEMORY; }
-  for (INT32 i = 0; i < count; ++i) { px[i] = pts_in[i].X + shift; py[i] = pts_in[i].Y + shift; }
+  GpMatrix wd;
+  graphics_world_to_device(g, &wd);
+  for (INT32 i = 0; i < count; ++i) {
+    float dx, dy;
+    mat_apply(&wd, pts_in[i].X, pts_in[i].Y, &dx, &dy);
+    px[i] = dx + shift; py[i] = dy + shift;
+  }
 
   SegVec sv; memset(&sv, 0, sizeof(sv));
   JoinVec jv; memset(&jv, 0, sizeof(jv));
@@ -698,6 +772,63 @@ EXPORT GpStatus WINAPI GdipFillPolygon2I(GpGraphics *graphics, GpBrush *brush, c
   return GdipFillPolygonI(graphics, brush, points, count, FillModeAlternate);
 }
 
+static GpStatus fill_region_impl(GpGraphics *g, GpBrush *brush, GpRegion *region) {
+  if (!g || g->kind != 2 || !brush || !region) return GP_INVALID_PARAMETER;
+  ARGB color;
+  GpStatus st = brush_color(brush, &color);
+  if (st != GP_OK) return st;
+  GpRegion *r = reg_clone(region);
+  if (!r) return GP_OUT_OF_MEMORY;
+  GpMatrix wd;
+  graphics_world_to_device(g, &wd);
+  reg_transform_tree(r, &wd);
+  const RegBounds b = reg_bounds(r);
+  GpRectF rb;
+  if (b.empty) { reg_clear(r); mem_free(r); return GP_OK; }
+  if (b.infinite) rb = g->bounds;
+  else rb = b.r;
+  const float shift = gfx_shift(g);
+  INT32 bx0, by0, bx1, by1;
+  pixel_bbox_std(rb.X + shift, rb.Y + shift, rb.X + rb.Width + shift, rb.Y + rb.Height + shift, &bx0, &by0, &bx1, &by1);
+  Target t;
+  st = target_begin(&t, g, bx0, by0, bx1, by1);
+  if (st == GP_OK && t.active) {
+    const BOOL aa = gfx_aa(g);
+    const int n = aa ? gfx_aa_n(g) : 1;
+    for (INT32 py = t.by; py < t.by + t.bh; ++py) {
+      for (INT32 px = t.bx; px < t.bx + t.bw; ++px) {
+        if (!gfx_pixel_visible(g, px, py)) continue;
+        UINT32 cov = 0;
+        if (aa) {
+          int inside = 0;
+          for (int sy = 0; sy < n; ++sy) {
+            const float yy = (float)py + (sy + 0.5f) / (float)n - shift;
+            for (int sx = 0; sx < n; ++sx) {
+              const float xx = (float)px + (sx + 0.5f) / (float)n - shift;
+              if (reg_contains(r, xx, yy)) ++inside;
+            }
+          }
+          const UINT32 total = (UINT32)(n * n);
+          cov = ((UINT32)inside * 255u + total / 2u) / total;
+        } else {
+          const float xx = (float)px + 0.5f - shift, yy = (float)py + 0.5f - shift;
+          if (reg_contains(r, xx, yy)) cov = 255;
+        }
+        if (cov) target_blend(&t, px, py, color, cov);
+      }
+    }
+    target_finish(&t);
+  }
+  reg_clear(r); mem_free(r);
+  return st;
+}
+EXPORT GpStatus WINAPI GdipFillPath(GpGraphics *graphics, GpBrush *brush, GpPath *path) {
+  return fill_path_impl(graphics, brush, path);
+}
+EXPORT GpStatus WINAPI GdipFillRegion(GpGraphics *graphics, GpBrush *brush, GpRegion *region) {
+  return fill_region_impl(graphics, brush, region);
+}
+
 /* ---- exported stroke primitives ---- */
 static GpStatus check_pen_and_graphics(GpGraphics *g, GpPen *pen) {
   if (!g || g->kind != 2 || !pen) return GP_INVALID_PARAMETER;
@@ -803,6 +934,111 @@ EXPORT GpStatus WINAPI GdipDrawPolygonI(GpGraphics *graphics, GpPen *pen, const 
   GpStatus st = GdipDrawPolygon(graphics, pen, pf, count);
   mem_free(pf);
   return st;
+}
+EXPORT GpStatus WINAPI GdipDrawPath(GpGraphics *graphics, GpPen *pen, GpPath *path) {
+  GpStatus st = check_pen_and_graphics(graphics, pen);
+  if (st != GP_OK) return st;
+  if (!path || path->kind != 3) return GP_INVALID_PARAMETER;
+  FlatPath fp;
+  if (!path_flatten(path, &fp)) return GP_OUT_OF_MEMORY;
+  for (int c = 0; c < fp.n && st == GP_OK; ++c) {
+    if (fp.v[c].count >= 2) st = stroke_draw(graphics, pen, fp.v[c].pts, fp.v[c].count, fp.v[c].closed);
+  }
+  flat_free(&fp);
+  return st;
+}
+
+/* WidenPath: build a simple flattened outline of the path around pen width. */
+static void path_offset_contour(GpPath *out, const FlatContour *fc, float h, BOOL inward) {
+  if (fc->count < 2 || !(h > 0.0f)) return;
+  GpPointF *pts = mem_alloc((size_t)fc->count * sizeof(*pts));
+  if (!pts) return;
+  for (INT32 i = 0; i < fc->count; ++i) {
+    const INT32 i0 = fc->closed ? (i - 1 + fc->count) % fc->count : (i > 0 ? i - 1 : 0);
+    const INT32 i1 = fc->closed ? (i + 1) % fc->count : (i + 1 < fc->count ? i + 1 : i);
+    const GpPointF *p = &fc->pts[i], *a = &fc->pts[i0], *b = &fc->pts[i1];
+    float n0x = 0, n0y = 0, n1x = 0, n1y = 0;
+    if (!(i == 0 && !fc->closed)) {
+      const float dx = p->X - a->X, dy = p->Y - a->Y;
+      const float l = gp_sqrtf(dx * dx + dy * dy);
+      if (l > 1.0e-9f) { n0x = -dy / l; n0y = dx / l; }
+    }
+    if (!(i == fc->count - 1 && !fc->closed)) {
+      const float dx = b->X - p->X, dy = b->Y - p->Y;
+      const float l = gp_sqrtf(dx * dx + dy * dy);
+      if (l > 1.0e-9f) { n1x = -dy / l; n1y = dx / l; }
+    }
+    float nx = n0x + n1x, ny = n0y + n1y;
+    const float nl = gp_sqrtf(nx * nx + ny * ny);
+    if (nl < 1.0e-6f) { nx = n0x; ny = n0y; }
+    else { nx /= nl; ny /= nl; }
+    const float scale = inward ? -h : h;
+    pts[i].X = p->X + nx * scale;
+    pts[i].Y = p->Y + ny * scale;
+  }
+  const INT32 n = fc->count;
+  for (INT32 i = 0; i < n; ++i) {
+    BYTE t = i == 0 ? PathPointTypeStart : (BYTE)PathPointTypeLine;
+    if (i == n - 1) t |= PathPointTypeCloseSubpath;
+    path_push(out, t, pts[i].X, pts[i].Y);
+  }
+  mem_free(pts);
+}
+EXPORT GpStatus WINAPI GdipWidenPath(GpPath *path, GpPen *pen, GpMatrix *matrix, REAL flatness) {
+  (void)flatness;
+  if (!path || path->kind != 3 || !pen) return GP_INVALID_PARAMETER;
+  if (!(pen->width > 0.0f)) return GP_OK;
+  FlatPath fp;
+  if (!path_flatten(path, &fp)) return GP_OUT_OF_MEMORY;
+  if (matrix) {
+    for (int c = 0; c < fp.n; ++c)
+      for (INT32 k = 0; k < fp.v[c].count; ++k) {
+        float x, y;
+        mat_apply(matrix, fp.v[c].pts[k].X, fp.v[c].pts[k].Y, &x, &y);
+        fp.v[c].pts[k].X = x; fp.v[c].pts[k].Y = y;
+      }
+  }
+  GpPath *out = path_alloc(FillModeWinding);
+  if (!out) { flat_free(&fp); return GP_OUT_OF_MEMORY; }
+  const float h = pen->width * 0.5f;
+  for (int c = 0; c < fp.n; ++c) {
+    const FlatContour *fc = &fp.v[c];
+    if (fc->count < 2) continue;
+    if (fc->closed) {
+      path_offset_contour(out, fc, h, FALSE);
+      path_offset_contour(out, fc, h, TRUE);
+    } else {
+      /* open contour: left side forward, right side backward, as one closed polygon */
+      const INT32 n = fc->count;
+      GpPointF *left = mem_alloc((size_t)n * sizeof(*left));
+      GpPointF *right = mem_alloc((size_t)n * sizeof(*right));
+      if (!left || !right) { if (left) mem_free(left); if (right) mem_free(right); path_free(out); flat_free(&fp); return GP_OUT_OF_MEMORY; }
+      for (INT32 i = 0; i < n; ++i) {
+        const INT32 i0 = i > 0 ? i - 1 : 0, i1 = i + 1 < n ? i + 1 : n - 1;
+        const GpPointF *p = &fc->pts[i], *a = &fc->pts[i0], *b = &fc->pts[i1];
+        float n0x = 0, n0y = 0, n1x = 0, n1y = 0;
+        if (i > 0) { const float dx = p->X - a->X, dy = p->Y - a->Y, l = gp_sqrtf(dx * dx + dy * dy); if (l > 1.0e-9f) { n0x = -dy / l; n0y = dx / l; } }
+        if (i < n - 1) { const float dx = b->X - p->X, dy = b->Y - p->Y, l = gp_sqrtf(dx * dx + dy * dy); if (l > 1.0e-9f) { n1x = -dy / l; n1y = dx / l; } }
+        float nx = n0x + n1x, ny = n0y + n1y;
+        const float nl = gp_sqrtf(nx * nx + ny * ny);
+        if (nl < 1.0e-6f) { nx = n0x; ny = n0y; } else { nx /= nl; ny /= nl; }
+        left[i].X = p->X + nx * h; left[i].Y = p->Y + ny * h;
+        right[i].X = p->X - nx * h; right[i].Y = p->Y - ny * h;
+      }
+      path_push(out, PathPointTypeStart, left[0].X, left[0].Y);
+      for (INT32 i = 1; i < n; ++i) path_push(out, PathPointTypeLine, left[i].X, left[i].Y);
+      for (INT32 i = n - 1; i >= 0; --i)
+        path_push(out, (BYTE)(PathPointTypeLine | (i == 0 ? PathPointTypeCloseSubpath : 0)), right[i].X, right[i].Y);
+      mem_free(left); mem_free(right);
+    }
+  }
+  flat_free(&fp);
+  if (out->points) mem_free(path->points);
+  if (out->types) mem_free(path->types);
+  path->points = out->points; path->types = out->types; path->count = out->count; path->cap = out->cap;
+  path->fill_mode = FillModeWinding;
+  mem_free(out);
+  return GP_OK;
 }
 
 /* ---- exported image drawing ---- */

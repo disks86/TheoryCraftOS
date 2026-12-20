@@ -18,15 +18,17 @@
 
 /* gdiplus.dll for TheoryCraftOS: GDI+, the drawing and imaging API Windows programs use through gdiplus.h (and the System.Drawing classes of .NET).
  *
- * This is the first coherent part of it: startup, GpBitmap (from a caller's pixels or allocated; get/set pixel, LockBits/UnlockBits, format conversion, clone),
+ * This part covers startup, GpBitmap (from a caller's pixels or allocated; get/set pixel, LockBits/UnlockBits, format conversion, clone),
  * GpSolidFill brushes, GpPen (colour, width, caps, joins, dashes), GpGraphics over a bitmap or an HDC, clipping and clearing, the quality properties,
+ * GpMatrix and the world transform, page units and page scaling, GpPath with lines/arcs/pies/ellipses/rectangles/polygons/Beziers/cardinal
+ * curves and the path iterator, GpRegion (combine, transform, scans, HRGN and region data), fill/draw/widen path, fill region,
  * and the common drawing primitives: lines, rectangles, ellipses, polygons, filled rectangles/ellipses/polygons and images (with nearest/bilinear scaling).
  * The pixels are composited by this DLL's own software rasteriser; an HDC-backed Graphics reads the target rectangle through BitBlt into a temporary
  * 32-bit DIB, composites there and BitBlts the rectangle back. GDI+ coordinates follow Windows: PixelOffsetModeNone (the default) puts pixel centres
  * on integer coordinates, so fractional rectangles anti-alias with half-covered edge pixels.
  *
  * Not here yet (exports left as stubs that return NotImplemented): image file codecs and streams, HBITMAP/HICON/HBITMAP conversions, text and fonts,
- * GraphicsPath, Region, Matrix/world transforms, page units/scales, hatch/gradient/texture brushes, arcs/pies/curves, texture/image attributes.
+ * hatch/gradient/texture brushes, text/image attributes, and path text/string entry points.
  * Formats other than 24bppRGB, 32bppRGB, 32bppARGB and 32bppPARGB are refused with NotImplemented. Built freestanding over kernel32.dll and
  * gdi32.dll with the OS's mingw compiler. */
 #define WIN32_LEAN_AND_MEAN
@@ -859,7 +861,12 @@ EXPORT GpStatus WINAPI GdipGetPenDashArray(GpPen *pen, REAL *dash, INT32 count) 
   return GP_OK;
 }
 
-/* graphics.inc defines GpGraphics and the raster.inc drawing primitives. */
+/* Geometry: matrix.inc and path.inc define GpMatrix/GpPath; region.inc needs GpMatrix and GpPath;
+ * graphics.inc defines GpGraphics and the transforms region.inc calls; raster.inc draws into it. */
+#include "matrix.inc"
+#include "path.inc"
+static void graphics_world_to_device(GpGraphics *g, GpMatrix *out);
+#include "region.inc"
 #include "graphics.inc"
 #include "raster.inc"
 

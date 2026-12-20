@@ -745,6 +745,489 @@ static void test_images(void) {
   GdipDisposeImage((GpImage *)dst);
 }
 
+static int nearf(REAL a, REAL b) { REAL d = a - b; if (d < 0.0f) d = -d; return d < 0.02f; }
+
+static void test_matrix_path_region_transforms(void) {
+  GpStatus st;
+  GpMatrix *m = NULL, *m2 = NULL;
+  REAL el[6];
+  GpPointF pts[4];
+  GpPointF vp[2];
+  BOOL b = FALSE;
+
+  /* ---- Matrix ---- */
+  st = GdipCreateMatrix(&m);
+  check_status(st, Ok, "create identity matrix");
+  check(m != NULL, "matrix object");
+  GdipGetMatrixElements(m, el);
+  check(el[0] == 1.0f && el[1] == 0.0f && el[2] == 0.0f && el[3] == 1.0f && el[4] == 0.0f && el[5] == 0.0f, "identity elements");
+  GdipIsMatrixIdentity(m, &b);
+  check(b, "IsMatrixIdentity");
+  GdipIsMatrixInvertible(m, &b);
+  check(b, "identity invertible");
+  GdipTranslateMatrix(m, 30.0f, 20.0f, MatrixOrderAppend);
+  GdipGetMatrixElements(m, el);
+  check(el[4] == 30.0f && el[5] == 20.0f, "translate append");
+  GdipScaleMatrix(m, 2.0f, 3.0f, MatrixOrderAppend);
+  GdipGetMatrixElements(m, el);
+  check(el[0] == 2.0f && el[3] == 3.0f && el[4] == 60.0f && el[5] == 60.0f, "scale append");
+  pts[0].X = 4.0f; pts[0].Y = 5.0f;
+  GdipTransformMatrixPoints(m, pts, 1);
+  check(nearf(pts[0].X, 68.0f) && nearf(pts[0].Y, 75.0f), "transform matrix point");
+  GdipInvertMatrix(m);
+  GdipTransformMatrixPoints(m, pts, 1);
+  check(nearf(pts[0].X, 4.0f) && nearf(pts[0].Y, 5.0f), "invert matrix");
+  GdipInvertMatrix(m);
+  vp[0].X = 4.0f; vp[0].Y = 5.0f;
+  GdipVectorTransformMatrixPoints(m, vp, 1);
+  check(nearf(vp[0].X, 8.0f) && nearf(vp[0].Y, 15.0f), "vector transform ignores translation");
+
+  /* CreateMatrix2 / CreateMatrix3 / multiply / rotate / shear / equality */
+  check_status(GdipCreateMatrix2(1.0f, -2.0f, 30.0f, 40.0f, -500.0f, 600.0f, &m2), Ok, "CreateMatrix2");
+  GdipTranslateMatrix(m2, 30.0f, 20.0f, MatrixOrderAppend);
+  GdipGetMatrixElements(m2, el);
+  check(el[0] == 1.0f && el[1] == -2.0f && el[2] == 30.0f && el[3] == 40.0f && el[4] == -470.0f && el[5] == 620.0f, "base matrix translate append");
+  GdipCreateMatrix2(1.0f, -2.0f, 30.0f, 40.0f, -500.0f, 600.0f, &m2);
+  GdipTranslateMatrix(m2, 30.0f, 20.0f, MatrixOrderPrepend);
+  GdipGetMatrixElements(m2, el);
+  check(el[4] == 130.0f && el[5] == 1340.0f, "base matrix translate prepend");
+  GdipRotateMatrix(m2, 90.0f, MatrixOrderAppend);
+  GdipSetMatrixElements(m2, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+  GdipGetMatrixElements(m2, el);
+  check(el[0] == 1.0f && el[3] == 1.0f && el[4] == 0.0f, "reset matrix");
+  GdipShearMatrix(m2, 1.0f, 0.0f, MatrixOrderAppend);
+  GdipGetMatrixElements(m2, el);
+  check(nearf(el[2], 1.0f), "shear matrix");
+  GdipDeleteMatrix(m);
+  m = NULL;
+  GdipCloneMatrix(m2, &m);
+  GdipIsMatrixEqual(m, m2, &b);
+  check(b, "clone matrix equal");
+  GdipSetMatrixElements(m, 1, 0, 0, 1, 5, 6);
+  GdipGetMatrixElements(m, el);
+  check(el[4] == 5.0f && el[5] == 6.0f, "set matrix elements");
+  GdipMultiplyMatrix(m, m2, MatrixOrderAppend);
+  GdipIsMatrixEqual(m, m2, &b);
+  check(!b, "multiplied matrix differs");
+
+  GpRectF mr = { 10.0f, 20.0f, 30.0f, 40.0f };
+  GpPointF mp[3] = { { 0.0f, 0.0f }, { 100.0f, 10.0f }, { 20.0f, 80.0f } };
+  GpMatrix *m3 = NULL;
+  GpRectF r2 = { 10.0f, 20.0f, 30.0f, 40.0f };
+  check_status(GdipCreateMatrix3(&r2, mp, &m3), Ok, "CreateMatrix3");
+  GpPointF q = { 10.0f, 20.0f };
+  GdipTransformMatrixPoints(m3, &q, 1);
+  check(nearf(q.X, 0.0f) && nearf(q.Y, 0.0f), "CreateMatrix3 maps top-left to p0");
+  GdipDeleteMatrix(m3);
+  (void)mr;
+  GpPoint mpi[3] = { { 0, 0 }, { 100, 10 }, { 20, 80 } };
+  check_status(GdipCreateMatrix3I(NULL, mpi, &m3), InvalidParameter, "CreateMatrix3I rejects NULL rect");
+  GdipDeleteMatrix(m2);
+
+  /* ---- GraphicsPath creation, curves, flatten, flattening, reverse, bounds ---- */
+  ULONG_PTR token;
+  GdiplusStartupInput sin;
+  memset(&sin, 0, sizeof(sin));
+  sin.GdiplusVersion = 2;
+  GdiplusStartup(&token, &sin, NULL);
+
+  GpPath *path = NULL, *clone = NULL, *flat = NULL;
+  check_status(GdipCreatePath(FillModeWinding, &path), Ok, "create path");
+  GpFillMode fm;
+  GdipGetPathFillMode(path, &fm);
+  check(fm == FillModeWinding, "path fill mode");
+  check_status(GdipSetPathFillMode(path, FillModeAlternate), Ok, "set fill mode");
+  check_status(GdipAddPathRectangle(path, 0.0f, 0.0f, 10.0f, 5.0f), Ok, "add rectangle path");
+  INT32 pc = 0;
+  GdipGetPointCount(path, &pc);
+  check(pc == 4, "rectangle path has 4 points");
+  BYTE types[64];
+  GdipGetPathTypes(path, types, 64);
+  check((types[0] & PathPointTypePathTypeMask) == PathPointTypeStart && (types[3] & PathPointTypeCloseSubpath) != 0, "rectangle path types");
+  GpRectF bounds;
+  GdipGetPathWorldBounds(path, &bounds, NULL, NULL);
+  check(bounds.X == 0.0f && bounds.Y == 0.0f && bounds.Width == 10.0f && bounds.Height == 5.0f, "rectangle path bounds");
+  GdipAddPathEllipse(path, 20.0f, 0.0f, 10.0f, 10.0f);
+  GdipGetPointCount(path, &pc);
+  check(pc > 4, "ellipse appends Bezier points");
+  GpPath *arcp = NULL;
+  GdipCreatePath(FillModeAlternate, &arcp);
+  GdipAddPathArc(arcp, 0.0f, 0.0f, 10.0f, 10.0f, 0.0f, 90.0f);
+  GdipGetPointCount(arcp, &pc);
+  check(pc == 4, "quarter arc is start plus one cubic");
+  GdipDeletePath(arcp);
+  GpPath *curvep = NULL;
+  GdipCreatePath(FillModeAlternate, &curvep);
+  GpPointF cpts[4] = { { 0, 0 }, { 10, 10 }, { 10, 20 }, { 30, 10 } };
+  check_status(GdipAddPathCurve2(curvep, cpts, 4, 1.0f), Ok, "add cardinal curve");
+  GdipGetPointCount(curvep, &pc);
+  check(pc == 10, "cardinal curve has start plus 3 cubics");
+  GdipDeletePath(curvep);
+
+  check_status(GdipClonePath(path, &clone), Ok, "clone path");
+  GdipFlattenPath(clone, NULL, 0.25f);
+  GdipGetPointCount(clone, &pc);
+  check(pc > 8, "flattened path has line points");
+  GdipGetPathTypes(clone, types, 64);
+  check((types[1] & PathPointTypePathTypeMask) == PathPointTypeLine, "flattened path types are lines");
+  GdipDeletePath(clone);
+  check_status(GdipClonePath(path, &clone), Ok, "clone path for reverse");
+  GdipResetPath(clone);
+  GdipAddPathRectangle(clone, 0.0f, 0.0f, 10.0f, 5.0f);
+  GdipReversePath(clone);
+  GpPointF rpts[4];
+  GdipGetPathPoints(clone, rpts, 4);
+  check(rpts[0].X == 0.0f && rpts[0].Y == 5.0f && rpts[1].X == 10.0f && rpts[1].Y == 5.0f, "reverse path starts at the old end");
+  GdipDeletePath(clone);
+  GdipCreatePath(FillModeAlternate, &flat);
+  GpPointF pp[6] = { { 0, 0 }, { 10, 0 }, { 10, 10 }, { 0, 10 }, { 0, 0 }, { 5, 5 } };
+  BYTE tt[6] = { PathPointTypeStart, PathPointTypeLine, PathPointTypeLine, (BYTE)(PathPointTypeLine | PathPointTypeCloseSubpath), PathPointTypeStart, PathPointTypeLine };
+  GpPath *made = NULL;
+  check_status(GdipCreatePath2(pp, tt, 6, FillModeAlternate, &made), Ok, "CreatePath2 valid");
+  GdipGetPointCount(made, &pc);
+  check(pc == 6, "CreatePath2 keeps complete path");
+  GdipDeletePath(made);
+  BYTE bad[3] = { PathPointTypeStart, PathPointTypeBezier, PathPointTypeBezier };
+  check_status(GdipCreatePath2(pp, bad, 3, FillModeAlternate, &made), Ok, "CreatePath2 incomplete Bezier returns Ok");
+  GdipGetPointCount(made, &pc);
+  check(pc == 0, "CreatePath2 drops incomplete Bezier path");
+  GdipDeletePath(made);
+
+  /* path iterator */
+  GpPathIterator *iter = NULL;
+  check_status(GdipCreatePathIter(&iter, path), Ok, "create path iterator");
+  INT32 nsub = 0, hascurve = 0, res = 0, sp0 = -1, sp1 = -1;
+  GdipPathIterGetCount(iter, &pc);
+  check(pc > 4, "iterator count matches path");
+  GdipPathIterHasCurve(iter, &b);
+  check(b, "iterator sees curves");
+  GdipPathIterGetSubpathCount(iter, &nsub);
+  check(nsub >= 1, "iterator subpath count");
+  GdipPathIterNextSubpath(iter, &res, &sp0, &sp1, &b);
+  check(res == 4 && sp0 == 0 && sp1 == 3, "iterator first subpath");
+  GdipPathIterIsValid(iter, &hascurve);
+  check(hascurve, "iterator is valid");
+  GdipDeletePathIter(iter);
+  (void)flat;
+
+  /* path transform + world bounds */
+  GpPointF tp[4] = { { 0, 0 }, { 10, 0 }, { 10, 5 }, { 0, 5 } };
+  GpPath *rectp = NULL;
+  GdipCreatePath(FillModeAlternate, &rectp);
+  GdipAddPathPolygon(rectp, tp, 4);
+  GpMatrix *tm = NULL;
+  GdipCreateMatrix2(2.0f, 0.0f, 0.0f, 3.0f, 5.0f, 7.0f, &tm);
+  GpRectF wb;
+  GdipGetPathWorldBounds(rectp, &wb, tm, NULL);
+  check(nearf(wb.X, 5.0f) && nearf(wb.Y, 7.0f) && nearf(wb.Width, 20.0f) && nearf(wb.Height, 15.0f), "world bounds with matrix");
+  GdipTransformPath(rectp, tm);
+  GdipGetPathWorldBounds(rectp, &wb, NULL, NULL);
+  check(nearf(wb.X, 5.0f) && nearf(wb.Width, 20.0f), "TransformPath changes points");
+  GdipDeleteMatrix(tm);
+  GdipDeletePath(rectp);
+
+  /* ---- Region ---- */
+  GpRegion *reg = NULL, *reg2 = NULL;
+  check_status(GdipCreateRegion(&reg), Ok, "create region");
+  GdipIsInfiniteRegion(reg, NULL, &b);
+  check(b, "new region is infinite");
+  GdipIsEmptyRegion(reg, NULL, &b);
+  check(!b, "new region is not empty");
+  GdipSetEmpty(reg);
+  GdipIsEmptyRegion(reg, NULL, &b);
+  check(b, "SetEmpty");
+  GdipSetInfinite(reg);
+  GdipIsInfiniteRegion(reg, NULL, &b);
+  check(b, "SetInfinite");
+  GpRectF rr = { 10.0f, 20.0f, 30.0f, 40.0f };
+  check_status(GdipCombineRegionRect(reg, &rr, CombineModeReplace), Ok, "combine region rect replace");
+  GdipGetRegionBounds(reg, NULL, &bounds);
+  check(bounds.X == 10.0f && bounds.Y == 20.0f && bounds.Width == 30.0f && bounds.Height == 40.0f, "region rect bounds");
+  check_status(GdipCloneRegion(reg, &reg2), Ok, "clone region");
+  GdipIsEqualRegion(reg, reg2, NULL, &b);
+  check(b, "cloned region equal");
+  GpRectF r2r = { 25.0f, 20.0f, 30.0f, 40.0f };
+  check_status(GdipCombineRegionRect(reg2, &r2r, CombineModeUnion), Ok, "union region rect");
+  GdipGetRegionBounds(reg2, NULL, &bounds);
+  check(bounds.X == 10.0f && bounds.Width == 45.0f, "union bounds");
+  GdipIsEqualRegion(reg, reg2, NULL, &b);
+  check(!b, "different regions not equal");
+  GpRectF cut = { 5.0f, 20.0f, 20.0f, 40.0f };
+  GdipCombineRegionRect(reg2, &cut, CombineModeExclude);
+  GdipGetRegionBounds(reg2, NULL, &bounds);
+  check(bounds.X == 25.0f && bounds.Width == 30.0f, "exclude bounds");
+  GdipIsVisibleRegionPoint(reg, 15.0f, 30.0f, NULL, &b);
+  check(b, "region point inside");
+  GdipIsVisibleRegionPoint(reg, 50.0f, 30.0f, NULL, &b);
+  check(!b, "region point outside");
+  GdipIsVisibleRegionRect(reg, 15.0f, 25.0f, 5.0f, 5.0f, NULL, &b);
+  check(b, "region rect inside");
+
+  /* region data round trip for a rect */
+  UINT rdata_size = 0, needed = 0;
+  GdipGetRegionDataSize(reg, &rdata_size);
+  check(rdata_size == 36, "region data size of a rect");
+  BYTE rdata[256];
+  check_status(GdipGetRegionData(reg, rdata, 4, &needed), InsufficientBuffer, "small buffer insufficient");
+  check(needed == 4, "insufficient buffer reports needed size");
+  check_status(GdipGetRegionData(reg, rdata, sizeof(rdata), &needed), Ok, "get region data");
+  check(needed == 36, "region data needed");
+  GpRegion *parsed = NULL;
+  check_status(GdipCreateRegionRgnData(rdata, 36, &parsed), Ok, "parse region data");
+  GdipGetRegionBounds(parsed, NULL, &bounds);
+  check(bounds.X == 10.0f && bounds.Y == 20.0f && bounds.Width == 30.0f && bounds.Height == 40.0f, "region data round trip bounds");
+  GdipDeleteRegion(parsed);
+
+  /* region scans and HRGN */
+  UINT scount = 0;
+  GdipGetRegionScansCount(reg, &scount, NULL);
+  check(scount >= 1, "region has scan rects");
+  GpRectF scans[16];
+  INT sc = 16;
+  GdipGetRegionScans(reg, scans, &sc, NULL);
+  check(sc == (INT)scount && scans[0].X == 10.0f && scans[0].Y == 20.0f, "region scans rect");
+  HRGN hr = NULL;
+  check_status(GdipGetRegionHRgn(reg, NULL, &hr), Ok, "GetRegionHRgn");
+  check(hr != NULL, "HRGN created");
+  RECT hb;
+  GetRgnBox(hr, &hb);
+  check(hb.left == 10 && hb.top == 20 && hb.right == 40 && hb.bottom == 60, "HRGN bounds");
+  DeleteObject(hr);
+  GpRegion *hrreg = NULL;
+  check_status(GdipCreateRegionHrgn((HRGN)CreateRectRgn(5, 5, 15, 25), &hrreg), Ok, "CreateRegionHrgn");
+  GdipGetRegionBounds(hrreg, NULL, &bounds);
+  check(bounds.X == 5.0f && bounds.Y == 5.0f && bounds.Width == 10.0f && bounds.Height == 20.0f, "CreateRegionHrgn bounds");
+  GdipDeleteRegion(hrreg);
+
+  /* region path + transform + translate */
+  GpPath *rp = NULL;
+  GdipCreatePath(FillModeAlternate, &rp);
+  GdipAddPathRectangle(rp, 0.0f, 0.0f, 10.0f, 10.0f);
+  GpRegion *pr = NULL;
+  check_status(GdipCreateRegionPath(rp, &pr), Ok, "CreateRegionPath");
+  GdipGetRegionBounds(pr, NULL, &bounds);
+  check(bounds.Width == 10.0f && bounds.Height == 10.0f, "region path bounds");
+  GdipTranslateRegion(pr, 5.0f, 3.0f);
+  GdipGetRegionBounds(pr, NULL, &bounds);
+  check(bounds.X == 5.0f && bounds.Y == 3.0f, "region translate");
+  GpMatrix *rm = NULL;
+  GdipCreateMatrix2(2.0f, 0.0f, 0.0f, 2.0f, 0.0f, 0.0f, &rm);
+  GdipTransformRegion(pr, rm);
+  GdipGetRegionBounds(pr, NULL, &bounds);
+  check(bounds.X == 10.0f && bounds.Y == 6.0f && bounds.Width == 20.0f && bounds.Height == 20.0f, "region transform");
+  GdipDeleteMatrix(rm);
+  GdipDeleteRegion(pr);
+  GdipDeletePath(rp);
+
+  /* ---- Graphics: world transform, page units and scaling, clipping, visibility ---- */
+  GpBitmap *bm = NULL;
+  GdipCreateBitmapFromScan0(64, 64, 0, PixelFormat32bppARGB, NULL, &bm);
+  GpGraphics *g = NULL;
+  check_status(GdipGetImageGraphicsContext((GpImage *)bm, &g), Ok, "graphics for transforms");
+  GdipSetSmoothingMode(g, SmoothingModeNone);
+  GpBrush *brush = NULL;
+  GdipCreateSolidFill(0xFFFF0000, (GpSolidFill **)&brush);
+  GdipGraphicsClear(g, 0xFF000000);
+  GdipTranslateWorldTransform(g, 10.0f, 5.0f, MatrixOrderAppend);
+  GdipFillRectangle(g, brush, 0.0f, 0.0f, 4.0f, 4.0f);
+  check_argb(bm, 10, 5, 0xFFFF0000, "world translate fill inside");
+  check_argb(bm, 13, 8, 0xFFFF0000, "world translate fill corner");
+  check_argb(bm, 9, 5, 0xFF000000, "world translate fill outside");
+  GdipGetWorldTransform(g, m);
+  GdipGetMatrixElements(m, el);
+  check(el[4] == 10.0f && el[5] == 5.0f, "GetWorldTransform");
+  GdipSetWorldTransform(g, m);
+  GdipResetWorldTransform(g);
+  GdipGetWorldTransform(g, m);
+  GdipGetMatrixElements(m, el);
+  check(el[4] == 0.0f && el[5] == 0.0f, "ResetWorldTransform");
+
+  /* page scale and explicit units */
+  GdipGraphicsClear(g, 0xFF000000);
+  GpUnit pu;
+  REAL ps = 0.0f;
+  GdipGetPageUnit(g, &pu);
+  GdipGetPageScale(g, &ps);
+  check(pu == UnitDisplay && ps == 1.0f, "default page unit and scale");
+  check_status(GdipSetPageUnit(g, UnitPixel), Ok, "set page unit pixel");
+  check_status(GdipSetPageScale(g, 2.0f), Ok, "set page scale 2");
+  GdipFillRectangle(g, brush, 0.0f, 0.0f, 4.0f, 4.0f);
+  check_argb(bm, 7, 7, 0xFFFF0000, "page scale fill inside");
+  check_argb(bm, 8, 8, 0xFF000000, "page scale fill boundary");
+  GdipResetPageTransform(g);
+  GdipGetPageUnit(g, &pu);
+  GdipGetPageScale(g, &ps);
+  check(pu == UnitDisplay && ps == 1.0f, "ResetPageTransform");
+  check_status(GdipSetPageUnit(g, UnitPoint), Ok, "set page unit point");
+  GdipGraphicsClear(g, 0xFF000000);
+  GdipFillRectangle(g, brush, 0.0f, 0.0f, 18.0f, 18.0f); /* 18 pt = 24 px at 96 dpi */
+  check_argb(bm, 23, 23, 0xFFFF0000, "point unit maps to 24 pixels");
+  check_argb(bm, 24, 24, 0xFF000000, "point unit boundary");
+  GdipResetPageTransform(g);
+
+  /* TransformPoints between spaces */
+  GdipSetPageUnit(g, UnitPixel);
+  GdipSetPageScale(g, 2.0f);
+  GdipScaleWorldTransform(g, 3.0f, 1.0f, MatrixOrderAppend); /* device x = 6x */
+  GpPointF tpt = { 2.0f, 4.0f };
+  check_status(GdipTransformPoints(g, CoordinateSpaceDevice, CoordinateSpaceWorld, &tpt, 1), Ok, "TransformPoints world to device");
+  check(nearf(tpt.X, 12.0f) && nearf(tpt.Y, 8.0f), "TransformPoints result");
+  check_status(GdipTransformPoints(g, CoordinateSpaceWorld, CoordinateSpaceDevice, &tpt, 1), Ok, "TransformPoints device to world");
+  check(nearf(tpt.X, 2.0f) && nearf(tpt.Y, 4.0f), "TransformPoints round trip");
+  GpPoint pi = { 2, 4 };
+  check_status(GdipTransformPointsI(g, CoordinateSpaceDevice, CoordinateSpaceWorld, &pi, 1), Ok, "TransformPointsI");
+  check(pi.X == 12 && pi.Y == 8, "TransformPointsI result");
+  GdipResetWorldTransform(g);
+  GdipResetPageTransform(g);
+
+  /* clip in world coordinates + clip path + GetClip */
+  GdipGraphicsClear(g, 0xFF000000);
+  GdipTranslateWorldTransform(g, 10.0f, 10.0f, MatrixOrderAppend);
+  check_status(GdipSetClipRect(g, 0.0f, 0.0f, 10.0f, 10.0f, CombineModeReplace), Ok, "clip rect under translate");
+  GdipGetClipBounds(g, &bounds);
+  check(nearf(bounds.X, 0.0f) && nearf(bounds.Y, 0.0f) && nearf(bounds.Width, 10.0f), "GetClipBounds returns world coords");
+  GdipFillRectangle(g, brush, -20.0f, -20.0f, 60.0f, 60.0f);
+  check_argb(bm, 10, 10, 0xFFFF0000, "translated clip inside");
+  check_argb(bm, 19, 19, 0xFFFF0000, "translated clip corner inside");
+  check_argb(bm, 20, 20, 0xFF000000, "translated clip outside");
+  GdipResetWorldTransform(g);
+  check_status(GdipSetClipPath(g, path, CombineModeReplace), Ok, "SetClipPath");
+  GdipResetClip(g);
+  GdipGraphicsClear(g, 0xFF000000);
+  GdipSetClipRect(g, 4.0f, 4.0f, 8.0f, 8.0f, CombineModeReplace);
+  GdipGetClip(g, reg);
+  GdipGetRegionBounds(reg, NULL, &bounds);
+  check(bounds.X == 4.0f && bounds.Y == 4.0f && bounds.Width == 8.0f && bounds.Height == 8.0f, "GetClip region bounds");
+  GdipSetClipRegion(g, reg, CombineModeReplace);
+  GdipResetClip(g);
+
+  /* visibility */
+  GdipSetClipRect(g, 4.0f, 4.0f, 8.0f, 8.0f, CombineModeReplace);
+  GdipIsVisiblePoint(g, 5.0f, 5.0f, &b);
+  check(b, "visible point inside clip");
+  GdipIsVisiblePoint(g, 20.0f, 20.0f, &b);
+  check(!b, "visible point outside clip");
+  GdipIsVisiblePoint(g, 20.0f, 20.0f, &b);
+  GdipIsVisibleRect(g, 5.0f, 5.0f, 4.0f, 4.0f, &b);
+  check(b, "visible rect inside clip");
+  GdipIsVisibleRect(g, 30.0f, 30.0f, 4.0f, 4.0f, &b);
+  check(!b, "visible rect outside clip");
+  GdipSetClipRect(g, 0.0f, 0.0f, 64.0f, 64.0f, CombineModeReplace);
+  GdipIsVisiblePathPoint(path, 5.0f, 2.0f, g, &b);
+  check(b, "visible path point inside");
+  GdipIsVisiblePathPoint(path, 40.0f, 2.0f, g, &b);
+  check(!b, "visible path point outside");
+
+  /* save/restore world and clip */
+  GdipResetClip(g);
+  GdipResetWorldTransform(g);
+  GdipTranslateWorldTransform(g, 5.0f, 5.0f, MatrixOrderAppend);
+  GraphicsState gs = 0;
+  check_status(GdipSaveGraphics(g, &gs), Ok, "save graphics with transform");
+  GdipResetWorldTransform(g);
+  GdipTranslateWorldTransform(g, 20.0f, 20.0f, MatrixOrderAppend);
+  GdipSetClipRect(g, 0.0f, 0.0f, 2.0f, 2.0f, CombineModeReplace);
+  check_status(GdipRestoreGraphics(g, gs), Ok, "restore graphics with transform");
+  GdipGetWorldTransform(g, m);
+  GdipGetMatrixElements(m, el);
+  check(el[4] == 5.0f && el[5] == 5.0f, "restore world transform");
+  GdipGetClipBounds(g, &bounds);
+  check(bounds.Width == 64.0f && bounds.Height == 64.0f, "restore clip");
+  GdipResetWorldTransform(g);
+
+  /* ---- FillPath, DrawPath, FillRegion, WidenPath ---- */
+  GdipGraphicsClear(g, 0xFF000000);
+  GpPath *fp = NULL;
+  GdipCreatePath(FillModeAlternate, &fp);
+  GdipAddPathRectangle(fp, 2.0f, 2.0f, 6.0f, 4.0f);
+  GdipSetSolidFillColor((GpSolidFill *)brush, 0xFF00FF00);
+  check_status(GdipFillPath(g, brush, fp), Ok, "FillPath");
+  check_argb(bm, 3, 3, 0xFF00FF00, "FillPath inside");
+  check_argb(bm, 9, 9, 0xFF000000, "FillPath outside");
+
+  GdipTranslateWorldTransform(g, 20.0f, 20.0f, MatrixOrderAppend);
+  GdipGraphicsClear(g, 0xFF000000);
+  GdipSetSolidFillColor((GpSolidFill *)brush, 0xFF0000FF);
+  GdipFillPath(g, brush, fp);
+  check_argb(bm, 23, 23, 0xFF0000FF, "FillPath under world translate");
+  check_argb(bm, 3, 3, 0xFF000000, "FillPath transformed leaves old pixel");
+  GdipResetWorldTransform(g);
+
+  GdipGraphicsClear(g, 0xFF000000);
+  GdipSetSolidFillColor((GpSolidFill *)brush, 0xFFFF0000);
+  GpPath *linep = NULL;
+  GdipCreatePath(FillModeAlternate, &linep);
+  GdipAddPathLine(linep, 1.0f, 8.0f, 15.0f, 8.0f);
+  GpPen *pen = NULL;
+  GdipCreatePen1(0xFFFF0000, 2.0f, UnitPixel, &pen);
+  check_status(GdipDrawPath(g, pen, linep), Ok, "DrawPath");
+  check_argb(bm, 8, 8, 0xFFFF0000, "DrawPath line pixel");
+  check_argb(bm, 8, 4, 0xFF000000, "DrawPath line leaves other row");
+  GdipDeletePen(pen);
+  GdipDeletePath(linep);
+
+  /* FillRegion and region path clipping */
+  GdipGraphicsClear(g, 0xFF000000);
+  GdipSetSolidFillColor((GpSolidFill *)brush, 0xFF00FFFF);
+  GdipSetEmpty(reg);
+  GpRectF fr = { 4.0f, 4.0f, 8.0f, 8.0f };
+  GdipCombineRegionRect(reg, &fr, CombineModeReplace);
+  check_status(GdipFillRegion(g, brush, reg), Ok, "FillRegion");
+  check_argb(bm, 5, 5, 0xFF00FFFF, "FillRegion inside");
+  check_argb(bm, 15, 15, 0xFF000000, "FillRegion outside");
+  GdipGraphicsClear(g, 0xFF000000);
+  GdipSetClipRegion(g, reg, CombineModeReplace);
+  GdipSetSolidFillColor((GpSolidFill *)brush, 0xFFFF00FF);
+  GdipFillRectangle(g, brush, 0.0f, 0.0f, 32.0f, 32.0f);
+  check_argb(bm, 5, 5, 0xFFFF00FF, "SetClipRegion inside");
+  check_argb(bm, 15, 15, 0xFF000000, "SetClipRegion outside");
+  GdipResetClip(g);
+
+  /* path fill modes alternate vs winding with nested rectangles */
+  GdipGraphicsClear(g, 0xFF000000);
+  GpPath *alt = NULL, *wind = NULL;
+  GdipCreatePath(FillModeAlternate, &alt);
+  GdipAddPathRectangle(alt, 2.0f, 2.0f, 10.0f, 10.0f);
+  GdipAddPathRectangle(alt, 5.0f, 5.0f, 4.0f, 4.0f);
+  GdipCreatePath(FillModeWinding, &wind);
+  GdipAddPathRectangle(wind, 2.0f, 2.0f, 10.0f, 10.0f);
+  GdipAddPathRectangle(wind, 5.0f, 5.0f, 4.0f, 4.0f);
+  GdipSetSolidFillColor((GpSolidFill *)brush, 0xFFFFFFFF);
+  GdipFillPath(g, brush, alt);
+  check_argb(bm, 3, 3, 0xFFFFFFFF, "alternate outer filled");
+  check_argb(bm, 6, 6, 0xFF000000, "alternate hole stays empty");
+  GdipGraphicsClear(g, 0xFF000000);
+  GdipFillPath(g, brush, wind);
+  check_argb(bm, 6, 6, 0xFFFFFFFF, "winding hole is filled");
+  GdipDeletePath(alt);
+  GdipDeletePath(wind);
+
+  /* WidenPath */
+  GpPath *wp = NULL;
+  GdipCreatePath(FillModeAlternate, &wp);
+  GdipAddPathLine(wp, 2.0f, 20.0f, 30.0f, 20.0f);
+  GpPen *wpen = NULL;
+  GdipCreatePen1(0xFF000000, 4.0f, UnitPixel, &wpen);
+  check_status(GdipWidenPath(wp, wpen, NULL, 0.25f), Ok, "WidenPath");
+  GdipGetPointCount(wp, &pc);
+  check(pc >= 4, "WidenPath produces outline points");
+  GpFillMode wfm;
+  GdipGetPathFillMode(wp, &wfm);
+  check(wfm == FillModeWinding, "WidenPath uses winding fill");
+  GdipDeletePen(wpen);
+  GdipDeletePath(wp);
+
+  GdipDeletePath(fp);
+  GdipDeletePath(path);
+  GdipDeleteRegion(reg);
+  GdipDeleteRegion(reg2);
+  GdipDeleteBrush(brush);
+  GdipDeleteMatrix(m);
+  GdipDeleteGraphics(g);
+  GdipDisposeImage((GpImage *)bm);
+  GdiplusShutdown(token);
+}
+
 int main(void) {
   test_startup();
   test_bitmaps();
@@ -752,6 +1235,7 @@ int main(void) {
   test_graphics_bitmap();
   test_graphics_hdc();
   test_images();
+  test_matrix_path_region_transforms();
   printf("gdiplustest: %d checks, %d failed\n", g_checks, g_failed);
   return g_failed != 0;
 }

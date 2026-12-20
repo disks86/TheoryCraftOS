@@ -3,9 +3,9 @@
  * Copyright (C) 2026 Christopher Schaefer
  *
  * This program is free software: you can redistribute it and/or modify
- * it under the terms of the GNU Affero General Public License as published
- * by the Free Software Foundation, either version 3 of the License, or
- * (at your option) any later version.
+ * it under the terms of the GNU Affero General Public License as
+ * published by the Free Software Foundation, either version 3 of the
+ * License, or (at your option) any later version.
  *
  * This program is distributed in the hope that it will be useful,
  * but WITHOUT ANY WARRANTY; without even the implied warranty of
@@ -16,20 +16,17 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-/* gdiplus.dll: GpGraphics, the clip region, the render-target buffers and the graphics state. Included by gdiplus.c. */
+/* gdiplus.dll: GpGraphics, its world/page transforms and device-space clip region, the render-target buffers and the graphics state. Included by gdiplus.c. */
 
-#define MAX_CLIP_RECTS 64
 #define MAX_SAVED_STATES 16
-
-typedef struct Clip {
-  int count;
-  GpRectF rects[MAX_CLIP_RECTS];      /* disjoint rectangles in GDI+ page coordinates */
-} Clip;
 
 typedef struct SavedState {
   UINT32 token;
   INT32 compositing_mode, compositing_quality, smoothing_mode, pixel_offset_mode, interpolation_mode;
-  Clip clip;
+  GpMatrix world;
+  GpUnit page_unit;
+  REAL page_scale;
+  GpRegion *clip;
 } SavedState;
 
 typedef struct GpGraphics {
@@ -37,13 +34,16 @@ typedef struct GpGraphics {
   GpBitmap *bitmap;                   /* held with a reference when bitmap-backed */
   HDC hdc;                            /* the caller's DC when DC-backed */
   REAL dpi_x, dpi_y;
-  GpRectF bounds;                     /* target bounds in GDI+ coordinates (pixels) */
+  GpRectF bounds;                     /* target bounds in device pixels */
   INT32 compositing_mode;
   INT32 compositing_quality;
   INT32 smoothing_mode;
   INT32 pixel_offset_mode;
   INT32 interpolation_mode;
-  Clip clip;
+  GpMatrix world;                     /* world -> page */
+  GpUnit page_unit;
+  REAL page_scale;
+  GpRegion *clip;                     /* device-space clipping region */
   SavedState saved[MAX_SAVED_STATES];
   int saved_count;
   UINT32 next_token;
@@ -180,13 +180,79 @@ static void target_put(Target *t, INT32 x, INT32 y, ARGB src) {
 
 static float gfx_shift(GpGraphics *g) { return g->pixel_offset_mode == PixelOffsetModeHalf ? 0.0f : 0.5f; }
 
-static BOOL clip_has_point(const Clip *c, float x, float y) {
-  for (int i = 0; i < c->count; ++i) {
-    const GpRectF *r = &c->rects[i];
-    if (x >= r->X && x < r->X + r->Width && y >= r->Y && y < r->Y + r->Height) return TRUE;
+/* ---- page units and world/device transforms ---- */
+static float graphics_unit_factor_x(GpGraphics *g, GpUnit unit) {
+  switch (unit) {
+    case UnitPoint: return g->dpi_x / 72.0f;
+    case UnitInch: return g->dpi_x;
+    case UnitDocument: return g->dpi_x / 300.0f;
+    case UnitMillimeter: return g->dpi_x / 25.4f;
+    default: return 1.0f;
   }
-  return FALSE;
 }
+static float graphics_unit_factor_y(GpGraphics *g, GpUnit unit) {
+  switch (unit) {
+    case UnitPoint: return g->dpi_y / 72.0f;
+    case UnitInch: return g->dpi_y;
+    case UnitDocument: return g->dpi_y / 300.0f;
+    case UnitMillimeter: return g->dpi_y / 25.4f;
+    default: return 1.0f;
+  }
+}
+static void graphics_page_matrix(GpGraphics *g, GpMatrix *out) {
+  mat_identity(out);
+  out->m[0] = g->page_scale * graphics_unit_factor_x(g, g->page_unit);
+  out->m[3] = g->page_scale * graphics_unit_factor_y(g, g->page_unit);
+}
+static void graphics_world_to_device(GpGraphics *g, GpMatrix *out) {
+  GpMatrix page;
+  graphics_page_matrix(g, &page);
+  mat_mul(&g->world, &page, out);
+}
+static BOOL graphics_device_to_world(GpGraphics *g, GpMatrix *out) {
+  GpMatrix page, invp, invw;
+  graphics_page_matrix(g, &page);
+  if (!mat_inverse(&page, &invp)) return FALSE;
+  if (!mat_inverse(&g->world, &invw)) return FALSE;
+  mat_mul(&invp, &invw, out);
+  return TRUE;
+}
+static void graphics_page_to_device(GpGraphics *g, GpMatrix *out) { graphics_page_matrix(g, out); }
+
+/* Transform between CoordinateSpaceWorld, CoordinateSpacePage and CoordinateSpaceDevice. */
+static BOOL graphics_space_matrix(GpGraphics *g, INT32 src, INT32 dst, GpMatrix *out) {
+  GpMatrix a, b, inv;
+  switch (src) {
+    case CoordinateSpaceWorld: graphics_world_to_device(g, &a); break;
+    case CoordinateSpacePage: graphics_page_to_device(g, &a); break;
+    case CoordinateSpaceDevice: mat_identity(&a); break;
+    default: return FALSE;
+  }
+  switch (dst) {
+    case CoordinateSpaceWorld:
+      if (g->page_unit != UnitPixel && g->page_unit != UnitDisplay && g->page_unit != UnitWorld) {
+        if (!graphics_device_to_world(g, &b)) return FALSE;
+      } else {
+        GpMatrix page, invp;
+        graphics_page_matrix(g, &page);
+        if (!mat_inverse(&page, &invp) || !mat_inverse(&g->world, &inv)) return FALSE;
+        mat_mul(&invp, &inv, &b);
+      }
+      break;
+    case CoordinateSpacePage: {
+      GpMatrix page;
+      graphics_page_matrix(g, &page);
+      if (!mat_inverse(&page, &b)) return FALSE;
+      break;
+    }
+    case CoordinateSpaceDevice: mat_identity(&b); break;
+    default: return FALSE;
+  }
+  mat_mul(&a, &b, out);
+  return TRUE;
+}
+
+static BOOL clip_has_point(GpRegion *clip, float x, float y) { return reg_contains(clip, x, y); }
 
 /* Is pixel (px,py) inside the clip region? Pixel centres lie on integer coordinates for PixelOffsetModeNone/Default,
  * and on half-integers for PixelOffsetModeHalf. */
@@ -195,97 +261,26 @@ static BOOL gfx_pixel_visible(GpGraphics *g, INT32 px, INT32 py) {
   const float cx = (float)px + 0.5f - shift;
   const float cy = (float)py + 0.5f - shift;
   if (cx < g->bounds.X || cy < g->bounds.Y || cx >= g->bounds.X + g->bounds.Width || cy >= g->bounds.Y + g->bounds.Height) return FALSE;
-  return clip_has_point(&g->clip, cx, cy);
+  return clip_has_point(g->clip, cx, cy);
 }
-
-static void clip_set_bounds(Clip *c, const GpRectF *b) {
-  c->count = 0;
-  if (b->Width > 0.0f && b->Height > 0.0f && c->count < MAX_CLIP_RECTS) {
-    c->rects[0] = *b;
-    c->count = 1;
+static void graphics_set_clip_rect_device(GpGraphics *g, const GpRectF *r) {
+  GpRegion *nr = reg_from_rect(r->X, r->Y, r->Width, r->Height);
+  if (!nr) return;
+  if (g->clip) { reg_clear(g->clip); mem_free(g->clip); }
+  g->clip = nr;
+}
+static void graphics_clip_combine(GpGraphics *g, const GpRegion *region, CombineMode mode) {
+  if (!g->clip) {
+    GpRegion *empty = reg_new(REG_EMPTY);
+    if (!empty) return;
+    g->clip = empty;
   }
-}
-
-/* Combine the current clip (a list of disjoint rectangles) with one rectangle according to mode.
- * A grid over all rectangle edges makes every set operation exact; the kept cells are merged into
- * as few rectangles as possible. */
-static void clip_combine(Clip *c, const GpRectF *nr, CombineMode mode) {
-  GpRectF n = *nr;
-  const BOOL valid = n.Width > 0.0f && n.Height > 0.0f;
   if (mode == CombineModeReplace) {
-    c->count = 0;
-    if (valid) { c->rects[0] = n; c->count = 1; }
+    GpRegion *c = reg_clone(region);
+    if (c) { reg_clear(g->clip); mem_free(g->clip); g->clip = c; }
     return;
   }
-  if (!valid && (mode == CombineModeIntersect || mode == CombineModeComplement)) { c->count = 0; return; }
-  if (!valid && (mode == CombineModeUnion || mode == CombineModeExclude)) return;
-
-  float xs[2 * MAX_CLIP_RECTS + 2], ys[2 * MAX_CLIP_RECTS + 2];
-  int nx = 0, ny = 0;
-  for (int i = 0; i < c->count; ++i) {
-    xs[nx++] = c->rects[i].X; xs[nx++] = c->rects[i].X + c->rects[i].Width;
-    ys[ny++] = c->rects[i].Y; ys[ny++] = c->rects[i].Y + c->rects[i].Height;
-  }
-  if (valid) {
-    xs[nx++] = n.X; xs[nx++] = n.X + n.Width;
-    ys[ny++] = n.Y; ys[ny++] = n.Y + n.Height;
-  }
-  for (int i = 0; i < nx; ++i) for (int j = i + 1; j < nx; ++j) if (xs[j] < xs[i]) { float t = xs[i]; xs[i] = xs[j]; xs[j] = t; }
-  for (int i = 0; i < ny; ++i) for (int j = i + 1; j < ny; ++j) if (ys[j] < ys[i]) { float t = ys[i]; ys[i] = ys[j]; ys[j] = t; }
-  int ux = 0, uy = 0;
-  for (int i = 0; i < nx; ++i) if (!ux || xs[i] != xs[ux - 1]) xs[ux++] = xs[i];
-  for (int i = 0; i < ny; ++i) if (!uy || ys[i] != ys[uy - 1]) ys[uy++] = ys[i];
-
-  Clip out;
-  out.count = 0;
-  for (int yi = 0; yi + 1 < uy; ++yi) {
-    for (int xi = 0; xi + 1 < ux; ++xi) {
-      if (xs[xi + 1] <= xs[xi] || ys[yi + 1] <= ys[yi]) continue;
-      const float cx = (xs[xi] + xs[xi + 1]) * 0.5f, cy = (ys[yi] + ys[yi + 1]) * 0.5f;
-      const BOOL in_old = clip_has_point(c, cx, cy);
-      BOOL in_new = FALSE;
-      if (valid && cx >= n.X && cx < n.X + n.Width && cy >= n.Y && cy < n.Y + n.Height) in_new = TRUE;
-      BOOL keep = FALSE;
-      switch (mode) {
-        case CombineModeIntersect: keep = in_old && in_new; break;
-        case CombineModeUnion: keep = in_old || in_new; break;
-        case CombineModeXor: keep = in_old != in_new; break;
-        case CombineModeExclude: keep = in_old && !in_new; break;
-        case CombineModeComplement: keep = !in_old && in_new; break;
-        default: break;
-      }
-      if (!keep) continue;
-      /* Merge with an existing output rectangle that shares a full edge. */
-      BOOL merged = FALSE;
-      for (int k = 0; k < out.count && !merged; ++k) {
-        GpRectF *o = &out.rects[k];
-        if (o->Y == ys[yi] && o->Height == ys[yi + 1] - ys[yi] && o->X + o->Width == xs[xi]) {
-          o->Width += xs[xi + 1] - xs[xi]; merged = TRUE;
-        } else if (o->X == xs[xi] && o->Width == xs[xi + 1] - xs[xi] && o->Y + o->Height == ys[yi]) {
-          o->Height += ys[yi + 1] - ys[yi]; merged = TRUE;
-        }
-      }
-      if (!merged && out.count < MAX_CLIP_RECTS) {
-        out.rects[out.count].X = xs[xi]; out.rects[out.count].Y = ys[yi];
-        out.rects[out.count].Width = xs[xi + 1] - xs[xi]; out.rects[out.count].Height = ys[yi + 1] - ys[yi];
-        ++out.count;
-      }
-    }
-  }
-  *c = out;
-}
-
-static void clip_bounds(const Clip *c, GpRectF *out) {
-  if (!c->count) { out->X = out->Y = out->Width = out->Height = 0.0f; return; }
-  float x0 = c->rects[0].X, y0 = c->rects[0].Y, x1 = x0 + c->rects[0].Width, y1 = y0 + c->rects[0].Height;
-  for (int i = 1; i < c->count; ++i) {
-    const GpRectF *r = &c->rects[i];
-    if (r->X < x0) x0 = r->X;
-    if (r->Y < y0) y0 = r->Y;
-    if (r->X + r->Width > x1) x1 = r->X + r->Width;
-    if (r->Y + r->Height > y1) y1 = r->Y + r->Height;
-  }
-  out->X = x0; out->Y = y0; out->Width = x1 - x0; out->Height = y1 - y0;
+  if (region) reg_combine_move(g->clip, region, mode);
 }
 
 static GpGraphics *graphics_alloc(void) {
@@ -297,6 +292,11 @@ static GpGraphics *graphics_alloc(void) {
   g->smoothing_mode = SmoothingModeDefault;
   g->pixel_offset_mode = PixelOffsetModeDefault;
   g->interpolation_mode = InterpolationModeDefault;
+  mat_identity(&g->world);
+  g->page_unit = UnitDisplay;
+  g->page_scale = 1.0f;
+  g->clip = reg_new(REG_EMPTY);
+  if (!g->clip) { mem_free(g); return NULL; }
   return g;
 }
 
@@ -322,7 +322,7 @@ static GpStatus graphics_from_hdc(HDC hdc, GpGraphics **out) {
   g->dpi_y = (REAL)GetDeviceCaps(hdc, LOGPIXELSY);
   if (!(g->dpi_x > 0.0f)) g->dpi_x = 96.0f;
   if (!(g->dpi_y > 0.0f)) g->dpi_y = 96.0f;
-  clip_set_bounds(&g->clip, &g->bounds);
+  graphics_set_clip_rect_device(g, &g->bounds);
   *out = g;
   return GP_OK;
 }
@@ -346,13 +346,16 @@ EXPORT GpStatus WINAPI GdipGetImageGraphicsContext(GpImage *image, GpGraphics **
   g->dpi_y = b->res_y;
   g->bounds.X = 0.0f; g->bounds.Y = 0.0f;
   g->bounds.Width = (REAL)b->width; g->bounds.Height = (REAL)b->height;
-  clip_set_bounds(&g->clip, &g->bounds);
+  graphics_set_clip_rect_device(g, &g->bounds);
   *graphics = g;
   return GP_OK;
 }
 
 EXPORT GpStatus WINAPI GdipDeleteGraphics(GpGraphics *graphics) {
   if (!graphics || graphics->kind != 2) return GP_INVALID_PARAMETER;
+  for (int i = 0; i < graphics->saved_count; ++i)
+    if (graphics->saved[i].clip) { reg_clear(graphics->saved[i].clip); mem_free(graphics->saved[i].clip); }
+  if (graphics->clip) { reg_clear(graphics->clip); mem_free(graphics->clip); }
   if (graphics->bitmap) bitmap_release(graphics->bitmap);
   mem_free(graphics);
   return GP_OK;
@@ -419,63 +422,397 @@ EXPORT GpStatus WINAPI GdipGetInterpolationMode(GpGraphics *graphics, Interpolat
   *mode = (InterpolationMode)graphics->interpolation_mode; return GP_OK;
 }
 
+/* ---- world transform ---- */
+EXPORT GpStatus WINAPI GdipSetWorldTransform(GpGraphics *graphics, GpMatrix *matrix) {
+  if (!graphics || graphics->kind != 2 || !matrix) return GP_INVALID_PARAMETER;
+  graphics->world = *matrix;
+  return GP_OK;
+}
+EXPORT GpStatus WINAPI GdipResetWorldTransform(GpGraphics *graphics) {
+  if (!graphics || graphics->kind != 2) return GP_INVALID_PARAMETER;
+  mat_identity(&graphics->world);
+  return GP_OK;
+}
+EXPORT GpStatus WINAPI GdipGetWorldTransform(GpGraphics *graphics, GpMatrix *matrix) {
+  if (!graphics || graphics->kind != 2 || !matrix) return GP_INVALID_PARAMETER;
+  *matrix = graphics->world;
+  return GP_OK;
+}
+EXPORT GpStatus WINAPI GdipMultiplyWorldTransform(GpGraphics *graphics, const GpMatrix *matrix, INT32 order) {
+  if (!graphics || graphics->kind != 2 || !matrix || !valid_order(order)) return GP_INVALID_PARAMETER;
+  mat_combine(&graphics->world, matrix, order);
+  return GP_OK;
+}
+EXPORT GpStatus WINAPI GdipTranslateWorldTransform(GpGraphics *graphics, REAL dx, REAL dy, INT32 order) {
+  if (!graphics || graphics->kind != 2 || !valid_order(order)) return GP_INVALID_PARAMETER;
+  mat_translate(&graphics->world, dx, dy, order);
+  return GP_OK;
+}
+EXPORT GpStatus WINAPI GdipScaleWorldTransform(GpGraphics *graphics, REAL sx, REAL sy, INT32 order) {
+  if (!graphics || graphics->kind != 2 || !valid_order(order)) return GP_INVALID_PARAMETER;
+  mat_scale(&graphics->world, sx, sy, order);
+  return GP_OK;
+}
+EXPORT GpStatus WINAPI GdipRotateWorldTransform(GpGraphics *graphics, REAL angle, INT32 order) {
+  if (!graphics || graphics->kind != 2 || !valid_order(order)) return GP_INVALID_PARAMETER;
+  mat_rotate(&graphics->world, angle, order);
+  return GP_OK;
+}
+
+/* ---- page unit / scale ---- */
+EXPORT GpStatus WINAPI GdipGetPageUnit(GpGraphics *graphics, GpUnit *unit) {
+  if (!graphics || graphics->kind != 2 || !unit) return GP_INVALID_PARAMETER;
+  *unit = graphics->page_unit;
+  return GP_OK;
+}
+EXPORT GpStatus WINAPI GdipGetPageScale(GpGraphics *graphics, REAL *scale) {
+  if (!graphics || graphics->kind != 2 || !scale) return GP_INVALID_PARAMETER;
+  *scale = graphics->page_scale;
+  return GP_OK;
+}
+EXPORT GpStatus WINAPI GdipSetPageUnit(GpGraphics *graphics, GpUnit unit) {
+  if (!graphics || graphics->kind != 2 || !valid_unit(unit)) return GP_INVALID_PARAMETER;
+  graphics->page_unit = unit;
+  return GP_OK;
+}
+EXPORT GpStatus WINAPI GdipSetPageScale(GpGraphics *graphics, REAL scale) {
+  if (!graphics || graphics->kind != 2 || !(scale > 0.0f)) return GP_INVALID_PARAMETER;
+  graphics->page_scale = scale;
+  return GP_OK;
+}
+EXPORT GpStatus WINAPI GdipResetPageTransform(GpGraphics *graphics) {
+  if (!graphics || graphics->kind != 2) return GP_INVALID_PARAMETER;
+  graphics->page_unit = UnitDisplay;
+  graphics->page_scale = 1.0f;
+  return GP_OK;
+}
+
+/* ---- transforms of points between coordinate spaces ---- */
+EXPORT GpStatus WINAPI GdipTransformPoints(GpGraphics *graphics, INT32 dest_space, INT32 src_space, GpPointF *points, INT32 count) {
+  if (!graphics || graphics->kind != 2 || !points || count <= 0) return GP_INVALID_PARAMETER;
+  if (src_space < CoordinateSpaceWorld || src_space > CoordinateSpaceDevice) return GP_INVALID_PARAMETER;
+  if (dest_space < CoordinateSpaceWorld || dest_space > CoordinateSpaceDevice) return GP_INVALID_PARAMETER;
+  GpMatrix m;
+  if (!graphics_space_matrix(graphics, src_space, dest_space, &m)) return GP_INVALID_PARAMETER;
+  for (INT32 i = 0; i < count; ++i) {
+    float x, y;
+    mat_apply(&m, points[i].X, points[i].Y, &x, &y);
+    points[i].X = x; points[i].Y = y;
+  }
+  return GP_OK;
+}
+EXPORT GpStatus WINAPI GdipTransformPointsI(GpGraphics *graphics, INT32 dest_space, INT32 src_space, GpPoint *points, INT32 count) {
+  if (!points || count <= 0) return GP_INVALID_PARAMETER;
+  GpPointF *pf = mem_alloc((size_t)count * sizeof(*pf));
+  if (!pf) return GP_OUT_OF_MEMORY;
+  for (INT32 i = 0; i < count; ++i) { pf[i].X = (REAL)points[i].X; pf[i].Y = (REAL)points[i].Y; }
+  GpStatus st = GdipTransformPoints(graphics, dest_space, src_space, pf, count);
+  if (st == GP_OK)
+    for (INT32 i = 0; i < count; ++i) { points[i].X = (INT32)pf[i].X; points[i].Y = (INT32)pf[i].Y; }
+  mem_free(pf);
+  return st;
+}
+
+/* ---- clipping ---- */
+static void graphics_clip_rect_world(GpGraphics *graphics, REAL x, REAL y, REAL width, REAL height, CombineMode combine, BOOL *done) {
+  *done = FALSE;
+  if ((INT32)combine < CombineModeReplace || (INT32)combine > CombineModeComplement) return;
+  *done = TRUE;
+  if (!(width > 0.0f) || !(height > 0.0f)) {
+    if (combine == CombineModeReplace || combine == CombineModeIntersect || combine == CombineModeComplement) {
+      GpRegion *empty = reg_new(REG_EMPTY);
+      if (empty) { graphics_clip_combine(graphics, empty, CombineModeReplace); reg_clear(empty); mem_free(empty); }
+    }
+    return;
+  }
+  GpMatrix wd;
+  graphics_world_to_device(graphics, &wd);
+  GpPath *path = path_alloc(FillModeAlternate);
+  if (!path) return;
+  path_push(path, PathPointTypeStart, x, y);
+  path_push(path, PathPointTypeLine, x + width, y);
+  path_push(path, PathPointTypeLine, x + width, y + height);
+  path_push(path, (BYTE)(PathPointTypeLine | PathPointTypeCloseSubpath), x, y + height);
+  GdipTransformPath(path, &wd);
+  GpRegion *r = reg_from_path(path);
+  path_free(path);
+  if (!r) return;
+  graphics_clip_combine(graphics, r, combine);
+  reg_clear(r); mem_free(r);
+}
 EXPORT GpStatus WINAPI GdipSetClipRect(GpGraphics *graphics, REAL x, REAL y, REAL width, REAL height, CombineMode combine) {
   if (!graphics || graphics->kind != 2) return GP_INVALID_PARAMETER;
   if ((INT32)combine < CombineModeReplace || (INT32)combine > CombineModeComplement) return GP_INVALID_PARAMETER;
-  GpRectF r = { x, y, width, height };
-  clip_combine(&graphics->clip, &r, combine);
+  BOOL done;
+  graphics_clip_rect_world(graphics, x, y, width, height, combine, &done);
   return GP_OK;
 }
 EXPORT GpStatus WINAPI GdipSetClipRectI(GpGraphics *graphics, INT32 x, INT32 y, INT32 width, INT32 height, CombineMode combine) {
   return GdipSetClipRect(graphics, (REAL)x, (REAL)y, (REAL)width, (REAL)height, combine);
 }
+EXPORT GpStatus WINAPI GdipSetClipPath(GpGraphics *graphics, GpPath *path, CombineMode combine) {
+  if (!graphics || graphics->kind != 2 || !path || path->kind != 3) return GP_INVALID_PARAMETER;
+  if ((INT32)combine < CombineModeReplace || (INT32)combine > CombineModeComplement) return GP_INVALID_PARAMETER;
+  GpPath *copy = NULL;
+  if (GdipClonePath(path, &copy) != GP_OK) return GP_OUT_OF_MEMORY;
+  GpMatrix wd;
+  graphics_world_to_device(graphics, &wd);
+  GdipTransformPath(copy, &wd);
+  GpRegion *r = reg_from_path(copy);
+  path_free(copy);
+  if (!r) return GP_OUT_OF_MEMORY;
+  graphics_clip_combine(graphics, r, combine);
+  reg_clear(r); mem_free(r);
+  return GP_OK;
+}
+EXPORT GpStatus WINAPI GdipSetClipRegion(GpGraphics *graphics, GpRegion *region, CombineMode combine) {
+  if (!graphics || graphics->kind != 2 || !region) return GP_INVALID_PARAMETER;
+  if ((INT32)combine < CombineModeReplace || (INT32)combine > CombineModeComplement) return GP_INVALID_PARAMETER;
+  GpRegion *r = reg_clone(region);
+  if (!r) return GP_OUT_OF_MEMORY;
+  GpMatrix wd;
+  graphics_world_to_device(graphics, &wd);
+  reg_transform_tree(r, &wd);
+  graphics_clip_combine(graphics, r, combine);
+  reg_clear(r); mem_free(r);
+  return GP_OK;
+}
+EXPORT GpStatus WINAPI GdipSetClipGraphics(GpGraphics *graphics, GpGraphics *source, CombineMode combine) {
+  if (!graphics || graphics->kind != 2 || !source || source->kind != 2) return GP_INVALID_PARAMETER;
+  if ((INT32)combine < CombineModeReplace || (INT32)combine > CombineModeComplement) return GP_INVALID_PARAMETER;
+  graphics_clip_combine(graphics, source->clip, combine);
+  return GP_OK;
+}
+EXPORT GpStatus WINAPI GdipSetClipHrgn(GpGraphics *graphics, HRGN hrgn, CombineMode combine) {
+  if (!graphics || graphics->kind != 2 || !hrgn) return GP_INVALID_PARAMETER;
+  if ((INT32)combine < CombineModeReplace || (INT32)combine > CombineModeComplement) return GP_INVALID_PARAMETER;
+  GpRegion *r = NULL;
+  GpStatus st = GdipCreateRegionHrgn(hrgn, &r);
+  if (st != GP_OK) return st;
+  graphics_clip_combine(graphics, r, combine);
+  reg_clear(r); mem_free(r);
+  return GP_OK;
+}
 EXPORT GpStatus WINAPI GdipResetClip(GpGraphics *graphics) {
   if (!graphics || graphics->kind != 2) return GP_INVALID_PARAMETER;
-  clip_set_bounds(&graphics->clip, &graphics->bounds);
+  graphics_set_clip_rect_device(graphics, &graphics->bounds);
   return GP_OK;
+}
+EXPORT GpStatus WINAPI GdipTranslateClip(GpGraphics *graphics, REAL dx, REAL dy) {
+  if (!graphics || graphics->kind != 2) return GP_INVALID_PARAMETER;
+  GpMatrix wd;
+  graphics_world_to_device(graphics, &wd);
+  float x0, y0, x1, y1;
+  mat_apply(&wd, 0.0f, 0.0f, &x0, &y0);
+  mat_apply(&wd, dx, dy, &x1, &y1);
+  reg_translate_tree(graphics->clip, x1 - x0, y1 - y0);
+  return GP_OK;
+}
+EXPORT GpStatus WINAPI GdipTranslateClipI(GpGraphics *graphics, INT32 dx, INT32 dy) {
+  return GdipTranslateClip(graphics, (REAL)dx, (REAL)dy);
+}
+EXPORT GpStatus WINAPI GdipGetClip(GpGraphics *graphics, GpRegion *region) {
+  if (!graphics || graphics->kind != 2 || !region) return GP_INVALID_PARAMETER;
+  GpRegion *r = reg_clone(graphics->clip);
+  if (!r) return GP_OUT_OF_MEMORY;
+  GpMatrix dw;
+  if (graphics_device_to_world(graphics, &dw)) reg_transform_tree(r, &dw);
+  reg_assign_move(region, r);
+  return GP_OK;
+}
+static BOOL clip_region_empty_device(GpGraphics *g) {
+  const RegBounds b = reg_bounds(g->clip);
+  return b.empty;
+}
+static void graphics_clip_bounds_world(GpGraphics *g, const GpRectF *dev, GpRectF *out) {
+  GpMatrix dw;
+  if (dev->Width <= 0.0f || dev->Height <= 0.0f) {
+    out->X = out->Y = out->Width = out->Height = 0.0f;
+    return;
+  }
+  if (!graphics_device_to_world(g, &dw)) {
+    /* Non-invertible transform: report the device rectangle. */
+    *out = *dev;
+    return;
+  }
+  const float xs[4] = { dev->X, dev->X + dev->Width, dev->X + dev->Width, dev->X };
+  const float ys[4] = { dev->Y, dev->Y, dev->Y + dev->Height, dev->Y + dev->Height };
+  float x0 = 1.0e30f, y0 = 1.0e30f, x1 = -1.0e30f, y1 = -1.0e30f;
+  for (int i = 0; i < 4; ++i) {
+    float tx, ty;
+    mat_apply(&dw, xs[i], ys[i], &tx, &ty);
+    if (tx < x0) x0 = tx; if (ty < y0) y0 = ty;
+    if (tx > x1) x1 = tx; if (ty > y1) y1 = ty;
+  }
+  out->X = x0; out->Y = y0; out->Width = x1 - x0; out->Height = y1 - y0;
 }
 EXPORT GpStatus WINAPI GdipGetClipBounds(GpGraphics *graphics, GpRectF *rect) {
   if (!graphics || graphics->kind != 2 || !rect) return GP_INVALID_PARAMETER;
-  clip_bounds(&graphics->clip, rect);
+  GpRectF dev;
+  const RegBounds b = reg_bounds(graphics->clip);
+  if (b.empty || b.infinite) {
+    if (b.infinite) dev = graphics->bounds;
+    else { rect->X = rect->Y = rect->Width = rect->Height = 0.0f; return GP_OK; }
+  } else dev = b.r;
+  graphics_clip_bounds_world(graphics, &dev, rect);
   return GP_OK;
 }
 EXPORT GpStatus WINAPI GdipGetClipBoundsI(GpGraphics *graphics, GpRect *rect) {
   if (!graphics || graphics->kind != 2 || !rect) return GP_INVALID_PARAMETER;
   GpRectF r;
-  clip_bounds(&graphics->clip, &r);
+  GdipGetClipBounds(graphics, &r);
   rect->X = (INT32)r.X; rect->Y = (INT32)r.Y; rect->Width = (INT32)r.Width; rect->Height = (INT32)r.Height;
   return GP_OK;
 }
-EXPORT GpStatus WINAPI GdipGetVisibleClipBounds(GpGraphics *graphics, GpRectF *rect) {
-  if (!graphics || graphics->kind != 2 || !rect) return GP_INVALID_PARAMETER;
+static void visible_clip_bounds_device(GpGraphics *g, GpRectF *out) {
   GpRectF c;
-  clip_bounds(&graphics->clip, &c);
-  /* The visible clip is the clip region intersected with the target bounds. */
+  const RegBounds b = reg_bounds(g->clip);
+  if (b.infinite) c = g->bounds;
+  else if (b.empty) { out->X = out->Y = out->Width = out->Height = 0.0f; return; }
+  else c = b.r;
+  const float bx0 = g->bounds.X, by0 = g->bounds.Y;
+  const float bx1 = bx0 + g->bounds.Width, by1 = by0 + g->bounds.Height;
   float x0 = c.X, y0 = c.Y, x1 = c.X + c.Width, y1 = c.Y + c.Height;
-  const float bx0 = graphics->bounds.X, by0 = graphics->bounds.Y;
-  const float bx1 = bx0 + graphics->bounds.Width, by1 = by0 + graphics->bounds.Height;
   if (x0 < bx0) x0 = bx0;
   if (y0 < by0) y0 = by0;
   if (x1 > bx1) x1 = bx1;
   if (y1 > by1) y1 = by1;
   if (x1 < x0) x1 = x0;
   if (y1 < y0) y1 = y0;
-  rect->X = x0; rect->Y = y0; rect->Width = x1 - x0; rect->Height = y1 - y0;
+  out->X = x0; out->Y = y0; out->Width = x1 - x0; out->Height = y1 - y0;
+}
+EXPORT GpStatus WINAPI GdipGetVisibleClipBounds(GpGraphics *graphics, GpRectF *rect) {
+  if (!graphics || graphics->kind != 2 || !rect) return GP_INVALID_PARAMETER;
+  GpRectF dev;
+  visible_clip_bounds_device(graphics, &dev);
+  graphics_clip_bounds_world(graphics, &dev, rect);
   return GP_OK;
 }
 EXPORT GpStatus WINAPI GdipGetVisibleClipBoundsI(GpGraphics *graphics, GpRect *rect) {
+  if (!graphics || graphics->kind != 2 || !rect) return GP_INVALID_PARAMETER;
   GpRectF r;
-  GpStatus st = GdipGetVisibleClipBounds(graphics, &r);
-  if (st != GP_OK) return st;
-  if (!rect) return GP_INVALID_PARAMETER;
+  GdipGetVisibleClipBounds(graphics, &r);
   rect->X = (INT32)r.X; rect->Y = (INT32)r.Y; rect->Width = (INT32)r.Width; rect->Height = (INT32)r.Height;
   return GP_OK;
 }
+EXPORT GpStatus WINAPI GdipIsClipEmpty(GpGraphics *graphics, BOOL *result) {
+  if (!graphics || graphics->kind != 2 || !result) return GP_INVALID_PARAMETER;
+  *result = clip_region_empty_device(graphics);
+  return GP_OK;
+}
+EXPORT GpStatus WINAPI GdipIsVisibleClipEmpty(GpGraphics *graphics, BOOL *result) {
+  if (!graphics || graphics->kind != 2 || !result) return GP_INVALID_PARAMETER;
+  GpRectF dev;
+  visible_clip_bounds_device(graphics, &dev);
+  *result = dev.Width <= 0.0f || dev.Height <= 0.0f;
+  return GP_OK;
+}
 
+/* ---- visibility queries ---- */
+static BOOL graphics_visible_point_device(GpGraphics *g, float dx, float dy) {
+  if (dx < g->bounds.X || dy < g->bounds.Y || dx >= g->bounds.X + g->bounds.Width || dy >= g->bounds.Y + g->bounds.Height) return FALSE;
+  return reg_contains(g->clip, dx, dy);
+}
+EXPORT GpStatus WINAPI GdipIsVisiblePoint(GpGraphics *graphics, REAL x, REAL y, BOOL *result) {
+  if (!graphics || graphics->kind != 2 || !result) return GP_INVALID_PARAMETER;
+  GpMatrix wd;
+  graphics_world_to_device(graphics, &wd);
+  float dx, dy;
+  mat_apply(&wd, x, y, &dx, &dy);
+  *result = graphics_visible_point_device(graphics, dx, dy);
+  return GP_OK;
+}
+EXPORT GpStatus WINAPI GdipIsVisiblePointI(GpGraphics *graphics, INT32 x, INT32 y, BOOL *result) {
+  return GdipIsVisiblePoint(graphics, (REAL)x, (REAL)y, result);
+}
+EXPORT GpStatus WINAPI GdipIsVisibleRect(GpGraphics *graphics, REAL x, REAL y, REAL width, REAL height, BOOL *result) {
+  if (!graphics || graphics->kind != 2 || !result) return GP_INVALID_PARAMETER;
+  if (!(width > 0.0f) || !(height > 0.0f)) { *result = FALSE; return GP_OK; }
+  GpMatrix wd;
+  graphics_world_to_device(graphics, &wd);
+  const float xs[4] = { x, x + width, x + width, x };
+  const float ys[4] = { y, y, y + height, y + height };
+  float minx = 1.0e30f, miny = 1.0e30f, maxx = -1.0e30f, maxy = -1.0e30f;
+  for (int i = 0; i < 4; ++i) {
+    float tx, ty;
+    mat_apply(&wd, xs[i], ys[i], &tx, &ty);
+    if (tx < minx) minx = tx; if (ty < miny) miny = ty;
+    if (tx > maxx) maxx = tx; if (ty > maxy) maxy = ty;
+  }
+  /* Test the center, corners and edge midpoints of the transformed bounding box. */
+  const float px[9] = { (minx + maxx) * 0.5f, minx, maxx, minx, maxx, minx, maxx, (minx + maxx) * 0.5f, (minx + maxx) * 0.5f };
+  const float py[9] = { (miny + maxy) * 0.5f, miny, miny, maxy, maxy, (miny + maxy) * 0.5f, (miny + maxy) * 0.5f, miny, maxy };
+  BOOL vis = FALSE;
+  for (int i = 0; i < 9 && !vis; ++i) if (graphics_visible_point_device(graphics, px[i], py[i])) vis = TRUE;
+  if (!vis) {
+    /* Also test clip region bounds center against the transformed rectangle. */
+    const RegBounds b = reg_bounds(graphics->clip);
+    if (!b.empty && !b.infinite) {
+      const float cx = b.r.X + b.r.Width * 0.5f, cy = b.r.Y + b.r.Height * 0.5f;
+      if (cx >= minx && cx <= maxx && cy >= miny && cy <= maxy) vis = TRUE;
+    }
+  }
+  *result = vis;
+  return GP_OK;
+}
+EXPORT GpStatus WINAPI GdipIsVisibleRectI(GpGraphics *graphics, INT32 x, INT32 y, INT32 width, INT32 height, BOOL *result) {
+  return GdipIsVisibleRect(graphics, (REAL)x, (REAL)y, (REAL)width, (REAL)height, result);
+}
+EXPORT GpStatus WINAPI GdipIsVisiblePathPoint(GpPath *path, REAL x, REAL y, GpGraphics *graphics, BOOL *result) {
+  if (!path || path->kind != 3 || !result) return GP_INVALID_PARAMETER;
+  if (graphics && graphics->kind != 2) return GP_INVALID_PARAMETER;
+  FlatPath fp;
+  if (!path_flatten(path, &fp)) return GP_OUT_OF_MEMORY;
+  BOOL inside = flat_contains(&fp, x, y);
+  flat_free(&fp);
+  if (inside && graphics) {
+    BOOL vis = FALSE;
+    GdipIsVisiblePoint(graphics, x, y, &vis);
+    inside = vis;
+  }
+  *result = inside;
+  return GP_OK;
+}
+EXPORT GpStatus WINAPI GdipIsVisiblePathPointI(GpPath *path, INT32 x, INT32 y, GpGraphics *graphics, BOOL *result) {
+  return GdipIsVisiblePathPoint(path, (REAL)x, (REAL)y, graphics, result);
+}
+EXPORT GpStatus WINAPI GdipIsVisibleRegionPoint(GpRegion *region, REAL x, REAL y, GpGraphics *graphics, BOOL *result) {
+  if (!region || !result) return GP_INVALID_PARAMETER;
+  if (graphics && graphics->kind != 2) return GP_INVALID_PARAMETER;
+  BOOL inside = region_visible_point(region, graphics, x, y);
+  if (inside && graphics) {
+    BOOL vis = FALSE;
+    GdipIsVisiblePoint(graphics, x, y, &vis);
+    inside = vis;
+  }
+  *result = inside;
+  return GP_OK;
+}
+EXPORT GpStatus WINAPI GdipIsVisibleRegionPointI(GpRegion *region, INT32 x, INT32 y, GpGraphics *graphics, BOOL *result) {
+  return GdipIsVisibleRegionPoint(region, (REAL)x, (REAL)y, graphics, result);
+}
+EXPORT GpStatus WINAPI GdipIsVisibleRegionRect(GpRegion *region, REAL x, REAL y, REAL width, REAL height, GpGraphics *graphics, BOOL *result) {
+  if (!region || !result) return GP_INVALID_PARAMETER;
+  if (graphics && graphics->kind != 2) return GP_INVALID_PARAMETER;
+  BOOL inside = region_visible_rect(region, graphics, x, y, width, height);
+  if (inside && graphics) {
+    BOOL vis = FALSE;
+    GdipIsVisibleRect(graphics, x, y, width, height, &vis);
+    inside = vis;
+  }
+  *result = inside;
+  return GP_OK;
+}
+EXPORT GpStatus WINAPI GdipIsVisibleRegionRectI(GpRegion *region, INT32 x, INT32 y, INT32 width, INT32 height, GpGraphics *graphics, BOOL *result) {
+  return GdipIsVisibleRegionRect(region, (REAL)x, (REAL)y, (REAL)width, (REAL)height, graphics, result);
+}
+
+/* ---- saved graphics state ---- */
 EXPORT GpStatus WINAPI GdipSaveGraphics(GpGraphics *graphics, GraphicsState *state) {
   if (!graphics || graphics->kind != 2 || !state) return GP_INVALID_PARAMETER;
   if (graphics->saved_count >= MAX_SAVED_STATES) return GP_OUT_OF_MEMORY;
   SavedState *s = &graphics->saved[graphics->saved_count++];
+  memset(s, 0, sizeof(*s));
   s->token = ++graphics->next_token;
   if (!s->token) s->token = ++graphics->next_token;
   s->compositing_mode = graphics->compositing_mode;
@@ -483,7 +820,11 @@ EXPORT GpStatus WINAPI GdipSaveGraphics(GpGraphics *graphics, GraphicsState *sta
   s->smoothing_mode = graphics->smoothing_mode;
   s->pixel_offset_mode = graphics->pixel_offset_mode;
   s->interpolation_mode = graphics->interpolation_mode;
-  s->clip = graphics->clip;
+  s->world = graphics->world;
+  s->page_unit = graphics->page_unit;
+  s->page_scale = graphics->page_scale;
+  s->clip = reg_clone(graphics->clip);
+  if (!s->clip) { --graphics->saved_count; return GP_OUT_OF_MEMORY; }
   *state = (GraphicsState)s->token;
   return GP_OK;
 }
@@ -497,7 +838,15 @@ EXPORT GpStatus WINAPI GdipRestoreGraphics(GpGraphics *graphics, GraphicsState s
       graphics->smoothing_mode = s->smoothing_mode;
       graphics->pixel_offset_mode = s->pixel_offset_mode;
       graphics->interpolation_mode = s->interpolation_mode;
+      graphics->world = s->world;
+      graphics->page_unit = s->page_unit;
+      graphics->page_scale = s->page_scale;
+      GpRegion *old = graphics->clip;
       graphics->clip = s->clip;
+      s->clip = NULL;
+      if (old) { reg_clear(old); mem_free(old); }
+      for (int k = i + 1; k < graphics->saved_count; ++k)
+        if (graphics->saved[k].clip) { reg_clear(graphics->saved[k].clip); mem_free(graphics->saved[k].clip); }
       graphics->saved_count = i;
       return GP_OK;
     }
@@ -508,7 +857,10 @@ EXPORT GpStatus WINAPI GdipRestoreGraphics(GpGraphics *graphics, GraphicsState s
 EXPORT GpStatus WINAPI GdipGraphicsClear(GpGraphics *graphics, ARGB color) {
   if (!graphics || graphics->kind != 2) return GP_INVALID_PARAMETER;
   GpRectF cb;
-  clip_bounds(&graphics->clip, &cb);
+  const RegBounds b = reg_bounds(graphics->clip);
+  if (b.infinite) cb = graphics->bounds;
+  else if (b.empty) cb = (GpRectF){ 0, 0, 0, 0 };
+  else cb = b.r;
   if (cb.Width <= 0.0f || cb.Height <= 0.0f) return GP_OK;
   const INT32 x0 = (INT32)(cb.X < graphics->bounds.X ? graphics->bounds.X : cb.X);
   const INT32 y0 = (INT32)(cb.Y < graphics->bounds.Y ? graphics->bounds.Y : cb.Y);
