@@ -362,3 +362,18 @@ EXPORT HRESULT WINAPI DwmInvalidateIconicBitmaps(HWND window) {
   HRESULT b = hresult_of(set_value(window, DWM_KEY_LIVE_PREVIEW, none_preview, sizeof(none_preview)));
   return FAILED(a) ? a : b;
 }
+
+/* DWM's name for the per-thread DPI awareness context is user32's: hand the call, its result and its last error on. */
+EXPORT DPI_AWARENESS_CONTEXT WINAPI SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT context) {
+  typedef DPI_AWARENESS_CONTEXT (WINAPI *set_thread_dpi_fn)(DPI_AWARENESS_CONTEXT);
+  static set_thread_dpi_fn fn;
+  if (!fn) {
+    const HMODULE user32 = GetModuleHandleA("user32.dll");
+    if (user32) fn = (set_thread_dpi_fn)(void *)GetProcAddress(user32, "SetThreadDpiAwarenessContext");
+  }
+  if (!fn) {
+    SetLastError(ERROR_CALL_NOT_IMPLEMENTED);
+    return NULL;
+  }
+  return fn(context);
+}

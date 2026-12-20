@@ -826,9 +826,9 @@ core and reports 614; `SetSDKVersion` / `CreateDeviceFactory` with a newer versi
 `src/Windows/dwmapi/dwmapi.c` implements the Desktop Window Manager API: `DwmIsCompositionEnabled` (always on), `DwmGetColorizationColor`, `DwmFlush` and `DwmGetCompositionTimingInfo`
 (a fixed 60 Hz refresh counted from the performance counter), `DwmSet/GetWindowAttribute` (the attribute table of the SDK: sizes, ranges, read-only attributes, defaults),
 `DwmExtendFrameIntoClientArea`, `DwmEnableBlurBehindWindow`, the thumbnail functions, the iconic-bitmap functions, `DwmDefWindowProc` (never handles) and the frame-duration calls.
-The state lives in win32k and is reached with one service, **`NtTcosDwm`** (service 506; see `docs/win32k/UserMisc.md`). Still stubs: the MIL/graphics-stream, contact/gesture and
-`Dwmp*` exports, `DwmSetPresentParameters`, `DwmTransitionOwnedWindow`, and `SetThreadDpiAwarenessContext`. Nothing composites from the stored values yet. Not run under QEMU with
-a Windows program; the kernel half is covered by `test_dwm` in `Win32kMiscTest`.
+The state lives in win32k and is reached with one service, **`NtTcosDwm`** (service 506; see `docs/win32k/UserMisc.md`). `SetThreadDpiAwarenessContext` is passed on to
+user32.dll (its result and last error too). Still stubs: the MIL/graphics-stream, contact/gesture and `Dwmp*` exports, `DwmSetPresentParameters` and
+`DwmTransitionOwnedWindow`. Nothing composites from the stored values yet. Not run under QEMU with a Windows program; the kernel half is covered by `test_dwm` in `Win32kMiscTest`.
 
 ## imm32.dll
 
@@ -996,7 +996,7 @@ in QEMU: `scripts/winetest.sh dwrite own`); Wine's analyzer/font tests are mostl
 fonts, enumeration, printing entry points, the Direct3D kernel-mode thunks, WMF and EMF recording and playback in `meta.inc`) as a thin layer over the NtGdi* services of the kernel's
 GDI module (`docs/win32k/Gdi.md`), the design of Wine's gdi32. Its list of stubs (`stubs/gdi32.inc`) holds what it does not implement: mostly Windows-internal names (`Eng*`, `Script*`, ...).
 
-- The services are called through local system-call stubs (not through win32u.dll). A service the kernel has no handler for answers STATUS_NOT_IMPLEMENTED; the stub sets the last error to ERROR_CALL_NOT_IMPLEMENTED and returns 0 (FALSE / NULL), so the caller can tell the failure from a success value it cannot use.
+- The services are called through local system-call stubs (not through win32u.dll). A service the kernel has no handler for answers STATUS_NOT_IMPLEMENTED; the stub passes that status on as it is instead of returning 0.
 - Handles are the kernel's (`generation << 24 | stock << 23 | type << 16 | index`). The stock objects have fixed handles, computed by `GetStockObject` from the order in which the kernel makes
   them (`Win32kGdiTest` checks the table). Metafiles and metafile DCs are client objects of the kernel (type 0x20) that gdi32 keeps the records of.
 - The kernel keeps all DC attributes: gdi32 reads and sets them with the methods of `NtGdiGetDCDword` / `NtGdiGetAndSetDCDword` / `NtGdiGetDCPoint` listed in `docs/win32k/Gdi.md`. The mapper flags

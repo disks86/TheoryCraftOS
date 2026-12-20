@@ -153,6 +153,8 @@ static void *mem_grow(void *p, SIZE_T n) { return p ? HeapReAlloc(GetProcessHeap
 
 EXPORT void *WINAPI GdipAlloc(SIZE_T size) { return HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size ? size : 1); }
 EXPORT void WINAPI GdipFree(void *p) { if (p) HeapFree(GetProcessHeap(), 0, p); }
+/* (the halftone palette GDI+ hands out is GDI's; the caller deletes it with DeleteObject or GdipDeletePalette) */
+EXPORT HPALETTE WINAPI GdipCreateHalftonePalette(void) { return CreateHalftonePalette(NULL); }
 
 static GpStatus check_initialized(void) { return g_gdiplus_initialized ? GP_OK : GP_GDI_PLUS_NOT_INITIALIZED; }
 

@@ -82,7 +82,8 @@ build_one() {
       [ -f "$w/stubs/$1.inc" ] || [ -f "$w/$1/$1.c" ] || { echo "build-wow64-dlls.sh: no library $1" >&2; exit 1; }
       local imports="ntdll kernel32"
       case $1 in
-        gdiplus) imports="$imports gdi32" ;;      # (bitmap/DC transfers through BitBlt and DIB sections; device caps and clip boxes)
+        gdiplus) imports="$imports gdi32" ;;      # (bitmap/DC transfers through BitBlt and DIB sections; device caps, clip boxes and the halftone palette)
+        d2d1) imports="$imports msvcrt" ;;      # (sin/cos/tan/sqrt/pow of the pure helper functions)
         dxgi) imports="$imports gdi32 user32 win32u" ;;      # (win32u: the Direct3D services with the kernel's layout, src/Windows/dxcommon.h)
         opengl32|vulkan-1) imports="$imports gdi32 user32" ;;
         d3d12) imports="$imports gdi32 win32u" ;;
@@ -108,7 +109,7 @@ build_one() {
       [ "$1" = d3dcompiler_47 ] && result=0x80004001      # (E_NOTIMPL: no HLSL compiler here; see CMakeLists.txt)
       [ "$1" = mfplat ] && result=0x80004001      # (E_NOTIMPL for the exports of Media Foundation that are not implemented; see CMakeLists.txt)
       [ "$1" = mf ] && result=0x80004001
-      [ "$1" = d2d1 ] && result=0x80004001      # (E_NOTIMPL; the exports with another failure value have it in stubs/d2d1.inc)
+      [ "$1" = d2d1 ] && result=0x80004001      # (E_NOTIMPL; see CMakeLists.txt and stubs/d2d1.inc)
       [ "$1" = d3d12 ] && result=0x80004001      # (E_NOTIMPL; see CMakeLists.txt and stubs/d3d12.inc)
       [ "$1" = dxgi ] && result=0x80004001      # (E_NOTIMPL; see CMakeLists.txt and stubs/dxgi.inc)
       [ "$1" = dwmapi ] && result=0x80004001      # (E_NOTIMPL; see CMakeLists.txt and stubs/dwmapi.inc)
@@ -124,7 +125,7 @@ build_one() {
 LIBRARIES="ntdll kernel32 kernelbase ucrtbase msvcp90 msvcp80 advapi32 win32u gdi32 user32 comctl32 version oleaut32 ole32 shlwapi shcore shell32 msvcrt msvcr90 msvcr80
            rpcrt4 secur32 bcrypt crypt32 ncrypt userenv setupapi iphlpapi psapi wininet winhttp wintrust netapi32 dwmapi uxtheme mswsock gdiplus msimg32 opengl32 glu32 dnsapi mpr wtsapi32 powrprof cfgmgr32 dxgi d3d12 d3d9 d3d8 ddraw d3d11 d3d10core d3d10 d3d10_1 dwrite avrt winspool wevtapi pdh winmm dsound mmdevapi xaudio2_8 xaudio2_9 imm32 dbghelp wldap32 urlmon msi propsys hid usp10 winscard odbc32 xinput1_4 dinput8 d2d1 d3dcompiler_47 lz32 oleacc oledlg credui ntdsapi samlib activeds normaliz sensapi authz rasapi32 bcryptprimitives combase mfplat mf mfreadwrite mfsrcsnk dcomp uiautomationcore dhcpcsvc esent ndfapi tbs winusb cryptui bthprops comdlg32 ws2_32 shfolder msxml3 msxml6 cabinet cmd"      # (cmd: cmd.exe, a program)
 # The libraries others are linked against are built one after the other; the rest, which nothing here imports from, side by side.
-ordered=" ntdll kernel32 kernelbase ucrtbase advapi32 win32u gdi32 user32 comctl32 version oleaut32 ole32 shlwapi shcore shell32 bcrypt crypt32 dxgi d3d12 d3d9 d3d11 d3d10core mfplat "      # (crypt32: wintrust is linked against it; dxgi, d3d12: d3d11 is linked against them; d3d9: d3d8; d3d11, d3d10core: d3d10 and d3d10_1; mfplat: mf)
+ordered=" ntdll kernel32 kernelbase ucrtbase advapi32 win32u gdi32 user32 comctl32 version oleaut32 ole32 shlwapi shcore shell32 msvcrt bcrypt crypt32 dxgi d3d12 d3d9 d3d11 d3d10core mfplat "      # (crypt32: wintrust is linked against it; dxgi, d3d12: d3d11 is linked against them; d3d9: d3d8; d3d11, d3d10core: d3d10 and d3d10_1; mfplat: mf)
 pids=()
 for name in ${*:-$LIBRARIES}; do
   case "$ordered" in
