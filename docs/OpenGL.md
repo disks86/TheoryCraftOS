@@ -28,7 +28,7 @@ program ── libEGL.so.1 ──────────── /dev/dxg ioctl �
 | `src/OpenGl/GlService.*` | All processes' contexts, share groups and surfaces; per-process lock; cleaned up at process exit. |
 | `src/OpenGl/WindowsGl.cpp` | `NtTcosOpenGl`: the request layout is in `src/Process/WindowsOpenGl.hpp`. |
 | `src/Windows/opengl32/opengl32.c` | WGL: contexts, `wglMakeCurrent` (windows and memory DCs), swaps and presenting, `wglShareLists`, `wglGetProcAddress`, `WGL_ARB_create_context(_profile)`, `WGL_ARB_pixel_format`, `WGL_ARB_extensions_string`, `WGL_ARB_make_current_read`, `WGL_EXT_swap_control`, font bitmaps. gdi32's `SwapBuffers` calls `wglSwapBuffers` when opengl32 is loaded. |
-| `src/Windows/glu32/glu32.c`, `image.inc`, `quadric.inc` | GLU over `opengl32.dll`: error strings (`gluErrorString`, `gluErrorUnicodeStringEXT`) and `gluGetString`; `gluOrtho2D`, `gluPerspective`, `gluLookAt`, `gluPickMatrix`, `gluProject`, `gluUnProject`; `gluScaleImage` and `gluBuild1DMipmaps`/`gluBuild2DMipmaps` with pixel storage modes, common GL formats/types and area filtering; quadric state, callbacks and `gluSphere`/`gluDisk`/`gluPartialDisk`/`gluCylinder`. The NURBS renderer and polygon tessellator remain stubs in `src/Windows/stubs/glu32.inc`. |
+| `src/Windows/glu32/glu32.c`, `image.inc`, `quadric.inc`, `tess.inc`, `nurbs.inc` | GLU over `opengl32.dll`: error strings (`gluErrorString`, `gluErrorUnicodeStringEXT`) and `gluGetString`; `gluOrtho2D`, `gluPerspective`, `gluLookAt`, `gluPickMatrix`, `gluProject`, `gluUnProject`; `gluScaleImage` and `gluBuild1DMipmaps`/`gluBuild2DMipmaps` with pixel storage modes, common GL formats/types and area filtering; quadric state, callbacks and `gluSphere`/`gluDisk`/`gluPartialDisk`/`gluCylinder`; the polygon tessellator (all winding rules, boundary-only output, holes, intersections with combine callbacks, edge flags and the GLU 1.0 polygon calls); the NURBS renderer (rational B-spline curves and surfaces, trimming curves and PWL trims, sampling methods, outline modes, culling and the GLU 1.3 tessellator callbacks). |
 
 The engine (`src/WebGl/GlContext`) gained, for desktop GL only (WebGL behaviour is unchanged): shared object tables (rebindable for `wglShareLists`), default framebuffer images
 owned by a surface, `DesktopState` (optional primitive restart, polygon modes with edge flags, line and polygon stipple, alpha test, logic op, per-draw-buffer blend and masks,
@@ -416,9 +416,6 @@ The desktop's 3D Test can draw its cube through the kernel GL path (the command 
 
 - OpenGL does not go through the kernel Direct3D layer: it has its own entry points, CPU rasterizer and TGSI-only accelerator on the display GPU. The plan to
   move it onto Dxgkrnl is [OpenGLOnDxgkrnl.md](OpenGLOnDxgkrnl.md).
-
-- GLU's NURBS renderer and polygon tessellator are not implemented yet (`src/Windows/stubs/glu32.inc`): their constructors return NULL and their void
-  operations do nothing. They need the trimming-curve evaluator and winding-rule sweep; the rest of `glu32.dll` is implemented above.
 
 - GLSL: doubles (so none in transform feedback either), compute shaders, subroutines, SSBOs/images, implicit conversions beyond prototypes; `gl_Layer` and
   `gl_ViewportIndex` read by a fragment shader (`GL_ARB_fragment_layer_viewport`), viewport arrays, layered 1D array textures; unnamed blocks' members captured by xfb

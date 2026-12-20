@@ -2011,7 +2011,11 @@ if(TCOS_ARCH STREQUAL "x86_64")
   # answer STATUS_NOT_IMPLEMENTED, a graphics library's answer the failure value of its functions (E_NOTIMPL, a GpStatus error, FALSE), and a line X(Name, result[, error])
   # in a list gives its own failure value and last error.
   function(windows_stub_flags out dll result)
-    set(${out} -Wno-builtin-declaration-mismatch -DSTUB_FILE=${dll}.inc -DSTUB_RESULT=${result} ${WINDOWS_STUBS_C} PARENT_SCOPE)
+    if(EXISTS ${CMAKE_SOURCE_DIR}/src/Windows/stubs/${dll}.inc)
+      set(${out} -Wno-builtin-declaration-mismatch -DSTUB_FILE=${dll}.inc -DSTUB_RESULT=${result} ${WINDOWS_STUBS_C} PARENT_SCOPE)
+    else()
+      set(${out} -Wno-builtin-declaration-mismatch -DSTUB_RESULT=${result} ${WINDOWS_STUBS_C} PARENT_SCOPE)
+    endif()
   endfunction()
   windows_stub_flags(ntdll_stubs ntdll 0xC0000002u)
   add_custom_command(OUTPUT ${WINDOWS_DIR}/ntdll.dll ${WINDOWS_DIR}/libntdll.a
@@ -2187,10 +2191,14 @@ if(TCOS_ARCH STREQUAL "x86_64")
       list(APPEND _own_sources ${_own_def})
       list(APPEND _own_depends ${_own_def})
     endif()
+    set(_stub_dep "")
+    if(EXISTS ${CMAKE_SOURCE_DIR}/src/Windows/stubs/${_library}.inc)
+      set(_stub_dep ${CMAKE_SOURCE_DIR}/src/Windows/stubs/${_library}.inc)
+    endif()
     add_custom_command(OUTPUT ${WINDOWS_DIR}/${_library}.dll
       COMMAND ${CMAKE_COMMAND} -E make_directory ${WINDOWS_DIR}
       COMMAND ${CMAKE_C_COMPILER} ${WINDOWS_DLL_FLAGS} ${_flags} -DSTUB_DLLMAIN -Wl,--image-base=${_stub_image_base} -o ${WINDOWS_DIR}/${_library}.dll ${_own_sources}
-      DEPENDS ${CMAKE_SOURCE_DIR}/src/Windows/stubs/${_library}.inc ${WINDOWS_STUBS_C} ${_own_depends}
+      DEPENDS ${_stub_dep} ${WINDOWS_STUBS_C} ${_own_depends}
       COMMENT "Building ${_library}.dll")
     math(EXPR _stub_image_base "${_stub_image_base}+0x100000" OUTPUT_FORMAT HEXADECIMAL)
   endforeach()

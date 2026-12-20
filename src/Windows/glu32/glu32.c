@@ -18,9 +18,9 @@
 
 /* glu32.dll for TheoryCraftOS: OpenGL Utility Library over opengl32.dll. This part has the error strings, version string,
  * projection and matrix helpers, image scaling, mipmaps and quadrics (sphere, disk, partial disk, cylinder) as Windows
- * and Wine implement them; image.inc and quadric.inc hold those two families. The NURBS renderer and polygon
- * tessellator are still stubs (src/Windows/stubs/glu32.inc): they need trimming-curve and winding-rule machinery this
- * library does not have yet. */
+ * and Wine implement them; image.inc and quadric.inc hold those two families. tess.inc implements the polygon
+ * tessellator (winding rules, intersections with combine callbacks, holes and boundary output) and nurbs.inc the NURBS
+ * curve and surface renderer (rational B-splines, trimming curves, sampling and callbacks). */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <GL/gl.h>
@@ -296,6 +296,8 @@ EXPORT GLint WINAPI gluUnProject(GLdouble winx, GLdouble winy, GLdouble winz, co
 
 #include "image.inc"
 #include "quadric.inc"
+#include "tess.inc"
+#include "nurbs.inc"
 
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
   (void)module;
