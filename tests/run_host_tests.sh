@@ -83,6 +83,9 @@ h264_dec="src/Hardware/VideoCodec/Software/H264Cabac.cpp src/Hardware/VideoCodec
 h264_enc="src/Hardware/VideoCodec/Software/H264Encoder.cpp src/Hardware/VideoCodec/Software/H264PictureEncoder.cpp src/Hardware/VideoCodec/Software/H264PictureEncoderSyntax.cpp \
             src/Hardware/VideoCodec/Software/MotionEstimator.cpp src/Hardware/VideoCodec/Software/VideoRateControl.cpp"
 gl_kernel="$(ls src/OpenGl/*.cpp | grep -v WindowsGl) src/OpenGl/generated/GlApiVariants.cpp"
+# The Dxgkrnl shader interpreter (D3d9Program::compile_dxbc, run_vertex_ex, run_fragment_ex) and the TGSI reader the DXBC translator uses, for the tests that run
+# translated shaders through tests/TgsiAccel.hpp with dxbc = true.
+dxbc_host="src/Kernel/Dxgkrnl/*.cpp src/Hardware/VideoCodec/Dxva/*.cpp src/Hardware/VideoCodec/VideoProcess.cpp src/Hardware/VideoCodec/Software/*.cpp src/Hardware/VideoCodec/ColorConvert.cpp src/Hardware/VideoCodec/VideoFrameBuffer.cpp src/Hardware/VideoCodec/VideoTypes.cpp src/Crypto/Crypto.cpp src/Graphics/Graphics3D/BuiltinShaders.cpp src/Graphics/Graphics3D/Software/*.cpp src/Graphics/Graphics2D/Software/*.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Graphics/Graphics3D/Venus/TgsiText.cpp src/Graphics/Graphics3D/WebGlAccelerator.cpp"
 # The App Manager (src/Desktop/AppManager.cpp, in src/Desktop/*.cpp) and what it stands on: AppMan's catalog and installer, the AppImage readers and the shell.
 appman_src="src/Msi/MsiDatabase.cpp src/Msi/MsiExpression.cpp src/Msi/MsiInstaller.cpp src/Desktop/AppMan/AppManCatalog.cpp src/Desktop/AppMan/AppManInstaller.cpp src/Desktop/AppMan/InstallFiles.cpp src/Desktop/AppMan/SqliteReader.cpp src/Desktop/AppMan/WingetCatalog.cpp src/Desktop/AppMan/WingetInstaller.cpp src/Desktop/AppMan/Yaml.cpp src/Program/AppRunScript.cpp src/Program/ShellTools.cpp src/Program/AppImageLaunch.cpp \
             src/FileSystem/Squash/*.cpp src/FileSystem/Dwarfs/*.cpp src/FileSystem/Iso/*.cpp src/FileSystem/Mount/GraftFileSystem.cpp src/Process/ProgramEnvironment.cpp"      # (the decoders come with $media)
@@ -354,10 +357,10 @@ for t in "${WANTED[@]}"; do
     GlcppTest) build_and_run GlcppTest tests/GlcppTest.cpp tests/KernelStubs.cpp src/WebGl/GlslPreprocessor.cpp src/Math/FloatMath.cpp ;;
     ShaderTest) build_and_run ShaderTest tests/ShaderTest.cpp tests/KernelStubs.cpp src/WebGl/*.cpp src/Math/FloatMath.cpp ;;
     GpuTest) build_and_run GpuTest tests/GpuTest.cpp tests/KernelStubs.cpp src/WebGl/*.cpp src/Math/FloatMath.cpp ;;
-    GlAccelTest) build_and_run GlAccelTest tests/GlAccelTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Graphics/Graphics3D/WebGlAccelerator.cpp src/WebGl/*.cpp src/Math/FloatMath.cpp ;;
+    GlAccelTest) build_and_run GlAccelTest tests/GlAccelTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/WebGl/*.cpp src/Math/FloatMath.cpp $dxbc_host ;;
     GlTest) build_and_run GlTest tests/GlTest.cpp tests/KernelStubs.cpp src/WebGl/*.cpp src/Math/FloatMath.cpp ;;
     # piglit's .shader_test files (fetched, not vendored: tests/fetch_piglit.sh) against the kernel's OpenGL. Long (tens of minutes): not in the default list.
-    PiglitShaderTest) $cxx $flags tests/PiglitShaderTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp $(ls src/OpenGl/*.cpp | grep -v WindowsGl) src/OpenGl/generated/GlApiVariants.cpp src/WebGl/*.cpp src/Math/FloatMath.cpp -o "$out/PiglitShaderTest" && ASAN_OPTIONS=detect_leaks=0 "$out/PiglitShaderTest" "$(tests/fetch_piglit.sh)" ;;
+    PiglitShaderTest) $cxx $flags tests/PiglitShaderTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp $(ls src/OpenGl/*.cpp | grep -v WindowsGl) src/OpenGl/generated/GlApiVariants.cpp src/WebGl/*.cpp src/Math/FloatMath.cpp $dxbc_host -o "$out/PiglitShaderTest" && ASAN_OPTIONS=detect_leaks=0 "$out/PiglitShaderTest" "$(tests/fetch_piglit.sh)" ;;
     OpenGlTest) build_and_run OpenGlTest tests/OpenGlTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp $(ls src/OpenGl/*.cpp | grep -v WindowsGl) src/OpenGl/generated/GlApiVariants.cpp src/WebGl/*.cpp src/Math/FloatMath.cpp ;;
     RtcTest) build_and_run RtcTest tests/RtcTest.cpp tests/KernelStubs.cpp src/Rtc/*.cpp src/Crypto/*.cpp src/Network/Tls/TlsKeys.cpp src/Kernel/Sync.cpp ;;
     CanvasTest) build_and_run CanvasTest tests/CanvasTest.cpp tests/KernelStubs.cpp src/Browser/Canvas.cpp src/Browser/CanvasText.cpp src/Font/*.cpp src/Media/Brotli*.cpp src/Media/Zlib.cpp  src/Browser/Css.cpp src/Graphics/Graphics2D/Software/SoftwareRenderer2D.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Math/FloatMath.cpp src/Dom/*.cpp src/Browser/Media.cpp ;;
@@ -639,6 +642,7 @@ for t in "${WANTED[@]}"; do
                    src/Graphics/Graphics3D/BuiltinShaders.cpp src/Graphics/Graphics3D/Software/*.cpp src/Graphics/Graphics2D/Software/*.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -I tests ;;
     DxbcFlowTest) build_and_run DxbcFlowTest tests/DxbcFlowTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Math/FloatMath.cpp src/Kernel/Dxgkrnl/*.cpp src/Hardware/VideoCodec/Dxva/*.cpp src/Hardware/VideoCodec/VideoProcess.cpp src/Hardware/VideoCodec/Software/*.cpp src/Hardware/VideoCodec/ColorConvert.cpp src/Hardware/VideoCodec/VideoFrameBuffer.cpp src/Hardware/VideoCodec/VideoTypes.cpp src/Crypto/Crypto.cpp \
                    src/Graphics/Graphics3D/BuiltinShaders.cpp src/Graphics/Graphics3D/Software/*.cpp src/Graphics/Graphics2D/Software/*.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp ;;
+    DxbcTranslatorTest) build_and_run DxbcTranslatorTest tests/DxbcTranslatorTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/WebGl/*.cpp src/Math/FloatMath.cpp $dxbc_host ;;
     BlockCompressionTest) build_and_run BlockCompressionTest tests/BlockCompressionTest.cpp ;;
     TextureFormatsTest) build_and_run TextureFormatsTest tests/TextureFormatsTest.cpp ;;
     FfLightingTest) build_and_run FfLightingTest tests/FfLightingTest.cpp ;;

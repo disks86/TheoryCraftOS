@@ -31,6 +31,8 @@
 #include "Graphics/Graphics3D/Software/Tessellator.hpp"
 #include "Graphics/BlockCompression.hpp"
 #include "TgsiMachine.hpp"
+#include "WebGl/DxbcTranslator.hpp"
+#include "Kernel/Dxgkrnl/D3d9Shader.hpp"
 
 namespace webgl {
 
@@ -43,7 +45,17 @@ struct TgsiAccel : IAccelerator {
     void* allocate_aligned(uint64_t size, uint64_t) override { return malloc(size); }
     void deallocate(void* p) override { free(p); }
   };
-  struct Prog { std::string vs, fs, gs, tcs, tes; uint32_t attributes = 0, varyings = 0, textures = 0; bool flat[16] = {}; int position = -1, face = -1; bool depth_out = false, derivatives = false; int depth_reg = 1; AccelStages st; };
+  struct Prog {
+    std::string vs, fs, gs, tcs, tes; uint32_t attributes = 0, varyings = 0, textures = 0; bool flat[16] = {}; int position = -1, face = -1; bool depth_out = false, derivatives = false; int depth_reg = 1; AccelStages st;
+    UniquePointer<dxgk::D3d9Program> vsProgram, fsProgram;
+    Prog() = default;
+    Prog(const Prog&) = delete;
+    Prog& operator=(const Prog&) = delete;
+    Prog(Prog&&) = default;
+    Prog& operator=(Prog&&) = default;
+  };
+  Allocator dxbcAllocator;   // (lives longer than progs: the compiled DXBC programs hold it)
+  bool dxbc = false;         // (true: compile and run the shaders as DXBC through D3d9Program)
   // A texture or a device image (create_image: renderable unless mipmapped; a Depth image keeps its depth in `f`, one float per texel). Mipmapped images keep level 0 only.
   struct Tex { uint32_t w = 0, h = 0; std::vector<uint8_t> rgba; std::vector<float> f; bool floats = false; bool image = false, depth = false; uint32_t levels = 1; uint32_t layers = 0; AccelKind kind = AccelKind::Volume; std::vector<uint8_t> stencil; uint8_t blocks = 0; };
   struct Tgt { uint32_t w = 0, h = 0; std::vector<uint8_t> rgba; std::vector<float> depth; };
@@ -190,8 +202,26 @@ struct TgsiAccel : IAccelerator {
     }
     p.depth_reg = declared(p.fs, "OUT", "POSITION");
     p.depth_out = p.depth_reg >= 0;
-    p.derivatives = p.fs.find("DDX") != std::string::npos || p.fs.find("DDY") != std::string::npos;
-    progs.push_back(p);
+    p.derivatives = p.fs.find("DDX") != std::string::npos || p.fs.find("DDY") != std::string::npos || (dxbc && p.fs.find("TXB") != std::string::npos);
+    if (dxbc) {
+      if (!p.gs.empty() || !p.tcs.empty() || !p.tes.empty()) { if (getenv("TGSI_TRACE")) printf("dxbc: staged program refused\n"); return 0; }
+      const auto convert = [&](const std::string& text, UniquePointer<dxgk::D3d9Program>* out) {
+        ByteBuffer container(dxbcAllocator);
+        const char* why = nullptr;
+        if (!webgl::translate_tgsi_to_dxbc(dxbcAllocator, StringView(text.data(), text.size()), &container, &why)) {
+          if (getenv("TGSI_TRACE")) printf("dxbc: %s\n", why ? why : "translation refused");
+          return false;
+        }
+        const dxgk::NtStatus st = dxgk::D3d9Program::compile_dxbc(dxbcAllocator, ConstByteView(container.view()), out);
+        if (st != dxgk::status::kSuccess) {
+          if (getenv("TGSI_TRACE")) printf("dxbc: compile refused %08x line %u\n", st, dxgk::dxbc_refused_line());
+          return false;
+        }
+        return true;
+      };
+      if (!convert(p.vs, &p.vsProgram) || !convert(p.fs, &p.fsProgram)) return 0;
+    }
+    progs.push_back(std::move(p));
     return static_cast<uint32_t>(progs.size());
   }
   void destroy_program(uint32_t) override {}
@@ -407,6 +437,14 @@ struct TgsiAccel : IAccelerator {
       layer_ = 0;
       return r;
     }
+    bool size(uint32_t unit, uint32_t level, uint32_t* width, uint32_t* height, uint32_t* levels) const override {
+      const Tex& t = acc->texs.at(st->textures[unit] - 1);
+      if (level >= t.levels) return false;
+      *width = t.w;
+      *height = t.h;
+      *levels = t.levels;
+      return true;
+    }
     // (TXF: a texel of level 0 - the one level kept here -; outside it, or another level, transparent black)
     graphics::Vec4 fetch(uint32_t unit, int32_t x, int32_t y, uint32_t level) const override {
       const Tex& t = acc->texs.at(st->textures[unit] - 1);
@@ -460,10 +498,47 @@ struct TgsiAccel : IAccelerator {
     uint32_t const_rows;
     Sampling sampling;
     bool ok = true;
+    float dxbc_colors[8][4] = {};
+    struct QuadUser { Pixels* self; const gpu::Fragment* f; uint32_t own; };
+    static void quad_fn(const void* u, uint32_t corner, graphics::Vec4* varyings, graphics::Vec4* position) {
+      const QuadUser* q = static_cast<const QuadUser*>(u);
+      const gpu::Fragment* f = q->f;
+      const int32_t px = f->x + static_cast<int32_t>(corner & 1) - static_cast<int32_t>(q->own & 1);
+      const int32_t py = f->y - static_cast<int32_t>((corner >> 1) & 1) + static_cast<int32_t>((q->own >> 1) & 1);   // (the CPU takes DDY down the window: the opposite of the quad's y)
+      const uint32_t n = q->self->p->varyings;
+      std::vector<float> tmp(n * 4 + 8);
+      f->varyings_at(px, py, tmp.data(), static_cast<uint32_t>(tmp.size()));
+      for (uint32_t i = 0; i < n; ++i) varyings[i] = {tmp[i * 4], tmp[i * 4 + 1], tmp[i * 4 + 2], tmp[i * 4 + 3]};
+      *position = {static_cast<float>(px) + 0.5f, static_cast<float>(py) + 0.5f, f->coord[2], f->coord[3]};
+    }
+    bool dxbc_fragment(const gpu::Fragment& f) {
+      graphics::Vec4 varyings[graphics::kMaxVaryings] = {};
+      for (uint32_t i = 0; i < p->varyings && i < graphics::kMaxVaryings; ++i)
+        varyings[i] = {f.varyings[i * 4], f.varyings[i * 4 + 1], f.varyings[i * 4 + 2], f.varyings[i * 4 + 3]};
+      graphics::FragmentContext context;
+      context.position = {static_cast<float>(f.x) + 0.5f, static_cast<float>(f.y) + 0.5f, f.coord[2], f.coord[3]};
+      context.front_facing = f.front;
+      QuadUser user{this, &f, static_cast<uint32_t>((f.x & 1) | ((f.y & 1) << 1))};
+      if (p->derivatives) {
+        context.quad_fn = &quad_fn;
+        context.quad_user = &user;
+        context.quad_corner = user.own;
+      }
+      graphics::Vec4 color[graphics::kMaxColorTargets] = {};
+      if (!p->fsProgram->run_fragment_ex(varyings, context, reinterpret_cast<const uint8_t*>(constants), &sampling, color)) return false;   // (discarded, or out of memory)
+      for (uint32_t c = 0; c < graphics::kMaxColorTargets; ++c) {
+        dxbc_colors[c][0] = color[c].x, dxbc_colors[c][1] = color[c].y, dxbc_colors[c][2] = color[c].z, dxbc_colors[c][3] = color[c].w;
+      }
+      return true;
+    }
     void fragment(const gpu::Fragment& f) override {
       if (f.x < 0 || f.y < 0 || static_cast<uint32_t>(f.x) >= t->w || static_cast<uint32_t>(f.y) >= t->h) return;
       for (uint32_t i = 0; i < 8; ++i)      // (clip distances: interpolated after the varyings, a fragment where an enabled one is below zero is cut)
         if ((st->clip_mask >> i) & 1 && f.varyings[p->varyings * 4 + i] < 0) return;
+      float z = f.z;
+      if (p->fsProgram) {
+        if (!dxbc_fragment(f)) return;
+      } else {
       tgsi_test::TgsiMachine& m = machine();
       std::vector<float> vary(p->varyings * 4 + 8), log_x, log_y;
       // (the shader at pixel (px, py) with the fragment's varyings there; derivatives run it to the right and above first, as the CPU does)
@@ -491,7 +566,8 @@ struct TgsiAccel : IAccelerator {
       if (p->derivatives && (!run_at(f.x + 1, f.y, false, &log_x) || !run_at(f.x, f.y + 1, false, &log_y))) { ok = false; return; }
       if (!run_at(f.x, f.y, true, nullptr)) { ok = false; return; }
       if (m.killed) return;
-      float z = p->depth_out ? (m.out[p->depth_reg][2] < 0 ? 0 : (m.out[p->depth_reg][2] > 1 ? 1 : m.out[p->depth_reg][2])) : f.z;
+      z = p->depth_out ? (m.out[p->depth_reg][2] < 0 ? 0 : (m.out[p->depth_reg][2] > 1 ? 1 : m.out[p->depth_reg][2])) : f.z;
+      }
       if (st->depth_bias_modes & 1) z += st->depth_bias_units / 16777216.0f;      // (filled triangles: the units only - the scenes' triangles face the window)
       const uint64_t at = uint64_t(f.y) * t->w + uint64_t(f.x);
       const auto compare = [](uint8_t op, float a, float b) {
@@ -542,7 +618,8 @@ struct TgsiAccel : IAccelerator {
       uint8_t* bytes = t->rgba8 ? t->rgba8 : (floats ? nullptr : t->colors[c]->rgba.data());
       float src[4], dst[4];
       for (int k = 0; k < 4; ++k) {
-        src[k] = floats ? m.out[c][k] : (m.out[c][k] < 0 ? 0 : (m.out[c][k] > 1 ? 1 : m.out[c][k]));
+        const float raw = p->fsProgram ? dxbc_colors[c][k] : m.out[c][k];
+        src[k] = floats ? raw : (raw < 0 ? 0 : (raw > 1 ? 1 : raw));
         dst[k] = floats ? t->colors[c]->f[at * 4 + k] : bytes[at * 4 + k] / 255.0f;
       }
       float res[4] = {src[0], src[1], src[2], src[3]};
@@ -769,10 +846,33 @@ struct TgsiAccel : IAccelerator {
     stage_textures.acc = this;
     stage_textures.st = &st;
     for (uint32_t v = 0; v < count; ++v) {
+      const uint32_t vertex = v % vertices_once, instance = v / vertices_once;
+      if (p.vsProgram) {
+        graphics::Vec4 attrs[graphics::kMaxVertexAttributes] = {};
+        uint32_t pv = 0, pi = 0;
+        for (uint32_t a = 0; a < p.attributes && a < graphics::kMaxVertexAttributes; ++a) {
+          const bool inst = (st.instanced >> a) & 1;
+          const uint64_t at = inst ? (uint64_t{vertices_once} * per_vertex + uint64_t{instance} * per_instance + pi++) * 4 : (uint64_t{vertex} * per_vertex + pv++) * 4;
+          attrs[a] = {vf[at], vf[at + 1], vf[at + 2], vf[at + 3]};
+        }
+        graphics::VertexContext vc;
+        vc.vertex_id = vertex;
+        vc.instance_id = instance;
+        graphics::ShaderIo io = {};
+        p.vsProgram->run_vertex_ex(attrs, reinterpret_cast<const uint8_t*>(cf), vc, &io);
+        vs[v].pos[0] = io.position.x, vs[v].pos[1] = -io.position.y, vs[v].pos[2] = io.position.z, vs[v].pos[3] = io.position.w;
+        for (uint32_t i = 0; i < p.varyings && i < graphics::kMaxVaryings; ++i) {
+          const graphics::Vec4 a = io.varying[i];
+          vs[v].var[i * 4 + 0] = a.x, vs[v].var[i * 4 + 1] = a.y, vs[v].var[i * 4 + 2] = a.z, vs[v].var[i * 4 + 3] = a.w;
+        }
+        for (uint32_t j = 0; j < 8; ++j) vs[v].var[p.varyings * 4 + j] = io.distance[j];
+        memcpy(vouts[v].r[0], vs[v].pos, 16);
+        for (uint32_t i = 0; i < p.varyings + 2; ++i) memcpy(vouts[v].r[1 + i], &vs[v].var[i * 4], 16);
+        continue;
+      }
       static Machine m;
       m = Machine();
       stage_machine(m, cf, rows);
-      const uint32_t vertex = v % vertices_once, instance = v / vertices_once;
       uint32_t pv = 0, pi = 0;
       for (uint32_t a = 0; a < p.attributes; ++a) {
         const bool inst = (st.instanced >> a) & 1;

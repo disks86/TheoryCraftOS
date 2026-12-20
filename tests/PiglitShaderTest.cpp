@@ -74,6 +74,19 @@ uint64_t gl_stream_submit(const uint32_t* words, uint32_t count) {
   if (!g_api) return 0;
   return g_api->execute(ConstByteView(reinterpret_cast<const uint8_t*>(words), uint64_t{count} * 4), g_memory);
 }
+void gl_stream_submit_queued(const uint32_t* words, uint32_t count) { (void)gl_stream_submit(words, count); }
+static GlTrack g_track;
+GlTrack* gl_track_current(void) { return &g_track; }
+static int g_client_blocks = 0;
+void* gl_client_alloc(uint64_t bytes) {
+  void* p = bytes ? calloc(1, bytes) : nullptr;
+  if (p) ++g_client_blocks;
+  return p;
+}
+void gl_client_free(void* memory) {
+  if (memory) --g_client_blocks;
+  free(memory);
+}
 
 #include "OpenGl/generated/GlEntries.inc"
 GLenum glGetError(void) { return tcos_glGetError(); }
@@ -768,9 +781,9 @@ struct SurveyAccel final : webgl::IAccelerator {
 // translation bug ("differs from the CPU" lists them). Slow (the machine reads the shader text for every pixel): use --filter.
 
 int main(int argc, char** argv) {
-  if (argc < 2) { printf("usage: %s <piglit dir> [--update-xfail] [--filter s] [--verbose] [--trace] [--accel-survey] [--accel-machine]\n", argv[0]); return 2; }
+  if (argc < 2) { printf("usage: %s <piglit dir> [--update-xfail] [--filter s] [--verbose] [--trace] [--accel-survey] [--accel-machine] [--dxbc]\n", argv[0]); return 2; }
   const std::string root = argv[1];
-  bool update = false, verbose = false, trace = false, survey = false, machine = false;
+  bool update = false, verbose = false, trace = false, survey = false, machine = false, dxbc = false;
   std::string filter;
   for (int i = 2; i < argc; ++i) {
     if (!strcmp(argv[i], "--update-xfail")) update = true;
@@ -779,6 +792,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--filter") && i + 1 < argc) filter = argv[++i];
     else if (!strcmp(argv[i], "--accel-survey")) survey = true;
     else if (!strcmp(argv[i], "--accel-machine")) machine = true;
+    else if (!strcmp(argv[i], "--dxbc")) dxbc = true, machine = true;
   }
   int machine_tests = 0, machine_all_gpu = 0;
   SurveyAccel survey_accel;
@@ -822,6 +836,8 @@ int main(int argc, char** argv) {
       std::unique_ptr<webgl::TgsiAccel> machine_accel;      // (a new device for each test: its programs, textures and targets are the test's)
       if (machine) {
         machine_accel = std::make_unique<webgl::TgsiAccel>();
+        machine_accel->dxbc = dxbc;
+        if (dxbc) machine_accel->texture_levels = true;   // (texelFetch of any level goes to the device too)
         webgl::set_accelerator(machine_accel.get());
       }
       Runner r;

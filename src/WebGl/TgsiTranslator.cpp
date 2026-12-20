@@ -1586,8 +1586,26 @@ bool Gen::binary(Op op, const Val& a_in, const Val& b_in, Val* out) {
     return ok;
   };
   switch (op) {
-    case Op::Add: return with_num(elementwise("ADD", a, b, out));
-    case Op::Sub: return with_num(elementwise("SUB", a, b, out));
+    case Op::Add: case Op::Sub: {
+      if (rnum != kNumUint) return with_num(elementwise(op == Op::Add ? "ADD" : "SUB", a, b, out));
+      // uint wraps: on the integer bits, each side converted to the device's integers and back
+      const uint32_t rows = a.rows > b.rows ? a.rows : b.rows;
+      uint16_t ta, tb;
+      if (!new_temp(&ta) || !new_temp(&tb) || !new_val(rows, 1, out)) return false;
+      inst_rows("F2U", ta, a.rows, &a.c[0]);
+      inst_rows("F2U", tb, b.rows, &b.c[0]);
+      const Oper ia = filled('T', ta, a.rows);
+      Oper ib = filled('T', tb, b.rows);
+      if (op == Op::Sub) {
+        inst_rows("INEG", tb, b.rows, &ib);
+        ib = filled('T', tb, b.rows);
+      }
+      inst_rows("UADD", ta, rows, &ia, &ib);
+      const Oper r = filled('T', ta, rows);
+      inst_rows("U2F", out->c[0].idx, rows, &r);
+      out->num = rnum;
+      return true;
+    }
     case Op::Div: {
       if (!integer) return elementwise("DIV", a, b, out);
       Val q;      // (integer division truncates)
