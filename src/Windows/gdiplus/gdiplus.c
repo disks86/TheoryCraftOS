@@ -27,8 +27,10 @@
  * 32-bit DIB, composites there and BitBlts the rectangle back. GDI+ coordinates follow Windows: PixelOffsetModeNone (the default) puts pixel centres
  * on integer coordinates, so fractional rectangles anti-alias with half-covered edge pixels.
  *
- * Not here yet (exports left as stubs that return NotImplemented): image file codecs and streams, HBITMAP/HICON/HBITMAP conversions, text and fonts,
- * hatch/gradient/texture brushes, text/image attributes, and path text/string entry points.
+ * Text and fonts (GpFontFamily, GpFont, GpStringFormat, collections, DrawString, MeasureString, driver strings) use the kernel font service
+ * (NtTcosFont) for face metrics, advances and rasterised glyph coverage.
+ * Not here yet (exports left as stubs that return NotImplemented): image file codecs and streams, HBITMAP/HICON/HBITMAP conversions,
+ * hatch/gradient/texture brushes and text/image attributes.
  * Formats other than 24bppRGB, 32bppRGB, 32bppARGB and 32bppPARGB are refused with NotImplemented. Built freestanding over kernel32.dll and
  * gdi32.dll with the OS's mingw compiler. */
 #define WIN32_LEAN_AND_MEAN
@@ -869,6 +871,7 @@ static void graphics_world_to_device(GpGraphics *g, GpMatrix *out);
 #include "region.inc"
 #include "graphics.inc"
 #include "raster.inc"
+#include "text.inc"
 
 BOOL WINAPI DllMain(HINSTANCE module, DWORD reason, LPVOID reserved) {
   (void)module; (void)reason; (void)reserved;

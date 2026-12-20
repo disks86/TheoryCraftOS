@@ -25,6 +25,7 @@
 #include <gdiplus.h>
 #include <stdio.h>
 #include <string.h>
+GpStatus WINAPI GdipMeasureCharacterRanges(GpGraphics *, const WCHAR *, INT, const GpFont *, const RectF *, const GpStringFormat *, INT, GpRegion **);
 
 static int g_checks, g_failed;
 #define check(cond, msg) do { ++g_checks; if (!(cond)) { ++g_failed; printf("gdiplustest.c:%d: Test failed: %s\n", __LINE__, msg); } } while (0)
@@ -1228,6 +1229,282 @@ static void test_matrix_path_region_transforms(void) {
   GdiplusShutdown(token);
 }
 
+static void test_fonts_and_text(void) {
+  ULONG_PTR token = 0;
+  GdiplusStartupInput in;
+  memset(&in, 0, sizeof(in));
+  in.GdiplusVersion = 2;
+  check_status(GdiplusStartup(&token, &in, NULL), Ok, "startup for font tests");
+
+  GpFontFamily *fam = NULL, *fam2 = NULL, *generic = NULL;
+  GpFont *font = NULL, *font2 = NULL;
+  GpStringFormat *fmt = NULL, *fmt2 = NULL, *typographic = NULL, *defaultfmt = NULL;
+
+  /* ---- FontFamily ---- */
+  check_status(GdipCreateFontFamilyFromName(L"ThisFontShouldNotExist", NULL, &fam), FontFamilyNotFound, "missing family");
+  check_status(GdipCreateFontFamilyFromName(L"Tahoma", NULL, &fam), Ok, "Tahoma family");
+  WCHAR fname[LF_FACESIZE];
+  memset(fname, 0, sizeof(fname));
+  check_status(GdipGetFamilyName(fam, fname, LANG_NEUTRAL), Ok, "Tahoma family name call");
+  check(lstrcmpiW(fname, L"Tahoma") == 0, "Tahoma family name");
+  check_status(GdipCloneFontFamily(fam, &fam2), Ok, "clone family");
+  check(fam2 == fam, "clone returns the same family instance");
+  check_status(GdipDeleteFontFamily(fam2), Ok, "delete cloned family");
+  BOOL available = FALSE;
+  check_status(GdipIsStyleAvailable(fam, FontStyleRegular, &available), Ok, "regular style query");
+  check(available, "regular style is available");
+  check_status(GdipIsStyleAvailable(fam, FontStyleBold | FontStyleItalic, &available), Ok, "bold italic style query");
+  check(available, "bold italic style is available");
+  UINT16 em = 0, asc = 0, desc = 0, spacing = 0;
+  check_status(GdipGetEmHeight(fam, FontStyleRegular, &em), Ok, "em height");
+  check_status(GdipGetCellAscent(fam, FontStyleRegular, &asc), Ok, "cell ascent");
+  check_status(GdipGetCellDescent(fam, FontStyleRegular, &desc), Ok, "cell descent");
+  check_status(GdipGetLineSpacing(fam, FontStyleRegular, &spacing), Ok, "line spacing");
+  check(em > 0 && asc > 0 && desc > 0 && spacing > 0, "family metrics are nonzero");
+  check_status(GdipGetGenericFontFamilySansSerif(&generic), Ok, "generic sans family");
+  check(generic != NULL && generic != fam, "generic sans is a family");
+  GdipDeleteFontFamily(generic); generic = NULL;
+  check_status(GdipGetGenericFontFamilySerif(&generic), Ok, "generic serif family");
+  GdipDeleteFontFamily(generic); generic = NULL;
+  check_status(GdipGetGenericFontFamilyMonospace(&generic), Ok, "generic mono family");
+  GdipDeleteFontFamily(generic); generic = NULL;
+
+  GpFontCollection *collection = NULL;
+  check_status(GdipNewInstalledFontCollection(&collection), Ok, "installed collection");
+  INT fcount = 0, flist = 0;
+  check_status(GdipGetFontCollectionFamilyCount(collection, &fcount), Ok, "collection count");
+  check(fcount > 0, "installed collection has families");
+  GpFontFamily *listed = NULL;
+  check_status(GdipGetFontCollectionFamilyList(collection, 1, &listed, &flist), Ok, "collection list");
+  check(flist == 1 && listed != NULL, "collection returns a family");
+
+  /* ---- Font ---- */
+  check_status(GdipCreateFont(fam, 24.0f, FontStyleRegular, UnitPixel, &font), Ok, "create font");
+  REAL fsize = 0.0f;
+  GpUnit funit = UnitWorld;
+  INT fstyle = -1;
+  check_status(GdipGetFontSize(font, &fsize), Ok, "font size");
+  check(fsize == 24.0f, "font size stored");
+  check_status(GdipGetFontUnit(font, &funit), Ok, "font unit");
+  check(funit == UnitPixel, "font unit stored");
+  check_status(GdipGetFontStyle(font, &fstyle), Ok, "font style");
+  check(fstyle == FontStyleRegular, "font style stored");
+  check_status(GdipGetFamily(font, &fam2), Ok, "get family from font");
+  check(fam2 == fam, "font returns same family");
+  GdipDeleteFontFamily(fam2); fam2 = NULL;
+  REAL h1 = 0.0f;
+  check_status(GdipGetFontHeightGivenDPI(font, 96.0f, &h1), Ok, "font height given dpi");
+  check(h1 > 24.0f, "font height includes line spacing");
+  check_status(GdipCloneFont(font, &font2), Ok, "clone font");
+  GdipDeleteFont(font2); font2 = NULL;
+  LOGFONTW lf;
+  memset(&lf, 0, sizeof(lf));
+  check_status(GdipCreateFontFromLogfontW(NULL, &lf, &font2), Ok, "create font from empty logfont uses fallback");
+  if (font2) {
+    memset(fname, 0, sizeof(fname));
+    GpFontFamily *lfam = NULL;
+    GdipGetFamily(font2, &lfam);
+    GdipGetFamilyName(lfam, fname, 0);
+    check(fname[0] != 0, "fallback LOGFONT font has a family name");
+    GdipDeleteFontFamily(lfam);
+    GdipDeleteFont(font2); font2 = NULL;
+  }
+  GpFont *pointfont = NULL;
+  check_status(GdipCreateFont(fam, 18.0f, FontStyleBold, UnitPoint, &pointfont), Ok, "create point font");
+  REAL ph96 = 0.0f;
+  GdipGetFontHeightGivenDPI(pointfont, 96.0f, &ph96);
+  check(ph96 > 24.0f, "point font height at 96 dpi");
+  check_status(GdipCreateFont(fam, -1.0f, FontStyleRegular, UnitPixel, &font2), InvalidParameter, "negative font size refused");
+  GdipDeleteFont(pointfont);
+
+  /* ---- StringFormat ---- */
+  check_status(GdipCreateStringFormat(0, LANG_NEUTRAL, &fmt), Ok, "create string format");
+  INT sflags = -1, sn = 0, tabs_count = 0, range_count = 0;
+  StringAlignment align = StringAlignmentCenter, line_align = StringAlignmentCenter;
+  StringTrimming trim = StringTrimmingWord;
+  StringDigitSubstitute digitsub = StringDigitSubstituteNone;
+  LANGID langid = LANG_RUSSIAN;
+  check_status(GdipGetStringFormatFlags(fmt, &sflags), Ok, "get format flags");
+  check(sflags == 0, "fresh format flags are zero");
+  check_status(GdipGetStringFormatAlign(fmt, &align), Ok, "get format align");
+  check(align == StringAlignmentNear, "default align near");
+  check_status(GdipGetStringFormatLineAlign(fmt, &line_align), Ok, "get format line align");
+  check(line_align == StringAlignmentNear, "default line align near");
+  check_status(GdipGetStringFormatTrimming(fmt, &trim), Ok, "get format trimming");
+  check(trim == StringTrimmingCharacter, "default trimming character");
+  check_status(GdipGetStringFormatHotkeyPrefix(fmt, &sn), Ok, "get format hotkey");
+  check(sn == HotkeyPrefixNone, "default hotkey none");
+  check_status(GdipGetStringFormatDigitSubstitution(fmt, &langid, &digitsub), Ok, "get digit substitution");
+  check(langid == LANG_NEUTRAL && digitsub == StringDigitSubstituteUser, "default digit substitution");
+  check_status(GdipSetStringFormatFlags(fmt, 0xdeadbeef), Ok, "set arbitrary format flags");
+  check_status(GdipGetStringFormatFlags(fmt, &sflags), Ok, "get arbitrary format flags");
+  check(sflags == (INT)0xdeadbeef, "format flags preserved");
+  check_status(GdipSetStringFormatAlign(fmt, StringAlignmentCenter), Ok, "set format align");
+  check_status(GdipGetStringFormatAlign(fmt, &align), Ok, "get format align");
+  check(align == StringAlignmentCenter, "format align set");
+  check_status(GdipSetStringFormatLineAlign(fmt, StringAlignmentFar), Ok, "set format line align");
+  check_status(GdipSetStringFormatTrimming(fmt, StringTrimmingWord), Ok, "set format trimming");
+  check_status(GdipSetStringFormatHotkeyPrefix(fmt, HotkeyPrefixShow), Ok, "set hotkey");
+  check_status(GdipGetStringFormatHotkeyPrefix(fmt, &sn), Ok, "get hotkey");
+  check(sn == HotkeyPrefixShow, "hotkey prefix set");
+  check_status(GdipSetStringFormatDigitSubstitution(fmt, LANG_CHINESE, StringDigitSubstituteNational), Ok, "set digit substitution");
+  check_status(GdipGetStringFormatDigitSubstitution(fmt, &langid, &digitsub), Ok, "get digit substitution");
+  check(langid == LANG_CHINESE && digitsub == StringDigitSubstituteNational, "digit substitution set");
+  check_status(GdipSetStringFormatFlags(fmt, 0), Ok, "format flags back to zero");
+  REAL tabs[2] = { 5.0f, 12.0f }, got_tabs[2] = { 0.0f, 0.0f }, first_tab = -1.0f;
+  check_status(GdipSetStringFormatTabStops(fmt, 3.0f, 2, tabs), Ok, "set tab stops");
+  check_status(GdipGetStringFormatTabStopCount(fmt, &tabs_count), Ok, "tab stop count");
+  check(tabs_count == 2, "two tab stops stored");
+  check_status(GdipGetStringFormatTabStops(fmt, 2, &first_tab, got_tabs), Ok, "get tab stops");
+  check(first_tab == 3.0f && got_tabs[0] == 5.0f && got_tabs[1] == 12.0f, "tab stops values");
+  CharacterRange ranges_one[1] = { { 1, 2 } };
+  check_status(GdipSetStringFormatMeasurableCharacterRanges(fmt, 1, ranges_one), Ok, "set measurable ranges");
+  check_status(GdipGetStringFormatMeasurableCharacterRangeCount(fmt, &range_count), Ok, "range count");
+  check(range_count == 1, "one measurable range");
+  check_status(GdipCloneStringFormat(fmt, &fmt2), Ok, "clone string format");
+  GdipDeleteStringFormat(fmt2); fmt2 = NULL;
+  check_status(GdipStringFormatGetGenericTypographic(&typographic), Ok, "generic typographic");
+  check_status(GdipStringFormatGetGenericDefault(&defaultfmt), Ok, "generic default");
+  INT tflags = 0;
+  GdipGetStringFormatFlags(typographic, &tflags);
+  check(tflags == (StringFormatFlagsNoFitBlackBox | StringFormatFlagsLineLimit | StringFormatFlagsNoClip), "generic typographic flags");
+  check(typographic != defaultfmt, "generic formats are distinct");
+  GdipDeleteStringFormat(typographic);
+  GdipDeleteStringFormat(defaultfmt);
+
+  /* ---- bitmap graphics and text ---- */
+  GpBitmap *bm = NULL;
+  GpGraphics *g = NULL;
+  GpSolidFill *brush = NULL;
+  check_status(GdipCreateBitmapFromScan0(180, 80, 0, PixelFormat32bppARGB, NULL, &bm), Ok, "text test bitmap");
+  check_status(GdipGetImageGraphicsContext((GpImage *)bm, &g), Ok, "text test graphics");
+  check_status(GdipCreateSolidFill(0xFFFFFFFF, &brush), Ok, "text test brush");
+  GdipGraphicsClear(g, 0xFF000000);
+
+  RectF rc = { 0.0f, 0.0f, 200.0f, 60.0f };
+  RectF bounds = { 0, 0, 0, 0 };
+  INT chars = 0, lines = 0;
+  check_status(GdipMeasureString(g, L"Hello", -1, font, &rc, fmt, &bounds, &chars, &lines), Ok, "MeasureString Hello");
+  check(bounds.Width > 0.0f && bounds.Height > 0.0f, "measured text has size");
+  check(chars == 5 && lines == 1, "measured text fits on one line");
+  RectF rc_empty = { 0.0f, 0.0f, 0.0f, 0.0f };
+  check_status(GdipMeasureString(g, L"Hello", -1, font, &rc_empty, NULL, &bounds, &chars, &lines), Ok, "MeasureString empty rect");
+  check(bounds.Width > 0.0f && bounds.Height > 0.0f, "empty rect measures natural size");
+  check_status(GdipMeasureString(g, L"AB\nCD", -1, font, &rc_empty, NULL, &bounds, &chars, &lines), Ok, "MeasureString newline");
+  check(lines == 2 && chars == 5, "newline creates two lines and five characters");
+  check_status(GdipMeasureString(NULL, L"Hello", 5, font, &rc, NULL, &bounds, &chars, &lines), InvalidParameter, "MeasureString NULL graphics");
+  check_status(GdipMeasureString(g, NULL, 5, font, &rc, NULL, &bounds, &chars, &lines), InvalidParameter, "MeasureString NULL text");
+  check_status(GdipMeasureString(g, L"Hello", 5, NULL, &rc, NULL, &bounds, &chars, &lines), InvalidParameter, "MeasureString NULL font");
+  check_status(GdipMeasureString(g, L"Hello", 5, font, NULL, NULL, &bounds, &chars, &lines), InvalidParameter, "MeasureString NULL rect");
+  check_status(GdipMeasureString(g, L"Hello", 5, font, &rc, NULL, NULL, &chars, &lines), InvalidParameter, "MeasureString NULL bounds");
+
+  check_status(GdipDrawString(g, L"Hello", 5, font, &rc, fmt, brush), Ok, "DrawString Hello");
+  int drawn = 0, leftdrawn = 0, rightdrawn = 0;
+  for (int y = 0; y < 80; ++y) for (int x = 0; x < 180; ++x) {
+    ARGB c = 0;
+    GdipBitmapGetPixel(bm, x, y, &c);
+    if (c != 0xFF000000) ++drawn;
+  }
+  check(drawn > 20, "DrawString puts glyph pixels on the bitmap");
+  check_status(GdipDrawString(NULL, L"Hello", 5, font, &rc, fmt, brush), InvalidParameter, "DrawString NULL graphics");
+  check_status(GdipDrawString(g, NULL, 5, font, &rc, fmt, brush), InvalidParameter, "DrawString NULL text");
+  check_status(GdipDrawString(g, L"Hello", 5, NULL, &rc, fmt, brush), InvalidParameter, "DrawString NULL font");
+  check_status(GdipDrawString(g, L"Hello", 5, font, NULL, fmt, brush), InvalidParameter, "DrawString NULL rect");
+  check_status(GdipDrawString(g, L"Hello", 5, font, &rc, fmt, NULL), InvalidParameter, "DrawString NULL brush");
+
+  /* world translation moves the drawn text */
+  GdipGraphicsClear(g, 0xFF000000);
+  GdipResetWorldTransform(g);
+  GdipTranslateWorldTransform(g, 60.0f, 0.0f, MatrixOrderAppend);
+  check_status(GdipDrawString(g, L"Hello", 5, font, &rc, fmt, brush), Ok, "DrawString translated");
+  for (int y = 0; y < 80; ++y) for (int x = 0; x < 180; ++x) {
+    ARGB c = 0;
+    GdipBitmapGetPixel(bm, x, y, &c);
+    if (c != 0xFF000000) { if (x < 30) ++leftdrawn; else if (x >= 60) ++rightdrawn; }
+  }
+  check(leftdrawn == 0 && rightdrawn > 10, "world translation moves text right");
+  GdipResetWorldTransform(g);
+
+  /* text rendering hint and save/restore */
+  TextRenderingHint hint = TextRenderingHintClearTypeGridFit;
+  check_status(GdipGetTextRenderingHint(g, &hint), Ok, "get default text hint");
+  check(hint == TextRenderingHintSystemDefault, "default text hint is system default");
+  check_status(GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit), Ok, "set text hint");
+  check_status(GdipGetTextRenderingHint(g, &hint), Ok, "get text hint");
+  check(hint == TextRenderingHintAntiAliasGridFit, "text hint set");
+  check_status(GdipSetTextRenderingHint(g, TextRenderingHintClearTypeGridFit + 1), InvalidParameter, "invalid text hint refused");
+  GraphicsState gs = 0;
+  GdipSaveGraphics(g, &gs);
+  GdipSetTextRenderingHint(g, TextRenderingHintClearTypeGridFit);
+  GdipRestoreGraphics(g, gs);
+  GdipGetTextRenderingHint(g, &hint);
+  check(hint == TextRenderingHintAntiAliasGridFit, "text hint restored by graphics state");
+
+  /* character ranges */
+  GpRegion *range_region = NULL;
+  GdipCreateRegion(&range_region);
+  GdipSetEmpty(range_region);
+  check_status(GdipMeasureCharacterRanges(g, L"Hello", 5, font, &rc, fmt, 1, &range_region), Ok, "MeasureCharacterRanges");
+  BOOL empty = TRUE;
+  GdipIsEmptyRegion(range_region, g, &empty);
+  check(!empty, "character range region is not empty");
+  GdipDeleteRegion(range_region);
+
+  /* driver strings */
+  GdipGraphicsClear(g, 0xFF000000);
+  UINT16 dtext[2] = { 'H', 'i' };
+  PointF positions[2] = { { 5.0f, 25.0f }, { 22.0f, 25.0f } };
+  RectF dbounds = { 0, 0, 0, 0 };
+  check_status(GdipMeasureDriverString(g, dtext, 2, font, positions, DriverStringOptionsCmapLookup | DriverStringOptionsRealizedAdvance, NULL, &dbounds), Ok, "MeasureDriverString");
+  check(dbounds.Width > 0.0f && dbounds.Height > 0.0f && dbounds.Y < 25.0f, "driver string bounds are above the baseline");
+  check_status(GdipDrawDriverString(g, dtext, 2, font, brush, positions, DriverStringOptionsCmapLookup | DriverStringOptionsRealizedAdvance, NULL), Ok, "DrawDriverString");
+  drawn = 0;
+  for (int y = 0; y < 80; ++y) for (int x = 0; x < 180; ++x) {
+    ARGB c = 0;
+    GdipBitmapGetPixel(bm, x, y, &c);
+    if (c != 0xFF000000) ++drawn;
+  }
+  check(drawn > 10, "DrawDriverString draws glyph pixels");
+
+  /* text outlines into a path */
+  GpPath *text_path = NULL;
+  check_status(GdipCreatePath(FillModeWinding, &text_path), Ok, "create text outline path");
+  RectF path_rc = { 0.0f, 0.0f, 120.0f, 40.0f };
+  check_status(GdipAddPathString(text_path, L"Hi", -1, fam, FontStyleRegular, 24.0f, &path_rc, NULL), Ok, "AddPathString");
+  INT tpc = 0;
+  GdipGetPointCount(text_path, &tpc);
+  check(tpc > 4, "AddPathString adds glyph outline points");
+  RectF pb = { 0, 0, 0, 0 };
+  GdipGetPathWorldBounds(text_path, &pb, NULL, NULL);
+  check(pb.Width > 0.0f && pb.Height > 0.0f, "text outline path has bounds");
+  GdipDeletePath(text_path);
+  GpRect path_rci = { 0, 0, 120, 40 };
+  check_status(GdipCreatePath(FillModeAlternate, &text_path), Ok, "create integer text outline path");
+  check_status(GdipAddPathStringI(text_path, L"Hi", -1, fam, FontStyleRegular, 24.0f, &path_rci, NULL), Ok, "AddPathStringI");
+  tpc = 0;
+  GdipGetPointCount(text_path, &tpc);
+  check(tpc > 4, "AddPathStringI adds glyph outline points");
+  GdipDeletePath(text_path);
+
+  /* private font collections */
+  GpFontCollection *priv = NULL;
+  check_status(GdipNewPrivateFontCollection(&priv), Ok, "new private collection");
+  INT pcount = -1;
+  check_status(GdipGetFontCollectionFamilyCount(priv, &pcount), Ok, "private collection count");
+  check(pcount == 0, "new private collection is empty");
+  check_status(GdipPrivateAddMemoryFont(priv, NULL, 0), InvalidParameter, "private add refuses empty data");
+  check_status(GdipDeletePrivateFontCollection(&priv), Ok, "delete private collection");
+  check(priv == NULL, "private collection pointer cleared");
+
+  GdipDeleteBrush(brush);
+  GdipDeleteGraphics(g);
+  GdipDisposeImage((GpImage *)bm);
+  GdipDeleteStringFormat(fmt);
+  GdipDeleteFont(font);
+  GdipDeleteFontFamily(fam);
+  GdiplusShutdown(token);
+}
+
 int main(void) {
   test_startup();
   test_bitmaps();
@@ -1236,6 +1513,7 @@ int main(void) {
   test_graphics_hdc();
   test_images();
   test_matrix_path_region_transforms();
+  test_fonts_and_text();
   printf("gdiplustest: %d checks, %d failed\n", g_checks, g_failed);
   return g_failed != 0;
 }

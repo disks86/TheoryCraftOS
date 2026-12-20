@@ -23,6 +23,7 @@
 typedef struct SavedState {
   UINT32 token;
   INT32 compositing_mode, compositing_quality, smoothing_mode, pixel_offset_mode, interpolation_mode;
+  INT32 text_rendering_hint;
   GpMatrix world;
   GpUnit page_unit;
   REAL page_scale;
@@ -40,6 +41,7 @@ typedef struct GpGraphics {
   INT32 smoothing_mode;
   INT32 pixel_offset_mode;
   INT32 interpolation_mode;
+  INT32 text_rendering_hint;
   GpMatrix world;                     /* world -> page */
   GpUnit page_unit;
   REAL page_scale;
@@ -820,6 +822,7 @@ EXPORT GpStatus WINAPI GdipSaveGraphics(GpGraphics *graphics, GraphicsState *sta
   s->smoothing_mode = graphics->smoothing_mode;
   s->pixel_offset_mode = graphics->pixel_offset_mode;
   s->interpolation_mode = graphics->interpolation_mode;
+  s->text_rendering_hint = graphics->text_rendering_hint;
   s->world = graphics->world;
   s->page_unit = graphics->page_unit;
   s->page_scale = graphics->page_scale;
@@ -838,6 +841,7 @@ EXPORT GpStatus WINAPI GdipRestoreGraphics(GpGraphics *graphics, GraphicsState s
       graphics->smoothing_mode = s->smoothing_mode;
       graphics->pixel_offset_mode = s->pixel_offset_mode;
       graphics->interpolation_mode = s->interpolation_mode;
+      graphics->text_rendering_hint = s->text_rendering_hint;
       graphics->world = s->world;
       graphics->page_unit = s->page_unit;
       graphics->page_scale = s->page_scale;
