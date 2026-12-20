@@ -534,16 +534,17 @@ static void nurbs_curve_eval_geometry(const TcosNurbsCurve *c, double u, double 
 }
 
 static void nurbs_curve_eval_trim(const TcosNurbsCurve *c, double u, double *tu, double *tv) {
-  double raw[4];
+  double raw[4] = {0.0, 0.0, 0.0, 0.0};
   nurbs_curve_eval_values(c, u, raw);
   if (c->rational) {
-    const double w = raw[2];
+    /* TRIM_3 stores the weight in component 3; VERTEX_4 in component 4. */
+    const double w = c->comps >= 4 ? raw[3] : (c->comps >= 3 ? raw[2] : 1.0);
     const double inv = w != 0.0 ? 1.0 / w : 0.0;
     *tu = raw[0] * inv;
-    *tv = raw[1] * inv;
+    *tv = c->comps >= 2 ? raw[1] * inv : 0.0;
   } else {
     *tu = raw[0];
-    *tv = raw[1];
+    *tv = c->comps >= 2 ? raw[1] : 0.0;
   }
 }
 
@@ -886,14 +887,13 @@ EXPORT void WINAPI gluNurbsCurve(GLUnurbs *n, GLint nknots, GLfloat *knot, GLint
   if (!n) return;
   if (n->in_trim) {
     int comps, rational, kind;
-    if (!nurbs_curve_type_info(type, &comps, &rational, &kind) || kind != NURBS_KIND_TRIM) {
-      nurbs_error(n, GLU_NURBS_ERROR14);
+    if (!nurbs_curve_type_info(type, &comps, &rational, &kind)) {
+      nurbs_error(n, GLU_NURBS_ERROR35);
       return;
     }
-    if (n->trim_have_pwl) {
-      nurbs_error(n, GLU_NURBS_ERROR24);
-      return;
-    }
+    /* Mesa accepts any valid curve map type as a trim curve and mixes PWL and
+     * NURBS trim curves in one loop; it does not emit ERROR14, ERROR21 or
+     * ERROR24 here. The control points are used as 2D (u,v) trim coordinates. */
     TcosNurbsCurve c;
     if (!nurbs_copy_curve(n, nknots, knot, stride, ctlarray, order, type, &c)) return;
     if (!nurbs_grow((void **)&n->trim_curves, &n->trim_curve_cap, n->trim_curve_count + 1, sizeof(TcosNurbsCurve))) {
@@ -1036,16 +1036,15 @@ EXPORT void WINAPI gluPwlCurve(GLUnurbs *n, GLint count, GLfloat *array, GLint s
     nurbs_error(n, GLU_NURBS_ERROR36);
     return;
   }
-  if (n->trim_curve_count > 0) {
-    nurbs_error(n, GLU_NURBS_ERROR21);
-    return;
-  }
-  if (n->trim_have_pwl) {
-    nurbs_error(n, GLU_NURBS_ERROR20);
-    return;
-  }
+  /* Mesa appends PWL trim curves without reporting ERROR20 or ERROR21. */
   if (count > 0) {
-    if (!nurbs_grow((void **)&n->trim_pwl, &n->trim_pwl_cap, count * 2, sizeof(double))) {
+    const int old = n->trim_have_pwl ? n->trim_pwl_count : 0;
+    if (count > 0x1FFFFFFF - old) {
+      nurbs_error(n, GLU_OUT_OF_MEMORY);
+      return;
+    }
+    const int total = old + count;
+    if (!nurbs_grow((void **)&n->trim_pwl, &n->trim_pwl_cap, total * 2, sizeof(double))) {
       nurbs_error(n, GLU_OUT_OF_MEMORY);
       return;
     }
@@ -1059,11 +1058,11 @@ EXPORT void WINAPI gluPwlCurve(GLUnurbs *n, GLint count, GLfloat *array, GLint s
           v /= w;
         }
       }
-      n->trim_pwl[i * 2] = u;
-      n->trim_pwl[i * 2 + 1] = v;
+      n->trim_pwl[(old + i) * 2] = u;
+      n->trim_pwl[(old + i) * 2 + 1] = v;
     }
-    n->trim_pwl_count = count;
-  } else {
+    n->trim_pwl_count = total;
+  } else if (!n->trim_have_pwl) {
     n->trim_pwl_count = 0;
   }
   n->trim_have_pwl = 1;
@@ -1080,7 +1079,11 @@ EXPORT void WINAPI gluEndTrim(GLUnurbs *n) {
   memset(&loop, 0, sizeof(loop));
   int ok = 1;
   const double close_tol = 1e-4;
-  if (n->trim_have_pwl) {
+  if (!n->trim_have_pwl && n->trim_curve_count == 0) {
+    nurbs_error(n, GLU_NURBS_ERROR18);
+    ok = 0;
+  }
+  if (ok && n->trim_have_pwl) {
     if (n->trim_pwl_count < 3) {
       nurbs_error(n, GLU_NURBS_ERROR18);
       ok = 0;
@@ -1102,7 +1105,8 @@ EXPORT void WINAPI gluEndTrim(GLUnurbs *n) {
         loop.count++;
       }
     }
-  } else if (n->trim_curve_count > 0) {
+  }
+  if (ok && n->trim_curve_count > 0) {
     /* Sample each NURBS trim curve adaptively in parameter space and join them. */
     for (int ci = 0; ci < n->trim_curve_count && ok; ++ci) {
       const TcosNurbsCurve *c = &n->trim_curves[ci];
@@ -1124,7 +1128,8 @@ EXPORT void WINAPI gluEndTrim(GLUnurbs *n) {
       if (loop.count == 0 ||
           nurbs_abs(loop.p[loop.count - 1].u - x0) > close_tol ||
           nurbs_abs(loop.p[loop.count - 1].v - y0) > close_tol) {
-        if (loop.count > 0) nurbs_error(n, GLU_NURBS_ERROR31);
+        /* Mesa joins trim pieces in call order and does not emit ERROR31 for
+         * an endpoint that does not match the previous piece. */
         if (!nurbs_grow((void **)&loop.p, &loop.cap, loop.count + 1, sizeof(TcosUv))) {
           nurbs_error(n, GLU_OUT_OF_MEMORY);
           ok = 0;
@@ -1193,9 +1198,6 @@ EXPORT void WINAPI gluEndTrim(GLUnurbs *n) {
         loop.count++;
       }
     }
-  } else {
-    nurbs_error(n, GLU_NURBS_ERROR18);
-    ok = 0;
   }
 
   if (ok && loop.count > 1) {
