@@ -1440,6 +1440,222 @@ static void test_fonts_and_text(void) {
   GdipGetTextRenderingHint(g, &hint);
   check(hint == TextRenderingHintAntiAliasGridFit, "text hint restored by graphics state");
 
+  /* TextRenderingHint actually changes the rendered pixels */
+  {
+    unsigned long long h_mono = 0, h_aa = 0, h_ct = 0;
+    int mono_partial = 0, aa_partial = 0, ct_colored = 0, drawn_mono = 0, drawn_aa = 0, drawn_ct = 0;
+    for (int pass = 0; pass < 3; ++pass) {
+      const TextRenderingHint rh = pass == 0 ? TextRenderingHintSingleBitPerPixelGridFit :
+                                   pass == 1 ? TextRenderingHintAntiAlias : TextRenderingHintClearTypeGridFit;
+      GdipGraphicsClear(g, 0xFF000000);
+      GdipSetTextRenderingHint(g, rh);
+      check_status(GdipDrawString(g, L"Wg", 2, font, &rc, fmt, brush), Ok, "DrawString with text hint");
+      for (int y = 0; y < 80; ++y) for (int x = 0; x < 180; ++x) {
+        ARGB c = 0;
+        GdipBitmapGetPixel(bm, x, y, &c);
+        const int r = (int)((c >> 16) & 255), gg = (int)((c >> 8) & 255), b = (int)(c & 255);
+        const int any = c != 0xFF000000;
+        if (any) {
+          if (pass == 0) { ++drawn_mono; h_mono = h_mono * 131u + (unsigned)c + (unsigned)x * 17u + (unsigned)y * 31u; if (c != 0xFFFFFFFF) ++mono_partial; }
+          if (pass == 1) { ++drawn_aa; h_aa = h_aa * 131u + (unsigned)c + (unsigned)x * 17u + (unsigned)y * 31u; if (c != 0xFFFFFFFF) ++aa_partial; }
+          if (pass == 2) { ++drawn_ct; h_ct = h_ct * 131u + (unsigned)c + (unsigned)x * 17u + (unsigned)y * 31u; if (r != gg || gg != b) ++ct_colored; }
+        }
+      }
+    }
+    check(drawn_mono > 10 && drawn_aa > 10 && drawn_ct > 10, "all text hints draw glyphs");
+    check(mono_partial == 0, "single bit per pixel hint has no partial coverage");
+    check(aa_partial > 0, "anti-alias hint has partial coverage");
+    check(ct_colored > 0, "ClearType hint has subpixel colour");
+    check(h_mono != h_aa && h_aa != h_ct && h_mono != h_ct, "text rendering hints produce different pixels");
+    GdipSetTextRenderingHint(g, TextRenderingHintSystemDefault);
+  }
+
+  /* Right-to-left reading order aligns near to the right edge */
+  {
+    GdipSetStringFormatAlign(fmt, StringAlignmentNear);
+    GdipSetStringFormatLineAlign(fmt, StringAlignmentNear);
+    GdipSetStringFormatFlags(fmt, 0);
+    GdipGraphicsClear(g, 0xFF000000);
+    GdipDrawString(g, L"AB", 2, font, &rc, fmt, brush);
+    int ltr_min = 999;
+    for (int y = 0; y < 80; ++y) for (int x = 0; x < 180; ++x) {
+      ARGB c = 0; GdipBitmapGetPixel(bm, x, y, &c);
+      if (c != 0xFF000000 && x < ltr_min) ltr_min = x;
+    }
+    GdipSetStringFormatFlags(fmt, StringFormatFlagsDirectionRightToLeft);
+    GdipGraphicsClear(g, 0xFF000000);
+    check_status(GdipDrawString(g, L"AB", 2, font, &rc, fmt, brush), Ok, "DrawString right-to-left");
+    int rtl_min = 999;
+    for (int y = 0; y < 80; ++y) for (int x = 0; x < 180; ++x) {
+      ARGB c = 0; GdipBitmapGetPixel(bm, x, y, &c);
+      if (c != 0xFF000000 && x < rtl_min) rtl_min = x;
+    }
+    check(rtl_min > ltr_min + 30, "right-to-left moves text to the right edge");
+    GdipSetStringFormatFlags(fmt, 0);
+  }
+
+  /* Vertical layout rotates glyphs and measures a tall column */
+  {
+    GdipSetStringFormatFlags(fmt, StringFormatFlagsDirectionVertical);
+    RectF vrc = { 0.0f, 0.0f, 180.0f, 75.0f };
+    RectF vb = { 0, 0, 0, 0 };
+    INT vchars = 0, vlines = 0;
+    check_status(GdipMeasureString(g, L"Hello", -1, font, &vrc, fmt, &vb, &vchars, &vlines), Ok, "MeasureString vertical");
+    check(vchars == 5 && vlines == 1, "vertical text keeps five glyphs on one column");
+    check(vb.Height > vb.Width, "vertical bounds are taller than wide");
+    GdipGraphicsClear(g, 0xFF000000);
+    check_status(GdipDrawString(g, L"Hello", -1, font, &vrc, fmt, brush), Ok, "DrawString vertical");
+    int vx0 = 999, vy0 = 999, vx1 = -1, vy1 = -1;
+    for (int y = 0; y < 80; ++y) for (int x = 0; x < 180; ++x) {
+      ARGB c = 0; GdipBitmapGetPixel(bm, x, y, &c);
+      if (c != 0xFF000000) {
+        if (x < vx0) vx0 = x;
+        if (x > vx1) vx1 = x;
+        if (y < vy0) vy0 = y;
+        if (y > vy1) vy1 = y;
+      }
+    }
+    check(vx1 >= vx0 && vy1 >= vy0 && (vy1 - vy0) > (vx1 - vx0), "vertical glyph pixels form a tall column");
+    /* Rotated glyphs swap the width and height of the horizontal run. */
+    RectF hrc2 = { 0.0f, 0.0f, 180.0f, 75.0f };
+    GdipSetStringFormatFlags(fmt, 0);
+    GdipGraphicsClear(g, 0xFF000000);
+    GdipDrawString(g, L"Wg", 2, font, &hrc2, fmt, brush);
+    int hx0 = 999, hy0 = 999, hx1 = -1, hy1 = -1;
+    for (int y = 0; y < 80; ++y) for (int x = 0; x < 180; ++x) {
+      ARGB c = 0; GdipBitmapGetPixel(bm, x, y, &c);
+      if (c != 0xFF000000) {
+        if (x < hx0) hx0 = x;
+        if (x > hx1) hx1 = x;
+        if (y < hy0) hy0 = y;
+        if (y > hy1) hy1 = y;
+      }
+    }
+    GdipSetStringFormatFlags(fmt, StringFormatFlagsDirectionVertical);
+    GdipGraphicsClear(g, 0xFF000000);
+    GdipDrawString(g, L"Wg", 2, font, &hrc2, fmt, brush);
+    int vvx0 = 999, vvy0 = 999, vvx1 = -1, vvy1 = -1;
+    for (int y = 0; y < 80; ++y) for (int x = 0; x < 180; ++x) {
+      ARGB c = 0; GdipBitmapGetPixel(bm, x, y, &c);
+      if (c != 0xFF000000) {
+        if (x < vvx0) vvx0 = x;
+        if (x > vvx1) vvx1 = x;
+        if (y < vvy0) vvy0 = y;
+        if (y > vvy1) vvy1 = y;
+      }
+    }
+    check((hx1 - hx0) > (hy1 - hy0), "horizontal Wg is wider than tall");
+    check((vvy1 - vvy0) > (vvx1 - vvx0), "vertical Wg is taller than wide (glyphs rotated)");
+    /* DirectionRightToLeft changes vertical column order. */
+    unsigned long long v_ltr = 0, v_rtl = 0;
+    GdipGraphicsClear(g, 0xFF000000);
+    GdipSetStringFormatFlags(fmt, StringFormatFlagsDirectionVertical);
+    GdipDrawString(g, L"A\nB", -1, font, &vrc, fmt, brush);
+    for (int y = 0; y < 80; ++y) for (int x = 0; x < 180; ++x) {
+      ARGB c = 0; GdipBitmapGetPixel(bm, x, y, &c);
+      if (c != 0xFF000000) v_ltr = v_ltr * 131u + (unsigned)c + (unsigned)x * 17u + (unsigned)y * 31u;
+    }
+    GdipGraphicsClear(g, 0xFF000000);
+    GdipSetStringFormatFlags(fmt, StringFormatFlagsDirectionVertical | StringFormatFlagsDirectionRightToLeft);
+    GdipDrawString(g, L"A\nB", -1, font, &vrc, fmt, brush);
+    for (int y = 0; y < 80; ++y) for (int x = 0; x < 180; ++x) {
+      ARGB c = 0; GdipBitmapGetPixel(bm, x, y, &c);
+      if (c != 0xFF000000) v_rtl = v_rtl * 131u + (unsigned)c + (unsigned)x * 17u + (unsigned)y * 31u;
+    }
+    check(v_ltr != 0 && v_rtl != 0 && v_ltr != v_rtl, "vertical right-to-left reverses column order");
+    GdipSetStringFormatFlags(fmt, 0);
+  }
+
+  /* Hotkey prefix hides the marker, shows an underline, and handles && */
+  {
+    RectF hrc = { 0, 0, 0, 0 }, hb = { 0, 0, 0, 0 };
+    INT hc = 0, hl = 0;
+    GdipSetStringFormatHotkeyPrefix(fmt, HotkeyPrefixNone);
+    GdipMeasureString(g, L"&File", -1, font, &hrc, fmt, &hb, &hc, &hl);
+    const REAL w_none = hb.Width;
+    GdipSetStringFormatHotkeyPrefix(fmt, HotkeyPrefixHide);
+    GdipMeasureString(g, L"&File", -1, font, &hrc, fmt, &hb, &hc, &hl);
+    const REAL w_hide = hb.Width;
+    GdipSetStringFormatHotkeyPrefix(fmt, HotkeyPrefixShow);
+    GdipMeasureString(g, L"&File", -1, font, &hrc, fmt, &hb, &hc, &hl);
+    const REAL w_show = hb.Width;
+    check(w_hide < w_none, "hotkey marker is removed from measured width");
+    check(w_show > w_hide - 0.01f && w_show < w_hide + 0.01f, "show and hide remove the same marker");
+    GdipGraphicsClear(g, 0xFF000000);
+    GdipSetStringFormatHotkeyPrefix(fmt, HotkeyPrefixHide);
+    GdipDrawString(g, L"A&B", -1, font, &rc, fmt, brush);
+    int hide_drawn = 0;
+    unsigned long long hide_hash = 0;
+    for (int y = 0; y < 80; ++y) for (int x = 0; x < 180; ++x) {
+      ARGB c = 0; GdipBitmapGetPixel(bm, x, y, &c);
+      if (c != 0xFF000000) { ++hide_drawn; hide_hash = hide_hash * 131u + (unsigned)c + (unsigned)x * 17u + (unsigned)y * 31u; }
+    }
+    GdipGraphicsClear(g, 0xFF000000);
+    GdipSetStringFormatHotkeyPrefix(fmt, HotkeyPrefixShow);
+    GdipDrawString(g, L"A&B", -1, font, &rc, fmt, brush);
+    int show_drawn = 0;
+    unsigned long long show_hash = 0;
+    for (int y = 0; y < 80; ++y) for (int x = 0; x < 180; ++x) {
+      ARGB c = 0; GdipBitmapGetPixel(bm, x, y, &c);
+      if (c != 0xFF000000) { ++show_drawn; show_hash = show_hash * 131u + (unsigned)c + (unsigned)x * 17u + (unsigned)y * 31u; }
+    }
+    check(hide_drawn > 10 && show_drawn > hide_drawn, "show hotkey adds an underline");
+    check(show_hash != hide_hash, "show and hide hotkey render differently");
+    GdipGraphicsClear(g, 0xFF000000);
+    GdipSetStringFormatHotkeyPrefix(fmt, HotkeyPrefixHide);
+    GdipDrawString(g, L"&&A", -1, font, &rc, fmt, brush);
+    unsigned long long hh = 0;
+    for (int y = 0; y < 80; ++y) for (int x = 0; x < 180; ++x) {
+      ARGB c = 0; GdipBitmapGetPixel(bm, x, y, &c);
+      if (c != 0xFF000000) hh = hh * 131u + (unsigned)c + (unsigned)x * 17u + (unsigned)y * 31u;
+    }
+    GdipGraphicsClear(g, 0xFF000000);
+    GdipSetStringFormatHotkeyPrefix(fmt, HotkeyPrefixShow);
+    GdipDrawString(g, L"&&A", -1, font, &rc, fmt, brush);
+    unsigned long long sh = 0;
+    for (int y = 0; y < 80; ++y) for (int x = 0; x < 180; ++x) {
+      ARGB c = 0; GdipBitmapGetPixel(bm, x, y, &c);
+      if (c != 0xFF000000) sh = sh * 131u + (unsigned)c + (unsigned)x * 17u + (unsigned)y * 31u;
+    }
+    check(hh != 0 && hh == sh, "double ampersand prints one ampersand without underline");
+    GdipSetStringFormatHotkeyPrefix(fmt, HotkeyPrefixNone);
+  }
+
+  /* Ellipsis trimming respects the layout rectangle */
+  {
+    RectF trc = { 0.0f, 0.0f, 60.0f, 60.0f };
+    RectF tb = { 0, 0, 0, 0 };
+    INT tc = 0, tl = 0;
+    GdipSetStringFormatFlags(fmt, StringFormatFlagsNoWrap);
+    GdipSetStringFormatTrimming(fmt, StringTrimmingEllipsisCharacter);
+    check_status(GdipMeasureString(g, L"Hello world", -1, font, &trc, fmt, &tb, &tc, &tl), Ok, "MeasureString ellipsis character");
+    check(tb.Width <= trc.Width + 0.01f, "ellipsis character fits the rectangle");
+    check(tc > 0 && tc < 11, "ellipsis character trims characters");
+    GdipGraphicsClear(g, 0xFF000000);
+    check_status(GdipDrawString(g, L"Hello world", -1, font, &trc, fmt, brush), Ok, "DrawString ellipsis character");
+    int ell_drawn = 0;
+    for (int y = 0; y < 80; ++y) for (int x = 0; x < 180; ++x) {
+      ARGB c = 0; GdipBitmapGetPixel(bm, x, y, &c);
+      if (c != 0xFF000000) { if (x < 62) ++ell_drawn; }
+    }
+    check(ell_drawn > 5, "ellipsis text draws inside the rectangle");
+    RectF trc2 = { 0.0f, 0.0f, 95.0f, 60.0f };
+    INT cc = 0, wc = 0;
+    GdipSetStringFormatTrimming(fmt, StringTrimmingEllipsisCharacter);
+    GdipMeasureString(g, L"Hello world", -1, font, &trc2, fmt, &tb, &cc, &tl);
+    GdipSetStringFormatTrimming(fmt, StringTrimmingEllipsisWord);
+    GdipMeasureString(g, L"Hello world", -1, font, &trc2, fmt, &tb, &wc, &tl);
+    check(cc > 0 && wc > 0 && wc < cc, "ellipsis word trims at a word boundary");
+    GdipSetStringFormatTrimming(fmt, StringTrimmingEllipsisPath);
+    RectF prc = { 0.0f, 0.0f, 80.0f, 60.0f };
+    INT pc = 0;
+    check_status(GdipMeasureString(g, L"C:\\folder\\filename.txt", -1, font, &prc, fmt, &tb, &pc, &tl), Ok, "MeasureString ellipsis path");
+    check(tb.Width <= prc.Width + 0.01f, "ellipsis path fits the rectangle");
+    check(pc > 0 && pc < 21, "ellipsis path keeps prefix and suffix");
+    GdipSetStringFormatFlags(fmt, 0);
+    GdipSetStringFormatTrimming(fmt, StringTrimmingCharacter);
+  }
+
   /* character ranges */
   GpRegion *range_region = NULL;
   GdipCreateRegion(&range_region);

@@ -18,7 +18,9 @@
 
 /* gdiplus.dll: GpFontFamily, GpFont, GpStringFormat, font collections and text layout/rendering over the kernel font
  * service (NtTcosFont, src/Process/WindowsFonts.hpp). Text is laid out with the face's real metrics and advances and
- * drawn from the glyph coverage bitmaps the service rasterises. Included by gdiplus.c after raster.inc. */
+ * drawn from the glyph coverage bitmaps the service rasterises. Supports text rendering hints (including 1bpp and
+ * ClearType subpixel blending), right-to-left/bidirectional runs, vertical rotated columns, hotkey prefixes and
+ * character/word/path ellipsis trimming. Included by gdiplus.c after raster.inc. */
 
 #define GP_FONT_FAMILY_NOT_FOUND 14
 #define GP_FONT_STYLE_NOT_FOUND 15
@@ -58,6 +60,21 @@ enum {
   StringDigitSubstituteNone_ = 1,
   StringDigitSubstituteNational_ = 2,
   StringDigitSubstituteTraditional_ = 3
+};
+
+enum {
+  HotkeyPrefixNone_ = 0,
+  HotkeyPrefixShow_ = 1,
+  HotkeyPrefixHide_ = 2
+};
+
+enum {
+  TextHintSystemDefault_ = 0,
+  TextHintSingleBitPerPixelGridFit_ = 1,
+  TextHintSingleBitPerPixel_ = 2,
+  TextHintAntiAliasGridFit_ = 3,
+  TextHintAntiAlias_ = 4,
+  TextHintClearTypeGridFit_ = 5
 };
 
 #define SFF_RIGHT_TO_LEFT 0x00000001
@@ -980,34 +997,61 @@ EXPORT GpStatus WINAPI GdipSetStringFormatMeasurableCharacterRanges(GpStringForm
 }
 
 /* ---- text measurement and layout ---- */
+typedef struct TextItem {
+  UINT32 cp;
+  INT index;                  /* UTF-16 index in the caller's text */
+  UINT8 units;                /* UTF-16 code units represented (2 for a pair) */
+  UINT8 hotkey;               /* 1 when this glyph is the hotkey target */
+} TextItem;
+
 typedef struct TextLine {
-  INT start, end;
-  float width;
+  INT start, end;             /* item range for the prefix */
+  INT tail_start, tail_end;   /* item range for the suffix (ellipsis path) */
+  INT ellipsis;               /* append an ellipsis between prefix and suffix */
+  float width;                /* horizontal width, or vertical length */
 } TextLine;
 
 typedef struct TextGlyphPos {
   UINT16 glyph;
-  float x, y;
+  float x, y, advance;
   INT index;
+  UINT8 underline, strikeout;
 } TextGlyphPos;
 
 typedef struct TextLayout {
+  TextItem *items;
+  int item_count, item_cap;
   TextLine *lines;
   int line_count, line_cap;
   TextGlyphPos *glyphs;
   int glyph_count, glyph_cap;
-  float em_x, em_y, line_height, ascent, max_width;
+  float em_x, em_y, line_height, ascent, descent, line_ratio, max_width;
   float origin_x, origin_y;
   float rect_w, rect_h;
-  BOOL has_w, has_h;
+  float bounds_w, bounds_h;
+  BOOL has_w, has_h, vertical, rtl;
   int chars_fitted, lines_filled;
-  int x_align, y_align, trimming;
+  int x_align, y_align, trimming, hotkey, flags;
 } TextLayout;
 
 static void text_layout_free(TextLayout *l) {
+  if (l->items) mem_free(l->items);
   if (l->lines) mem_free(l->lines);
   if (l->glyphs) mem_free(l->glyphs);
   memset(l, 0, sizeof(*l));
+}
+static BOOL text_layout_add_item(TextLayout *l, UINT32 cp, INT index, UINT8 units, UINT8 hotkey) {
+  if (l->item_count >= l->item_cap) {
+    int nc = l->item_cap ? l->item_cap * 2 : 32;
+    TextItem *ni = mem_alloc((size_t)nc * sizeof(*ni));
+    if (!ni) return FALSE;
+    if (l->items) { memcpy(ni, l->items, (size_t)l->item_count * sizeof(*ni)); mem_free(l->items); }
+    l->items = ni;
+    l->item_cap = nc;
+  }
+  TextItem *it = &l->items[l->item_count++];
+  it->cp = cp; it->index = index; it->units = units; it->hotkey = hotkey;
+  return TRUE;
 }
 static BOOL text_layout_add_line(TextLayout *l, INT start, INT end, float width) {
   if (l->line_count >= l->line_cap) {
@@ -1018,13 +1062,11 @@ static BOOL text_layout_add_line(TextLayout *l, INT start, INT end, float width)
     l->lines = nl;
     l->line_cap = nc;
   }
-  l->lines[l->line_count].start = start;
-  l->lines[l->line_count].end = end;
-  l->lines[l->line_count].width = width;
-  l->line_count++;
+  TextLine *ln = &l->lines[l->line_count++];
+  ln->start = start; ln->end = end; ln->tail_start = ln->tail_end = -1; ln->ellipsis = 0; ln->width = width;
   return TRUE;
 }
-static BOOL text_layout_add_glyph(TextLayout *l, UINT16 glyph, float x, float y, INT index) {
+static BOOL text_layout_add_glyph(TextLayout *l, UINT16 glyph, float x, float y, float advance, INT index, UINT8 underline, UINT8 strikeout) {
   if (l->glyph_count >= l->glyph_cap) {
     int nc = l->glyph_cap ? l->glyph_cap * 2 : 32;
     TextGlyphPos *ng = mem_alloc((size_t)nc * sizeof(*ng));
@@ -1033,11 +1075,9 @@ static BOOL text_layout_add_glyph(TextLayout *l, UINT16 glyph, float x, float y,
     l->glyphs = ng;
     l->glyph_cap = nc;
   }
-  l->glyphs[l->glyph_count].glyph = glyph;
-  l->glyphs[l->glyph_count].x = x;
-  l->glyphs[l->glyph_count].y = y;
-  l->glyphs[l->glyph_count].index = index;
-  l->glyph_count++;
+  TextGlyphPos *g = &l->glyphs[l->glyph_count++];
+  g->glyph = glyph; g->x = x; g->y = y; g->advance = advance; g->index = index;
+  g->underline = underline; g->strikeout = strikeout;
   return TRUE;
 }
 static UINT32 text_next_codepoint(const WCHAR *text, INT len, INT *at) {
@@ -1052,24 +1092,150 @@ static UINT32 text_next_codepoint(const WCHAR *text, INT len, INT *at) {
   *at += 1;
   return c;
 }
-/* Advance of one UTF-16 character in page units. */
-static float text_char_advance(const GpFont *font, const WCHAR *text, INT len, INT *at, float em_x) {
-  const UINT32 cp = text_next_codepoint(text, len, at);
-  if (cp == '\r' || cp == '\n' || cp == '\t' || cp == 0x200B) return 0.0f;
+static BOOL text_layout_build_items(TextLayout *L, const WCHAR *text, INT len) {
+  INT i = 0;
+  BOOL mark = FALSE;
+  const BOOL prefix_mode = L->hotkey == HotkeyPrefixShow_ || L->hotkey == HotkeyPrefixHide_;
+  while (i < len) {
+    const WCHAR c = text[i];
+    if (c == '\r' || c == '\n') {
+      INT units = 1;
+      if (c == '\r' && i + 1 < len && text[i + 1] == '\n') units = 2;
+      if (!text_layout_add_item(L, '\n', i, (UINT8)units, 0)) return FALSE;
+      mark = FALSE;
+      i += units;
+      continue;
+    }
+    if (prefix_mode && c == '&') {
+      if (i + 1 < len && text[i + 1] == '&') {
+        if (!text_layout_add_item(L, '&', i, 2, 0)) return FALSE;
+        mark = FALSE;
+        i += 2;
+        continue;
+      }
+      if (i + 1 < len && text[i + 1] != '\r' && text[i + 1] != '\n') {
+        mark = TRUE;
+        ++i;
+        continue;
+      }
+    }
+    const INT start = i;
+    const UINT32 cp = text_next_codepoint(text, len, &i);
+    const UINT8 hot = (L->hotkey == HotkeyPrefixShow_ && mark) ? 1 : 0;
+    if (!text_layout_add_item(L, cp, start, (UINT8)(i - start), hot)) return FALSE;
+    mark = FALSE;
+  }
+  return TRUE;
+}
+static float text_item_advance(const TextLayout *L, const GpFont *font, UINT32 cp) {
+  if (cp == '\n' || cp == '\r' || cp == 0x200B) return 0.0f;
+  if (cp == '\t') return L->em_x * 4.0f;
   const UINT16 glyph = text_map_glyph(font->face, cp);
   GpGlyphBox box;
   memset(&box, 0, sizeof(box));
   text_glyph_box(font->face, glyph, &box);
-  return (float)box.advance * em_x / (float)font->info.units_per_em;
+  return (float)box.advance * L->em_x / (float)font->info.units_per_em;
 }
-static float text_segment_width(const GpFont *font, const WCHAR *text, INT len, INT start, INT end, float em_x) {
+static float text_items_width(const TextLayout *L, const GpFont *font, INT start, INT end) {
   float w = 0.0f;
-  INT p = start;
-  while (p < end) {
-    if (text[p] == '\r' || text[p] == '\n') { ++p; continue; }
-    w += text_char_advance(font, text, end, &p, em_x);
-  }
+  for (INT i = start; i < end && i < L->item_count; ++i) w += text_item_advance(L, font, L->items[i].cp);
   return w;
+}
+static UINT16 text_ellipsis_glyph(const GpFont *font, UINT32 *cp_out) {
+  UINT16 g = text_map_glyph(font->face, 0x2026);
+  if (g) { if (cp_out) *cp_out = 0x2026; return g; }
+  g = text_map_glyph(font->face, '.');
+  if (cp_out) *cp_out = '.';
+  return g;
+}
+static float text_ellipsis_advance(const TextLayout *L, const GpFont *font) {
+  const UINT16 g = text_ellipsis_glyph(font, NULL);
+  GpGlyphBox box;
+  memset(&box, 0, sizeof(box));
+  text_glyph_box(font->face, g, &box);
+  return (float)box.advance * L->em_x / (float)font->info.units_per_em;
+}
+static BOOL text_item_break(UINT32 cp) { return cp == ' ' || cp == '-' || cp == '\t'; }
+static void text_layout_trim_line(TextLayout *L, const GpFont *font, INT li, float limit, BOOL force) {
+  TextLine *ln = &L->lines[li];
+  const int mode = L->trimming;
+  const float ell = (mode >= StringTrimmingEllipsisCharacter_) ? text_ellipsis_advance(L, font) : 0.0f;
+  if (!force && ln->width <= limit) return;
+  if (mode == StringTrimmingNone_) return;
+  const INT orig_end = ln->end;
+  ln->tail_start = ln->tail_end = -1;
+  ln->ellipsis = 0;
+  if (mode <= StringTrimmingWord_) {
+    INT end = ln->start;
+    float w = 0.0f;
+    INT last_break = -1;
+    for (INT i = ln->start; i < orig_end; ++i) {
+      const float adv = text_item_advance(L, font, L->items[i].cp);
+      if (w + adv > limit + 0.0001f) break;
+      w += adv;
+      ++end;
+      if (text_item_break(L->items[i].cp)) last_break = end;
+    }
+    if (mode == StringTrimmingWord_ && end < orig_end && last_break > ln->start) {
+      end = last_break;
+      while (end > ln->start && L->items[end - 1].cp == ' ') --end;
+    }
+    ln->end = end;
+    ln->width = text_items_width(L, font, ln->start, ln->end);
+    return;
+  }
+  ln->ellipsis = 1;
+  if (mode == StringTrimmingEllipsisPath_) {
+    INT t = orig_end;
+    INT sep = -1;
+    for (INT i = ln->start; i < orig_end; ++i) if (L->items[i].cp == '/' || L->items[i].cp == '\\') sep = i;
+    if (sep >= ln->start && sep < orig_end && text_items_width(L, font, sep, orig_end) + ell <= limit + 0.0001f) t = sep;
+    INT p = ln->start;
+    while (p < t) {
+      if (text_items_width(L, font, ln->start, p) + ell + text_items_width(L, font, t - 1, orig_end) <= limit + 0.0001f) --t;
+      else if (text_items_width(L, font, ln->start, p + 1) + ell + text_items_width(L, font, t, orig_end) <= limit + 0.0001f) ++p;
+      else break;
+    }
+    ln->end = p;
+    ln->tail_start = t;
+    ln->tail_end = orig_end;
+    ln->width = text_items_width(L, font, ln->start, p) + ell + text_items_width(L, font, t, orig_end);
+    return;
+  }
+  INT end = ln->start;
+  float w = 0.0f;
+  INT last_break = -1;
+  for (INT i = ln->start; i < orig_end; ++i) {
+    const float adv = text_item_advance(L, font, L->items[i].cp);
+    if (w + adv + ell > limit + 0.0001f) break;
+    w += adv;
+    ++end;
+    if (text_item_break(L->items[i].cp)) last_break = end;
+  }
+  if (mode == StringTrimmingEllipsisWord_ && end < orig_end && last_break > ln->start) {
+    end = last_break;
+    while (end > ln->start && L->items[end - 1].cp == ' ') --end;
+  }
+  ln->end = end;
+  ln->width = text_items_width(L, font, ln->start, end) + ell;
+}
+static BOOL text_cp_rtl(UINT32 cp) {
+  return (cp >= 0x0590 && cp <= 0x08FF && !(cp >= 0x0700 && cp <= 0x074F)) ||
+         (cp >= 0xFB1D && cp <= 0xFDFF) || (cp >= 0xFE70 && cp <= 0xFEFF) ||
+         (cp >= 0x10800 && cp <= 0x10FFF);
+}
+static BOOL text_cp_ltr_strong(UINT32 cp) {
+  return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || (cp >= 0x00C0 && cp <= 0x02AF) ||
+         (cp >= 0x0370 && cp <= 0x058F) || (cp >= 0x0900 && cp <= 0x1FFF) || (cp >= '0' && cp <= '9');
+}
+static UINT32 text_mirror_cp(UINT32 cp) {
+  switch (cp) {
+    case '(': return ')'; case ')': return '(';
+    case '[': return ']'; case ']': return '[';
+    case '{': return '}'; case '}': return '{';
+    case '<': return '>'; case '>': return '<';
+    default: return cp;
+  }
 }
 
 static void text_em_for_graphics(const GpFont *font, GpGraphics *g, float *em_x, float *em_y) {
@@ -1087,7 +1253,7 @@ static void text_em_for_graphics(const GpFont *font, GpGraphics *g, float *em_x,
 }
 
 typedef struct TextFmtView {
-  INT32 flags, align, line_align, trimming;
+  INT32 flags, align, line_align, trimming, hotkey;
 } TextFmtView;
 static TextFmtView text_fmt_view(const GpStringFormat *f) {
   TextFmtView v;
@@ -1095,19 +1261,26 @@ static TextFmtView text_fmt_view(const GpStringFormat *f) {
     text_generic_init();
     f = &g_generic_default;
   }
-  v.flags = f->flags; v.align = f->align; v.line_align = f->line_align; v.trimming = f->trimming;
+  v.flags = f->flags; v.align = f->align; v.line_align = f->line_align; v.trimming = f->trimming; v.hotkey = f->hotkey_prefix;
   return v;
 }
+
+typedef struct TextRun { INT start, end; BOOL rtl; } TextRun;
 
 /* Build lines and glyph positions in page units. rect is in page coordinates. */
 static BOOL text_layout_build(const GpFont *font, GpGraphics *g, const GpStringFormat *fmt, const WCHAR *text, INT len,
                               const GpRectF *rect, BOOL rect_valid, TextLayout *L) {
   memset(L, 0, sizeof(*L));
   const TextFmtView v = text_fmt_view(fmt);
-  L->x_align = v.align; L->y_align = v.line_align; L->trimming = v.trimming;
+  L->x_align = v.align; L->y_align = v.line_align; L->trimming = v.trimming; L->hotkey = v.hotkey;
+  L->flags = v.flags;
+  L->rtl = (v.flags & SFF_RIGHT_TO_LEFT) != 0;
+  L->vertical = (v.flags & SFF_VERTICAL) != 0;
   text_em_for_graphics(font, g, &L->em_x, &L->em_y);
-  L->line_height = L->em_y * text_font_line_ratio(font);
+  L->line_ratio = text_font_line_ratio(font);
+  L->line_height = L->em_y * L->line_ratio;
   L->ascent = L->em_y * text_font_ascent_ratio(font);
+  L->descent = font->info.units_per_em ? L->em_y * (float)font->info.descent / (float)font->info.units_per_em : 0.0f;
   if (rect_valid) {
     L->origin_x = rect->X; L->origin_y = rect->Y;
     L->rect_w = rect->Width; L->rect_h = rect->Height;
@@ -1115,140 +1288,216 @@ static BOOL text_layout_build(const GpFont *font, GpGraphics *g, const GpStringF
     L->has_h = rect->Height > 0.0f;
   }
   if (len <= 0 || L->line_height <= 0.0f) return TRUE;
-  if (L->has_w && !(v.flags & SFF_NO_WRAP)) {
-    /* split paragraphs at newlines, then wrap to the rectangle width */
-    INT pos = 0;
-    while (pos <= len) {
-      INT para_end = pos;
-      while (para_end < len && text[para_end] != '\n' && text[para_end] != '\r') ++para_end;
-      INT next = para_end;
-      if (next < len) {
-        if (text[next] == '\r' && next + 1 < len && text[next + 1] == '\n') next += 2;
-        else next += 1;
-      }
-      if (para_end == pos) {
-        if (!text_layout_add_line(L, pos, pos, 0.0f)) return FALSE;
-      } else {
-        INT p = pos;
-        while (p < para_end) {
-          INT line_start = p;
-          INT q = p;
-          INT last_break = -1;
-          float w = 0.0f;
-          while (q < para_end) {
-            INT qp = q;
-            if (text[q] == '\t') { q++; w += L->em_x * 4.0f; continue; }
-            const float adv = text_char_advance(font, text, para_end, &qp, L->em_x);
-            const WCHAR c = text[q];
-            q = qp;
-            if (w + adv > L->rect_w && q > line_start) {
-              if (last_break > line_start) { q = last_break; }
-              else { q = (q > line_start) ? q : qp; }
-              break;
-            }
-            w += adv;
-            if (c == ' ' || c == '-' || c == '\t') last_break = q;
-          }
-          if (q <= line_start) q = line_start + 1;
-          if (q > para_end) q = para_end;
-          float lw = text_segment_width(font, text, len, line_start, q, L->em_x);
-          if (last_break > line_start && q < para_end && text[q] == ' ') { /* next line skips the space */ }
-          if (!text_layout_add_line(L, line_start, q, lw)) return FALSE;
-          p = q;
-          while (p < para_end && text[p] == ' ') ++p;
-        }
-      }
-      if (next <= pos) break;
-      pos = next;
-      if (pos >= len) { if (pos == len && (text[len - 1] == '\n' || text[len - 1] == '\r')) { if (!text_layout_add_line(L, len, len, 0.0f)) return FALSE; } break; }
-    }
-  } else {
-    /* no wrapping: split on newlines */
-    INT pos = 0;
-    while (pos <= len) {
-      INT end = pos;
-      while (end < len && text[end] != '\n' && text[end] != '\r') ++end;
-      float w = 0.0f;
+  if (!text_layout_build_items(L, text, len)) { text_layout_free(L); return FALSE; }
+  if (L->item_count == 0) return TRUE;
+  const float limit = L->vertical ? L->rect_h : L->rect_w;
+  const BOOL limited = L->vertical ? L->has_h : L->has_w;
+  const BOOL wrap = limited && !(v.flags & SFF_NO_WRAP);
+  INT pos = 0;
+  while (pos <= L->item_count) {
+    INT para_end = pos;
+    while (para_end < L->item_count && L->items[para_end].cp != '\n') ++para_end;
+    if (para_end == pos) {
+      if (!text_layout_add_line(L, pos, pos, 0.0f)) { text_layout_free(L); return FALSE; }
+    } else if (wrap) {
       INT p = pos;
-      while (p < end) {
-        if (text[p] == '\t') { p++; w += L->em_x * 4.0f; continue; }
-        w += text_char_advance(font, text, end, &p, L->em_x);
-      }
-      if (L->has_w && w > L->rect_w && L->trimming != StringTrimmingNone_) {
-        INT cut = end;
-        while (cut > pos) {
-          float cw = text_segment_width(font, text, len, pos, cut, L->em_x);
-          if (cw <= L->rect_w) { w = cw; end = cut; break; }
-          --cut;
+      while (p < para_end) {
+        INT q = p;
+        INT last_break = -1;
+        float w = 0.0f;
+        BOOL overflow = FALSE;
+        while (q < para_end) {
+          const float adv = text_item_advance(L, font, L->items[q].cp);
+          if (w + adv > limit + 0.0001f) { overflow = TRUE; break; }
+          w += adv;
+          if (text_item_break(L->items[q].cp)) last_break = q + 1;
+          ++q;
         }
-        if (cut <= pos) { end = pos; w = 0.0f; }
+        if (overflow && q < para_end) {
+          if (last_break > p) q = last_break;
+          else if (q == p) q = p + 1;
+        }
+        if (q <= p) q = p + 1;
+        if (q > para_end) q = para_end;
+        if (!text_layout_add_line(L, p, q, text_items_width(L, font, p, q))) { text_layout_free(L); return FALSE; }
+        TextLine *ln = &L->lines[L->line_count - 1];
+        if (ln->width > limit + 0.0001f && L->trimming != StringTrimmingNone_) text_layout_trim_line(L, font, L->line_count - 1, limit, FALSE);
+        p = q;
+        while (p < para_end && L->items[p].cp == ' ') ++p;
       }
-      if (!text_layout_add_line(L, pos, end, w)) return FALSE;
-      if (end >= len) break;
-      pos = end;
-      if (text[pos] == '\r' && pos + 1 < len && text[pos + 1] == '\n') pos += 2;
-      else pos += 1;
-      if (pos > len) break;
-      if (pos == len) { if (!text_layout_add_line(L, len, len, 0.0f)) return FALSE; break; }
+    } else {
+      float w = text_items_width(L, font, pos, para_end);
+      if (!text_layout_add_line(L, pos, para_end, w)) { text_layout_free(L); return FALSE; }
+      if (limited && w > limit && L->trimming != StringTrimmingNone_) text_layout_trim_line(L, font, L->line_count - 1, limit, FALSE);
+    }
+    if (para_end >= L->item_count) break;
+    pos = para_end + 1;
+  }
+  /* limit the number of lines or columns and show an ellipsis if requested */
+  BOOL dropped = FALSE;
+  if (L->line_height > 0.0f) {
+    if (!L->vertical && L->has_h) {
+      INT max_lines = (INT)gp_floorf(L->rect_h / L->line_height);
+      if (max_lines < 0) max_lines = 0;
+      if (L->line_count > max_lines) { L->line_count = max_lines; dropped = TRUE; }
+    } else if (L->vertical && L->has_w) {
+      INT max_cols = (INT)gp_floorf(L->rect_w / L->line_height);
+      if (max_cols < 0) max_cols = 0;
+      if (L->line_count > max_cols) { L->line_count = max_cols; dropped = TRUE; }
     }
   }
-  /* height limit: drop lines that do not fit */
-  if (L->has_h && L->line_height > 0.0f) {
-    INT max_lines = (INT)gp_floorf(L->rect_h / L->line_height);
-    if (max_lines < 0) max_lines = 0;
-    if (L->line_count > max_lines) {
-      L->line_count = max_lines;
-    }
+  if (dropped && L->trimming >= StringTrimmingEllipsisCharacter_ && L->line_count > 0) {
+    const float force_limit = L->vertical ? (L->has_h ? L->rect_h : 1.0e30f) : (L->has_w ? L->rect_w : 1.0e30f);
+    text_layout_trim_line(L, font, L->line_count - 1, force_limit, TRUE);
   }
   /* bounds and glyph positions */
-  L->max_width = 0.0f;
-  float total_h = (float)L->line_count * L->line_height;
-  float dy = 0.0f;
-  if (L->has_h && L->line_count > 0) {
-    if (v.line_align == StringAlignmentCenter_) dy = (L->rect_h - total_h) * 0.5f;
-    else if (v.line_align == StringAlignmentFar_) dy = L->rect_h - total_h;
+  float max_line = 0.0f;
+  for (int li = 0; li < L->line_count; ++li) if (L->lines[li].width > max_line) max_line = L->lines[li].width;
+  L->max_width = max_line;
+  const float total_cross = (float)L->line_count * L->line_height;
+  if (!L->vertical) { L->bounds_w = max_line; L->bounds_h = total_cross; }
+  else { L->bounds_w = total_cross; L->bounds_h = max_line; }
+  float block_dy = 0.0f;
+  if (!L->vertical && L->has_h && L->line_count > 0) {
+    if (v.line_align == StringAlignmentCenter_) block_dy = (L->rect_h - total_cross) * 0.5f;
+    else if (v.line_align == StringAlignmentFar_) block_dy = L->rect_h - total_cross;
   }
+  float block_dx = 0.0f;
+  if (L->vertical && L->has_w && L->line_count > 0) {
+    if (v.line_align == StringAlignmentCenter_) block_dx = (L->rect_w - total_cross) * 0.5f;
+    else if (v.line_align == StringAlignmentFar_) block_dx = L->rtl ? 0.0f : (L->rect_w - total_cross);
+    else block_dx = L->rtl ? (L->rect_w - total_cross) : 0.0f;
+  }
+  UINT32 ell_cp = 0;
+  if (!text_ellipsis_glyph(font, &ell_cp) || !ell_cp) ell_cp = '.';
+  const float ell_adv = text_ellipsis_advance(L, font);
+  const int cap = L->item_count + 2;
+  INT *order = mem_alloc((size_t)cap * sizeof(INT));
+  INT *order2 = mem_alloc((size_t)cap * sizeof(INT));
+  TextRun *runs = mem_alloc((size_t)cap * sizeof(TextRun));
+  if (!order || !order2 || !runs) {
+    if (order) mem_free(order); if (order2) mem_free(order2); if (runs) mem_free(runs);
+    text_layout_free(L); return FALSE;
+  }
+  const BOOL underline_font = (font->style & FontStyleUnderline_) != 0;
+  const BOOL strike_font = (font->style & FontStyleStrikeout_) != 0;
+  for (int li = 0; li < L->line_count; ++li) {
+    TextLine *ln = &L->lines[li];
+    INT n = 0;
+    for (INT i = ln->start; i < ln->end; ++i) order[n++] = i;
+    if (ln->ellipsis) order[n++] = -2;
+    if (ln->tail_start >= 0) for (INT i = ln->tail_start; i < ln->tail_end; ++i) order[n++] = i;
+    if (!L->vertical && n > 0) {
+      INT run_n = 0, at = 0;
+      while (at < n) {
+        const INT e0 = order[at];
+        const UINT32 cp0 = e0 == -2 ? ell_cp : L->items[e0].cp;
+        const BOOL dir = L->rtl ? !text_cp_ltr_strong(cp0) : text_cp_rtl(cp0);
+        INT end = at + 1;
+        while (end < n) {
+          const INT e1 = order[end];
+          const UINT32 cp1 = e1 == -2 ? ell_cp : L->items[e1].cp;
+          const BOOL d1 = L->rtl ? !text_cp_ltr_strong(cp1) : text_cp_rtl(cp1);
+          if (d1 != dir) break;
+          ++end;
+        }
+        runs[run_n].start = at; runs[run_n].end = end; runs[run_n].rtl = dir; ++run_n;
+        at = end;
+      }
+      INT out = 0;
+      if (L->rtl) {
+        for (INT r = run_n - 1; r >= 0; --r) {
+          if (runs[r].rtl) for (INT i = runs[r].end - 1; i >= runs[r].start; --i) order2[out++] = order[i];
+          else for (INT i = runs[r].start; i < runs[r].end; ++i) order2[out++] = order[i];
+        }
+      } else {
+        for (INT r = 0; r < run_n; ++r) {
+          if (runs[r].rtl) for (INT i = runs[r].end - 1; i >= runs[r].start; --i) order2[out++] = order[i];
+          else for (INT i = runs[r].start; i < runs[r].end; ++i) order2[out++] = order[i];
+        }
+      }
+      for (INT i = 0; i < n; ++i) order[i] = order2[i];
+    }
+    if (!L->vertical) {
+      INT align = v.align;
+      if (L->rtl) align = align == StringAlignmentNear_ ? StringAlignmentFar_ : (align == StringAlignmentFar_ ? StringAlignmentNear_ : align);
+      float dx = 0.0f;
+      if (L->has_w) {
+        if (align == StringAlignmentCenter_) dx = (L->rect_w - ln->width) * 0.5f;
+        else if (align == StringAlignmentFar_) dx = L->rect_w - ln->width;
+      }
+      const float base_y = L->origin_y + block_dy + (float)li * L->line_height + L->ascent;
+      const float line_x = L->origin_x + dx;
+      float pen = line_x;
+      for (INT k = 0; k < n; ++k) {
+        const INT ei = order[k];
+        UINT32 cp = ei == -2 ? ell_cp : L->items[ei].cp;
+        const INT idx = ei == -2 ? -1 : L->items[ei].index;
+        const UINT8 hot = ei == -2 ? 0 : L->items[ei].hotkey;
+        if (L->rtl && !text_cp_ltr_strong(cp)) cp = text_mirror_cp(cp);
+        if (cp == '\t') {
+          const float tab = L->em_x * 4.0f;
+          const float rel = pen - line_x;
+          pen += tab - (rel - gp_floorf(rel / tab) * tab);
+          continue;
+        }
+        const UINT16 glyph = text_map_glyph(font->face, cp);
+        float adv;
+        if (ei == -2) adv = ell_adv;
+        else {
+          GpGlyphBox box; memset(&box, 0, sizeof(box)); text_glyph_box(font->face, glyph, &box);
+          adv = (float)box.advance * L->em_x / (float)font->info.units_per_em;
+        }
+        if (!text_layout_add_glyph(L, glyph, pen, base_y, adv, idx, (UINT8)(hot || underline_font), (UINT8)strike_font)) {
+          mem_free(order); mem_free(order2); mem_free(runs); text_layout_free(L); return FALSE;
+        }
+        pen += adv;
+      }
+    } else {
+      const float col_x = L->origin_x + block_dx + (L->rtl ? (float)(L->line_count - 1 - li) : (float)li) * L->line_height;
+      float dy = 0.0f;
+      if (L->has_h) {
+        if (v.align == StringAlignmentCenter_) dy = (L->rect_h - ln->width) * 0.5f;
+        else if (v.align == StringAlignmentFar_) dy = L->rect_h - ln->width;
+      }
+      const float base_x = col_x + L->descent;
+      const float start_y = L->origin_y + dy;
+      float pen_y = start_y;
+      for (INT k = 0; k < n; ++k) {
+        const INT ei = order[k];
+        const UINT32 cp = ei == -2 ? ell_cp : L->items[ei].cp;
+        const INT idx = ei == -2 ? -1 : L->items[ei].index;
+        const UINT8 hot = ei == -2 ? 0 : L->items[ei].hotkey;
+        if (cp == '\t') {
+          const float tab = L->em_x * 4.0f;
+          const float rel = pen_y - start_y;
+          pen_y += tab - (rel - gp_floorf(rel / tab) * tab);
+          continue;
+        }
+        const UINT16 glyph = text_map_glyph(font->face, cp);
+        float adv;
+        if (ei == -2) adv = ell_adv;
+        else {
+          GpGlyphBox box; memset(&box, 0, sizeof(box)); text_glyph_box(font->face, glyph, &box);
+          adv = (float)box.advance * L->em_x / (float)font->info.units_per_em;
+        }
+        if (!text_layout_add_glyph(L, glyph, base_x, pen_y, adv, idx, (UINT8)(hot || underline_font), (UINT8)strike_font)) {
+          mem_free(order); mem_free(order2); mem_free(runs); text_layout_free(L); return FALSE;
+        }
+        pen_y += adv;
+      }
+    }
+  }
+  mem_free(order); mem_free(order2); mem_free(runs);
   INT fitted = 0;
   for (int li = 0; li < L->line_count; ++li) {
     TextLine *ln = &L->lines[li];
-    if (ln->width > L->max_width) L->max_width = ln->width;
-    float dx = 0.0f;
-    if (L->has_w) {
-      if (v.align == StringAlignmentCenter_) dx = (L->rect_w - ln->width) * 0.5f;
-      else if (v.align == StringAlignmentFar_) dx = L->rect_w - ln->width;
-    }
-    const float base_y = L->origin_y + dy + (float)li * L->line_height + L->ascent;
-    float pen = L->origin_x + dx;
-    INT p = ln->start;
-    while (p < ln->end) {
-      const INT idx = p;
-      if (text[p] == '\t') {
-        const float tab = L->em_x * 4.0f;
-        const float adv = tab - ((pen - (L->origin_x + dx)) - gp_floorf((pen - (L->origin_x + dx)) / tab) * tab);
-        pen += adv;
-        ++p;
-        continue;
-      }
-      const UINT32 cp = text_next_codepoint(text, ln->end, &p);
-      const UINT16 glyph = text_map_glyph(font->face, cp);
-      if (!text_layout_add_glyph(L, glyph, pen, base_y, idx)) return FALSE;
-      GpGlyphBox box;
-      memset(&box, 0, sizeof(box));
-      text_glyph_box(font->face, glyph, &box);
-      pen += (float)box.advance * L->em_x / (float)font->info.units_per_em;
-    }
-    if (ln->end > ln->start) {
-      while (p > ln->start) { --p; fitted++; if (p > ln->start) { /* count UTF-16 units */ } }
-    }
-    /* count newline between this and the next included line */
-    if (li + 1 < L->line_count) {
-      INT nl = ln->end;
-      if (nl < len && text[nl] == '\r') { fitted++; if (nl + 1 < len && text[nl + 1] == '\n') fitted++; }
-      else if (nl < len && text[nl] == '\n') fitted++;
-    }
+    for (INT i = ln->start; i < ln->end; ++i) fitted += L->items[i].units;
+    if (ln->tail_start >= 0) for (INT i = ln->tail_start; i < ln->tail_end; ++i) fitted += L->items[i].units;
+    if (li + 1 < L->line_count && ln->end < L->item_count && L->items[ln->end].cp == '\n') fitted += L->items[ln->end].units;
   }
-  L->chars_fitted = fitted > len ? len : fitted;
-  if (L->line_count > 0 && L->chars_fitted == 0) L->chars_fitted = fitted;
+  if (fitted > len) fitted = len;
+  L->chars_fitted = fitted;
   L->lines_filled = L->line_count;
   return TRUE;
 }
@@ -1271,32 +1520,81 @@ static GpStatus text_brush_color(GpBrush *brush, ARGB *color) {
   return GP_OK;
 }
 
-/* Rasterise one glyph at device baseline (dx,dy) and composite it with coverage alpha. */
-static void text_draw_glyph_device(GpGraphics *g, const GpFont *font, UINT16 glyph, float dx, float dy, float px_em, ARGB color) {
+static void text_target_blend_rgb(Target *t, INT32 x, INT32 y, ARGB src, UINT32 cr, UINT32 cg, UINT32 cb) {
+  if (!t->active) return;
+  if (x < t->bx || x >= t->bx + t->bw || y < t->by || y >= t->by + t->bh) return;
+  UINT32 *p = &t->pixels[(size_t)(y - t->by) * (size_t)t->bw + (size_t)(x - t->bx)];
+  const UINT32 srcA = (src >> 24) & 255u, sr = (src >> 16) & 255u, sg = (src >> 8) & 255u, sb = src & 255u;
+  const UINT32 car = (srcA * cr + 127u) / 255u, cag = (srcA * cg + 127u) / 255u, cab = (srcA * cb + 127u) / 255u;
+  if (t->g->compositing_mode == CompositingModeSourceCopy) {
+    const UINT32 a = car > cag ? (car > cab ? car : cab) : (cag > cab ? cag : cab);
+    *p = a ? ((a << 24) | (sr << 16) | (sg << 8) | sb) : 0;
+    return;
+  }
+  const UINT32 d = *p, da = d >> 24, dr = (d >> 16) & 255u, dg = (d >> 8) & 255u, db = d & 255u;
+  const UINT32 invr = 255u - car, invg = 255u - cag, invb = 255u - cab;
+  const UINT32 ar = car + (da * invr + 127u) / 255u, ag = cag + (da * invg + 127u) / 255u, ab = cab + (da * invb + 127u) / 255u;
+  UINT32 outa = ar > ag ? (ar > ab ? ar : ab) : (ag > ab ? ag : ab);
+  if (!outa) { *p = 0; return; }
+  UINT32 r = (sr * car + dr * da * invr / 255u + 127u) / (ar ? ar : 1);
+  UINT32 g = (sg * cag + dg * da * invg / 255u + 127u) / (ag ? ag : 1);
+  UINT32 b = (sb * cab + db * da * invb / 255u + 127u) / (ab ? ab : 1);
+  if (r > 255u) r = 255u;
+  if (g > 255u) g = 255u;
+  if (b > 255u) b = 255u;
+  *p = (outa << 24) | (r << 16) | (g << 8) | b;
+}
+
+/* Rasterise one glyph at device baseline (dx,dy) and composite it using the graphics text rendering hint. */
+static void text_draw_glyph_device(GpGraphics *g, const GpFont *font, UINT16 glyph, float dx, float dy, float px_em, ARGB color, INT32 hint, BOOL vertical) {
   if (px_em <= 0.0f) return;
+  INT32 mode = hint;
+  if (mode == TextHintSystemDefault_) mode = TextHintAntiAliasGridFit_;
+  const BOOL mono = mode == TextHintSingleBitPerPixelGridFit_ || mode == TextHintSingleBitPerPixel_;
+  const BOOL cleartype = mode == TextHintClearTypeGridFit_;
+  const BOOL gridfit = mode == TextHintSingleBitPerPixelGridFit_ || mode == TextHintAntiAliasGridFit_ || mode == TextHintClearTypeGridFit_;
+  if (gridfit) {
+    px_em = gp_floorf(px_em + 0.5f);
+    if (px_em < 1.0f) px_em = 1.0f;
+    dy = gp_floorf(dy + 0.5f);
+    if (mode == TextHintSingleBitPerPixelGridFit_) dx = gp_floorf(dx + 0.5f);
+  }
   INT32 size26 = (INT32)(px_em * 64.0f + 0.5f);
   if (size26 <= 0) return;
   if (size26 > 700 * 64) size26 = 700 * 64;
   const INT32 ix = (INT32)gp_floorf(dx);
-  float frac = dx - (float)ix;
-  UINT32 sub = (UINT32)gp_floorf(frac * 4.0f) & 3u;
+  const float frac = dx - (float)ix;
+  const UINT32 sub = (UINT32)gp_floorf(frac * 4.0f) & 3u;
   BYTE *pixels = NULL;
   INT32 left = 0, top = 0;
   UINT32 w = 0, h = 0;
   if (!text_rasterize(font->face, glyph, sub, size26, &pixels, &left, &top, &w, &h)) return;
   if (!pixels || w == 0 || h == 0) { if (pixels) mem_free(pixels); return; }
-  const INT32 x0 = ix + left;
-  const INT32 y0 = (INT32)(dy + 0.5f) - top;
+  const INT32 base_x = (INT32)gp_floorf(dx + 0.5f), base_y = (INT32)gp_floorf(dy + 0.5f);
+  const INT32 x0 = vertical ? base_x + top - (INT32)h : ix + left;
+  const INT32 y0 = vertical ? base_y + left : (INT32)(dy + 0.5f) - top;
+  const INT32 bw = vertical ? (INT32)h : (INT32)w;
+  const INT32 bh = vertical ? (INT32)w : (INT32)h;
   Target t;
-  GpStatus st = target_begin(&t, g, x0, y0, x0 + (INT32)w, y0 + (INT32)h);
+  GpStatus st = target_begin(&t, g, x0, y0, x0 + bw, y0 + bh);
   if (st == GP_OK && t.active) {
     for (UINT32 row = 0; row < h; ++row) {
       for (UINT32 col = 0; col < w; ++col) {
-        const UINT32 cov = pixels[(size_t)row * w + col];
-        if (!cov) continue;
-        const INT32 px = x0 + (INT32)col, py = y0 + (INT32)row;
+        UINT32 cov = pixels[(size_t)row * w + col];
+        if (mono) cov = cov >= 128u ? 255u : 0u;
+        if (!cov && !cleartype) continue;
+        UINT32 cr = cov, cg = cov, cb = cov;
+        if (cleartype) {
+          const UINT32 lc = col > 0 ? pixels[(size_t)row * w + col - 1] : 0u;
+          const UINT32 rc = col + 1 < w ? pixels[(size_t)row * w + col + 1] : 0u;
+          cr = (2u * cov + lc) / 3u; cg = cov; cb = (2u * cov + rc) / 3u;
+          if (!cr && !cg && !cb) continue;
+        }
+        const INT32 px = vertical ? base_x + top - (INT32)row - 1 : x0 + (INT32)col;
+        const INT32 py = vertical ? base_y + left + (INT32)col : y0 + (INT32)row;
         if (!gfx_pixel_visible(g, px, py)) continue;
-        target_blend(&t, px, py, color, cov);
+        if (cleartype) text_target_blend_rgb(&t, px, py, color, cr, cg, cb);
+        else target_blend(&t, px, py, color, cov);
       }
     }
     target_finish(&t);
@@ -1304,13 +1602,44 @@ static void text_draw_glyph_device(GpGraphics *g, const GpFont *font, UINT16 gly
   mem_free(pixels);
 }
 
-static void text_draw_glyph_page(GpGraphics *g, const GpFont *font, UINT16 glyph, float gx, float gy, float em_page_y, ARGB color) {
+static void text_draw_glyph_page(GpGraphics *g, const GpFont *font, UINT16 glyph, float gx, float gy, float em_page_y, ARGB color, INT32 hint, BOOL vertical) {
   GpMatrix page;
   graphics_page_matrix(g, &page);
   float dx, dy;
   mat_apply(&page, gx, gy, &dx, &dy);
   const float pf = text_gfx_page_factor_y(g);
-  text_draw_glyph_device(g, font, glyph, dx, dy, em_page_y * pf, color);
+  text_draw_glyph_device(g, font, glyph, dx, dy, em_page_y * pf, color, hint, vertical);
+}
+
+static void text_fill_page_rect(GpGraphics *g, float x0, float y0, float x1, float y1, ARGB color) {
+  GpMatrix page;
+  graphics_page_matrix(g, &page);
+  float ax, ay, bx, by;
+  mat_apply(&page, x0, y0, &ax, &ay);
+  mat_apply(&page, x1, y1, &bx, &by);
+  if (ax > bx) { const float t = ax; ax = bx; bx = t; }
+  if (ay > by) { const float t = ay; ay = by; by = t; }
+  const INT32 ix0 = (INT32)gp_floorf(ax), iy0 = (INT32)gp_floorf(ay);
+  const INT32 ix1 = (INT32)gp_ceilf(bx), iy1 = (INT32)gp_ceilf(by);
+  if (ix1 <= ix0 || iy1 <= iy0) return;
+  Target t;
+  if (target_begin(&t, g, ix0, iy0, ix1, iy1) != GP_OK || !t.active) return;
+  for (INT32 py = iy0; py < iy1; ++py)
+    for (INT32 px = ix0; px < ix1; ++px)
+      if (gfx_pixel_visible(g, px, py)) target_blend(&t, px, py, color, 255u);
+  target_finish(&t);
+}
+
+static void text_draw_glyph_decor(GpGraphics *g, const TextLayout *L, const TextGlyphPos *gl, ARGB color, BOOL strike) {
+  float thick = L->em_y / 16.0f;
+  if (thick < 1.0f) thick = 1.0f;
+  if (!L->vertical) {
+    const float y = strike ? gl->y - L->em_y * 0.3f : gl->y + L->descent * 0.5f;
+    text_fill_page_rect(g, gl->x, y, gl->x + gl->advance, y + thick, color);
+  } else {
+    const float x = strike ? gl->x + L->em_y * 0.3f : gl->x - L->descent * 0.5f;
+    text_fill_page_rect(g, x, gl->y, x + thick, gl->y + gl->advance, color);
+  }
 }
 
 EXPORT GpStatus WINAPI GdipMeasureString(GpGraphics *graphics, const WCHAR *text, INT length, const GpFont *font,
@@ -1326,8 +1655,8 @@ EXPORT GpStatus WINAPI GdipMeasureString(GpGraphics *graphics, const WCHAR *text
   if (!text_layout_build(font, graphics, format, text, length, &page_rect, TRUE, &L)) return GP_OUT_OF_MEMORY;
   bounds->X = L.origin_x;
   bounds->Y = L.origin_y;
-  bounds->Width = L.max_width;
-  bounds->Height = (float)L.line_count * L.line_height;
+  bounds->Width = L.bounds_w;
+  bounds->Height = L.bounds_h;
   if (codepointsfitted) *codepointsfitted = L.chars_fitted;
   if (linesfilled) *linesfilled = L.lines_filled;
   text_layout_free(&L);
@@ -1347,8 +1676,12 @@ EXPORT GpStatus WINAPI GdipDrawString(GpGraphics *graphics, const WCHAR *text, I
   GpRectF page_rect = text_rect_world_to_page(graphics, rect);
   TextLayout L;
   if (!text_layout_build(font, graphics, format, text, length, &page_rect, TRUE, &L)) return GP_OUT_OF_MEMORY;
-  for (int i = 0; i < L.glyph_count; ++i)
-    text_draw_glyph_page(graphics, font, L.glyphs[i].glyph, L.glyphs[i].x, L.glyphs[i].y, L.em_y, color);
+  const INT32 hint = graphics->text_rendering_hint;
+  for (int i = 0; i < L.glyph_count; ++i) {
+    text_draw_glyph_page(graphics, font, L.glyphs[i].glyph, L.glyphs[i].x, L.glyphs[i].y, L.em_y, color, hint, L.vertical);
+    if (L.glyphs[i].underline) text_draw_glyph_decor(graphics, &L, &L.glyphs[i], color, FALSE);
+    if (L.glyphs[i].strikeout) text_draw_glyph_decor(graphics, &L, &L.glyphs[i], color, TRUE);
+  }
   text_layout_free(&L);
   return GP_OK;
 }
@@ -1376,14 +1709,18 @@ EXPORT GpStatus WINAPI GdipMeasureCharacterRanges(GpGraphics *graphics, const WC
       if (idx < first || idx >= last) continue;
       float gx = L.glyphs[i].x, gy = L.glyphs[i].y;
       if (!any) ref_x = gx;
-      GpGlyphBox box;
-      memset(&box, 0, sizeof(box));
-      text_glyph_box(font->face, L.glyphs[i].glyph, &box);
-      const float adv = (float)box.advance * L.em_x / (float)font->info.units_per_em;
-      if (gx < x0) x0 = gx;
-      if (gx + adv > x1) x1 = gx + adv;
-      if (gy - L.ascent < y0) y0 = gy - L.ascent;
-      if (gy + L.em_y - L.ascent > y1) y1 = gy + L.em_y - L.ascent;
+      const float adv = L.glyphs[i].advance;
+      if (!L.vertical) {
+        if (gx < x0) x0 = gx;
+        if (gx + adv > x1) x1 = gx + adv;
+        if (gy - L.ascent < y0) y0 = gy - L.ascent;
+        if (gy + L.em_y - L.ascent > y1) y1 = gy + L.em_y - L.ascent;
+      } else {
+        if (gx - L.descent < x0) x0 = gx - L.descent;
+        if (gx + L.ascent > x1) x1 = gx + L.ascent;
+        if (gy < y0) y0 = gy;
+        if (gy + adv > y1) y1 = gy + adv;
+      }
       any = TRUE;
     }
     (void)ref_x;
@@ -1414,7 +1751,7 @@ static BOOL text_path_quad(GpPath *path, float x0, float y0, float cx, float cy,
   if (!path_push(path, PathPointTypeBezier, x1, y1)) return FALSE;
   return TRUE;
 }
-static BOOL text_add_outline_glyph(GpPath *path, UINT32 face, UINT16 glyph, float scale, float base_x, float base_y) {
+static BOOL text_add_outline_glyph(GpPath *path, UINT32 face, UINT16 glyph, float scale, float base_x, float base_y, BOOL vertical) {
   GpFontRequest r;
   const NTSTATUS query = text_font_call(T_OP_OUTLINE, face, glyph, 0, 0, NULL, NULL, 0, &r);
   if (query != 0 && query != (NTSTATUS)0xC0000023) return TRUE;
@@ -1431,8 +1768,10 @@ static BOOL text_add_outline_glyph(GpPath *path, UINT32 face, UINT16 glyph, floa
     const UINT32 end = text_le32(ends + c * 4u);
     if (end > points || end <= start) { start = end <= points ? end : start; continue; }
     const UINT32 n = end - start;
-    #define OX(i) ((float)(INT32)text_le32(pts + (start + (i)) * 12u) * scale + base_x)
-    #define OY(i) (base_y - (float)(INT32)text_le32(pts + (start + (i)) * 12u + 4u) * scale)
+    #define OPX(i) ((float)(INT32)text_le32(pts + (start + (i)) * 12u) * scale)
+    #define OPY(i) ((float)(INT32)text_le32(pts + (start + (i)) * 12u + 4u) * scale)
+    #define OX(i) (vertical ? base_x + OPY(i) : base_x + OPX(i))
+    #define OY(i) (vertical ? base_y + OPX(i) : base_y - OPY(i))
     #define OON(i) (text_le32(pts + (start + (i)) * 12u + 8u) != 0)
     UINT32 first = 0, last = n - 1;
     float start_x, start_y;
@@ -1473,6 +1812,8 @@ static BOOL text_add_outline_glyph(GpPath *path, UINT32 face, UINT16 glyph, floa
     } else {
       text_path_close_last(path);
     }
+    #undef OPX
+    #undef OPY
     #undef OX
     #undef OY
     #undef OON
@@ -1510,7 +1851,7 @@ static GpStatus text_add_path_string(GpPath *path, const WCHAR *text, INT length
   const float scale = L.em_x / (float)font.info.units_per_em;
   GpStatus st = GP_OK;
   for (int i = 0; i < L.glyph_count; ++i) {
-    if (!text_add_outline_glyph(path, font.face, L.glyphs[i].glyph, scale, L.glyphs[i].x, L.glyphs[i].y)) { st = GP_OUT_OF_MEMORY; break; }
+    if (!text_add_outline_glyph(path, font.face, L.glyphs[i].glyph, scale, L.glyphs[i].x, L.glyphs[i].y, L.vertical)) { st = GP_OUT_OF_MEMORY; break; }
   }
   text_layout_free(&L);
   return st;
@@ -1546,7 +1887,8 @@ EXPORT GpStatus WINAPI GdipDrawDriverString(GpGraphics *graphics, const UINT16 *
     GpMatrix page; graphics_page_matrix(graphics, &page);
     float dx, dy;
     mat_apply(&page, px, py, &dx, &dy);
-    text_draw_glyph_device(graphics, font, glyph, dx, dy, px_em * text_gfx_world_scale_y(graphics), color);
+    const BOOL vertical = (flags & 2) != 0;
+    text_draw_glyph_device(graphics, font, glyph, dx, dy, px_em * text_gfx_world_scale_y(graphics), color, graphics->text_rendering_hint, vertical);
   }
   (void)matrix;
   return GP_OK;
