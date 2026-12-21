@@ -38,6 +38,8 @@
 #include "Kernel/Dxgkrnl/CommandStream.hpp"
 #include "Kernel/Dxgkrnl/ConformanceBlobs.hpp"
 #include "Kernel/Dxgkrnl/DxgKernel.hpp"
+#include "Kernel/Dxgkrnl/KernelClients.hpp"
+#include "WebGl/KernelClient.hpp"
 #include "Utility/ByteStream.hpp"
 #include "DxgkrnlDeviceSuite.hpp"
 #include "TgsiMachine.hpp"
@@ -901,6 +903,93 @@ void test_work_signal() {
   CHECK(wrong == 0 && bad_reads.load() == 0 && signal.told.load() >= kRounds);
 }
 
+Kernel* g_webgl_hook_kernel = nullptr;
+bool webgl_hook_open(uint64_t* pid) { return g_webgl_hook_kernel && g_webgl_hook_kernel->open_webgl_client(pid) == status::kSuccess; }
+void webgl_hook_close(uint64_t pid) {
+  if (g_webgl_hook_kernel) g_webgl_hook_kernel->close_process(pid);
+}
+
+NtStatus clear_as(Env& e, ProcessId pid, Handle context, Handle target, graphics::Vec4 color);
+gpusched::ClientStatistics client_of(Env& e, ProcessId pid, uint32_t* clients = nullptr, gpusched::SchedulerStatistics* totals = nullptr);
+
+// Kernel-mode clients (in-kernel GL, WebGL, the 3D Test window, self tests) use reserved process ids below 2^32, and their contexts belong to the drawing
+// thread's scheduler client instead of the reserved process id (KernelClients.hpp, docs/OpenGLOnDxgkrnl.md section 5).
+void test_kernel_clients() {
+  CHECK(is_kernel_client_process(kSelfTestProcess));
+  CHECK(is_kernel_client_process(kConformanceProcess));
+  CHECK(is_kernel_client_process(kGraphics3DTestProcess));
+  CHECK(is_kernel_client_process(kGraphics3DTestGlProcess));
+  CHECK(is_webgl_client_process(kWebGlClientProcessBase));
+  CHECK(is_webgl_client_process(kWebGlClientProcessBase + kWebGlClientProcessStep));
+  CHECK(!is_webgl_client_process(kWebGlClientProcessBase + 1));
+  CHECK(!is_webgl_client_process(kWebGlClientProcessBase + uint64_t{kWebGlClientProcessCount} * kWebGlClientProcessStep));
+  CHECK(!is_kernel_client_process(kPid));
+  CHECK(kWebGlClientProcessBase + uint64_t{kWebGlClientProcessCount} * kWebGlClientProcessStep < uint64_t{1} << 32);
+
+  Env e;
+  // (a normal process id is not a reserved kernel-client id)
+  CHECK(e.kernel.open_kernel_client(kPid) == status::kInvalidParameter);
+  CHECK(e.kernel.open_kernel_client(0x12345678) == status::kInvalidParameter);
+
+  // Each WebGL context gets its own reserved process id.
+  ProcessId w1 = 0, w2 = 0;
+  CHECK(e.kernel.open_webgl_client(&w1) == status::kSuccess && is_webgl_client_process(w1));
+  CHECK(e.kernel.open_webgl_client(&w2) == status::kSuccess && is_webgl_client_process(w2) && w2 != w1);
+
+  // A WebGL client's context is owned by the drawing thread's scheduler client (no thread in the host test: the system client), not by its reserved id.
+  Handle a = 0, d = 0, c = 0;
+  CHECK(e.kernel.open_adapter_from_index(w1, 0, &a) == status::kSuccess && e.kernel.create_device(w1, a, &d) == status::kSuccess);
+  CHECK(e.kernel.create_context(w1, d, ContextPriority::Normal, &c) == status::kSuccess);
+  Handle target = e.alloc(kTarget, Format::A8R8G8B8, 4, 4, 1, w1, d);
+  CHECK(clear_as(e, w1, c, target, {1, 0, 0, 1}) == status::kSuccess);
+  CHECK(client_of(e, w1).client == 0 && client_of(e, w1).entities == 0);
+  CHECK(client_of(e, gpusched::kSystemClient).entities == 1 && client_of(e, gpusched::kSystemClient).runs >= 1);
+
+  // The 3D Test window's Direct3D/Vulkan cube is a kernel client too.
+  Handle a3 = 0, d3 = 0, c3 = 0;
+  CHECK(e.kernel.open_kernel_client(kGraphics3DTestProcess) == status::kSuccess);
+  CHECK(e.kernel.open_adapter_from_index(kGraphics3DTestProcess, 0, &a3) == status::kSuccess &&
+        e.kernel.create_device(kGraphics3DTestProcess, a3, &d3) == status::kSuccess &&
+        e.kernel.create_context(kGraphics3DTestProcess, d3, ContextPriority::Normal, &c3) == status::kSuccess);
+  CHECK(client_of(e, kGraphics3DTestProcess).client == 0 && client_of(e, kGraphics3DTestProcess).entities == 0);
+  CHECK(client_of(e, gpusched::kSystemClient).entities == 2);
+
+  // A reserved id stays below 2^32, so query_sync uses its fast cache and returns this client's fence value.
+  Handle fence = 0;
+  CHECK(e.kernel.create_sync(w1, d, SyncType::Fence, 7, 0, &fence) == status::kSuccess);
+  uint64_t value = 0;
+  CHECK(e.kernel.query_sync(w1, fence, &value) == status::kSuccess && value == 7);
+
+  // KernelClient opens and closes one reserved id (here the 3D Test's OpenGL cube).
+  KernelClient client;
+  CHECK(!client.open(e.kernel, kPid));
+  CHECK(client.open(e.kernel, kGraphics3DTestGlProcess) && client.pid() == kGraphics3DTestGlProcess && client.is_open());
+  Handle ga = 0;
+  CHECK(e.kernel.open_adapter_from_index(kGraphics3DTestGlProcess, 0, &ga) == status::kSuccess);
+  client.close();
+  CHECK(!client.is_open() && e.kernel.open_adapter_from_index(kGraphics3DTestGlProcess, 0, &ga) != status::kSuccess);
+
+  // The hooks the OS installs for the browser's WebGL contexts open and close one reserved id per context.
+  g_webgl_hook_kernel = &e.kernel;
+  webgl::set_kernel_client_hooks(webgl_hook_open, webgl_hook_close);
+  const ProcessId browser_pid = webgl::open_kernel_client();
+  CHECK(is_webgl_client_process(browser_pid));
+  Handle ba = 0;
+  CHECK(e.kernel.open_adapter_from_index(browser_pid, 0, &ba) == status::kSuccess);
+  webgl::close_kernel_client(browser_pid);
+  CHECK(e.kernel.open_adapter_from_index(browser_pid, 0, &ba) != status::kSuccess);
+  webgl::set_kernel_client_hooks(nullptr, nullptr);
+  g_webgl_hook_kernel = nullptr;
+  CHECK(webgl::open_kernel_client() == 0);
+
+  // open_process on a reserved id also marks it a kernel client.
+  CHECK(e.kernel.open_process(kSelfTestProcess) == status::kSuccess);
+  Handle sa = 0, sd = 0, sc = 0;
+  CHECK(e.kernel.open_adapter_from_index(kSelfTestProcess, 0, &sa) == status::kSuccess && e.kernel.create_device(kSelfTestProcess, sa, &sd) == status::kSuccess &&
+        e.kernel.create_context(kSelfTestProcess, sd, ContextPriority::Normal, &sc) == status::kSuccess);
+  CHECK(client_of(e, kSelfTestProcess).entities == 0 && client_of(e, gpusched::kSystemClient).entities == 3);
+}
+
 // --- The GPU scheduler (docs/GpuScheduling.md) --------------------------------------------------------------------------------------------------------------------
 
 uint64_t g_fake_clock_ns = 0;
@@ -917,7 +1006,7 @@ NtStatus clear_as(Env& e, ProcessId pid, Handle context, Handle target, graphics
   return e.kernel.render(pid, context, w.view(), ArrayView<const Handle>(&target, 1));
 }
 
-gpusched::ClientStatistics client_of(Env& e, ProcessId pid, uint32_t* clients = nullptr, gpusched::SchedulerStatistics* totals = nullptr) {
+gpusched::ClientStatistics client_of(Env& e, ProcessId pid, uint32_t* clients, gpusched::SchedulerStatistics* totals) {
   gpusched::ClientStatistics all[16];
   uint32_t n = 0;
   CHECK(e.kernel.query_scheduler(0, totals, ArrayView<gpusched::ClientStatistics>(all, 16), &n) == status::kSuccess);
@@ -14984,6 +15073,7 @@ int main() {
   test_work_signal();
   test_handed_over();
   test_query_sync_unlocked();
+  test_kernel_clients();
   test_gpu_scheduling();
   test_gpu_hardware_scheduling();
   test_stream_slices();

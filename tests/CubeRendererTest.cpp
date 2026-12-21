@@ -36,6 +36,7 @@
 #include "Graphics/Graphics3D/Software/SoftwareDevice.hpp"
 #include "Graphics/Logo/Logo.hpp"
 #include "Kernel/Delay.hpp"
+#include "Kernel/Dxgkrnl/KernelClients.hpp"
 #include "Utility/AllocatedView.hpp"
 
 using namespace desktop;
@@ -508,6 +509,34 @@ static void test_spirv_refusals(TestAllocator& a) {
   }
 }
 
+// The 3D Test window's renderers are Dxgkrnl kernel clients with reserved process ids: their contexts belong to the drawing thread's scheduler client
+// (the system client in this host test, which has no kernel thread), not to the reserved process id.
+static void test_3d_test_kernel_clients(TestAllocator& a) {
+  graphics::SoftwareDevice device{a, nullptr};
+  dxgk::Kernel kernel(a);
+  CHECK(kernel.add_adapter(device, dxgk::AdapterConfig()) == 0);
+  CubeRenderer cube(a, kernel, dxgk::kGraphics3DTestProcess);
+  CubeFrameTimes times;
+  CHECK(cube.open(0, 64, 48) && cube.render(0, false, &times));
+  gpusched::ClientStatistics all[8];
+  uint32_t n = 0;
+  CHECK(kernel.query_scheduler(0, nullptr, ArrayView<gpusched::ClientStatistics>(all, 8), &n) == dxgk::status::kSuccess);
+  bool reserved_seen = false, system_seen = false;
+  for (uint32_t i = 0; i < n && i < 8; ++i) {
+    if (all[i].client == dxgk::kGraphics3DTestProcess) reserved_seen = true;
+    if (all[i].client == gpusched::kSystemClient && all[i].entities == 1) system_seen = true;
+  }
+  CHECK(!reserved_seen && system_seen);
+
+  opengl::GlService gl_service(a);
+  GlCubeRenderer gl(a, gl_service, dxgk::kGraphics3DTestGlProcess, &kernel);
+  CHECK(gl.open(64, 48) && gl.render(0, false, &times));
+  dxgk::Handle adapter = 0;
+  CHECK(kernel.open_adapter_from_index(dxgk::kGraphics3DTestGlProcess, 0, &adapter) == dxgk::status::kSuccess);
+  gl.close();
+  CHECK(kernel.open_adapter_from_index(dxgk::kGraphics3DTestGlProcess, 0, &adapter) != dxgk::status::kSuccess);   // (the kernel client went with the renderer)
+}
+
 int main(int argc, char** argv) {
   g_logo = read_file(argc > 1 ? argv[1] : "assets/logo.png");
   if (g_logo.empty()) {
@@ -522,6 +551,7 @@ int main(int argc, char** argv) {
   test_client_memory();
   test_spirv_refusals(a);
   test_apis(a);
+  test_3d_test_kernel_clients(a);
   if (g_failed) {
     printf("%d check(s) failed\n", g_failed);
     return 1;

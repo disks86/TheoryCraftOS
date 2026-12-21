@@ -89,7 +89,7 @@ bool CubeView::ensure_gl_renderer(uint32_t width, uint32_t height) {
     return true;
   }
   if (!gl_renderer_) {
-    gl_renderer_ = UniquePointer<GlCubeRenderer>::make(allocator(), allocator(), *gl_, kGlProcessId);
+    gl_renderer_ = UniquePointer<GlCubeRenderer>::make(allocator(), allocator(), *gl_, kGlProcessId, kernel_);
     if (!gl_renderer_) return false;
   }
   const bool fresh = !gl_renderer_->is_open();

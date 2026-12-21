@@ -54,7 +54,7 @@ NtStatus self_test_render(allocators::IAllocator& allocator, Kernel& kernel, uin
   };
   if (pixels.size() < uint64_t{kSelfTestSize} * kSelfTestSize) return done(status::kInvalidParameter);
   where = "open_process";
-  if ((s = kernel.open_process(pid)) != status::kSuccess) return done(s);
+  if ((s = kernel.open_kernel_client(pid)) != status::kSuccess) return done(s);
   opened = true;
   where = "open_adapter";
   if ((s = kernel.open_adapter_from_index(pid, adapter_index, &adapter)) != status::kSuccess) return done(s);

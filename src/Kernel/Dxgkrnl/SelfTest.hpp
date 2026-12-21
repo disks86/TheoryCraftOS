@@ -24,11 +24,11 @@
 // run it on every device they can simulate and compare the picture with the software device's (tests/DxgkrnlDeviceSuite.hpp). A new device (the AMD one) is held to the same.
 #pragma once
 #include "Kernel/Dxgkrnl/DxgKernel.hpp"
+#include "Kernel/Dxgkrnl/KernelClients.hpp"
 
 namespace dxgk {
 
 constexpr uint32_t kSelfTestSize = 32;           // the picture is kSelfTestSize x kSelfTestSize
-constexpr ProcessId kSelfTestProcess = 0x7FFFFFF0;
 
 // Draws the triangle on adapter `adapter_index` of `kernel` and reads the picture (B8G8R8A8 words, rows top to bottom; kSelfTestSize squared of them). Returns the status of the
 // first step that failed (the step is named in `step` when it is not null), or kSuccess. Cleans up after itself.

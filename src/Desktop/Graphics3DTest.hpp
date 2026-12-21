@@ -37,6 +37,7 @@
 #include "Desktop/GlCubeRenderer.hpp"
 #include "Graphics/SystemGraphics.hpp"
 #include "Kernel/Dxgkrnl/DxgKernel.hpp"
+#include "Kernel/Dxgkrnl/KernelClients.hpp"
 #include "Gui/Controls/CheckBox.hpp"
 #include "Gui/Controls/Label.hpp"
 #include "Gui/Controls/Panel.hpp"
@@ -102,8 +103,8 @@ class CubeView : public gui::Control {
   bool ensure_gl_renderer(uint32_t width, uint32_t height);
   void restart_benchmark();
 
-  static constexpr dxgk::ProcessId kProcessId = 0x3D3D3D3D;   // (the process the 3D test is to the kernel-mode driver)
-  static constexpr uint64_t kGlProcessId = 0x3D3D3D3D;        // (and to the kernel's GL)
+  static constexpr dxgk::ProcessId kProcessId = dxgk::kGraphics3DTestProcess;       // (the kernel-client process the 3D test is to the kernel-mode driver)
+  static constexpr uint64_t kGlProcessId = dxgk::kGraphics3DTestGlProcess;          // (and its OpenGL renderer: another kernel client)
 
   graphics::SystemGraphics* graphics_ = nullptr;
   dxgk::Kernel* kernel_ = nullptr;

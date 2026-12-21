@@ -132,6 +132,7 @@
 #include "Kernel/Dxgkrnl/Conformance.hpp"
 #include "Graphics/SystemGraphics.hpp"
 #include "WebGl/Accelerator.hpp"
+#include "WebGl/KernelClient.hpp"
 #include "Hardware/ImageSignalProcessor/SystemImageSignalProcessor.hpp"
 #include "Hardware/NeuralProcessingUnit/Intel/IntelNpuFirmwareFile.hpp"
 #include "Hardware/NeuralProcessingUnit/SystemNeuralProcessingUnit.hpp"
@@ -1493,6 +1494,15 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   // The CPU renderer as an adapter of its own (Windows has its "WARP" one) next to the display GPU's, so the 3D test can draw on either and compare.
   if (system_graphics.accelerated() && dxg_kernel.add_adapter(system_graphics.software_device(), dxgk::AdapterConfig()) != dxgk::kInvalidIndex) ++dxg_adapters;
   dxgk::set_system_kernel(&dxg_kernel);
+  // (each WebGL context is a Dxgkrnl kernel client with a reserved process id: its GL work is charged to the drawing thread)
+  webgl::set_kernel_client_hooks(
+      [](uint64_t* pid) {
+        dxgk::Kernel* kernel = dxgk::system_kernel();
+        return kernel && kernel->open_webgl_client(pid) == dxgk::status::kSuccess;
+      },
+      [](uint64_t pid) {
+        if (dxgk::Kernel* kernel = dxgk::system_kernel()) kernel->close_process(pid);
+      });
 #ifdef TCOS_TRACE_SERVICE_FAILURES
   network::g_tcp_debug_log = [](const char* line) { console::puts(line); console::puts("\n"); };      // (and every TCP connection's state now and then)
 #endif

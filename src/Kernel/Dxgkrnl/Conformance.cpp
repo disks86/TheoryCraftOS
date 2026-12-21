@@ -16,6 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "Kernel/Dxgkrnl/Conformance.hpp"
+#include "Kernel/Dxgkrnl/KernelClients.hpp"
 #include "Kernel/Dxgkrnl/CommandStream.hpp"
 #include "Kernel/Dxgkrnl/ConformanceBlobs.hpp"
 #include "Utility/AllocatedView.hpp"
@@ -28,7 +29,7 @@ namespace {
 
 constexpr uint32_t kSize = 32;
 constexpr uint32_t kPixels = kSize * kSize;
-constexpr ProcessId kProcess = 0x7FFFFFF1;
+constexpr ProcessId kProcess = kConformanceProcess;
 constexpr uint32_t kTolerance = 10;      // per channel (the rasterization rules differ a little at the edges)
 constexpr uint32_t kAllowedBad = 24;     // pixels
 
@@ -43,7 +44,7 @@ ConstByteView bytes_of(const void* p, uint64_t n) { return ConstByteView(static_
 class Rig {
  public:
   Rig(allocators::IAllocator& allocator, Kernel& kernel, uint32_t adapter_index) : allocator_(allocator), kernel_(kernel) {
-    opened_ = step("open_process", kernel.open_process(kProcess));
+    opened_ = step("open_process", kernel.open_kernel_client(kProcess));
     if (opened_)
       step("open_adapter", kernel.open_adapter_from_index(kProcess, adapter_index, &adapter_)) && step("query_adapter_caps", kernel.query_adapter_caps(kProcess, adapter_, &caps_)) &&
           step("create_device", kernel.create_device(kProcess, adapter_, &device_)) && step("create_context", kernel.create_context(kProcess, device_, ContextPriority::Normal, &context_));

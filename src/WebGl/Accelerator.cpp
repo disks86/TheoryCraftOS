@@ -17,11 +17,14 @@
  */
 
 #include "WebGl/Accelerator.hpp"
+#include "WebGl/KernelClient.hpp"
 
 namespace webgl {
 namespace {
 IAccelerator* g_accelerator = nullptr;
 AcceleratorLog g_log = nullptr;
+KernelClientOpen g_kernel_client_open = nullptr;
+KernelClientClose g_kernel_client_close = nullptr;
 }
 
 uint32_t AccelTextureCache::get(IAccelerator& acc, uint64_t key, uint32_t w, uint32_t h, ConstByteView rgba, bool floats) {
@@ -82,5 +85,19 @@ void set_accelerator(IAccelerator* accelerator) { g_accelerator = accelerator; }
 IAccelerator* accelerator() { return g_accelerator; }
 void set_accelerator_log(AcceleratorLog log) { g_log = log; }
 AcceleratorLog accelerator_log() { return g_log; }
+
+void set_kernel_client_hooks(KernelClientOpen open, KernelClientClose close) {
+  g_kernel_client_open = open;
+  g_kernel_client_close = close;
+}
+
+uint64_t open_kernel_client() {
+  uint64_t pid = 0;
+  return g_kernel_client_open && g_kernel_client_open(&pid) ? pid : 0;
+}
+
+void close_kernel_client(uint64_t pid) {
+  if (pid && g_kernel_client_close) g_kernel_client_close(pid);
+}
 
 }  // namespace webgl

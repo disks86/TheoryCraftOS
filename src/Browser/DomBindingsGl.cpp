@@ -25,12 +25,14 @@
 #include "Browser/Objects.hpp"
 #include "Script/TypedArray.hpp"
 #include "WebGl/GlContext.hpp"
+#include "WebGl/KernelClient.hpp"
 
 namespace browser {
 namespace bind {
 
 struct GlEntry {
   explicit GlEntry(allocators::IAllocator& a) : staging(a), blank(a) {}
+  ~GlEntry() { webgl::close_kernel_client(kernel_pid); }
   UniquePointer<webgl::GlContext> ctx;
   uint32_t serial = 0;
   List<uint32_t> staging;
@@ -38,6 +40,7 @@ struct GlEntry {
   bool preserve = false;    // preserveDrawingBuffer
   bool drawn = false;       // something was presented since the last composite
   bool cleared = false;     // the buffer was cleared after a composite, and nothing has been drawn since (the bitmap still shows the frame before)
+  uint64_t kernel_pid = 0;  // (the context's reserved Dxgkrnl kernel-client process id; 0: none)
 };
 
 struct GlState {
@@ -239,6 +242,7 @@ NATIVE(gl_create) {
   e->preserve = at.preserve;
   e->ctx = UniquePointer<webgl::GlContext>::make(vm.allocator(), vm.allocator(), a.flag(1), w, h, at);
   if (!e->ctx || !e->ctx->valid()) { *result = num_value(0); return true; }
+  e->kernel_pid = webgl::open_kernel_client();   // (a reserved Dxgkrnl client; 0 when there is no kernel or no free reserved id)
   c.gl->items.push_back(static_cast<UniquePointer<GlEntry>&&>(e));
   // make the canvas bitmap the size of the drawing buffer; a fresh one is transparent
   {

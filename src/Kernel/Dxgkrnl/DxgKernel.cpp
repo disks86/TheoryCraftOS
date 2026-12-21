@@ -18,6 +18,7 @@
 
 #include "GpuScheduler/GpuThread.hpp"
 #include "Kernel/Dxgkrnl/DxgKernel.hpp"
+#include "Kernel/Dxgkrnl/KernelClients.hpp"
 #include "Kernel/Dxgkrnl/CommandStream.hpp"
 #include "Graphics/Graphics3D/Mipmaps.hpp"
 #include "Utility/ByteStream.hpp"
@@ -81,6 +82,7 @@ struct Kernel::Process {
       : pid(pid), adapters(allocator, 1), devices(allocator, 2), contexts(allocator, 3), allocations(allocator, 4), syncs(allocator, 5), shaders(allocator, 6), pipelines(allocator, 7), signatures(allocator, 8), heaps(allocator, 9),
         video_decoders(allocator, 10) {}
   ProcessId pid;
+  bool kernel_client = false;   // (a reserved kernel-mode client, KernelClients.hpp)
   HandleTable<AdapterRec> adapters;
   HandleTable<DeviceObject> devices;
   HandleTable<ContextRec> contexts;
@@ -317,10 +319,39 @@ Kernel::Process* Kernel::find_process(ProcessId pid) {
 
 NtStatus Kernel::open_process(ProcessId pid) {
   Entry g(*this);
-  if (find_process(pid)) return status::kSuccess;
+  return open_process_locked(pid, is_kernel_client_process(pid));
+}
+
+NtStatus Kernel::open_kernel_client(ProcessId pid) {
+  if (!is_kernel_client_process(pid)) [[unlikely]] return status::kInvalidParameter;
+  Entry g(*this);
+  return open_process_locked(pid, true);
+}
+
+NtStatus Kernel::open_webgl_client(ProcessId* pid) {
+  if (!pid) [[unlikely]] return status::kInvalidParameter;
+  Entry g(*this);
+  for (uint32_t i = 0; i < kWebGlClientProcessCount; ++i) {
+    const ProcessId candidate = kWebGlClientProcessBase + uint64_t{i} * kWebGlClientProcessStep;
+    if (find_process(candidate)) continue;
+    const NtStatus s = open_process_locked(candidate, true);
+    if (s != status::kSuccess) return s;
+    *pid = candidate;
+    return status::kSuccess;
+  }
+  return status::kInsufficientResources;
+}
+
+NtStatus Kernel::open_process_locked(ProcessId pid, bool kernel_client) {
+  if (Process* p = find_process(pid)) {
+    if (kernel_client) p->kernel_client = true;
+    return status::kSuccess;
+  }
   if (processes_.count() >= kMaxProcesses) return status::kInsufficientResources;
   UniquePointer<Process> p = UniquePointer<Process>::make(allocator_, allocator_, pid);
-  if (!p || !processes_.push_back(util::move(p))) [[unlikely]] return status::kNoMemory;
+  if (!p) [[unlikely]] return status::kNoMemory;
+  p->kernel_client = kernel_client;
+  if (!processes_.push_back(util::move(p))) [[unlikely]] return status::kNoMemory;
   return status::kSuccess;
 }
 
@@ -584,7 +615,9 @@ NtStatus Kernel::create_context(ProcessId pid, Handle device, ContextPriority pr
   SharedPointer<DeviceObject> d = p ? p->devices.get(device) : SharedPointer<DeviceObject>();
   if (!d) [[unlikely]] return status::kInvalidHandle;
   SharedPointer<ContextObject> c;
-  NtStatus s = d->adapter().create_context(d, priority, &c, pid);
+  // A kernel client's work belongs to the drawing thread (docs/GpuScheduling.md), not to its reserved process id.
+  const ProcessId owner = p->kernel_client ? gpusched::caller().client : pid;
+  NtStatus s = d->adapter().create_context(d, priority, &c, owner);
   if (s != status::kSuccess) [[unlikely]] return s;
   SharedPointer<ContextRec> rec = SharedPointer<ContextRec>::make(allocator_);
   if (!rec) [[unlikely]] {
@@ -2487,5 +2520,23 @@ NtStatus Kernel::escape(ProcessId pid, Handle device, ConstByteView request, Byt
 
 void set_system_kernel(Kernel* kernel) { g_system_kernel = kernel; }
 Kernel* system_kernel() { return g_system_kernel; }
+
+KernelClient::~KernelClient() { close(); }
+
+bool KernelClient::open(Kernel& kernel, ProcessId pid) {
+  if (!is_kernel_client_process(pid)) [[unlikely]] return false;
+  close();
+  if (kernel.open_kernel_client(pid) != status::kSuccess) return false;
+  kernel_ = &kernel;
+  pid_ = pid;
+  return true;
+}
+
+void KernelClient::close() {
+  if (!kernel_ || !pid_) return;
+  kernel_->close_process(pid_);
+  kernel_ = nullptr;
+  pid_ = 0;
+}
 
 }  // namespace dxgk

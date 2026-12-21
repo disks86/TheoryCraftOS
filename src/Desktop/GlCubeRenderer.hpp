@@ -24,6 +24,7 @@
 // The kernel's GL draws on the CPU, so the frame is always read back ("readback" is the swap and read_front).
 #pragma once
 #include "Desktop/CubeRenderer.hpp"
+#include "Kernel/Dxgkrnl/KernelClients.hpp"
 #include "OpenGl/GlService.hpp"
 #include "Utility/ByteBuffer.hpp"
 
@@ -31,8 +32,9 @@ namespace desktop {
 
 class GlCubeRenderer final : public ICubeRenderer {
  public:
-  // `pid` is the process the GL knows this renderer as; everything it holds there goes when the renderer closes.
-  GlCubeRenderer(allocators::IAllocator& allocator, opengl::GlService& service, uint64_t pid);
+  // `pid` is the process the GL knows this renderer as and the reserved Dxgkrnl kernel-client id it is to the kernel-mode driver;
+  // everything it holds there goes when the renderer closes. `kernel` may be null when there is no Dxgkrnl kernel.
+  GlCubeRenderer(allocators::IAllocator& allocator, opengl::GlService& service, uint64_t pid, dxgk::Kernel* kernel = nullptr);
   ~GlCubeRenderer();
   GlCubeRenderer(const GlCubeRenderer&) = delete;
   GlCubeRenderer& operator=(const GlCubeRenderer&) = delete;
@@ -100,7 +102,9 @@ class GlCubeRenderer final : public ICubeRenderer {
 
   allocators::IAllocator& allocator_;
   opengl::GlService& service_;
+  dxgk::Kernel* kernel_ = nullptr;
   uint64_t pid_;
+  dxgk::KernelClient client_;
   bool open_ = false;
   uint32_t context_ = 0;
   uint32_t width_ = 0, height_ = 0;

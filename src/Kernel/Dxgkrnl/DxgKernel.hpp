@@ -207,6 +207,11 @@ class Kernel {
   // --- Processes. A process is opened before its first call; closing it destroys everything it still holds.
   NtStatus open_process(ProcessId pid);
   void close_process(ProcessId pid);
+  // --- Kernel-mode clients (KernelClients.hpp): in-kernel GL, the browser's WebGL contexts, the 3D Test window and self tests. These use
+  // reserved process ids; open_kernel_client refuses any other. open_webgl_client opens the next free WebGL reserved id. A context of a
+  // kernel client is owned by the drawing thread's scheduler client (gpusched::kThreadClient | thread id), not by the reserved process id.
+  NtStatus open_kernel_client(ProcessId pid);
+  NtStatus open_webgl_client(ProcessId* pid);
 
   NtStatus enum_adapters(ProcessId pid, ArrayView<AdapterEntry> out, uint32_t* total);
   NtStatus open_adapter_from_luid(ProcessId pid, Luid luid, Handle* adapter);
@@ -404,6 +409,7 @@ class Kernel {
   NtStatus escape_d3d12(ProcessId pid, Handle device, uint32_t op, ByteReader& in, ByteWriter& out, ByteView reply, const SharedPointer<ByteBuffer>* owner);
   void destroy_device_locked(Process& p, Handle device);
   void close_process_locked(ProcessId pid);
+  NtStatus open_process_locked(ProcessId pid, bool kernel_client);
   NtStatus create_shader_locked(Process& p, Handle device, const ShaderDesc& desc, Handle* shader);
   NtStatus write_descriptor_locked(Process& p, HeapRec& heap, uint32_t index, const DescriptorDesc& desc);
   NtStatus create_pipeline_locked(Process& p, Handle device, const PipelineDesc& desc, Handle* pipeline);

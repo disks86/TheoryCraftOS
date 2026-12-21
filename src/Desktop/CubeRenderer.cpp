@@ -17,6 +17,7 @@
  */
 
 #include "Desktop/CubeRenderer.hpp"
+#include "Kernel/Dxgkrnl/KernelClients.hpp"
 #include "Desktop/CubeSpirv.hpp"
 #include "Graphics/Logo/Logo.hpp"
 #include "Kernel/Delay.hpp"
@@ -75,7 +76,7 @@ struct CubeRenderer::State {
 
 CubeRenderer::CubeRenderer(allocators::IAllocator& allocator, Kernel& kernel, ProcessId pid, CubeApi api)
     : allocator_(allocator), kernel_(kernel), pid_(pid), api_(api == CubeApi::Vulkan ? CubeApi::Vulkan : CubeApi::Direct3D) {
-  process_open_ = status::ok(kernel_.open_process(pid_));
+  process_open_ = status::ok(is_kernel_client_process(pid_) ? kernel_.open_kernel_client(pid_) : kernel_.open_process(pid_));
 }
 
 CubeRenderer::~CubeRenderer() {

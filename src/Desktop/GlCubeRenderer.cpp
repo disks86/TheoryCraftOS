@@ -162,7 +162,8 @@ uint64_t GlCubeRenderer::submit(Commands& commands, bool* ok) {
 
 // --- The renderer -----------------------------------------------------------------------------
 
-GlCubeRenderer::GlCubeRenderer(allocators::IAllocator& allocator, opengl::GlService& service, uint64_t pid) : allocator_(allocator), service_(service), pid_(pid), log_(allocator) {}
+GlCubeRenderer::GlCubeRenderer(allocators::IAllocator& allocator, opengl::GlService& service, uint64_t pid, dxgk::Kernel* kernel)
+    : allocator_(allocator), service_(service), kernel_(kernel), pid_(pid), log_(allocator) {}
 
 GlCubeRenderer::~GlCubeRenderer() { close(); }
 
@@ -175,6 +176,7 @@ graphics::Mat4 GlCubeRenderer::transform(float angle, float aspect) {
 void GlCubeRenderer::close() {
   // (everything the process has in the GL - the context, its objects, the surface - goes with it, as when a program ends)
   if (context_ || open_) service_.process_exited(pid_);
+  client_.close();
   context_ = 0;
   open_ = false;
   accelerated_ = false;
@@ -314,6 +316,8 @@ bool GlCubeRenderer::create_logo() {
 bool GlCubeRenderer::open(uint32_t width, uint32_t height) {
   close();
   if (!width || !height) return false;
+  // (the 3D Test's OpenGL renderer is a kernel client of Dxgkrnl: a reserved process id, so its work is the render thread's)
+  if (kernel_ && dxgk::is_kernel_client_process(pid_) && !client_.open(*kernel_, pid_)) return false;
   opengl::ContextRequest request;   // (a compatibility context of the newest version, what wglCreateContext gives)
   opengl::SurfaceRequest surface;
   surface.window = kWindow;
