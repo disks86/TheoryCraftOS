@@ -6,6 +6,7 @@
 #include "Kernel/Dxgkrnl/CommandStream.hpp"
 #include "Kernel/Sync.hpp"
 #include "ObjectContainer/List.hpp"
+#include "Utility/String.hpp"
 #include "Utility/UniquePointer.hpp"
 #include "WebGl/Accelerator.hpp"
 #include <type_traits>
@@ -26,7 +27,10 @@ class DxgAccelerator final : public webgl::IAccelerator {
   webgl::AccelLimits limits() const override { return limits_; }
   bool same_device(const webgl::IAccelerator* other) const override;
   webgl::IAccelerator* bind_transport_context(uint64_t pid, uint64_t device, uint64_t context) override;
+  webgl::IAccelerator* bind_kernel_client(uint64_t pid) override;
   void release_process(uint64_t pid) override;
+  bool ensure_fallback(const char* reason) override { return ensure_fallback_for(active_, reason); }
+  const char* fallback_reason() const override { return fallback_reason_; }
   uint32_t create_program(const char* vs_tgsi, const char* fs_tgsi, uint32_t attributes, uint32_t varyings, uint32_t textures) override;
   uint32_t create_program_stages(const char* vs_tgsi, const char* fs_tgsi, uint32_t attributes, uint32_t varyings, uint32_t textures, const webgl::AccelStages& stages) override;
   void destroy_program(uint32_t program) override;
@@ -95,6 +99,7 @@ class DxgAccelerator final : public webgl::IAccelerator {
     dxgk::Handle color = 0, depth = 0;
     dxgk::Handle front = 0, back = 0, accum = 0;   // a surface's named images (color is its current draw buffer: back, or front when single-buffered)
     dxgk::Handle fence = 0, picture = 0, picture_fence = 0;   // (surface swap fence; window picture render target + texture; picture fence)
+    dxgk::AllocationDesc color_desc{}, depth_desc{}, accum_desc{}, picture_desc{};
     dxgk::ProcessId pid = 0;
     dxgk::Handle device = 0;
     uint32_t width = 0, height = 0;
@@ -114,8 +119,9 @@ class DxgAccelerator final : public webgl::IAccelerator {
     dxgk::ProcessId pid = 0;
     dxgk::Handle device = 0;
     uint32_t attributes = 0, varyings = 0, textures = 0;
+    String vs_tgsi, fs_tgsi;   // (the source, to compile again on the CPU-renderer adapter)
     List<Variant> variants;
-    explicit Program(allocators::IAllocator& a) : variants(a) {}
+    explicit Program(allocators::IAllocator& a) : vs_tgsi(a), fs_tgsi(a), variants(a) {}
   };
   struct Blank {
     dxgk::Handle alloc = 0;
@@ -149,6 +155,11 @@ class DxgAccelerator final : public webgl::IAccelerator {
 
   class Bound;
   friend class Bound;
+  struct BindingFallback {
+    Binding from;
+    Binding to;
+    dxgk::AdapterCaps caps{};
+  };
 
   static webgl::AccelLimits limits_of(const dxgk::AdapterCaps& caps);
   bool failed(const char* why);
@@ -179,12 +190,17 @@ class DxgAccelerator final : public webgl::IAccelerator {
   uint32_t add_program(UniquePointer<Program>&& p);
   bool owned(const dxgk::ProcessId pid, const dxgk::Handle device) const { return active_.pid == pid && active_.device == device; }
   bool bound_same_device(const Binding& b, const webgl::IAccelerator* other) const;
+  Binding resolve_binding(const Binding& b) const;
+  bool ensure_fallback_for(const Binding& requested, const char* reason);
+  bool migrate_binding(const Binding& old, const Binding& now, const dxgk::AdapterCaps& cpu_caps);
+  dxgk::Handle migrate_alloc(dxgk::ProcessId pid, dxgk::Handle old, const dxgk::AllocationDesc& desc);
+  bool compile_program(Program& p, const char* vs, const char* fs);
 
   template <class F>
   auto with_binding(const Binding& b, F&& f) -> decltype(f(*this)) {
     kernel::ScopedRecursiveMutex guard(lock_);
     const Binding saved = active_;
-    active_ = b;
+    active_ = resolve_binding(b);
     using R = decltype(f(*this));
     if constexpr (std::is_void_v<R>) {
       f(*this);
@@ -200,12 +216,15 @@ class DxgAccelerator final : public webgl::IAccelerator {
   allocators::IAllocator& allocator_;
   dxgk::ProcessId pid_ = 0;
   dxgk::Handle adapter_ = 0, device_ = 0, context_ = 0;
+  uint32_t adapter_index_ = dxgk::kInvalidIndex, fallback_index_ = dxgk::kInvalidIndex;
   Binding active_;
+  const char* fallback_reason_ = nullptr;
   Binding stream_binding_;      // (the binding whose context and process the recorded stream_ belongs to)
   dxgk::AdapterCaps caps_{};
   webgl::AccelLimits limits_{};
   kernel::RecursiveMutex lock_;
   List<UniquePointer<Bound>> bound_;
+  List<BindingFallback> fallbacks_;
   List<UniquePointer<Program>> programs_;
   List<UniquePointer<Target>> targets_;
   List<UniquePointer<Texture>> textures_;
@@ -220,6 +239,7 @@ class DxgAccelerator final : public webgl::IAccelerator {
   uint32_t stream_owned_count_ = 0;
   const char* failure_ = nullptr;
   bool ok_ = false;
+  bool hardware_adapter_ = false;
 };
 
 }  // namespace graphics

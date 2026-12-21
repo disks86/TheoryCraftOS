@@ -244,6 +244,19 @@ class IAccelerator {
   }
   // Closes the dxgk devices of a process that exits (the transport's Dxg layer also does; closing twice does nothing).
   virtual void release_process(uint64_t pid) { (void)pid; }
+  // Creates a Dxgkrnl device and OpenGL context for an in-kernel client (the browser's WebGL contexts and the 3D test) on this accelerator's adapter.
+  // Null when the accelerator has no kernel clients. The returned view belongs to the accelerator and stays until the process exits.
+  virtual IAccelerator* bind_kernel_client(uint64_t pid) {
+    (void)pid;
+    return nullptr;
+  }
+  // Moves this context (the current binding) from a hardware adapter to the CPU-renderer adapter: the device is made on the CPU adapter and the context's
+  // objects are copied once. False when there is no CPU adapter, the context is already on one, or the switch was already made. `reason` is for the log.
+  virtual bool ensure_fallback(const char* reason) {
+    (void)reason;
+    return false;
+  }
+  virtual const char* fallback_reason() const { return nullptr; }
 
   // Compiles a TGSI vertex/fragment pair: `attributes` float4 inputs (IN[0..]), `varyings` float4 outputs, and `textures` 2D samplers (SAMP[0..] of the fragment
   // shader, at most limits().textures). 0: the device cannot run it.
@@ -473,6 +486,10 @@ IAccelerator* accelerator();
 using AcceleratorLog = void (*)(const char* why, uint32_t stage, uint32_t line, StringView text);
 void set_accelerator_log(AcceleratorLog log);
 AcceleratorLog accelerator_log();
+// A GL context moved to the CPU-renderer adapter (ensure_fallback): its process and the reason the hardware adapter refused it.
+using FallbackLog = void (*)(uint64_t pid, const char* reason);
+void set_fallback_log(FallbackLog log);
+void fallback_log(uint64_t pid, const char* reason);
 
 // Where a presented surface goes on Windows: win32k shows `source` (a shared render target + texture allocation of process `pid`) in `window`, with `fence`
 // raised by the context after each frame's copy into it (see Process/Win32k/Win32kWindowPictures.hpp). False when the window cannot show a picture.

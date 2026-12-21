@@ -58,6 +58,161 @@ class FakeScreen final : public hardware::IGraphicsProcessingUnit {
   std::vector<uint32_t> pixels_;
 };
 
+// A GPU-like front for the software device: reports itself accelerated, but with the features the front removes, so a GL pipeline that needs one is
+// refused by the hardware adapter and the context moves to the CPU-renderer adapter (phase 7).
+class FrontDevice final : public graphics::IGraphicsDevice {
+ public:
+  explicit FrontDevice(graphics::IGraphicsDevice& inner) : inner_(inner) {}
+  uint32_t feature_mask = 0xFFFFFFFFu;
+  graphics::DeviceInfo info() const override {
+    graphics::DeviceInfo i = inner_.info();
+    i.accelerated = true;
+    i.features &= feature_mask;
+    return i;
+  }
+  uint32_t format_caps(graphics::Format f) const override { return inner_.format_caps(f); }
+  uint32_t max_image_dimension() const override { return inner_.max_image_dimension(); }
+  graphics::IBuffer* create_buffer(uint64_t size, uint32_t usage) override { return inner_.create_buffer(size, usage); }
+  void destroy_buffer(graphics::IBuffer* buffer) override { inner_.destroy_buffer(buffer); }
+  graphics::IImage* create_image(const graphics::ImageDesc& desc) override { return inner_.create_image(desc); }
+  void destroy_image(graphics::IImage* image) override { inner_.destroy_image(image); }
+  graphics::IShaderModule* create_shader_module(const graphics::ShaderModuleDesc& desc) override { return inner_.create_shader_module(desc); }
+  void destroy_shader_module(graphics::IShaderModule* module) override { inner_.destroy_shader_module(module); }
+  graphics::IPipeline* create_graphics_pipeline(const graphics::GraphicsPipelineDesc& desc) override { return inner_.create_graphics_pipeline(desc); }
+  graphics::IPipeline* create_compute_pipeline(const graphics::IShaderModule* shader) override { return inner_.create_compute_pipeline(shader); }
+  void destroy_pipeline(graphics::IPipeline* pipeline) override { inner_.destroy_pipeline(pipeline); }
+  graphics::ICommandBuffer* create_command_buffer() override { return inner_.create_command_buffer(); }
+  void destroy_command_buffer(graphics::ICommandBuffer* commands) override { inner_.destroy_command_buffer(commands); }
+  bool submit(graphics::ICommandBuffer* commands) override { return inner_.submit(commands); }
+  bool present(graphics::IImage* image) override { return inner_.present(image); }
+
+ private:
+  graphics::IGraphicsDevice& inner_;
+};
+
+uint64_t g_fallback_pid = 0;
+const char* g_fallback_why = nullptr;
+void note_fallback(uint64_t pid, const char* reason) {
+  g_fallback_pid = pid;
+  g_fallback_why = reason;
+}
+
+uint32_t make_program(webgl::GlContext& gl, const char* vs, const char* fs);
+uint32_t pixel(webgl::GlContext& gl, int x, int y);
+
+// Phase 7: a pipeline refused by the hardware adapter moves the context to the CPU-renderer adapter; its objects are copied once and the reason is logged.
+void test_cpu_adapter_fallback() {
+  HostAllocator a;
+  {
+    FakeScreen screen(8, 6), screen2(8, 6);
+    graphics::SoftwareDevice software(a, &screen);
+    graphics::SoftwareDevice cpu_device(a, &screen2);
+    FrontDevice front(software);
+    front.feature_mask = 0xFFFFFFFFu & ~graphics::kFeatureLines;   // the hardware adapter has no line draws
+    dxgk::Kernel kernel(a);
+    AdapterConfig cfg;
+    cfg.local_memory_budget = 64ull << 20;
+    cfg.display = &screen;
+    const uint32_t hw_index = kernel.add_adapter(front, cfg);
+    AdapterConfig cpu_cfg;
+    cpu_cfg.local_memory_budget = 64ull << 20;
+    cpu_cfg.display = &screen2;
+    const uint32_t cpu_index = kernel.add_adapter(cpu_device, cpu_cfg);
+    CHECK(hw_index != dxgk::kInvalidIndex && cpu_index != dxgk::kInvalidIndex);
+    if (hw_index == dxgk::kInvalidIndex || cpu_index == dxgk::kInvalidIndex) return;
+    {
+      graphics::DxgAccelerator acc(kernel, hw_index, a);
+      CHECK(acc.ok());
+      if (!acc.ok()) return;
+      CHECK(!acc.limits().lines);
+      webgl::set_fallback_log(&note_fallback);
+      g_fallback_pid = 0;
+      g_fallback_why = nullptr;
+      webgl::set_accelerator(&acc);
+      {
+        webgl::GlContext::Attributes attrs;
+        attrs.antialias = false;
+        webgl::GlContext gl(a, false, 64, 64, attrs);
+        CHECK(gl.valid());
+        const char* vs = "attribute vec2 pos; attribute vec3 col; varying vec3 vcol; void main() { vcol = col; gl_Position = vec4(pos, 0.0, 1.0); }";
+        const char* fs = "precision mediump float; varying vec3 vcol; void main() { gl_FragColor = vec4(vcol, 1.0); }";
+        const uint32_t prog = make_program(gl, vs, fs);
+        double linked = 0;
+        gl.program_status(prog, 0x8B82, &linked);
+        CHECK(linked != 0);
+        gl.use_program(prog);
+        gl.clear_color(0, 0, 0, 1);
+        gl.clear(0x4000);
+        const float verts[] = {-1, -0.5f, 1, 0, 0, 1, 0.5f, 1, 0, 0, 0, 0.5f, 0, 1, 0};   // (two points of one line, and a third for a triangle)
+        const uint32_t vb = gl.create_buffer();
+        gl.bind_buffer(0x8892, vb);
+        gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(verts), sizeof verts), 0, 0x88E4);
+        const int32_t pl = gl.get_attrib_location(prog, "pos"), cl = gl.get_attrib_location(prog, "col");
+        gl.enable_vertex_attrib(static_cast<uint32_t>(pl), true);
+        gl.vertex_attrib_pointer(static_cast<uint32_t>(pl), 2, 0x1406, false, 20, 0, false);
+        gl.enable_vertex_attrib(static_cast<uint32_t>(cl), true);
+        gl.vertex_attrib_pointer(static_cast<uint32_t>(cl), 3, 0x1406, false, 20, 8, false);
+        gl.draw_arrays(1, 0, 2, 1);      // a line: refused on the hardware adapter, taken by the CPU-renderer adapter
+        CHECK(gl.get_error() == 0);
+        CHECK(gl.hardware_stats().gpu_draws == 1);
+        CHECK(acc.limits().lines);
+        CHECK(g_fallback_pid != 0 && g_fallback_why != nullptr);
+        CHECK(acc.fallback_reason() != nullptr);
+        bool red_line = false;
+        for (int y = 0; y < 64 && !red_line; ++y) red_line = pixel(gl, 32, y) == 0xFFFF0000u;
+        CHECK(red_line);
+        // A second draw uses the CPU-renderer adapter without another switch.
+        g_fallback_why = nullptr;
+        gl.draw_arrays(4, 0, 3, 1);
+        CHECK(gl.get_error() == 0);
+        CHECK(g_fallback_why == nullptr);
+      }
+      webgl::set_fallback_log(nullptr);
+      webgl::set_accelerator(nullptr);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
+// Phase 7: a browser WebGL context binds to a Dxgkrnl kernel-client device and OpenGL context on the installed accelerator.
+void test_kernel_client_binding() {
+  HostAllocator a;
+  {
+    FakeScreen screen(8, 6);
+    graphics::SoftwareDevice device(a, &screen);
+    dxgk::Kernel kernel(a);
+    AdapterConfig cfg;
+    cfg.local_memory_budget = 64ull << 20;
+    cfg.display = &screen;
+    const uint32_t index = kernel.add_adapter(device, cfg);
+    CHECK(index != dxgk::kInvalidIndex);
+    if (index == dxgk::kInvalidIndex) return;
+    {
+      graphics::DxgAccelerator acc(kernel, index, a);
+      CHECK(acc.ok());
+      if (!acc.ok()) return;
+      uint64_t pid = 0;
+      CHECK(kernel.open_webgl_client(&pid) == dxgk::status::kSuccess && pid != 0);
+      if (pid) {
+        webgl::IAccelerator* bound = acc.bind_kernel_client(pid);
+        CHECK(bound != nullptr);
+        if (bound) {
+          const uint32_t target = bound->create_target(4, 4);
+          CHECK(target != 0);
+          const float red[4] = {1, 0, 0, 1};
+          CHECK(bound->clear(target, true, red, false, 1));
+          uint8_t px[4 * 4 * 4] = {};
+          CHECK(bound->read_color(target, ByteView(px, sizeof px)));
+          CHECK(px[0] == 255 && px[1] == 0 && px[2] == 0 && px[3] == 255);
+          bound->destroy_target(target);
+        }
+        acc.release_process(pid);
+      }
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 void test_transfers() {
   HostAllocator a;
   {
@@ -628,6 +783,8 @@ void test_bound_contexts_multithreaded() {
 }  // namespace
 
 int main() {
+  test_cpu_adapter_fallback();
+  test_kernel_client_binding();
   test_transfers();
   test_resident_streams();
   test_surface_fence_and_binding();

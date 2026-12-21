@@ -243,6 +243,11 @@ NATIVE(gl_create) {
   e->ctx = UniquePointer<webgl::GlContext>::make(vm.allocator(), vm.allocator(), a.flag(1), w, h, at);
   if (!e->ctx || !e->ctx->valid()) { *result = num_value(0); return true; }
   e->kernel_pid = webgl::open_kernel_client();   // (a reserved Dxgkrnl client; 0 when there is no kernel or no free reserved id)
+  if (e->kernel_pid) {
+    if (webgl::IAccelerator* acc = webgl::accelerator()) {
+      if (webgl::IAccelerator* bound = acc->bind_kernel_client(e->kernel_pid)) e->ctx->set_accelerator(bound);
+    }
+  }
   c.gl->items.push_back(static_cast<UniquePointer<GlEntry>&&>(e));
   // make the canvas bitmap the size of the drawing buffer; a fresh one is transparent
   {

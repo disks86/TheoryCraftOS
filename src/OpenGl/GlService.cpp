@@ -112,6 +112,22 @@ GlStatus GlService::bind_context(uint64_t pid, uint32_t handle, uint64_t device,
   return GlStatus::Ok;
 }
 
+GlStatus GlService::bind_kernel_client(uint64_t pid, uint32_t handle) {
+  SharedPointer<Process> p = process(pid, false);
+  if (!p) [[unlikely]] return GlStatus::InvalidHandle;
+  kernel::ScopedMutex g(p->lock);
+  Context* c = p->find(handle);
+  if (!c || !c->api) [[unlikely]] return GlStatus::InvalidHandle;
+  if (webgl::IAccelerator* acc = webgl::accelerator()) {
+    if (webgl::IAccelerator* bound = acc->bind_kernel_client(pid)) {
+      c->transport_accelerator = bound;
+      c->api->set_accelerator(bound);
+      c->api->surface_changed();
+    }
+  }
+  return GlStatus::Ok;
+}
+
 GlStatus GlService::delete_context(uint64_t pid, uint32_t handle) {
   SharedPointer<Process> p = process(pid, false);
   if (!p) [[unlikely]] return GlStatus::InvalidHandle;

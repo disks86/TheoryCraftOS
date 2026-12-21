@@ -56,6 +56,8 @@ class GlService {
   GlStatus create_context(uint64_t pid, const ContextRequest& request, uint32_t* handle);
   // The transport made the dxgk device and context of GL context `handle`: its draws and streams go there (IAccelerator::bind_transport_context).
   GlStatus bind_context(uint64_t pid, uint32_t handle, uint64_t device, uint64_t context);
+  // An in-kernel context (the 3D test): the accelerator makes its Dxgkrnl device and OpenGL context for the kernel-client process `pid`.
+  GlStatus bind_kernel_client(uint64_t pid, uint32_t handle);
   GlStatus delete_context(uint64_t pid, uint32_t handle);
   // wglShareLists: `context` (which has no objects yet) takes the objects of `source`.
   GlStatus share_objects(uint64_t pid, uint32_t source, uint32_t context);

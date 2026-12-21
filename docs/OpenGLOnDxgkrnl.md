@@ -263,6 +263,13 @@ Each phase is one change that builds, passes the existing GL tests, and leaves G
    - The fallback for a pipeline a hardware adapter refuses becomes Dxgkrnl's: the context is re-created on the CPU-renderer adapter and its objects are
      copied once, and the switch is logged with the reason.
    - The browser's WebGL contexts move in this phase too, as kernel clients.
+   - Implemented: `DxgAccelerator` finds the CPU-renderer adapter and, per binding, `IAccelerator::ensure_fallback` creates a Dxgkrnl device and OpenGL
+     context on it, copies the binding's targets (colour, depth, front, back, accumulation), images, buffers, shaders and fences once (a depth image cannot
+     be locked, so its new allocation starts empty), and logs the reason through `webgl::set_fallback_log`. `GlContext` asks for the switch when the hardware
+     adapter refuses a shader, stage or draw. Browser WebGL contexts and the 3D Test's context open a reserved kernel-client process and bind a Dxgkrnl
+     device and OpenGL context on the installed accelerator through `IAccelerator::bind_kernel_client`.
+   - Remaining for this phase: `DxbcTranslator` geometry and tessellation stages on the CPU-renderer adapter, then the deletion in section 8
+     (`GlAccel.cpp`, `WebGlAccelerator`, the GL rasterizer and CPU stage machines, and the private `NtTcosOpenGl` path).
 
 ## Testing
 

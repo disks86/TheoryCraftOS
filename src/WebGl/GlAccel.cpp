@@ -1438,6 +1438,10 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc) {
   stages.clip = clip;
   if ((stages.gs && !al.geometry) || (stages.tes && !al.tessellation)) {
     p.accel_why = "geometry or tessellation shaders on a device without them";
+    if (acc.ensure_fallback(p.accel_why)) {
+      p.accel_tried = false;
+      return hw_program(p, acc);
+    }
     return false;
   }
   if (!translate_program_to_tgsi(a_, *p.vsm, *p.fsm, stages, links.view(), t.get(), &p.accel_why, limits)) {
@@ -1462,6 +1466,10 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc) {
       }
       accelerator_log()(p.accel_why ? p.accel_why : "refused", t->fail_stage, t->fail_line, line);
     }
+    if (acc.ensure_fallback(p.accel_why ? p.accel_why : "the shader translator refused a shader")) {
+      p.accel_tried = false;
+      return hw_program(p, acc);
+    }
     return false;
   }
   p.accel_why = "the device refused the shaders";
@@ -1483,6 +1491,9 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc) {
     p.tgsi = static_cast<UniquePointer<TgsiProgram>&&>(t);
     p.hw_const_planned = false;      // (the rows of the translation before)
     p.accel_why = nullptr;
+  } else if (acc.ensure_fallback(p.accel_why ? p.accel_why : "the device refused the shaders")) {
+    p.accel_tried = false;
+    return hw_program(p, acc);
   }
   return p.accel_program != 0;
 }
@@ -1491,7 +1502,15 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc) {
 bool GlContext::hw_draw(ProgramObj& p, const Target& target, uint32_t mode, int32_t first, int32_t count, uint32_t index_type, const uint8_t* idx, bool indexed,
                         int32_t instances) {
   const char* why = nullptr;
-  const bool done = hw_draw_inner(p, target, mode, first, count, index_type, idx, indexed, instances, &why);
+  bool done = hw_draw_inner(p, target, mode, first, count, index_type, idx, indexed, instances, &why);
+  if (!done) {
+    IAccelerator* acc = hw_accelerator();
+    if (acc && acc->ensure_fallback(why ? why : "the hardware adapter refused the draw")) {
+      if (p.accel_tried && !p.accel_program) p.accel_tried = false;
+      why = nullptr;
+      done = hw_draw_inner(p, target, mode, first, count, index_type, idx, indexed, instances, &why);
+    }
+  }
   if (done) {
     ++hw_stats_.gpu_draws;
   } else {

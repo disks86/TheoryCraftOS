@@ -106,6 +106,8 @@ class DxgAccelerator::Bound final : public webgl::IAccelerator {
   bool same_device(const webgl::IAccelerator* other) const override {
     return other && (other == this || core_.bound_same_device(binding_, other));
   }
+  bool ensure_fallback(const char* reason) override { return core_.ensure_fallback_for(binding_, reason); }
+  const char* fallback_reason() const override { return core_.fallback_reason(); }
   uint32_t create_program(const char* vs, const char* fs, uint32_t a, uint32_t v, uint32_t t) override {
     return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.create_program(vs, fs, a, v, t); });
   }
@@ -202,12 +204,13 @@ class DxgAccelerator::Bound final : public webgl::IAccelerator {
 };
 
 DxgAccelerator::DxgAccelerator(dxgk::Kernel& kernel, uint32_t adapter_index, allocators::IAllocator& allocator)
-    : kernel_(kernel), allocator_(allocator), bound_(allocator), programs_(allocator), targets_(allocator), textures_(allocator), blanks_(allocator), buffers_(allocator),
-      fences_(allocator), stream_(allocator) {
+    : kernel_(kernel), allocator_(allocator), bound_(allocator), fallbacks_(allocator), programs_(allocator), targets_(allocator), textures_(allocator), blanks_(allocator),
+      buffers_(allocator), fences_(allocator), stream_(allocator) {
   if (kernel_.open_webgl_client(&pid_) != dxgk::status::kSuccess) {
     pid_ = 0;
     return;
   }
+  adapter_index_ = adapter_index;
   if (kernel_.open_adapter_from_index(pid_, adapter_index, &adapter_) != dxgk::status::kSuccess ||
       kernel_.query_adapter_caps(pid_, adapter_, &caps_) != dxgk::status::kSuccess || kernel_.create_device(pid_, adapter_, &device_) != dxgk::status::kSuccess ||
       kernel_.create_context(pid_, device_, dxgk::ContextPriority::Normal, &context_) != dxgk::status::kSuccess) {
@@ -217,7 +220,21 @@ DxgAccelerator::DxgAccelerator(dxgk::Kernel& kernel, uint32_t adapter_index, all
   }
   active_ = Binding{pid_, device_, context_};
   limits_ = limits_of(caps_);
+  hardware_adapter_ = caps_.accelerated;
   ok_ = true;
+  // A hardware adapter's context can be re-created on the CPU-renderer adapter when a pipeline it refuses is needed (ensure_fallback).
+  if (caps_.accelerated) {
+    const uint32_t count = kernel_.adapter_count();
+    for (uint32_t i = 0; i < count && fallback_index_ == dxgk::kInvalidIndex; ++i) {
+      if (i == adapter_index) continue;
+      dxgk::Handle probe = 0;
+      dxgk::AdapterCaps probe_caps{};
+      if (kernel_.open_adapter_from_index(pid_, i, &probe) == dxgk::status::kSuccess) {
+        if (kernel_.query_adapter_caps(pid_, probe, &probe_caps) == dxgk::status::kSuccess && !probe_caps.accelerated) fallback_index_ = i;
+        kernel_.close_adapter(pid_, probe);
+      }
+    }
+  }
 }
 
 DxgAccelerator::~DxgAccelerator() {
@@ -241,6 +258,259 @@ bool DxgAccelerator::bound_same_device(const Binding& b, const webgl::IAccelerat
   return false;
 }
 
+webgl::IAccelerator* DxgAccelerator::bind_kernel_client(uint64_t pid) {
+  kernel::ScopedRecursiveMutex guard(lock_);
+  if (!ok_ || !pid || pid > 0xFFFFFFFFu || adapter_index_ == dxgk::kInvalidIndex) return nullptr;
+  dxgk::Handle adapter = 0, device = 0, context = 0;
+  if (kernel_.open_adapter_from_index(static_cast<dxgk::ProcessId>(pid), adapter_index_, &adapter) != dxgk::status::kSuccess) return nullptr;
+  if (kernel_.create_device(static_cast<dxgk::ProcessId>(pid), adapter, &device) != dxgk::status::kSuccess) {
+    kernel_.close_adapter(static_cast<dxgk::ProcessId>(pid), adapter);
+    return nullptr;
+  }
+  const dxgk::NtStatus st = kernel_.create_context(static_cast<dxgk::ProcessId>(pid), device, dxgk::ContextPriority::Normal, &context, dxgk::ClientHint::OpenGL, 0);
+  kernel_.close_adapter(static_cast<dxgk::ProcessId>(pid), adapter);
+  if (st != dxgk::status::kSuccess) {
+    kernel_.destroy_device(static_cast<dxgk::ProcessId>(pid), device);
+    return nullptr;
+  }
+  return bind_transport_context(pid, device, context);
+}
+
+DxgAccelerator::Binding DxgAccelerator::resolve_binding(const Binding& b) const {
+  for (const BindingFallback& f : fallbacks_)
+    if (f.from.pid == b.pid && f.from.device == b.device && f.from.context == b.context) return f.to;
+  return b;
+}
+
+bool DxgAccelerator::ensure_fallback_for(const Binding& requested, const char* reason) {
+  kernel::ScopedRecursiveMutex guard(lock_);
+  if (!ok_ || !hardware_adapter_ || fallback_index_ == dxgk::kInvalidIndex) return false;
+  const Binding from = resolve_binding(requested);
+  for (const BindingFallback& f : fallbacks_)
+    if (f.from.pid == from.pid && f.from.device == from.device && f.from.context == from.context) return false;
+  if (!flush_stream()) return false;
+  dxgk::Handle adapter = 0, device = 0, context = 0;
+  if (kernel_.open_adapter_from_index(from.pid, fallback_index_, &adapter) != dxgk::status::kSuccess) return false;
+  dxgk::AdapterCaps cpu_caps{};
+  if (kernel_.query_adapter_caps(from.pid, adapter, &cpu_caps) != dxgk::status::kSuccess || kernel_.create_device(from.pid, adapter, &device) != dxgk::status::kSuccess) {
+    kernel_.close_adapter(from.pid, adapter);
+    return false;
+  }
+  if (kernel_.create_context(from.pid, device, dxgk::ContextPriority::Normal, &context, dxgk::ClientHint::OpenGL, 0) != dxgk::status::kSuccess) {
+    kernel_.destroy_device(from.pid, device);
+    kernel_.close_adapter(from.pid, adapter);
+    return false;
+  }
+  const Binding to{from.pid, device, context};
+  const Binding saved = active_;
+  const dxgk::AdapterCaps old_caps = caps_;
+  const webgl::AccelLimits old_limits = limits_;
+  caps_ = cpu_caps;
+  limits_ = limits_of(cpu_caps);
+  active_ = to;
+  const bool moved = migrate_binding(from, to, cpu_caps);
+  active_ = saved;
+  if (!moved) {
+    caps_ = old_caps;
+    limits_ = old_limits;
+    kernel_.destroy_device(from.pid, device);
+    kernel_.close_adapter(from.pid, adapter);
+    return false;
+  }
+  BindingFallback entry;
+  entry.from = from;
+  entry.to = to;
+  entry.caps = cpu_caps;
+  if (!fallbacks_.push_back(entry)) {
+    kernel_.destroy_device(from.pid, device);
+    kernel_.close_adapter(from.pid, adapter);
+    return false;
+  }
+  fallback_reason_ = reason ? reason : "the hardware adapter refused the pipeline";
+  if (from.pid == pid_ && from.device == device_ && from.context == context_) {
+    device_ = to.device;
+    context_ = to.context;
+    active_ = to;
+  }
+  webgl::fallback_log(from.pid, fallback_reason_);
+  return true;
+}
+
+dxgk::Handle DxgAccelerator::migrate_alloc(dxgk::ProcessId pid, dxgk::Handle old, const dxgk::AllocationDesc& desc) {
+  dxgk::Handle made = 0;
+  if (!old) return 0;
+  if (kernel_.create_allocation(pid, active_.device, desc, &made) != dxgk::status::kSuccess || !made) return 0;
+  // (a depth image cannot be locked: its new allocation starts empty)
+  if (desc.flags & dxgk::kAllocDepthStencil) return made;
+  const uint32_t levels = desc.mip_levels ? desc.mip_levels : 1;
+  ByteBuffer tmp(allocator_);
+  for (uint32_t level = 0; level < levels; ++level) {
+    dxgk::LockResult src{};
+    if (kernel_.lock(pid, old, dxgk::kLockReadOnly, level, &src) != dxgk::status::kSuccess) {
+      kernel_.destroy_allocation(active_.pid, made);
+      return 0;
+    }
+    tmp.clear();
+    bool ok = true;
+    if (src.pitch) {
+      const uint64_t rows = src.data.size() / src.pitch;
+      ok = tmp.put_zeros(rows * src.pitch);
+      if (ok)
+        for (uint64_t r = 0; r < rows; ++r) tmp.writable_view().subview(r * src.pitch, src.pitch).copy_from(src.data.subview(r * src.pitch, src.pitch));
+    } else {
+      ok = tmp.put_zeros(src.data.size());
+      if (ok && src.data.size()) tmp.writable_view().first(src.data.size()).copy_from(src.data);
+    }
+    kernel_.unlock(pid, old);
+    dxgk::LockResult dst{};
+    if (!ok || kernel_.lock(pid, made, dxgk::kLockDiscard, level, &dst) != dxgk::status::kSuccess) {
+      if (dst.data.data() != nullptr) kernel_.unlock(pid, made);
+      kernel_.destroy_allocation(active_.pid, made);
+      return 0;
+    }
+    const ConstByteView got = tmp.view();
+    if (dst.pitch && src.pitch) {
+      const uint64_t rows = got.size() / src.pitch < dst.data.size() / dst.pitch ? got.size() / src.pitch : dst.data.size() / dst.pitch;
+      const uint64_t row_bytes = src.pitch < dst.pitch ? src.pitch : dst.pitch;
+      for (uint64_t r = 0; r < rows; ++r) dst.data.subview(r * dst.pitch, row_bytes).copy_from(got.subview(r * src.pitch, row_bytes));
+    } else {
+      const uint64_t n = got.size() < dst.data.size() ? got.size() : dst.data.size();
+      if (n) dst.data.first(n).copy_from(got.first(n));
+    }
+    const bool unlocked = kernel_.unlock(pid, made) == dxgk::status::kSuccess;
+    if (!unlocked) {
+      kernel_.destroy_allocation(active_.pid, made);
+      return 0;
+    }
+  }
+  return made;
+}
+
+bool DxgAccelerator::migrate_binding(const Binding& old, const Binding& now, const dxgk::AdapterCaps& cpu_caps) {
+  (void)now;
+  // targets
+  for (UniquePointer<Target>& tp : targets_) {
+    Target* t = tp.get();
+    if (!t || t->pid != old.pid || t->device != old.device) continue;
+    auto move_one = [&](dxgk::Handle& h, const dxgk::AllocationDesc& d) {
+      if (!h) return true;
+      const dxgk::Handle made = migrate_alloc(old.pid, h, d);
+      if (!made) return false;
+      kernel_.destroy_allocation(old.pid, h);
+      h = made;
+      return true;
+    };
+    if (t->surface) {
+      const dxgk::Handle old_front = t->front, old_back = t->back;
+      dxgk::AllocationDesc cd = t->color_desc;
+      cd.flags = dxgk::kAllocRenderTarget | dxgk::kAllocTexture | dxgk::kAllocPresent | dxgk::kAllocShared;
+      cd.format = dxgk::Format::A8R8G8B8;
+      cd.width = t->width;
+      cd.height = t->height;
+      const dxgk::Handle nf = migrate_alloc(old.pid, old_front, cd);
+      const dxgk::Handle nb = t->double_buffered && old_back && old_back != old_front ? migrate_alloc(old.pid, old_back, cd) : nf;
+      if (!nf || !nb) return false;
+      if (old_front) kernel_.destroy_allocation(old.pid, old_front);
+      if (t->double_buffered && old_back && old_back != old_front) kernel_.destroy_allocation(old.pid, old_back);
+      t->front = nf;
+      t->back = nb;
+      t->color = t->double_buffered ? t->back : t->front;
+      if ((t->depth && !move_one(t->depth, t->depth_desc)) || (t->accum && !move_one(t->accum, t->accum_desc))) return false;
+      if (t->picture) {
+        kernel_.destroy_allocation(old.pid, t->picture);
+        t->picture = 0;
+        t->picture_width = t->picture_height = 0;
+        t->picture_desc = dxgk::AllocationDesc{};
+      }
+      if (t->fence) {
+        kernel_.destroy_sync(old.pid, t->fence);
+        t->fence = 0;
+      }
+      if (t->picture_fence) {
+        kernel_.destroy_sync(old.pid, t->picture_fence);
+        t->picture_fence = 0;
+      }
+      if (kernel_.create_sync(active_.pid, active_.device, dxgk::SyncType::Fence, 0, 0, &t->fence) != dxgk::status::kSuccess) t->fence = 0;
+      t->fence_value = 0;
+      t->picture_value = 0;
+    } else {
+      if (!move_one(t->color, t->color_desc) || !move_one(t->depth, t->depth_desc)) return false;
+    }
+    t->pid = active_.pid;
+    t->device = active_.device;
+  }
+  // textures
+  for (UniquePointer<Texture>& tp : textures_) {
+    Texture* t = tp.get();
+    if (!t || t->pid != old.pid || t->device != old.device) continue;
+    dxgk::AllocationDesc d;
+    const bool depth = is_depth_format(t->format);
+    const uint64_t flags = depth ? (uint64_t{dxgk::kAllocDepthStencil} | (limits_.sampled_depth ? uint64_t{dxgk::kAllocTexture} : 0))
+                                 : (uint64_t{dxgk::kAllocTexture} | (t->renderable ? uint64_t{dxgk::kAllocRenderTarget} : 0));
+    d.flags = static_cast<uint32_t>(flags);
+    d.format = dxg_format(t->format);
+    d.width = t->width;
+    d.height = t->height;
+    d.mip_levels = t->levels;
+    d.kind = dxg_kind(t->accel_kind);
+    d.layers = t->layers;
+    const dxgk::Handle made = migrate_alloc(old.pid, t->alloc, d);
+    if (!made) return false;
+    kernel_.destroy_allocation(old.pid, t->alloc);
+    t->alloc = made;
+    t->pid = active_.pid;
+    t->device = active_.device;
+  }
+  // buffers
+  for (UniquePointer<Buffer>& bp : buffers_) {
+    Buffer* b = bp.get();
+    if (!b || b->pid != old.pid || b->device != old.device) continue;
+    dxgk::AllocationDesc d;
+    d.flags = ((b->flags & 1) ? dxgk::kAllocVertexBuffer : 0) | ((b->flags & 2) ? dxgk::kAllocIndexBuffer : 0);
+    d.size = b->size;
+    const dxgk::Handle made = migrate_alloc(old.pid, b->alloc, d);
+    if (!made) return false;
+    kernel_.destroy_allocation(old.pid, b->alloc);
+    b->alloc = made;
+    b->pid = active_.pid;
+    b->device = active_.device;
+  }
+  // programs: shaders are compiled again for the CPU adapter, pipelines are made again on the next draw
+  for (UniquePointer<Program>& pp : programs_) {
+    Program* p = pp.get();
+    if (!p || p->pid != old.pid || p->device != old.device) continue;
+    for (const Variant& v : p->variants)
+      if (v.pipeline) kernel_.destroy_pipeline(old.pid, v.pipeline);
+    p->variants.clear();
+    if (p->vs) kernel_.destroy_shader(old.pid, p->vs);
+    if (p->fs) kernel_.destroy_shader(old.pid, p->fs);
+    p->vs = p->fs = 0;
+    if (!compile_program(*p, p->vs_tgsi.c_str(), p->fs_tgsi.c_str())) return false;
+  }
+  // fences
+  for (UniquePointer<Fence>& fp : fences_) {
+    Fence* f = fp.get();
+    if (!f || f->pid != old.pid || f->device != old.device) continue;
+    uint64_t value = 0;
+    (void)kernel_.query_sync(old.pid, f->sync, &value);
+    dxgk::Handle sync = 0;
+    if (kernel_.create_sync(active_.pid, active_.device, dxgk::SyncType::Fence, 0, 0, &sync) != dxgk::status::kSuccess || !sync) return false;
+    if (value) (void)kernel_.signal_sync_gpu(active_.pid, active_.context, sync, value);
+    kernel_.destroy_sync(old.pid, f->sync);
+    f->sync = sync;
+    f->pid = active_.pid;
+    f->device = active_.device;
+  }
+  // blanks belong to the old device
+  for (uint64_t i = blanks_.count(); i-- > 0;)
+    if (blanks_[i].pid == old.pid && blanks_[i].device == old.device) {
+      if (blanks_[i].alloc) kernel_.destroy_allocation(old.pid, blanks_[i].alloc);
+      blanks_.remove_at(i);
+    }
+  (void)cpu_caps;
+  return true;
+}
+
 webgl::IAccelerator* DxgAccelerator::bind_transport_context(uint64_t pid, uint64_t device, uint64_t context) {
   kernel::ScopedRecursiveMutex guard(lock_);
   if (!ok_ || !pid || !device || !context || pid > 0xFFFFFFFFu || device > 0xFFFFFFFFu || context > 0xFFFFFFFFu) return nullptr;
@@ -262,6 +532,8 @@ void DxgAccelerator::release_process(uint64_t pid) {
   kernel_.close_process(static_cast<dxgk::ProcessId>(pid));
   for (uint64_t i = bound_.count(); i-- > 0;)
     if (bound_[i] && bound_[i]->binding_.pid == pid) bound_.remove_at(i);
+  for (uint64_t i = fallbacks_.count(); i-- > 0;)
+    if (fallbacks_[i].from.pid == pid) fallbacks_.remove_at(i);
 }
 
 bool DxgAccelerator::flush_stream() {
@@ -451,12 +723,7 @@ uint32_t DxgAccelerator::add_program(UniquePointer<Program>&& p) {
   return static_cast<uint32_t>(programs_.count());
 }
 
-uint32_t DxgAccelerator::create_program(const char* vs_tgsi, const char* fs_tgsi, uint32_t attributes, uint32_t varyings, uint32_t textures) {
-  if (!ok_ || !vs_tgsi || !fs_tgsi) return 0;
-  if (attributes > limits_.attributes || varyings > limits_.varyings || textures > limits_.textures) return 0;
-  kernel::ScopedRecursiveMutex guard(lock_);
-  UniquePointer<Program> p = UniquePointer<Program>::make(allocator_, allocator_);
-  if (!p) return 0;
+bool DxgAccelerator::compile_program(Program& p, const char* vs_tgsi, const char* fs_tgsi) {
   webgl::DxbcLimits dl;
   dl.const_rows = limits_.const_rows;
   dl.attributes = limits_.attributes;
@@ -468,25 +735,38 @@ uint32_t DxgAccelerator::create_program(const char* vs_tgsi, const char* fs_tgsi
   const char* why = nullptr;
   if (!webgl::translate_tgsi_to_dxbc(allocator_, StringView(vs_tgsi), &vs, &why, dl, true) || !webgl::translate_tgsi_to_dxbc(allocator_, StringView(fs_tgsi), &fs, &why, dl, true)) {
     failure_ = why ? why : "the shader translator refused a shader";
-    return 0;
+    return false;
   }
   dxgk::ShaderDesc sd;
   sd.kind = dxgk::ShaderKind::Dxbc;
   sd.stage = graphics::ShaderStage::Vertex;
   sd.code = vs.view();
   sd.constant_base = 0;
-  if (kernel_.create_shader(active_.pid, active_.device, sd, &p->vs) != dxgk::status::kSuccess || !p->vs) return 0;
+  if (kernel_.create_shader(active_.pid, active_.device, sd, &p.vs) != dxgk::status::kSuccess || !p.vs) return false;
   sd.stage = graphics::ShaderStage::Fragment;
   sd.code = fs.view();
-  if (kernel_.create_shader(active_.pid, active_.device, sd, &p->fs) != dxgk::status::kSuccess || !p->fs) {
-    kernel_.destroy_shader(active_.pid, p->vs);
-    return 0;
+  if (kernel_.create_shader(active_.pid, active_.device, sd, &p.fs) != dxgk::status::kSuccess || !p.fs) {
+    kernel_.destroy_shader(active_.pid, p.vs);
+    p.vs = 0;
+    return false;
   }
-  p->pid = active_.pid;
-  p->device = active_.device;
+  p.pid = active_.pid;
+  p.device = active_.device;
+  return true;
+}
+
+uint32_t DxgAccelerator::create_program(const char* vs_tgsi, const char* fs_tgsi, uint32_t attributes, uint32_t varyings, uint32_t textures) {
+  if (!ok_ || !vs_tgsi || !fs_tgsi) return 0;
+  if (attributes > limits_.attributes || varyings > limits_.varyings || textures > limits_.textures) return 0;
+  kernel::ScopedRecursiveMutex guard(lock_);
+  UniquePointer<Program> p = UniquePointer<Program>::make(allocator_, allocator_);
+  if (!p) return 0;
   p->attributes = attributes;
   p->varyings = varyings;
   p->textures = textures;
+  p->vs_tgsi.assign(StringView(vs_tgsi));
+  p->fs_tgsi.assign(StringView(fs_tgsi));
+  if (!compile_program(*p, vs_tgsi, fs_tgsi)) return 0;
   if (textures && !pipeline_for(*p, webgl::AccelState(), 1)) {
     kernel_.destroy_shader(p->pid, p->fs);
     kernel_.destroy_shader(p->pid, p->vs);
@@ -693,9 +973,11 @@ uint32_t DxgAccelerator::create_target(uint32_t w, uint32_t h) {
   cd.format = dxgk::Format::A8R8G8B8;
   cd.width = w;
   cd.height = h;
+  t->color_desc = cd;
   t->color = create_allocation(cd);
   cd.flags = dxgk::kAllocDepthStencil;
   cd.format = dxgk::Format::D32Float;
+  t->depth_desc = cd;
   t->depth = t->color ? create_allocation(cd) : 0;
   if (!t->color || !t->depth) {
     if (t->color) kernel_.destroy_allocation(active_.pid, t->color);
@@ -732,6 +1014,7 @@ uint32_t DxgAccelerator::create_surface(const webgl::AccelSurfaceDesc& d) {
   cd.format = dxgk::Format::A8R8G8B8;
   cd.width = w;
   cd.height = h;
+  t->color_desc = cd;
   t->front = create_allocation(cd);
   t->back = d.double_buffered && t->front ? create_allocation(cd) : t->front;
   if (d.depth || d.stencil) {
@@ -740,6 +1023,7 @@ uint32_t DxgAccelerator::create_surface(const webgl::AccelSurfaceDesc& d) {
     dd.format = d.stencil ? dxgk::Format::D24S8 : dxgk::Format::D32Float;
     dd.width = w;
     dd.height = h;
+    t->depth_desc = dd;
     t->depth = create_allocation(dd);
   }
   if (d.accum) {
@@ -748,6 +1032,7 @@ uint32_t DxgAccelerator::create_surface(const webgl::AccelSurfaceDesc& d) {
     ad.format = dxgk::Format::A32B32G32R32F;
     ad.width = w;
     ad.height = h;
+    t->accum_desc = ad;
     t->accum = create_allocation(ad);
   }
   const bool ok = t->front && t->back && (!(d.depth || d.stencil) || t->depth) && (!d.accum || t->accum);
@@ -853,6 +1138,7 @@ bool DxgAccelerator::present_surface_locked(uint32_t handle, uint64_t window, dx
     pd.format = dxgk::Format::A8R8G8B8;
     pd.width = t->width;
     pd.height = t->height;
+    t->picture_desc = pd;
     t->picture = create_allocation(pd);
     if (!t->picture) return false;
     t->picture_width = t->width;

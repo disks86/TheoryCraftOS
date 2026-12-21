@@ -325,7 +325,13 @@ bool GlCubeRenderer::open(uint32_t width, uint32_t height) {
   surface.height = height;
   surface.double_buffered = true;
   surface.accum_bits = 0;
-  if (service_.create_context(pid_, request, &context_) != opengl::GlStatus::Ok || service_.make_current(pid_, kThread, context_, surface) != opengl::GlStatus::Ok) {
+  if (service_.create_context(pid_, request, &context_) != opengl::GlStatus::Ok) {
+    close();
+    return false;
+  }
+  // The context is a Dxgkrnl kernel client when an accelerator is installed: its device and OpenGL context belong to the 3D test's reserved process.
+  (void)service_.bind_kernel_client(pid_, context_);
+  if (service_.make_current(pid_, kThread, context_, surface) != opengl::GlStatus::Ok) {
     close();
     return false;
   }

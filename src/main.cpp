@@ -1571,6 +1571,9 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     Entry(Level::Info, "OpenGL").text("the device refused a program: ").text(why).text(" (stage ").dec(stage).text(", line ").dec(line).text(")");
     if (!text.empty()) Entry(Level::Info, "OpenGL").text("  ").text(text);
   });
+  webgl::set_fallback_log([](uint64_t pid, const char* reason) {
+    Entry(Level::Info, "OpenGL").text("process ").dec(pid).text(": context moved to the CPU-renderer adapter because ").text(reason);
+  });
   // (a desktop GL program's textures and buffers may take half of the machine's memory: a game's are far larger than a web page's)
   system_gl.set_memory_budget(ram.total_bytes() / 2);
   system_gl.set_report([](uint64_t pid, const webgl::GlContext::HardwareStats& stats, const char* what) {
