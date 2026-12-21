@@ -19,7 +19,7 @@ Direct3D 8 to 12 and the main Vulkan path already work this way. OpenGL does not
 | Linux entry | `/dev/dxg`, `TCOS_DXG_IOCTL_CALL` (the same services) | `/dev/dxg`, `TCOS_DXG_IOCTL_GL`, a separate request format |
 | Kernel service | `dxgk::Kernel`: adapters, VidMm, contexts, fences, present | `opengl::GlService` with its own process table, locks and `gl-worker` thread |
 | GPU | every Dxgkrnl adapter (virgl, Venus, SVGA3D, Intel Gen9, Radeon, CPU renderer) | only `system_graphics.device()`, through `WebGlAccelerator`, and only for devices that take TGSI (virgl, Venus) |
-| No GPU / refused work | the adapter's device becomes the CPU renderer (`register_dxg_node`) | GL's own rasterizer and shader interpreter (`src/WebGl/Raster.cpp`, `ShaderMachine.cpp`) |
+| No GPU / refused work | the adapter's device becomes the CPU renderer (`register_dxg_node`) | GL's own rasterizer and shader interpreter (host tests' reference only; `src/WebGl/GpuRaster.cpp` belongs to WebGPU) |
 | Scheduling | each context is a GPU-scheduler entity, charged to its process | the device gate only; charged to the thread that draws |
 | Multi-GPU | every adapter, picked by LUID | the display GPU only |
 
@@ -205,10 +205,10 @@ The CPU renderer satisfies GL 3.3, so a machine with no usable GPU still gets GL
 
 ### 8. What is deleted at the end
 
-- `WebGlAccelerator`, `GlAccel.cpp` and `IAccelerator`'s GL users, once WebGL in the browser has moved (done for `WebGlAccelerator`; `GlAccel.cpp` remains for selection/feedback and test reference).
+- `WebGlAccelerator`, `GlAccel.cpp` and `IAccelerator`'s GL users, once WebGL in the browser has moved (done for `WebGlAccelerator`; `GlAccel.cpp` remains as the hardware glue around `IAccelerator`).
   - `IAccelerator` stays only for WebGPU until that moves.
   - `TgsiTranslator.cpp` stays only for WebGPU and `translate_wgsl_to_tgsi`.
-- GL's rasterizer (`Raster.cpp`, `FragmentPipeline`, `GlSampler.cpp` for rasterizing) and GL's CPU geometry and tessellation stages.
+- GL's rasterizer (`Raster.cpp`, `FragmentPipeline`, `GlSampler.cpp` for rasterizing) and GL's CPU geometry and tessellation stages. (Isolated to the host tests' `TCOS_TEST_GL_CPU_REFERENCE` reference; WebGPU owns `GpuRaster.cpp` and `GpuSampler.cpp`.)
   - `shader::Machine` stays for selection and feedback, and as the test reference.
 - The GL-specific `NtTcosOpenGl` service, `TCOS_DXG_IOCTL_GL`, `gl-worker` and `GlStreamQueue`.
 - The second scheduler path for GL: GL work becomes Dxgkrnl entity work charged to its process, as `docs/GpuScheduling.md` already wants.
@@ -275,9 +275,12 @@ Each phase is one change that builds, passes the existing GL tests, and leaves G
      (`TCOS_TEST_GL_CPU_REFERENCE`). Hull shaders that read control outputs across invocations or write user patch outputs from several invocations are
      refused by the translator (they need cross-invocation storage DXBC hull stages do not have). The private `NtTcosOpenGl` path was already absent
      (`WindowsGl.cpp` uses D3DKMT and `GlService`).
-   - Remaining source deletion: `GlAccel.cpp`, `GlStages.cpp`, `FragmentPipeline` and `GlSampler.cpp` are still compiled because selection and
-     transform feedback use the stage machines and because `Raster.cpp` and `GlSampler.cpp` are shared with WebGPU and the test reference;
-     removing them waits on the WebGPU move and the remaining test-reference users.
+   - Source isolation: the production build no longer compiles GL's CPU rasterizer or CPU geometry/tessellation stages. `FragmentPipeline` and the CPU
+     draw path in `GlDraw.cpp` and `GlStages.cpp` compile only with `TCOS_TEST_GL_CPU_REFERENCE` (the host tests' reference). `Raster.cpp` is now
+     WebGPU's `GpuRaster.cpp`, and `GlSampler.cpp` is split into WebGPU's `GpuSampler.cpp` and the GL host's `GlSamplerHost.cpp` (needed by the hardware
+     completeness check and by `shader::Machine` for selection and feedback). `GlAccel.cpp` stays as the hardware glue; only its CPU draw sync helper is
+     test-reference-only. Selection and feedback still run the vertex stage on the CPU. Production transform feedback without the reference path is refused
+     until DxgAccelerator takes it.
 
 ## Testing
 

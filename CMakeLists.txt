@@ -562,7 +562,7 @@ add_executable(BOOTX64
   src/WebGl/Wgsl.cpp
   src/WebGl/GpuDevice.cpp
   src/WebGl/GpuRender.cpp
-  src/WebGl/Raster.cpp
+  src/WebGl/GpuRaster.cpp
   src/WebGl/Accelerator.cpp
   src/WebGl/TgsiTranslator.cpp
   src/WebGl/GlAccel.cpp
@@ -572,9 +572,9 @@ add_executable(BOOTX64
   src/WebGl/GlProgram.cpp
   src/WebGl/GlTexture.cpp
   src/WebGl/GlCompressed.cpp
-  src/WebGl/GlSampler.cpp
+  src/WebGl/GpuSampler.cpp
+  src/WebGl/GlSamplerHost.cpp
   src/WebGl/GlDraw.cpp
-  src/WebGl/GlStages.cpp
   src/OpenGl/FixedFunction.cpp
   src/OpenGl/GlApiBuffer.cpp
   src/OpenGl/GlApiCore.cpp

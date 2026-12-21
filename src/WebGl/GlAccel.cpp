@@ -256,6 +256,7 @@ void GlContext::hw_sync_images() {
     if (rb) hw_sync_image(rb->image);
 }
 
+#ifdef TCOS_TEST_GL_CPU_REFERENCE
 void GlContext::hw_sync_for_cpu_draw(const Target& target) {
   if ((objects_->hw_ahead <= 0 && objects_->budget.lazy <= 0)) return;
   hw_sync_target(target);
@@ -265,6 +266,7 @@ void GlContext::hw_sync_for_cpu_draw(const Target& target) {
       if (Texture* t = name && name <= objects_->textures.count() ? objects_->textures[name - 1].get() : nullptr) hw_sync_texture(*t);
   }
 }
+#endif
 
 void GlContext::hw_sync_target(const Target& t) {
   if ((objects_->hw_ahead <= 0 && objects_->budget.lazy <= 0) || t.is_default) return;

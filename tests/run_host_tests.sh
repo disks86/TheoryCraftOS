@@ -358,7 +358,7 @@ for t in "${WANTED[@]}"; do
     ShaderTest) build_and_run ShaderTest tests/ShaderTest.cpp tests/KernelStubs.cpp src/WebGl/*.cpp src/Math/FloatMath.cpp ;;
     GpuTest) build_and_run GpuTest tests/GpuTest.cpp tests/KernelStubs.cpp src/WebGl/*.cpp src/Math/FloatMath.cpp ;;
     GlAccelTest) build_and_run GlAccelTest tests/GlAccelTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/WebGl/*.cpp src/Math/FloatMath.cpp $dxbc_host ;;
-    GlTest) build_and_run GlTest tests/GlTest.cpp tests/KernelStubs.cpp src/WebGl/*.cpp src/Math/FloatMath.cpp ;;
+    GlTest) build_and_run GlTest tests/GlTest.cpp tests/KernelStubs.cpp src/WebGl/*.cpp src/Math/FloatMath.cpp src/Graphics/Graphics3D/Venus/TgsiText.cpp ;;
     # piglit's .shader_test files (fetched, not vendored: tests/fetch_piglit.sh) against the kernel's OpenGL. Long (tens of minutes): not in the default list.
     PiglitShaderTest) $cxx $flags tests/PiglitShaderTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp $(ls src/OpenGl/*.cpp | grep -v WindowsGl) src/OpenGl/generated/GlApiVariants.cpp src/WebGl/*.cpp src/Math/FloatMath.cpp $dxbc_host -o "$out/PiglitShaderTest" && ASAN_OPTIONS=detect_leaks=0 "$out/PiglitShaderTest" "$(tests/fetch_piglit.sh)" ;;
     OpenGlTest) build_and_run OpenGlTest tests/OpenGlTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp $(ls src/OpenGl/*.cpp | grep -v WindowsGl) src/OpenGl/generated/GlApiVariants.cpp src/WebGl/*.cpp src/Math/FloatMath.cpp $dxbc_host ;;

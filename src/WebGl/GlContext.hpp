@@ -325,7 +325,7 @@ struct SamplerObj {
 };
 constexpr float kMaxAnisotropy = 16;
 
-// Samples a texture. (GlSampler.cpp; the WebGPU device uses it too.)
+// Samples a texture. (GpuSampler.cpp; the WebGPU device uses it too; GlSamplerHost.cpp holds the GL context's sampler.)
 void sample_images(const SampleSource& src, const SamplerObj& sampler, const shader::SampleRequest& rq, uint32_t out[4]);
 
 struct Renderbuffer {
@@ -394,7 +394,7 @@ struct AttribInfo {
   shader::Type type;
 };
 
-// How one stage's outputs become the next one's inputs, between the vertex, tessellation and geometry stages (GlStages.cpp). Per vertex, an output of a stage that runs once per
+// How one stage's outputs become the next one's inputs, between the vertex, tessellation and geometry stages (GlStages.cpp, host tests' reference). Per vertex, an output of a stage that runs once per
 // vertex (vertex, evaluation) goes to element i of the next stage's input array for the primitive's vertex i; the control stage's per-vertex arrays go element by element; per-patch
 // values once.
 struct StageCopy {
@@ -1295,7 +1295,9 @@ class GlContext final : public shader::ITextureHost {
   void hw_sync_image(Image& im);
   void hw_sync_target(const Target& t);
   // Before a draw on the CPU: the images it may read or write - its framebuffer's and those of every texture bound to a unit.
+#ifdef TCOS_TEST_GL_CPU_REFERENCE
   void hw_sync_for_cpu_draw(const Target& target);
+#endif
   bool hw_fbo_clear(uint32_t mask, const Target& t);
   static bool hw_fbo_colors(const Target& t, uint32_t* count, const char** why);
   bool hw_mip_texture(Texture& t, const SamplerObj& so, uint32_t* handle, AccelSampler* sampler, const char** why);
