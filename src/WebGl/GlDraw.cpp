@@ -720,16 +720,42 @@ bool GlContext::run_draw(uint32_t mode, int32_t first, int32_t count, uint32_t i
     }
   }
 
-  // The 3D hardware takes the draw if it can (default framebuffer, shaders and state the device has); otherwise the picture is brought back to the CPU first.
-  // (a framebuffer object's images and the textures on the device: their copies there come back to the CPU first, when they are newer)
+  // The 3D hardware takes the draw. With an accelerator installed a refusal is final: the accelerator moves the context to the CPU-renderer
+  // adapter (DxgAccelerator::ensure_fallback) and tries again; there is no per-draw CPU rasterizer fallback any more. Selection and transform
+  // feedback still run the stage machines on the CPU, and the host tests keep the CPU path as their reference (TCOS_TEST_GL_CPU_REFERENCE).
+  bool cpu_draw = false;
   if (!desktop.primitive_sink && (mode <= 6 || p->has_extra())) {
     if (hw_draw(*p, target, mode, first, count, index_type, idx, indexed, instances)) return true;
+#ifdef TCOS_TEST_GL_CPU_REFERENCE
+    cpu_draw = true;      // (the host tests compare against the CPU reference)
+#endif
+    if (!cpu_draw) {
+      set_error(INVALID_OPERATION);
+      return false;
+    }
     hw_textures_changed();      // (the CPU draws: into images that may be textures)
     if (target.is_default) hw_cpu_write("a draw into the default framebuffer on the CPU");
   } else {
+    if (desktop.primitive_sink || tf_active_) {
+      cpu_draw = true;
+#ifdef TCOS_TEST_GL_CPU_REFERENCE
+    } else {
+      cpu_draw = true;
+#endif
+    }
+    if (!cpu_draw) {
+      ++hw_stats_.cpu_draws;
+      hw_stats_.last_refusal = "adjacency or patches without a geometry or tessellation stage";
+      hw_stats_.note("adjacency or patches without a geometry or tessellation stage");
+      set_error(INVALID_OPERATION);
+      return false;
+    }
     if (target.is_default) hw_cpu_write("a draw into the default framebuffer on the CPU");      // (the CPU draws over the device's picture: it comes back first)
     hw_textures_changed();
-    hw_stats_.refused(desktop.primitive_sink ? "selection or feedback" : "adjacency or patches without a geometry or tessellation stage");
+    if (desktop.primitive_sink || tf_active_)
+      hw_stats_.refused("selection or feedback");
+    else
+      hw_stats_.refused("adjacency or patches without a geometry or tessellation stage");
   }
   hw_sync_for_cpu_draw(target);
 

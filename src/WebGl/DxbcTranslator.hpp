@@ -22,8 +22,7 @@
 //
 // The vertex stage writes the GL clip position unchanged (or with Y negated when `flip_y` is set, for a device stage that flips Y itself); the pixel stage reads SV_Position, SV_IsFrontFace
 // (converted to +1/-1) and the generic varyings. Clip distances are SV_ClipDistance. Constant uniforms are cb0. Samplers s0.. map to t0.. and s0... Only the
-// vertex and pixel stages are taken so far; geometry and tessellation stages, fragment depth output and the TGSI operations not listed in DxbcTranslator.cpp are
-// refused with `why`.
+// vertex, pixel, geometry, hull and domain stages are taken; fragment depth output and the TGSI operations not listed in DxbcTranslator.cpp are refused with `why`.
 #pragma once
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
@@ -38,8 +37,12 @@
 namespace webgl {
 
 // What the device takes (D3d9Program::compile_dxbc's limits): constant buffer rows of cb0, vertex attributes, varyings, pixel samplers and colour outputs.
+// For geometry and tessellation stages: the patch vertices (hull input), the control points the hull shader puts out (domain input), and the tessellator settings.
+// The tessellation enums are graphics::TessDomain, TessPartitioning and TessOutput.
 struct DxbcLimits {
   uint32_t const_rows = 960, attributes = 16, varyings = 16, samplers = 16, colors = 4;
+  uint32_t patch_vertices = 3, control_points = 3;
+  uint8_t tess_domain = 1, tess_partitioning = 0, tess_output = 1;
 };
 
 struct DxbcStages {
@@ -67,16 +70,16 @@ struct DxbcProgram {
   uint32_t color_outputs = 1;
 };
 
-// Converts one TGSI stage text (VERT / FRAG) into a DXBC container in `out` (empty before). False with `why` set when the text is not a supported stage or uses
-// an operation or register the converter does not map.
+// Converts one TGSI stage text (VERT / FRAG / GEOM / TESS_CTRL / TESS_EVAL) into a DXBC container in `out` (empty before). False with `why` set when the text is
+// not a supported stage or uses an operation or register the converter does not map.
 // With `flip_y`, a vertex shader's position output is negated in Y (D3d9Program::run_vertex_ex negates Y for the device, so a GL clip position
 // comes out as the GL clip position the device rasterizer needs), and a pixel shader's Ddy is negated (Direct3D's DDY is positive down, GL's dFdy is
 // positive up).
 [[nodiscard]] bool translate_tgsi_to_dxbc(allocators::IAllocator& a, StringView tgsi, ByteBuffer* out, const char** why = nullptr, const DxbcLimits& limits = DxbcLimits(),
                                           bool flip_y = false);
 
-// The same pair as translate_program_to_tgsi: the GLSL modules through the TGSI translator, then each stage's TGSI text converted to DXBC. Refuses geometry and
-// tessellation stages and fragment depth output.
+// The same pair as translate_program_to_tgsi: the GLSL modules through the TGSI translator, then each stage's TGSI text converted to DXBC (vertex, fragment,
+// geometry, hull and domain). Fragment depth output is still refused.
 [[nodiscard]] bool translate_to_dxbc(allocators::IAllocator& a, const shader::Module& vs, const shader::Module& fs, const DxbcStages& stages, ArrayView<const TgsiLink> links,
                                      DxbcProgram* out, const char** why = nullptr, const DxbcLimits& limits = DxbcLimits());
 

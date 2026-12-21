@@ -39,8 +39,15 @@ constexpr uint32_t kDclItoF = 43, kDclUtoF = 86, kDclIEq = 32, kDclINe = 39, kDc
 constexpr uint32_t kDclDdx = 11, kDclDdy = 12, kDclSincos = 77, kDclDiscard = 13, kDclIf = 31, kDclElse = 18, kDclEndif = 21;
 constexpr uint32_t kDclLoop = 48, kDclEndloop = 22, kDclBreak = 2, kDclContinue = 7, kDclRet = 62, kDclSample = 69, kDclSampleL = 72, kDclSampleB = 74;
 constexpr uint32_t kDclLd = 45, kDclResource = 88, kDclConstantBuffer = 89, kDclInput = 95, kDclInputSgv = 96, kDclInputSiv = 97, kDclInputPs = 98;
-constexpr uint32_t kDclInputPsSgv = 99, kDclInputPsSiv = 100, kDclOutput = 101, kDclTemps = 104;
+constexpr uint32_t kDclInputPsSgv = 99, kDclInputPsSiv = 100, kDclOutput = 101, kDclOutputSiv = 103, kDclTemps = 104;
+constexpr uint32_t kDclEmit = 19, kDclCut = 9, kDclInputPrimitive = 93, kDclOutputTopology = 92, kDclMaxOutputVertices = 94;
+constexpr uint32_t kDclGsInstanceCount = 206, kDclHsDecls = 113, kDclHsControlPointPhase = 114, kDclHsForkPhase = 115;
+constexpr uint32_t kDclInputControlPointCount = 147, kDclOutputControlPointCount = 148, kDclTessDomain = 149, kDclTessPartitioning = 150;
+constexpr uint32_t kDclTessOutputPrimitive = 151, kDclHsMaxTessFactor = 152;
+constexpr uint32_t kOpInputControlPoint = 25, kOpInputPatchConstant = 27, kOpDomainPoint = 28, kOpGsInstanceId = 37, kOpOutputControlPointId = 22;
+constexpr uint32_t kOpInputPrimitiveId = 11;
 constexpr uint32_t kSaturate = 1u << 13, kNonZero = 1u << 18;
+constexpr uint32_t kNoReg = 0xFFFFFFFFu;
 constexpr uint8_t kIdentity[4] = {0, 1, 2, 3};
 
 uint32_t swizzle_bits(const uint8_t s[4]) { return s[0] | (uint32_t{s[1]} << 2) | (uint32_t{s[2]} << 4) | (uint32_t{s[3]} << 6); }
@@ -67,6 +74,8 @@ struct Source {
   uint32_t bits[4] = {0, 0, 0, 0};
   bool relative = false;
   uint32_t cbBase = 0, cbTemp = 0;
+  uint8_t dims = 1;
+  uint32_t index0 = 0, index1 = 0;
 };
 
 struct ConvertCtx {
@@ -81,17 +90,26 @@ struct ConvertCtx {
 class Converter {
  public:
   Converter(allocators::IAllocator& a, Program& p, const DxbcLimits& limits, bool flip_y)
-      : allocator_(a), p_(p), limits_(limits), vertex_(p.stage == Stage::Vertex), flipY_(flip_y), decls_(a), code_(a), arrays_(a), resources_(a), inSig_(a),
+      : allocator_(a), p_(p), limits_(limits), vertex_(p.stage == Stage::Vertex), fragment_(p.stage == Stage::Fragment), geometry_(p.stage == Stage::Geometry),
+        hull_(p.stage == Stage::TessControl), domain_(p.stage == Stage::TessEval), flipY_(flip_y), decls_(a), code_(a), arrays_(a), resources_(a), inSig_(a),
         outSig_(a), svReg_(a) {
     for (int i = 0; i < 8; ++i) svReg_.push_back(0xFFFFFFFFu);
+    for (uint32_t& s : hull2dShadow_) s = kNoReg;
+    for (uint32_t& s : hull1dShadow_) s = kNoReg;
+    for (uint32_t& s : patchSlot_) s = kNoReg;
+    for (uint32_t& s : tessFactorSlot_) s = kNoReg;
   }
 
   bool convert(ByteBuffer* out) {
-    if (p_.stage != Stage::Vertex && p_.stage != Stage::Fragment) return fail("only vertex and pixel shaders are translated to DXBC");
+    if (p_.stage == Stage::Compute) return fail("compute shaders are not translated to DXBC");
     if (!collect_declarations()) return false;
     if (!emit_entry()) return false;
     if (!emit_declarations()) return false;
-    if (!emit_code()) return false;
+    if (hull_) {
+      if (!emit_hull_code()) return false;
+    } else if (!emit_code()) {
+      return false;
+    }
     if (oom_) return fail("out of memory");
     return build_container(out);
   }
@@ -114,12 +132,38 @@ class Converter {
   W writer(List<uint32_t>* out) { return W{out, &oom_}; }
 
   // --- declaration collection -----------------------------------------------------------------------------------------------------------------------------
+  bool make_signature(const Declaration& d, uint32_t reg, SigElement* e) {
+    e->reg = reg;
+    e->mask = 0x0F;
+    if (d.semantic == Semantic::Position) {
+      e->name = "SV_Position";
+      e->system = 1;
+      e->index = 0;
+    } else if (d.semantic == Semantic::Generic) {
+      e->name = d.semantic_index < 2 ? "COLOR" : "TEXCOORD";
+      e->index = d.semantic_index < 2 ? static_cast<uint32_t>(d.semantic_index) : static_cast<uint32_t>(d.semantic_index - 2);
+    } else if (d.semantic == Semantic::ClipDist) {
+      e->name = "SV_ClipDistance";
+      e->system = 2;
+      e->index = static_cast<uint32_t>(d.semantic_index);
+    } else if (d.semantic == Semantic::Layer) {
+      e->name = "SV_RenderTargetArrayIndex";
+      e->index = 0;
+    } else if (d.semantic == Semantic::ViewportIndex) {
+      e->name = "SV_ViewportArrayIndex";
+      e->index = 0;
+    } else {
+      return fail("a stage input or output the DXBC translator does not support");
+    }
+    return true;
+  }
+
   bool collect_declarations() {
     uint32_t maxTemp = 0;
     bool usesAddr = false;
     uint32_t maxIn = 0, maxOut = 0;
     for (const Declaration& d : p_.declarations.view()) {
-      if (d.two_dimensional) return fail("arrays of per-vertex registers are not supported");
+      if (d.two_dimensional && vertex_ && d.file != File::Out) return fail("arrays of per-vertex registers are not supported");
       if (d.file == File::Temp) {
         if (d.last > d.first) maxTemp = d.last + 1 > maxTemp ? d.last + 1 : maxTemp;
         else maxTemp = d.first + 1 > maxTemp ? d.first + 1 : maxTemp;
@@ -134,6 +178,7 @@ class Converter {
         usesAddr = true;
       } else if (d.file == File::In) {
         if (vertex_) {
+          if (d.two_dimensional) return fail("arrays of per-vertex registers are not supported");
           if (d.semantic == Semantic::None || d.semantic == Semantic::Generic) {
             if (d.first >= limits_.attributes || d.last >= limits_.attributes) return fail("too many vertex attributes");
             const uint32_t last = d.last >= d.first ? d.last + 1 : d.first + 1;
@@ -141,14 +186,13 @@ class Converter {
           } else {
             return fail("a vertex input the DXBC translator does not support");
           }
-        } else {
+        } else if (fragment_) {
+          if (d.two_dimensional) return fail("arrays of per-vertex registers are not supported");
           if (d.semantic == Semantic::Generic) {
             if (d.first >= limits_.varyings) return fail("too many varying inputs");
             maxIn = d.first + 1 > maxIn ? d.first + 1 : maxIn;
             SigElement e;
-            e.name = d.semantic_index < 2 ? "COLOR" : "TEXCOORD";
-            e.index = d.semantic_index < 2 ? d.semantic_index : d.semantic_index - 2;
-            e.reg = d.first;
+            if (!make_signature(d, d.first, &e)) return false;
             if (!inSig_.push_back(e)) return fail("out of memory");
           } else if (d.semantic == Semantic::Position) {
             posIn_ = static_cast<int>(d.first);
@@ -157,15 +201,39 @@ class Converter {
           } else {
             return fail("a fragment input the DXBC translator does not support");
           }
+        } else if (geometry_ || hull_ || domain_) {
+          if (d.two_dimensional) {
+            for (uint32_t reg = d.first; reg <= d.last; ++reg) {
+              if (reg >= limits_.varyings + 1) return fail("too many varying inputs");
+              maxIn = reg + 1 > maxIn ? reg + 1 : maxIn;
+              SigElement e;
+              if (!make_signature(d, reg, &e)) return false;
+              if (!inSig_.push_back(e)) return fail("out of memory");
+            }
+          } else if (domain_ && d.semantic == Semantic::Patch) {
+            for (uint32_t reg = d.first; reg <= d.last; ++reg) {
+              if (reg >= 64 || domainPatchCount_ >= 16) return fail("too many patch inputs");
+              patchSlot_[reg] = domainPatchCount_++;
+            }
+          } else if (geometry_ && d.semantic == Semantic::PrimId) {
+            // (the primitive number is an operand of its own, not a signature element)
+          } else {
+            return fail("a stage input the DXBC translator does not support");
+          }
         }
       } else if (d.file == File::Out) {
         if (vertex_) {
+          if (d.two_dimensional) return fail("arrays of per-vertex registers are not supported");
           if (d.semantic == Semantic::Position || d.semantic == Semantic::Generic || d.semantic == Semantic::ClipDist) {
-            maxOut = d.last >= d.first ? d.last + 1 : d.first + 1 > maxOut ? d.last + 1 : maxOut;
+            for (uint32_t reg = d.first; reg <= d.last; ++reg) {
+              if (reg >= 64) return fail("too many vertex outputs");
+              maxOut = reg + 1 > maxOut ? reg + 1 : maxOut;
+            }
           } else {
             return fail("a vertex output the DXBC translator does not support");
           }
-        } else {
+        } else if (fragment_) {
+          if (d.two_dimensional) return fail("arrays of per-vertex registers are not supported");
           if (d.semantic == Semantic::Color || d.semantic == Semantic::None) {
             if (d.first >= limits_.colors || d.first >= 4) return fail("too many colour outputs");
             maxOut = d.first + 1 > maxOut ? d.first + 1 : maxOut;
@@ -173,6 +241,42 @@ class Converter {
             return fail("fragment depth output is not supported yet");
           } else {
             return fail("a fragment output the DXBC translator does not support");
+          }
+        } else if (geometry_ || domain_) {
+          if (d.two_dimensional) return fail("a two-dimensional output in this stage");
+          for (uint32_t reg = d.first; reg <= d.last; ++reg) {
+            if (reg >= 64) return fail("too many stage outputs");
+            SigElement e;
+            if (!make_signature(d, reg, &e)) return false;
+            if (!outSig_.push_back(e)) return fail("out of memory");
+            maxOut = reg + 1 > maxOut ? reg + 1 : maxOut;
+          }
+        } else if (hull_) {
+          if (d.two_dimensional) {
+            for (uint32_t reg = d.first; reg <= d.last; ++reg) {
+              if (reg >= 64) return fail("too many control point outputs");
+              SigElement e;
+              if (!make_signature(d, reg, &e)) return false;
+              if (!outSig_.push_back(e)) return fail("out of memory");
+              hull2dUsed_[reg] = true;
+              maxOut = reg + 1 > maxOut ? reg + 1 : maxOut;
+            }
+          } else if (d.semantic == Semantic::Patch) {
+            hullWritesPatch_ = true;
+            for (uint32_t reg = d.first; reg <= d.last; ++reg) {
+              if (reg >= 64 || hullPatchCount_ >= 16) return fail("too many patch outputs");
+              patchSlot_[reg] = hullPatchCount_++;
+              hull1dUsed_[reg] = true;
+            }
+          } else if (d.semantic == Semantic::TessOuter || d.semantic == Semantic::TessInner) {
+            if (d.first >= 64) return fail("a tessellation level register");
+            (d.semantic == Semantic::TessOuter ? tessOuterReg_ : tessInnerReg_) = d.first;
+            hull1dUsed_[d.first] = true;
+          } else if (d.semantic == Semantic::ClipDist) {
+            if (d.first >= 64) return fail("a clip distance output");
+            hull1dUsed_[d.first] = true;
+          } else {
+            return fail("a control output the DXBC translator does not support");
           }
         }
       } else if (d.file == File::Const) {
@@ -194,15 +298,89 @@ class Converter {
           else if (d.semantic == Semantic::VertexId) reg = 17;
           else return fail("a vertex system value the DXBC translator does not support");
           if (d.first < svReg_.count()) svReg_[d.first] = reg;
+        } else if (geometry_) {
+          if (d.semantic != Semantic::InvocationId) return fail("a geometry system value the DXBC translator does not support");
+        } else if (hull_) {
+          if (d.semantic != Semantic::InvocationId && d.semantic != Semantic::PrimId) return fail("a control system value the DXBC translator does not support");
+          if (d.semantic == Semantic::InvocationId) hullUsesInvocationId_ = true;
+        } else if (domain_) {
+          if (d.semantic != Semantic::TessCoord && d.semantic != Semantic::PrimId) return fail("an evaluation system value the DXBC translator does not support");
         } else {
           return fail("a fragment system value the DXBC translator does not support");
         }
       }
     }
     attributes_ = maxIn;
-    (void)maxOut;
     maxTempReg_ = maxTemp;
     usesAddr_ = usesAddr;
+    if (hull_ && hullWritesPatch_ && hullUsesInvocationId_) return fail("patch outputs written by control shader invocations are not supported");
+    // Stage properties and patch/tessellation layouts.
+    if (geometry_) {
+      const uint32_t prim = p_.has(Property::GsInputPrimitive) ? p_.get(Property::GsInputPrimitive) : 4;
+      switch (prim) {
+        case 0: geometryVertices_ = 1, geometryPrimitive_ = 1; break;      // point
+        case 1: geometryVertices_ = 2, geometryPrimitive_ = 2; break;      // line
+        case 4: geometryVertices_ = 3, geometryPrimitive_ = 3; break;      // triangle
+        case 0xA: geometryVertices_ = 4, geometryPrimitive_ = 6; break;    // line adjacency
+        case 0xC: geometryVertices_ = 6, geometryPrimitive_ = 7; break;    // triangle adjacency
+        default: return fail("a geometry input primitive");
+      }
+      const uint32_t outTopo = p_.has(Property::GsOutputPrimitive) ? p_.get(Property::GsOutputPrimitive) : 5;
+      switch (outTopo) {
+        case 0: geometryTopology_ = 1; break;
+        case 3: geometryTopology_ = 3; break;
+        case 5: geometryTopology_ = 5; break;
+        default: return fail("a geometry output primitive");
+      }
+      if (!p_.has(Property::GsMaxOutputVertices) || p_.get(Property::GsMaxOutputVertices) == 0) return fail("a geometry shader without a maximum vertex count");
+      geometryMaxVertices_ = p_.get(Property::GsMaxOutputVertices);
+      geometryInvocations_ = p_.has(Property::GsInvocations) ? p_.get(Property::GsInvocations) : 1;
+      if (geometryInvocations_ == 0 || geometryInvocations_ > 32) return fail("the geometry invocations");
+    }
+    if (hull_) {
+      hullInputPoints_ = limits_.patch_vertices ? limits_.patch_vertices : 3;
+      if (p_.has(Property::TcsVerticesOut)) hullOutputPoints_ = p_.get(Property::TcsVerticesOut);
+      else hullOutputPoints_ = limits_.control_points ? limits_.control_points : 3;
+      if (hullInputPoints_ < 1 || hullInputPoints_ > 32 || hullOutputPoints_ < 1 || hullOutputPoints_ > 32) return fail("a patch size the DXBC translator does not support");
+      if (tessOuterReg_ == kNoReg || tessInnerReg_ == kNoReg) return fail("a control shader without tessellation levels");
+      tessDomain_ = limits_.tess_domain;
+      tessPartitioning_ = limits_.tess_partitioning;
+      tessOutput_ = limits_.tess_output;
+      if (tessDomain_ > 2 || tessPartitioning_ > 3 || tessOutput_ > 3) return fail("a tessellation setting");
+      const uint32_t outerCount = tessDomain_ == 0 ? 2u : tessDomain_ == 1 ? 3u : 4u;
+      const uint32_t innerCount = tessDomain_ == 0 ? 0u : tessDomain_ == 1 ? 1u : 2u;
+      static constexpr uint32_t kIsolineNames[2] = {22, 21};      // density, detail
+      static constexpr uint32_t kTriangleOuter[3] = {17, 18, 19};
+      static constexpr uint32_t kQuadOuter[4] = {11, 12, 13, 14};
+      static constexpr uint32_t kTriangleInner[1] = {20};
+      static constexpr uint32_t kQuadInner[2] = {15, 16};
+      tessFactorCount_ = 0;
+      for (uint32_t c = 0; c < outerCount; ++c) {
+        if (hullPatchCount_ >= 16) return fail("too many patch outputs");
+        tessFactorSlot_[tessFactorCount_] = hullPatchCount_++;
+        tessFactorNames_[tessFactorCount_] = tessDomain_ == 0 ? kIsolineNames[c] : tessDomain_ == 1 ? kTriangleOuter[c] : kQuadOuter[c];
+        tessFactorIsOuter_[tessFactorCount_++] = true;
+      }
+      for (uint32_t c = 0; c < innerCount; ++c) {
+        if (hullPatchCount_ >= 16) return fail("too many patch outputs");
+        tessFactorSlot_[tessFactorCount_] = hullPatchCount_++;
+        tessFactorNames_[tessFactorCount_] = tessDomain_ == 1 ? kTriangleInner[c] : kQuadInner[c];
+        tessFactorIsOuter_[tessFactorCount_++] = false;
+      }
+      tessOuterCount_ = outerCount;
+      tessInnerCount_ = innerCount;
+    }
+    if (domain_) {
+      domainInputPoints_ = limits_.control_points ? limits_.control_points : 3;
+      if (domainInputPoints_ < 1 || domainInputPoints_ > 32) return fail("a patch size the DXBC translator does not support");
+      tessDomain_ = limits_.tess_domain;
+      if (tessDomain_ > 2) return fail("a tessellation setting");
+      // (the stage's own properties are authoritative when present)
+      if (p_.has(Property::TesPrimMode)) {
+        const uint32_t mode = p_.get(Property::TesPrimMode);
+        tessDomain_ = mode == 1 ? 0 : mode == 7 ? 2 : 1;
+      }
+    }
     // Scan the operands for temporaries and constants not covered by declarations (and for indirect addresses).
     for (const Instruction& ins : p_.instructions.view()) {
       for (uint32_t i = 0; i < ins.dst_count; ++i)
@@ -257,12 +435,34 @@ class Converter {
   }
 
   // --- entry (face conversion, declarations) -------------------------------------------------------------------------------------------------------------
+  void decl_operand_dims1(uint32_t type, uint32_t reg, uint8_t mask = 0x8) {
+    (void)mask;
+    put((type << 12) | (1u << 20) | 2 | (0xFu << 4));
+    put(reg);
+  }
+  void decl_operand_dims2(uint32_t type, uint32_t a, uint32_t b) {
+    put((type << 12) | (2u << 20) | 2 | (0xFu << 4));
+    put(a);
+    put(b);
+  }
+  void decl_operand_dims0(uint32_t type) { put((type << 12) | 2); }
+  void sv_semantic(uint32_t sv, Semantic* out) const {
+    for (const Declaration& d : p_.declarations.view())
+      if (d.file == File::Sv && d.first == sv) { *out = d.semantic; return; }
+    *out = Semantic::None;
+  }
+
   bool emit_entry() {
     nextTemp_ = maxTempReg_;
-    if (usesAddr_) {
-      addrTemp_ = alloc_persistent();
+    if (hull_) {
+      for (uint32_t r = 0; r < 64; ++r)
+        if (hull2dUsed_[r]) hull2dShadow_[r] = alloc_persistent();
+      for (uint32_t r = 0; r < 64; ++r)
+        if (hull1dUsed_[r]) hull1dShadow_[r] = alloc_persistent();
     }
-    if (!vertex_ && faceIn_ >= 0) faceTemp_ = alloc_persistent();
+    if (domain_ || hull_) sysPrimReg_ = 30;
+    if (usesAddr_) addrTemp_ = alloc_persistent();
+    if (fragment_ && faceIn_ >= 0) faceTemp_ = alloc_persistent();
     if (vertex_ && flipY_) posTemp_ = alloc_persistent();
     scratchBase_ = nextTemp_;
     nextScratch_ = scratchBase_;
@@ -273,8 +473,7 @@ class Converter {
       wimm_scalar(0);
       end();
     }
-    if (!vertex_ && faceIn_ >= 0) {
-      // faceTemp = front ? 1.0 : -1.0 (DXBC's SV_IsFrontFace is 0xFFFFFFFF / 0)
+    if (fragment_ && faceIn_ >= 0) {
       begin(kDclMovc);
       wdst_temp(faceTemp_, 0xF);
       Source face;
@@ -283,75 +482,65 @@ class Converter {
       uint8_t swx[4] = {0, 0, 0, 0};
       memcpy(face.sw, swx, 4);
       wsrc(face);
-      wimm_scalar([] { return bits_of(1.0f); }());
-      wimm_scalar([] { return bits_of(-1.0f); }());
+      wimm_scalar(bits_of(1.0f));
+      wimm_scalar(bits_of(-1.0f));
       end();
     }
-    // Declarations for resources and inputs/outputs.
     for (const ResourceDecl& r : resources_.view()) {
       begin_decl(kDclResource | (r.dim << 11) | (4u << 24));
       woperand_token((kOpResource << 12) | (1u << 20) | 2 | (1u << 2) | (0xE4u << 4));
       put(r.unit);
-      put(0x5555u);   // return type word (ignored by D3d9Dxbc for SM5 non-4.1 declarations)
-      // The declaration token was already patched by begin_decl; keep the length consistent.
+      put(0x5555u);
     }
     if (vertex_) {
       for (uint32_t i = 0; i < attributes_; ++i) {
         begin_decl(kDclInput | (3u << 24));
-        woperand_token((kOpInput << 12) | (1u << 20) | 2 | (0xFu << 4));
-        put(i);
+        decl_operand_dims1(kOpInput, i);
       }
       for (const Declaration& d : p_.declarations.view()) {
         if (d.file != File::Sv) continue;
-        uint32_t reg = d.first < svReg_.count() ? svReg_[d.first] : 0xFFFFFFFFu;
-        if (reg == 0xFFFFFFFFu) return fail("a vertex system value declaration");
+        uint32_t reg = d.first < svReg_.count() ? svReg_[d.first] : kNoReg;
+        if (reg == kNoReg) return fail("a vertex system value declaration");
         begin_decl(kDclInputSgv | (4u << 24));
-        woperand_token((kOpInput << 12) | (1u << 20) | 2 | (0xFu << 4));
-        put(reg);
+        decl_operand_dims1(kOpInput, reg);
         put(d.semantic == Semantic::VertexId ? 6u : 8u);
       }
       for (const Declaration& d : p_.declarations.view()) {
         if (d.file != File::Out) continue;
-        begin_decl(kDclOutput | (3u << 24));
-        woperand_token((kOpOutput << 12) | (1u << 20) | 2 | (0xFu << 4));
-        put(d.first);
-        SigElement e;
-        e.reg = d.first;
-        e.mask = 0x0F;
-        if (d.semantic == Semantic::Position) {
-          e.name = "SV_Position";
-          e.system = 1;
-          e.index = 0;
-          if (d.first != 0) return fail("the vertex position is not OUT[0]");
-        } else if (d.semantic == Semantic::Generic) {
-          e.name = d.semantic_index < 2 ? "COLOR" : "TEXCOORD";
-          e.index = d.semantic_index < 2 ? d.semantic_index : d.semantic_index - 2;
-        } else if (d.semantic == Semantic::ClipDist) {
-          e.name = "SV_ClipDistance";
-          e.system = 2;
-          e.index = d.semantic_index;
-        } else {
-          return fail("a vertex output the DXBC translator does not support");
+        for (uint32_t reg = d.first; reg <= d.last; ++reg) {
+          begin_decl(kDclOutput | (3u << 24));
+          decl_operand_dims1(kOpOutput, reg);
+          SigElement e;
+          e.reg = reg;
+          e.mask = 0x0F;
+          if (d.semantic == Semantic::Position) {
+            e.name = "SV_Position"; e.system = 1; e.index = 0;
+            if (reg != 0) return fail("the vertex position is not OUT[0]");
+          } else if (d.semantic == Semantic::Generic) {
+            e.name = d.semantic_index < 2 ? "COLOR" : "TEXCOORD";
+            e.index = d.semantic_index < 2 ? static_cast<uint32_t>(d.semantic_index) : static_cast<uint32_t>(d.semantic_index - 2);
+          } else if (d.semantic == Semantic::ClipDist) {
+            e.name = "SV_ClipDistance"; e.system = 2; e.index = static_cast<uint32_t>(d.semantic_index);
+          } else {
+            return fail("a vertex output the DXBC translator does not support");
+          }
+          if (!outSig_.push_back(e)) return fail("out of memory");
         }
-        if (!outSig_.push_back(e)) return fail("out of memory");
       }
-    } else {
+    } else if (fragment_) {
       for (const Declaration& d : p_.declarations.view()) {
         if (d.file != File::In) continue;
         if (d.semantic == Semantic::Generic) {
           uint32_t mode = d.interpolation == Interpolation::Constant ? 1u : 2u;
           begin_decl(kDclInputPs | (mode << 11) | (3u << 24));
-          woperand_token((kOpInput << 12) | (1u << 20) | 2 | (0xFu << 4));
-          put(d.first);
+          decl_operand_dims1(kOpInput, d.first);
         } else if (d.semantic == Semantic::Position) {
           begin_decl(kDclInputPsSiv | (2u << 11) | (4u << 24));
-          woperand_token((kOpInput << 12) | (1u << 20) | 2 | (0xFu << 4));
-          put(d.first);
+          decl_operand_dims1(kOpInput, d.first);
           put(1u);   // SV_Position
         } else if (d.semantic == Semantic::Face) {
           begin_decl(kDclInputPsSgv | (4u << 24));
-          woperand_token((kOpInput << 12) | (1u << 20) | 2 | (0xFu << 4));
-          put(d.first);
+          decl_operand_dims1(kOpInput, d.first);
           put(9u);   // SV_IsFrontFace
         }
       }
@@ -359,15 +548,106 @@ class Converter {
         if (d.file != File::Out) continue;
         if (d.semantic == Semantic::Position) return fail("fragment depth output is not supported yet");
         begin_decl(kDclOutput | (3u << 24));
-        woperand_token((kOpOutput << 12) | (1u << 20) | 2 | (0xFu << 4));
-        put(d.first);
+        decl_operand_dims1(kOpOutput, d.first);
         SigElement e;
-        e.name = "SV_Target";
-        e.system = 64;
-        e.index = d.first;
-        e.reg = d.first;
-        e.mask = 0x0F;
+        e.name = "SV_Target"; e.system = 64; e.index = d.first; e.reg = d.first; e.mask = 0x0F;
         if (!outSig_.push_back(e)) return fail("out of memory");
+      }
+    } else if (geometry_) {
+      begin_decl(kDclInputPrimitive | (geometryPrimitive_ << 11) | (1u << 24));
+      begin_decl(kDclOutputTopology | (geometryTopology_ << 11) | (1u << 24));
+      begin_decl(kDclMaxOutputVertices | (2u << 24));
+      put(geometryMaxVertices_);
+      begin_decl(kDclGsInstanceCount | (2u << 24));
+      put(geometryInvocations_);
+      for (const Declaration& d : p_.declarations.view()) {
+        if (d.file == File::In) {
+          if (d.two_dimensional) {
+            for (uint32_t reg = d.first; reg <= d.last; ++reg) {
+              begin_decl(kDclInput | (4u << 24));
+              decl_operand_dims2(kOpInput, geometryVertices_, reg);
+            }
+          } else if (d.semantic == Semantic::PrimId) {
+            begin_decl(kDclInput | (2u << 24));
+            decl_operand_dims0(kOpInputPrimitiveId);
+          }
+        } else if (d.file == File::Sv && d.semantic == Semantic::InvocationId) {
+          begin_decl(kDclInput | (2u << 24));
+          decl_operand_dims0(kOpGsInstanceId);
+        } else if (d.file == File::Out) {
+          for (uint32_t reg = d.first; reg <= d.last; ++reg) {
+            begin_decl(kDclOutput | (3u << 24));
+            decl_operand_dims1(kOpOutput, reg);
+          }
+        }
+      }
+    } else if (hull_) {
+      begin_decl(kDclHsDecls | (1u << 24));
+      begin_decl(kDclInputControlPointCount | (hullInputPoints_ << 11) | (1u << 24));
+      begin_decl(kDclOutputControlPointCount | (hullOutputPoints_ << 11) | (1u << 24));
+      const uint32_t d3dDomain = tessDomain_ == 0 ? 1u : tessDomain_ == 1 ? 2u : 3u;
+      const uint32_t d3dPartition = tessPartitioning_ == 0 ? 1u : tessPartitioning_ == 1 ? 2u : tessPartitioning_ == 2 ? 3u : 4u;
+      const uint32_t d3dOutput = tessOutput_ == 0 ? 4u : tessOutput_ == 1 ? 3u : tessOutput_ == 2 ? 1u : 2u;
+      begin_decl(kDclTessDomain | (d3dDomain << 11) | (1u << 24));
+      begin_decl(kDclTessPartitioning | (d3dPartition << 11) | (1u << 24));
+      begin_decl(kDclTessOutputPrimitive | (d3dOutput << 11) | (1u << 24));
+      begin_decl(kDclHsMaxTessFactor | (2u << 24));
+      put(64);
+      for (const Declaration& d : p_.declarations.view()) {
+        if (d.file == File::In && d.two_dimensional) {
+          for (uint32_t reg = d.first; reg <= d.last; ++reg) {
+            begin_decl(kDclInput | (4u << 24));
+            decl_operand_dims2(kOpInput, hullInputPoints_, reg);
+          }
+        } else if (d.file == File::Out && d.two_dimensional) {
+          for (uint32_t reg = d.first; reg <= d.last; ++reg) {
+            begin_decl(kDclOutput | (3u << 24));
+            decl_operand_dims1(kOpOutput, reg);
+          }
+        } else if (d.file == File::Sv) {
+          if (d.semantic == Semantic::InvocationId) {
+            begin_decl(kDclInput | (2u << 24));
+            decl_operand_dims0(kOpOutputControlPointId);
+          } else if (d.semantic == Semantic::PrimId) {
+            begin_decl(kDclInputSiv | (4u << 24));
+            decl_operand_dims1(kOpInput, sysPrimReg_);
+            put(7u);
+          }
+        }
+      }
+    } else if (domain_) {
+      begin_decl(kDclInputControlPointCount | (domainInputPoints_ << 11) | (1u << 24));
+      const uint32_t d3dDomain = tessDomain_ == 0 ? 1u : tessDomain_ == 1 ? 2u : 3u;
+      begin_decl(kDclTessDomain | (d3dDomain << 11) | (1u << 24));
+      for (const Declaration& d : p_.declarations.view()) {
+        if (d.file == File::In) {
+          if (d.two_dimensional) {
+            for (uint32_t reg = d.first; reg <= d.last; ++reg) {
+              begin_decl(kDclInput | (4u << 24));
+              decl_operand_dims2(kOpInput, domainInputPoints_, reg);
+            }
+          } else if (d.semantic == Semantic::Patch) {
+            for (uint32_t reg = d.first; reg <= d.last; ++reg) {
+              if (patchSlot_[reg] == kNoReg) continue;
+              begin_decl(kDclInput | (3u << 24));
+              decl_operand_dims1(kOpInputPatchConstant, patchSlot_[reg]);
+            }
+          }
+        } else if (d.file == File::Sv) {
+          if (d.semantic == Semantic::TessCoord) {
+            begin_decl(kDclInput | (2u << 24));
+            decl_operand_dims0(kOpDomainPoint);
+          } else if (d.semantic == Semantic::PrimId) {
+            begin_decl(kDclInputSiv | (4u << 24));
+            decl_operand_dims1(kOpInput, sysPrimReg_);
+            put(7u);
+          }
+        } else if (d.file == File::Out) {
+          for (uint32_t reg = d.first; reg <= d.last; ++reg) {
+            begin_decl(kDclOutput | (3u << 24));
+            decl_operand_dims1(kOpOutput, reg);
+          }
+        }
       }
     }
     if (usesConst_) {
@@ -472,6 +752,22 @@ class Converter {
       cput(s.index);
       return;
     }
+    if (s.dims == 2) {
+      uint32_t t = (s.type << 12) | (2u << 20) | 2 | (1u << 2) | (swizzle_bits(s.sw) << 4);
+      if (s.mod) t |= 0x80000000u;
+      cput(t);
+      if (s.mod) cput(1u | (static_cast<uint32_t>(s.mod) << 6));
+      cput(s.index0);
+      cput(s.index1);
+      return;
+    }
+    if (s.dims == 0) {
+      uint32_t t = (s.type << 12) | 2 | (1u << 2) | (swizzle_bits(s.sw) << 4);
+      if (s.mod) t |= 0x80000000u;
+      cput(t);
+      if (s.mod) cput(1u | (static_cast<uint32_t>(s.mod) << 6));
+      return;
+    }
     wtoken(s.type, s.index, s.sw, s.mod);
   }
   void wsampler(uint32_t unit) { wtoken(kOpSampler, unit, kIdentity, 0); }
@@ -499,9 +795,15 @@ class Converter {
       return true;
     }
     if (o.file == File::In) {
-      if (!vertex_) {
+      if (vertex_) {
+        if (o.index.value >= static_cast<int32_t>(attributes_)) return fail("a vertex input beyond the declared attributes");
+        s->type = kOpInput;
+        s->index = static_cast<uint32_t>(o.index.value);
+        return true;
+      }
+      if (fragment_) {
         if (static_cast<int>(o.index.value) == faceIn_) {
-          if (faceTemp_ == 0xFFFFFFFFu) return fail("no face temporary");
+          if (faceTemp_ == kNoReg) return fail("no face temporary");
           s->type = kOpTemp;
           s->index = faceTemp_;
           return true;
@@ -510,19 +812,102 @@ class Converter {
         for (const Declaration& d : p_.declarations.view())
           if (d.file == File::In && d.semantic == Semantic::Generic && d.first == static_cast<uint32_t>(o.index.value)) generic = true;
         if (!generic && static_cast<int>(o.index.value) != posIn_) return fail("an undeclared fragment input");
-      } else if (o.index.value >= static_cast<int32_t>(attributes_)) {
-        return fail("a vertex input beyond the declared attributes");
+        s->type = kOpInput;
+        s->index = static_cast<uint32_t>(o.index.value);
+        return true;
       }
-      s->type = kOpInput;
-      s->index = static_cast<uint32_t>(o.index.value);
-      return true;
+      if (geometry_) {
+        if (o.two_dimensional) {
+          if (o.dimension.indirect || o.dimension.value < 0 || static_cast<uint32_t>(o.dimension.value) >= geometryVertices_ || o.index.value < 0) return fail("a geometry input vertex");
+          s->type = kOpInput;
+          s->dims = 2;
+          s->index0 = static_cast<uint32_t>(o.dimension.value);
+          s->index1 = static_cast<uint32_t>(o.index.value);
+          if (flipY_ && o.index.value == 0) return flip_input_position(s);
+          return true;
+        }
+        bool prim = false;
+        for (const Declaration& d : p_.declarations.view())
+          if (d.file == File::In && d.semantic == Semantic::PrimId && static_cast<uint32_t>(o.index.value) >= d.first && static_cast<uint32_t>(o.index.value) <= d.last) prim = true;
+        if (!prim) return fail("a geometry input that is not a primitive number");
+        s->type = kOpInputPrimitiveId;
+        s->dims = 0;
+        return true;
+      }
+      if (hull_) {
+        if (!o.two_dimensional || o.dimension.indirect || o.dimension.value < 0 || static_cast<uint32_t>(o.dimension.value) >= hullInputPoints_ || o.index.value < 0)
+          return fail("a control shader input control point");
+        s->type = kOpInput;
+        s->dims = 2;
+        s->index0 = static_cast<uint32_t>(o.dimension.value);
+        s->index1 = static_cast<uint32_t>(o.index.value);
+        if (flipY_ && o.index.value == 0) return flip_input_position(s);
+        return true;
+      }
+      if (domain_) {
+        if (o.two_dimensional) {
+          if (o.dimension.indirect || o.dimension.value < 0 || static_cast<uint32_t>(o.dimension.value) >= domainInputPoints_ || o.index.value < 0)
+            return fail("an evaluation shader input control point");
+          s->type = kOpInput;
+          s->dims = 2;
+          s->index0 = static_cast<uint32_t>(o.dimension.value);
+          s->index1 = static_cast<uint32_t>(o.index.value);
+          if (flipY_ && o.index.value == 0) return flip_input_position(s);
+          return true;
+        }
+        bool patch = false;
+        for (const Declaration& d : p_.declarations.view())
+          if (d.file == File::In && d.semantic == Semantic::Patch && static_cast<uint32_t>(o.index.value) >= d.first && static_cast<uint32_t>(o.index.value) <= d.last) patch = true;
+        if (!patch || o.index.value < 0 || static_cast<uint32_t>(o.index.value) >= 64 || patchSlot_[static_cast<uint32_t>(o.index.value)] == kNoReg)
+          return fail("an evaluation shader input that is not a patch constant");
+        s->type = kOpInputPatchConstant;
+        s->dims = 1;
+        s->index = patchSlot_[static_cast<uint32_t>(o.index.value)];
+        return true;
+      }
+      return fail("an input the DXBC translator does not support");
+    }
+    if (o.file == File::Out) {
+      if (!hull_) return fail("an output register read outside a control shader");
+      // (a control point output read back can name another invocation after barrier(): DXBC's control point phase runs one invocation at a time)
+      return fail("a control shader reading its output registers is not supported");
     }
     if (o.file == File::Sv) {
-      if (!vertex_ || o.index.value < 0 || static_cast<uint32_t>(o.index.value) >= svReg_.count() || svReg_[o.index.value] == 0xFFFFFFFFu)
-        return fail("a system value the DXBC translator does not support");
-      s->type = kOpInput;
-      s->index = svReg_[o.index.value];
-      return true;
+      if (vertex_) {
+        if (o.index.value < 0 || static_cast<uint32_t>(o.index.value) >= svReg_.count() || svReg_[static_cast<uint32_t>(o.index.value)] == kNoReg)
+          return fail("a vertex system value the DXBC translator does not support");
+        s->type = kOpInput;
+        s->index = svReg_[static_cast<uint32_t>(o.index.value)];
+        return true;
+      }
+      Semantic sem = Semantic::None;
+      if (o.index.value >= 0) sv_semantic(static_cast<uint32_t>(o.index.value), &sem);
+      if (geometry_ && sem == Semantic::InvocationId) {
+        s->type = kOpGsInstanceId;
+        s->dims = 0;
+        return true;
+      }
+      if (hull_ && sem == Semantic::InvocationId) {
+        if (hullFork_) {
+          set_imm_source(s, 0);      // (the fork phase runs once, as invocation 0)
+          return true;
+        }
+        s->type = kOpOutputControlPointId;
+        s->dims = 0;
+        return true;
+      }
+      if ((hull_ || domain_) && sem == Semantic::PrimId) {
+        s->type = kOpInput;
+        s->dims = 1;
+        s->index = sysPrimReg_;
+        return true;
+      }
+      if (domain_ && sem == Semantic::TessCoord) {
+        s->type = kOpDomainPoint;
+        s->dims = 0;
+        return true;
+      }
+      return fail("a system value the DXBC translator does not support");
     }
     if (o.file == File::Const) {
       if (o.index.indirect) {
@@ -565,6 +950,55 @@ class Converter {
     return true;
   }
 
+  // Negate the Y lane of a raw temporary (the device's +Y down <-> GL's +Y up, for stages that are not the vertex or pixel one).
+  void negate_y_temp(uint32_t temp) {
+    Source p;
+    p.type = kOpTemp;
+    p.index = temp;
+    uint8_t sy[4] = {1, 1, 1, 1};
+    memcpy(p.sw, sy, 4);
+    p.mod = 1;
+    begin(kDclMov);
+    wdst_temp(temp, 2);
+    wsrc(p);
+    end();
+  }
+  // A geometry, hull or domain input control point position comes from the device with +Y down; the stage's gl_Position is +Y up.
+  bool flip_input_position(Source* s) {
+    uint32_t tmp = scr();
+    Source raw = *s;
+    memcpy(raw.sw, kIdentity, 4);
+    raw.mod = 0;
+    begin(kDclMov);
+    wdst_temp(tmp, 0xF);
+    wsrc(raw);
+    end();
+    negate_y_temp(tmp);
+    uint8_t sw[4];
+    memcpy(sw, s->sw, 4);
+    const int mod = s->mod;
+    s->type = kOpTemp;
+    s->index = tmp;
+    s->dims = 1;
+    memcpy(s->sw, sw, 4);
+    s->mod = mod;
+    return true;
+  }
+  // The device wants a geometry, hull or domain output position with +Y down; the stage wrote gl_Position with +Y up.
+  void flip_output_y(uint32_t temp, uint8_t mask) {
+    if (mask & 2) negate_y_temp(temp);
+  }
+  // Copies a stage output temporary to OUT[reg] (after flip_output_y when it is the position).
+  void write_stage_output(uint32_t reg, uint32_t temp, uint8_t mask) {
+    Source v;
+    v.type = kOpTemp;
+    v.index = temp;
+    memcpy(v.sw, kIdentity, 4);
+    begin(kDclMov);
+    wdst_out(reg, mask);
+    wsrc(v);
+    end();
+  }
   void set_imm_source(Source* s, uint32_t v) {
     *s = Source();
     s->isImmediate = true;
@@ -653,6 +1087,84 @@ class Converter {
     return true;
   }
 
+  bool emit_hull_code() {
+    // Control point phase: the shader runs for each control point. 2D writes go to the output registers, and every
+    // output is copied into its shadow temporary for reads in the same invocation.
+    hullFork_ = false;
+    bool ended = false;
+    begin(kDclHsControlPointPhase);
+    end();
+    for (const Instruction& ins : p_.instructions.view()) {
+      if (ended) break;
+      nextScratch_ = scratchBase_;
+      if (!emit_instruction(ins, &ended)) return false;
+      if (why_) return false;
+    }
+    if (!ended) {
+      begin(kDclRet);
+      end();
+    }
+    // Fork phase: patch constants run once (as invocation 0). Per-control-point writes are dropped; patch outputs are
+    // collected in shadow temporaries, then copied into the DXBC patch output registers and tessellation factors.
+    hullFork_ = true;
+    ended = false;
+    begin(kDclHsForkPhase);
+    end();
+    for (uint32_t i = 0; i < tessFactorCount_; ++i) {
+      begin(kDclOutputSiv);
+      wdst_out(tessFactorSlot_[i], 1);
+      cput(tessFactorNames_[i]);
+      end();
+    }
+    for (const Instruction& ins : p_.instructions.view()) {
+      if (ended) break;
+      nextScratch_ = scratchBase_;
+      if (!emit_instruction(ins, &ended)) return false;
+      if (why_) return false;
+    }
+    if (why_) return false;
+    for (uint32_t reg = 0; reg < 64; ++reg) {
+      if (hull1dShadow_[reg] == kNoReg) continue;
+      if (patchSlot_[reg] != kNoReg) {
+        begin(kDclMov);
+        wdst_out(patchSlot_[reg], 0xF);
+        wsrc_temp_full(hull1dShadow_[reg]);
+        end();
+      }
+    }
+    const auto write_factor = [&](uint32_t slot, uint32_t temp, uint8_t comp) {
+      begin(kDclMov);
+      wdst_out(slot, 1);
+      Source s;
+      s.type = kOpTemp;
+      s.index = temp;
+      for (int k = 0; k < 4; ++k) s.sw[k] = comp;
+      wsrc(s);
+      end();
+    };
+    uint32_t fi = 0;
+    for (uint32_t c = 0; c < tessOuterCount_; ++c) {
+      if (hull1dShadow_[tessOuterReg_] != kNoReg)
+        write_factor(tessFactorSlot_[fi++], hull1dShadow_[tessOuterReg_], static_cast<uint8_t>(c & 3));
+    }
+    for (uint32_t c = 0; c < tessInnerCount_; ++c) {
+      if (hull1dShadow_[tessInnerReg_] != kNoReg)
+        write_factor(tessFactorSlot_[fi++], hull1dShadow_[tessInnerReg_], static_cast<uint8_t>(c & 3));
+    }
+    (void)fi;
+    begin(kDclRet);
+    end();
+    hullFork_ = false;
+    return true;
+  }
+  void wsrc_temp_full(uint32_t temp) {
+    Source s;
+    s.type = kOpTemp;
+    s.index = temp;
+    memcpy(s.sw, kIdentity, 4);
+    wsrc(s);
+  }
+
   bool emit_instruction(const Instruction& ins, bool* ended) {
     // Address register writes.
     if (ins.op == Op::Arl || ins.op == Op::Uarl || ins.op == Op::Arr) {
@@ -712,6 +1224,20 @@ class Converter {
     if (ins.op == Op::EndLoop) { begin(kDclEndloop); end(); return true; }
     if (ins.op == Op::Brk) { begin(kDclBreak); end(); return true; }
     if (ins.op == Op::Cont) { begin(kDclContinue); end(); return true; }
+    if (ins.op == Op::Emit || ins.op == Op::EndPrim) {
+      if (!geometry_) return fail("EMIT or ENDPRIM outside a geometry shader");
+      if (ins.src_count < 1 || ins.src[0].file != File::Imm) return fail("a geometry shader output stream");
+      const uint64_t im = static_cast<uint64_t>(ins.src[0].index.value);
+      if (im >= p_.immediates.count() || p_.immediates[im].bits[0] != 0 || p_.immediates[im].bits[1] != 0 || p_.immediates[im].bits[2] != 0 || p_.immediates[im].bits[3] != 0)
+        return fail("geometry shader output streams are not supported");
+      begin(ins.op == Op::Emit ? kDclEmit : kDclCut);
+      end();
+      return true;
+    }
+    if (ins.op == Op::Barrier) {
+      if (!hull_) return fail("BARRIER outside a control shader");
+      return true;
+    }
     if (ins.op == Op::End || ins.op == Op::Ret) {
       if (posTemp_ != 0xFFFFFFFFu) {
         Source p;
@@ -727,6 +1253,10 @@ class Converter {
         wsrc(p);
         end();
       }
+      if (hull_ && hullFork_) {
+        *ended = true;
+        return true;
+      }
       begin(kDclRet);
       end();
       *ended = true;
@@ -739,10 +1269,35 @@ class Converter {
     const Operand& d = ins.dst[0];
     bool dstOut = false, dstIndirect = false;
     uint32_t dstTemp = 0;
+    bool hull2dWrite = false, stagePositionWrite = false;
+    uint32_t hull2dReg = 0;
     if (d.file == File::Out) {
       if (vertex_ && posTemp_ != 0xFFFFFFFFu && d.index.value == 0) {
         dstOut = false;
         dstTemp = posTemp_;
+      } else if ((geometry_ || domain_) && flipY_ && d.index.value == 0) {
+        dstOut = false;
+        dstTemp = scr();
+        stagePositionWrite = true;
+      } else if (hull_) {
+        const uint32_t reg = static_cast<uint32_t>(d.index.value);
+        if (reg >= 64) return fail("a control output register");
+        if (d.two_dimensional) {
+          if (hullFork_) {
+            dstOut = false;
+            dstTemp = scr();
+          } else {
+            if (hull2dShadow_[reg] == kNoReg) return fail("a control output without its shadow");
+            hull2dWrite = true;
+            hull2dReg = reg;
+            dstOut = false;
+            dstTemp = scr();
+          }
+        } else {
+          if (hull1dShadow_[reg] == kNoReg) return fail("a patch output without its shadow");
+          dstOut = false;
+          dstTemp = hull1dShadow_[reg];
+        }
       } else {
         dstOut = true;
         dstTemp = static_cast<uint32_t>(d.index.value);
@@ -770,6 +1325,42 @@ class Converter {
     ctx.sat = ins.saturate;
     // Lower the main operation to dstTemp, then scatter an indirect destination.
     if (!emit_operation(ins, ctx)) return false;
+    if (stagePositionWrite) {
+      flip_output_y(dstTemp, mask);
+      write_stage_output(0, dstTemp, mask);
+    }
+    if (hull2dWrite) {
+      Source v;
+      v.type = kOpTemp;
+      v.index = dstTemp;
+      memcpy(v.sw, kIdentity, 4);
+      if (flipY_ && hull2dReg == 0) {
+        begin(kDclMov);
+        wdst_temp(hull2dShadow_[0], mask);
+        wsrc(v);
+        end();
+        if (mask & 2) {
+          uint32_t dev = scr();
+          begin(kDclMov);
+          wdst_temp(dev, 0xF);
+          wsrc(v);
+          end();
+          negate_y_temp(dev);
+          write_stage_output(0, dev, mask);
+        } else {
+          write_stage_output(0, dstTemp, mask);
+        }
+      } else {
+        begin(kDclMov);
+        wdst_out(hull2dReg, mask);
+        wsrc(v);
+        end();
+        begin(kDclMov);
+        wdst_temp(hull2dShadow_[hull2dReg], mask);
+        wsrc(v);
+        end();
+      }
+    }
     if (dstIndirect) {
       const Operand& od = ins.dst[0];
       const ArrayRange* range = nullptr;
@@ -1367,7 +1958,8 @@ class Converter {
       if (!program.push_back(w)) return fail("out of memory");
     for (uint32_t w : code_.view())
       if (!program.push_back(w)) return fail("out of memory");
-    const uint32_t version = (vertex_ ? (1u << 16) : 0u) | 0x50u;
+    const uint32_t programType = vertex_ ? 1u : fragment_ ? 0u : geometry_ ? 2u : hull_ ? 3u : domain_ ? 4u : 0u;
+    const uint32_t version = (programType << 16) | 0x50u;
     if (!shex.put32(version) || !shex.put32(static_cast<uint32_t>(program.count() + 2))) return fail("out of memory");
     for (uint32_t w : program.view())
       if (!shex.put32(w)) return fail("out of memory");
@@ -1389,7 +1981,9 @@ class Converter {
   allocators::IAllocator& allocator_;
   Program& p_;
   const DxbcLimits& limits_;
-  bool vertex_;
+  bool vertex_, fragment_, geometry_, hull_, domain_;
+  bool hullFork_ = false;
+  bool hullUsesInvocationId_ = false, hullWritesPatch_ = false;
   bool flipY_ = false;
   const char* why_ = nullptr;
   bool oom_ = false;
@@ -1404,6 +1998,17 @@ class Converter {
   uint32_t addrTemp_ = 0xFFFFFFFFu, faceTemp_ = 0xFFFFFFFFu, posTemp_ = 0xFFFFFFFFu;
   bool usesAddr_ = false, usesConst_ = false;
   uint32_t maxConstRow_ = 0;
+  uint32_t hull2dShadow_[64], hull1dShadow_[64], patchSlot_[64];
+  bool hull2dUsed_[64] = {}, hull1dUsed_[64] = {};
+  uint32_t hullInputPoints_ = 0, hullOutputPoints_ = 0, domainInputPoints_ = 0;
+  uint32_t hullPatchCount_ = 0, domainPatchCount_ = 0;
+  uint32_t tessOuterReg_ = kNoReg, tessInnerReg_ = kNoReg;
+  uint32_t tessDomain_ = 1, tessPartitioning_ = 0, tessOutput_ = 1;
+  uint32_t tessFactorSlot_[8] = {}, tessFactorNames_[8] = {};
+  bool tessFactorIsOuter_[8] = {};
+  uint32_t tessFactorCount_ = 0, tessOuterCount_ = 0, tessInnerCount_ = 0;
+  uint32_t geometryVertices_ = 0, geometryPrimitive_ = 0, geometryTopology_ = 0, geometryMaxVertices_ = 0, geometryInvocations_ = 1;
+  uint32_t sysPrimReg_ = kNoReg;
   uint32_t start_ = 0, token_ = 0;
 };
 
@@ -1430,14 +2035,13 @@ bool translate_tgsi_to_dxbc(allocators::IAllocator& a, StringView tgsi, ByteBuff
 bool translate_to_dxbc(allocators::IAllocator& a, const shader::Module& vs, const shader::Module& fs, const DxbcStages& stages, ArrayView<const TgsiLink> links, DxbcProgram* out,
                        const char** why, const DxbcLimits& limits) {
   if (why) *why = nullptr;
-  if (stages.gs || stages.tcs || stages.tes) {
-    if (why) *why = "geometry and tessellation shaders are not supported by the DXBC translator";
-    return false;
-  }
   TgsiStages tg;
   tg.patch_vertices = stages.patch_vertices;
   tg.clip = stages.clip;
   tg.outputs = stages.outputs;
+  tg.gs = stages.gs;
+  tg.tcs = stages.tcs;
+  tg.tes = stages.tes;
   TgsiLimits tl;
   tl.const_rows = limits.const_rows;
   tl.attributes = limits.attributes;
@@ -1459,19 +2063,28 @@ bool translate_to_dxbc(allocators::IAllocator& a, const shader::Module& vs, cons
     if (!out->attributes.push_back(at)) { if (why) *why = "out of memory"; return false; }
   for (const TgsiSampler& s : tp.samplers.view())
     if (!out->samplers.push_back(s)) { if (why) *why = "out of memory"; return false; }
-  if (!tp.gs.empty() || !tp.tcs.empty() || !tp.tes.empty()) {
-    if (why) *why = "geometry and tessellation shaders are not supported by the DXBC translator";
-    return false;
+  DxbcLimits dl = limits;
+  dl.patch_vertices = stages.patch_vertices ? stages.patch_vertices : 3;
+  dl.control_points = stages.tcs ? (stages.tcs->tcs_vertices > 0 ? static_cast<uint32_t>(stages.tcs->tcs_vertices) : dl.patch_vertices) : dl.patch_vertices;
+  if (stages.tes) {
+    const shader::Module& e = *stages.tes;
+    dl.tess_domain = e.tes_mode == 7 ? 2 : e.tes_mode == 0x8E7A ? 0 : 1;
+    dl.tess_partitioning = e.tes_spacing == 0x8E7B ? 2 : e.tes_spacing == 0x8E7C ? 3 : 0;
+    dl.tess_output = e.tes_point_mode ? 2 : e.tes_mode == 0x8E7A ? 3 : e.tes_order == 0x0900 ? 0 : 1;
   }
   const char* stageWhy = nullptr;
-  if (!translate_tgsi_to_dxbc(a, StringView(tp.vs.data(), tp.vs.size()), &out->vs, &stageWhy, limits)) {
-    if (why) *why = stageWhy ? stageWhy : "the vertex shader cannot be translated to DXBC";
-    return false;
-  }
-  if (!translate_tgsi_to_dxbc(a, StringView(tp.fs.data(), tp.fs.size()), &out->fs, &stageWhy, limits)) {
-    if (why) *why = stageWhy ? stageWhy : "the fragment shader cannot be translated to DXBC";
-    return false;
-  }
+  const auto translate = [&](const String& text, ByteBuffer* dst, const char* what) {
+    if (!translate_tgsi_to_dxbc(a, StringView(text.data(), text.size()), dst, &stageWhy, dl)) {
+      if (why) *why = stageWhy ? stageWhy : what;
+      return false;
+    }
+    return true;
+  };
+  if (!translate(tp.vs, &out->vs, "the vertex shader cannot be translated to DXBC")) return false;
+  if (!tp.gs.empty() && !translate(tp.gs, &out->gs, "the geometry shader cannot be translated to DXBC")) return false;
+  if (!tp.tcs.empty() && !translate(tp.tcs, &out->tcs, "the control shader cannot be translated to DXBC")) return false;
+  if (!tp.tes.empty() && !translate(tp.tes, &out->tes, "the evaluation shader cannot be translated to DXBC")) return false;
+  if (!translate(tp.fs, &out->fs, "the fragment shader cannot be translated to DXBC")) return false;
   return true;
 }
 

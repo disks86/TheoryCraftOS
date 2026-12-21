@@ -32,7 +32,6 @@
 #include "Graphics/Graphics3D/Venus/KernelVulkan.h"
 #include "Graphics/Graphics3D/LockedDevice.hpp"
 #include "Graphics/Graphics3D/Venus/VenusDevice.hpp"
-#include "Graphics/Graphics3D/WebGlAccelerator.hpp"
 #include "Kernel/Dxgkrnl/Conformance.hpp"
 #include "Kernel/Dxgkrnl/DxgKernel.hpp"
 #include "WebGl/AccelConformance.hpp"
@@ -574,28 +573,6 @@ int main() {
       }
     }, &n);
     printf("Direct3D scenes: %d same, %d differ, %d refused, %d broken\n", n.same, n.differs, n.refused, n.broken);
-    g_failed += n.differs + n.broken;
-  }
-  // the GL translator's scenes
-  {
-    graphics::WebGlAccelerator accelerator(device, allocator);
-    struct Count {
-      int same = 0, differs = 0, not_taken = 0, broken = 0;
-    } n;
-    webgl::run_accel_conformance(allocator, accelerator, [](void* context, const webgl::AccelSceneResult& r) {
-      Count& k = *static_cast<Count*>(context);
-      if (g_filter && !strstr(r.name, g_filter)) return;
-      switch (r.verdict) {
-        case webgl::AccelVerdict::Same: ++k.same; break;
-        case webgl::AccelVerdict::Differs:
-          ++k.differs;
-          printf("FAILED GL %s: %u channels differ, first %u,%u channel %u: %d instead of %d\n", r.name, r.bad_channels, r.first_x, r.first_y, r.first_channel, r.device_value, r.cpu_value);
-          break;
-        case webgl::AccelVerdict::NotTaken: ++k.not_taken; printf("  GL %s: not taken (%s)\n", r.name, r.why ? r.why : "-"); break;
-        default: ++k.broken; printf("FAILED GL %s: broken\n", r.name); break;
-      }
-    }, &n);
-    printf("GL scenes: %d same, %d differ, %d not taken, %d broken\n", n.same, n.differs, n.not_taken, n.broken);
     g_failed += n.differs + n.broken;
   }
   printf("%d failed\n", g_failed);

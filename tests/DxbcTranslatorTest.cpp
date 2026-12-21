@@ -32,7 +32,6 @@
 #include <memory>
 #include <string>
 #include <vector>
-#include "Graphics/Graphics3D/WebGlAccelerator.hpp"
 #include "Kernel/Dxgkrnl/D3d9Shader.hpp"
 #include "WebGl/Accelerator.hpp"
 #include "WebGl/DxbcTranslator.hpp"
@@ -361,6 +360,114 @@ void test_damaged_containers() {
   }
 }
 
+
+uint32_t make_stage_program(GlContext& gl, const char* vs, const char* tcs, const char* tes, const char* gs, const char* fs) {
+  const uint32_t p = gl.create_program();
+  const struct { uint32_t type; const char* source; } stages[5] = {{0x8B31, vs}, {0x8B30, fs}, {0x8DD9, gs}, {0x8E88, tcs}, {0x8E87, tes}};
+  for (const auto& st : stages) {
+    if (!st.source) continue;
+    const uint32_t s = gl.create_shader(st.type);
+    gl.shader_source(s, st.source);
+    gl.compile_shader(s);
+    gl.attach_shader(p, s);
+  }
+  gl.link_program(p);
+  double ok = 0;
+  gl.program_status(p, 0x8B82, &ok);
+  if (!ok) printf("link: %.*s\n", static_cast<int>(gl.program_log(p).size()), gl.program_log(p).data());
+  return p;
+}
+
+void test_stage_translation() {
+  HostAllocator a, ka;
+  {
+    GlContext gl(a, true, 32, 32, noaa());
+    gl.desktop.active = true;
+    const char* vs = "#version 400 core\nin vec2 pos; out vec4 v;\nvoid main(){ v = vec4(pos * 0.5 + 0.5, 0.0, 1.0); gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    const char* fs = "#version 400 core\nin vec4 g; out vec4 o;\nvoid main(){ o = g; }\n";
+    const char* gs = "#version 400 core\nlayout(triangles) in; layout(triangle_strip, max_vertices = 3) out;\nin vec4 v[]; out vec4 g;\nvoid main(){ for (int i = 0; i < 3; ++i) { gl_Position = gl_in[i].gl_Position; g = v[i]; EmitVertex(); } EndPrimitive(); }\n";
+    const char* tcs = "#version 400 core\nlayout(vertices = 3) out;\nin vec4 v[]; out vec4 tv[];\nvoid main(){ tv[gl_InvocationID] = v[gl_InvocationID]; gl_TessLevelOuter[0] = 2.0; gl_TessLevelOuter[1] = 2.0; gl_TessLevelOuter[2] = 2.0; gl_TessLevelInner[0] = 1.0; gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position; }\n";
+    const char* tes = "#version 400 core\nlayout(triangles) in;\nin vec4 tv[]; out vec4 g;\nvoid main(){ vec3 c = gl_TessCoord; gl_Position = gl_in[0].gl_Position * c.x + gl_in[1].gl_Position * c.y + gl_in[2].gl_Position * c.z; g = tv[0]; }\n";
+    const uint32_t gsProg = make_stage_program(gl, vs, nullptr, nullptr, gs, fs);
+    CHECK(gl.program(gsProg) && gl.program(gsProg)->linked);
+    if (gl.program(gsProg) && gl.program(gsProg)->linked) {
+      const ProgramObj* p = gl.program(gsProg);
+      List<TgsiLink> links(a);
+      for (const VaryingLink& l : p->links) links.push_back(TgsiLink{l.vs_slot, l.fs_slot, l.count});
+      DxbcStages st;
+      st.gs = p->extra[kStageGeometry]->module.get();
+      DxbcProgram dp(a);
+      const char* why = nullptr;
+      CHECK(translate_to_dxbc(a, *p->vsm, *p->fsm, st, links.view(), &dp, &why));
+      if (why) printf("gs translate: %s\n", why);
+      CHECK(dp.gs.size() > 32);
+      UniquePointer<dxgk::D3d9Program> gsp, vsp, fsp;
+      CHECK(dxgk::D3d9Program::compile_dxbc(ka, ConstByteView(dp.gs.view()), &gsp) == status::kSuccess);
+      if (gsp) CHECK(gsp->stage() == graphics::ShaderStage::Geometry);
+      CHECK(dxgk::D3d9Program::compile_dxbc(ka, ConstByteView(dp.vs.view()), &vsp) == status::kSuccess);
+      CHECK(dxgk::D3d9Program::compile_dxbc(ka, ConstByteView(dp.fs.view()), &fsp) == status::kSuccess);
+    }
+    const uint32_t tessProg = make_stage_program(gl, vs, tcs, tes, nullptr, fs);
+    CHECK(gl.program(tessProg) && gl.program(tessProg)->linked);
+    if (gl.program(tessProg) && gl.program(tessProg)->linked) {
+      const ProgramObj* p = gl.program(tessProg);
+      List<TgsiLink> links(a);
+      for (const VaryingLink& l : p->links) links.push_back(TgsiLink{l.vs_slot, l.fs_slot, l.count});
+      DxbcStages st;
+      st.tcs = p->extra[kStageTessControl]->module.get();
+      st.tes = p->extra[kStageTessEval]->module.get();
+      st.patch_vertices = 3;
+      DxbcProgram dp(a);
+      const char* why = nullptr;
+      CHECK(translate_to_dxbc(a, *p->vsm, *p->fsm, st, links.view(), &dp, &why));
+      if (why) printf("tess translate: %s\n", why);
+      CHECK(dp.tcs.size() > 32 && dp.tes.size() > 32);
+      UniquePointer<dxgk::D3d9Program> hsp, dsp;
+      const auto st1 = dxgk::D3d9Program::compile_dxbc(ka, ConstByteView(dp.tcs.view()), &hsp);
+      if (st1 != status::kSuccess) printf("hs compile: %08x line %u\n", st1, dxgk::dxbc_refused_line());
+      CHECK(st1 == status::kSuccess);
+      if (hsp) CHECK(hsp->stage() == graphics::ShaderStage::Hull);
+      const auto st2 = dxgk::D3d9Program::compile_dxbc(ka, ConstByteView(dp.tes.view()), &dsp);
+      if (st2 != status::kSuccess) printf("ds compile: %08x line %u\n", st2, dxgk::dxbc_refused_line());
+      CHECK(st2 == status::kSuccess);
+      if (dsp) CHECK(dsp->stage() == graphics::ShaderStage::Domain);
+    }
+  }
+}
+
+void test_stage_pixels() {
+  const char* vs = "#version 400 core\nin vec2 pos; in vec3 col; out vec3 v;\nvoid main(){ v = col; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+  const char* fs = "#version 400 core\nin vec3 g; out vec4 o;\nvoid main(){ o = vec4(g, 1.0); }\n";
+  const float verts[] = {-1, -1, 1, 0, 0, 1, -1, 0, 1, 0, 1, 1, 0, 0, 1,
+                         -1, -1, 1, 0, 0, 1, 1, 0, 0, 1, -1, 1, 0, 1, 0};
+  const auto setup = [&](GlContext& gl, const char* tcs, const char* tes, const char* gs, uint32_t mode, uint32_t count) {
+    gl.desktop.active = true;
+    const uint32_t prog = make_stage_program(gl, vs, tcs, tes, gs, fs);
+    gl.use_program(prog);
+    const uint32_t buf = gl.create_buffer();
+    gl.bind_buffer(0x8892, buf);
+    gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(verts), sizeof verts), 0, 0x88E4);
+    const int32_t pl = gl.get_attrib_location(prog, "pos"), cl = gl.get_attrib_location(prog, "col");
+    gl.enable_vertex_attrib(static_cast<uint32_t>(pl), true);
+    gl.vertex_attrib_pointer(static_cast<uint32_t>(pl), 2, 0x1406, false, 20, 0, false);
+    gl.enable_vertex_attrib(static_cast<uint32_t>(cl), true);
+    gl.vertex_attrib_pointer(static_cast<uint32_t>(cl), 3, 0x1406, false, 20, 8, false);
+    gl.desktop.patch_vertices = 3;
+    gl.clear_color(0.1f, 0.2f, 0.3f, 1.0f);
+    gl.clear(0x4000 | 0x100);
+    gl.draw_arrays(mode, 0, count, 1);
+    gl.desktop.active = false;
+  };
+  const char* gs = "#version 400 core\nlayout(triangles) in; layout(triangle_strip, max_vertices = 3) out;\nin vec3 v[]; out vec3 g;\n"
+                   "void main(){ for (int i = 0; i < 3; ++i) { gl_Position = vec4(gl_in[i].gl_Position.xy * 0.6 + vec2(0.0, 0.2), 0.0, 1.0); g = v[i] * 0.8 + 0.1; EmitVertex(); } EndPrimitive(); }\n";
+  check_same("geometry stage", 16, [&](GlContext& gl) { setup(gl, nullptr, nullptr, gs, 4, 6); }, true);
+  const char* tcs = "#version 400 core\nlayout(vertices = 3) out;\nin vec3 v[]; out vec3 tv[];\n"
+                    "void main(){ tv[gl_InvocationID] = v[gl_InvocationID]; gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;"
+                    " gl_TessLevelOuter[0] = 2.0; gl_TessLevelOuter[1] = 2.0; gl_TessLevelOuter[2] = 2.0; gl_TessLevelInner[0] = 1.0; }\n";
+  const char* tes = "#version 400 core\nlayout(triangles) in;\nin vec3 tv[]; out vec3 g;\n"
+                    "void main(){ vec3 c = gl_TessCoord; gl_Position = gl_in[0].gl_Position * c.x + gl_in[1].gl_Position * c.y + gl_in[2].gl_Position * c.z; g = tv[0] * 0.5 + c * 0.5; }\n";
+  check_same("tessellation stages", 16, [&](GlContext& gl) { setup(gl, tcs, tes, nullptr, 0xE, 6); }, true);
+}
 }  // namespace
 
 int main() {
@@ -372,6 +479,8 @@ int main() {
   test_texture_sampling();
   test_texel_fetch();
   test_translate_metadata();
+  test_stage_translation();
+  test_stage_pixels();
   test_damaged_containers();
   printf("%d checks, %d failed\n", g_checks, g_failed);
   return g_failed ? 1 : 0;

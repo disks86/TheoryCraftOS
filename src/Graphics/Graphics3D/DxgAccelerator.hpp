@@ -115,13 +115,17 @@ class DxgAccelerator final : public webgl::IAccelerator {
     dxgk::Handle pipeline = 0;
   };
   struct Program {
-    dxgk::Handle vs = 0, fs = 0;
+    dxgk::Handle vs = 0, fs = 0, gs = 0, hs = 0, ds = 0;
     dxgk::ProcessId pid = 0;
     dxgk::Handle device = 0;
     uint32_t attributes = 0, varyings = 0, textures = 0;
-    String vs_tgsi, fs_tgsi;   // (the source, to compile again on the CPU-renderer adapter)
+    uint32_t patch_vertices = 0, control_points = 0;
+    uint32_t gs_max_vertices = 0, gs_invocations = 1;
+    uint8_t gs_input = 2, gs_output = 2;
+    uint8_t tess_domain = 1, tess_partitioning = 0, tess_output = 1;
+    String vs_tgsi, fs_tgsi, gs_tgsi, tcs_tgsi, tes_tgsi;   // (the source, to compile again on the CPU-renderer adapter)
     List<Variant> variants;
-    explicit Program(allocators::IAllocator& a) : vs_tgsi(a), fs_tgsi(a), variants(a) {}
+    explicit Program(allocators::IAllocator& a) : vs_tgsi(a), fs_tgsi(a), gs_tgsi(a), tcs_tgsi(a), tes_tgsi(a), variants(a) {}
   };
   struct Blank {
     dxgk::Handle alloc = 0;
@@ -194,7 +198,7 @@ class DxgAccelerator final : public webgl::IAccelerator {
   bool ensure_fallback_for(const Binding& requested, const char* reason);
   bool migrate_binding(const Binding& old, const Binding& now, const dxgk::AdapterCaps& cpu_caps);
   dxgk::Handle migrate_alloc(dxgk::ProcessId pid, dxgk::Handle old, const dxgk::AllocationDesc& desc);
-  bool compile_program(Program& p, const char* vs, const char* fs);
+  bool compile_program(Program& p, const char* vs, const char* fs, const char* gs, const char* tcs, const char* tes);
 
   template <class F>
   auto with_binding(const Binding& b, F&& f) -> decltype(f(*this)) {

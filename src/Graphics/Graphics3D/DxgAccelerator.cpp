@@ -482,10 +482,11 @@ bool DxgAccelerator::migrate_binding(const Binding& old, const Binding& now, con
     for (const Variant& v : p->variants)
       if (v.pipeline) kernel_.destroy_pipeline(old.pid, v.pipeline);
     p->variants.clear();
-    if (p->vs) kernel_.destroy_shader(old.pid, p->vs);
-    if (p->fs) kernel_.destroy_shader(old.pid, p->fs);
-    p->vs = p->fs = 0;
-    if (!compile_program(*p, p->vs_tgsi.c_str(), p->fs_tgsi.c_str())) return false;
+    for (dxgk::Handle* h : {&p->vs, &p->fs, &p->gs, &p->hs, &p->ds})
+      if (*h) kernel_.destroy_shader(old.pid, *h), *h = 0;
+    if (!compile_program(*p, p->vs_tgsi.c_str(), p->fs_tgsi.c_str(), p->gs_tgsi.empty() ? nullptr : p->gs_tgsi.c_str(),
+                         p->tcs_tgsi.empty() ? nullptr : p->tcs_tgsi.c_str(), p->tes_tgsi.empty() ? nullptr : p->tes_tgsi.c_str()))
+      return false;
   }
   // fences
   for (UniquePointer<Fence>& fp : fences_) {
@@ -588,11 +589,11 @@ webgl::AccelLimits DxgAccelerator::limits_of(const dxgk::AdapterCaps& caps) {
   const uint32_t f = caps.features, f2 = caps.features2;
   l.blend_state = (f & graphics::kFeatureBlendState) != 0;
   l.lines = (f & graphics::kFeatureLines) != 0;
-  l.geometry = false;
-  l.tessellation = false;
+  l.geometry = (f & graphics::kFeatureGeometryShaders) != 0;
+  l.tessellation = (f & graphics::kFeatureTessellation) != 0;
   l.clip_distances = (f & graphics::kFeatureClipDistances) != 0;
   l.float_textures = (f & graphics::kFeatureFloatFormats) != 0;
-  l.control_varyings = 0;
+  l.control_varyings = l.tessellation ? l.varyings : 0;
   l.color_upload = true;
   l.image_colors = (f & graphics::kFeatureMultipleTargets) ? (caps.max_color_targets < 4 ? caps.max_color_targets : 4) : 1;
   if (l.image_colors == 0) l.image_colors = 1;
@@ -723,7 +724,7 @@ uint32_t DxgAccelerator::add_program(UniquePointer<Program>&& p) {
   return static_cast<uint32_t>(programs_.count());
 }
 
-bool DxgAccelerator::compile_program(Program& p, const char* vs_tgsi, const char* fs_tgsi) {
+bool DxgAccelerator::compile_program(Program& p, const char* vs_tgsi, const char* fs_tgsi, const char* gs_tgsi, const char* tcs_tgsi, const char* tes_tgsi) {
   webgl::DxbcLimits dl;
   dl.const_rows = limits_.const_rows;
   dl.attributes = limits_.attributes;
@@ -731,24 +732,40 @@ bool DxgAccelerator::compile_program(Program& p, const char* vs_tgsi, const char
   dl.samplers = limits_.textures;
   dl.colors = limits_.image_colors < 4 ? limits_.image_colors : 4;
   if (dl.colors == 0) dl.colors = 1;
-  ByteBuffer vs(allocator_), fs(allocator_);
+  dl.patch_vertices = p.patch_vertices ? p.patch_vertices : 3;
+  dl.control_points = p.control_points ? p.control_points : dl.patch_vertices;
+  dl.tess_domain = p.tess_domain;
+  dl.tess_partitioning = p.tess_partitioning;
+  dl.tess_output = p.tess_output;
+  ByteBuffer vs(allocator_), fs(allocator_), gs(allocator_), tcs(allocator_), tes(allocator_);
   const char* why = nullptr;
-  if (!webgl::translate_tgsi_to_dxbc(allocator_, StringView(vs_tgsi), &vs, &why, dl, true) || !webgl::translate_tgsi_to_dxbc(allocator_, StringView(fs_tgsi), &fs, &why, dl, true)) {
+  const auto translate = [&](const char* text, ByteBuffer* out) {
+    return webgl::translate_tgsi_to_dxbc(allocator_, StringView(text), out, &why, dl, true);
+  };
+  if (!translate(vs_tgsi, &vs) || !translate(fs_tgsi, &fs) || (gs_tgsi && !translate(gs_tgsi, &gs)) || (tcs_tgsi && !translate(tcs_tgsi, &tcs)) ||
+      (tes_tgsi && !translate(tes_tgsi, &tes))) {
     failure_ = why ? why : "the shader translator refused a shader";
     return false;
   }
   dxgk::ShaderDesc sd;
   sd.kind = dxgk::ShaderKind::Dxbc;
-  sd.stage = graphics::ShaderStage::Vertex;
-  sd.code = vs.view();
   sd.constant_base = 0;
-  if (kernel_.create_shader(active_.pid, active_.device, sd, &p.vs) != dxgk::status::kSuccess || !p.vs) return false;
-  sd.stage = graphics::ShaderStage::Fragment;
-  sd.code = fs.view();
-  if (kernel_.create_shader(active_.pid, active_.device, sd, &p.fs) != dxgk::status::kSuccess || !p.fs) {
-    kernel_.destroy_shader(active_.pid, p.vs);
-    p.vs = 0;
-    return false;
+  struct Stage {
+    graphics::ShaderStage stage;
+    const ByteBuffer* code;
+    dxgk::Handle* handle;
+  } stages[] = {{graphics::ShaderStage::Vertex, &vs, &p.vs}, {graphics::ShaderStage::Fragment, &fs, &p.fs}, {graphics::ShaderStage::Geometry, &gs, &p.gs},
+                {graphics::ShaderStage::Hull, &tcs, &p.hs}, {graphics::ShaderStage::Domain, &tes, &p.ds}};
+  for (const Stage& s : stages) {
+    *s.handle = 0;
+    if (!s.code->size()) continue;
+    sd.stage = s.stage;
+    sd.code = s.code->view();
+    if (kernel_.create_shader(active_.pid, active_.device, sd, s.handle) != dxgk::status::kSuccess || !*s.handle) {
+      for (dxgk::Handle* h : {&p.vs, &p.fs, &p.gs, &p.hs, &p.ds})
+        if (*h) kernel_.destroy_shader(active_.pid, *h), *h = 0;
+      return false;
+    }
   }
   p.pid = active_.pid;
   p.device = active_.device;
@@ -766,10 +783,9 @@ uint32_t DxgAccelerator::create_program(const char* vs_tgsi, const char* fs_tgsi
   p->textures = textures;
   p->vs_tgsi.assign(StringView(vs_tgsi));
   p->fs_tgsi.assign(StringView(fs_tgsi));
-  if (!compile_program(*p, vs_tgsi, fs_tgsi)) return 0;
+  if (!compile_program(*p, vs_tgsi, fs_tgsi, nullptr, nullptr, nullptr)) return 0;
   if (textures && !pipeline_for(*p, webgl::AccelState(), 1)) {
-    kernel_.destroy_shader(p->pid, p->fs);
-    kernel_.destroy_shader(p->pid, p->vs);
+    release_program(*p);
     return 0;
   }
   return add_program(static_cast<UniquePointer<Program>&&>(p));
@@ -777,17 +793,47 @@ uint32_t DxgAccelerator::create_program(const char* vs_tgsi, const char* fs_tgsi
 
 uint32_t DxgAccelerator::create_program_stages(const char* vs_tgsi, const char* fs_tgsi, uint32_t attributes, uint32_t varyings, uint32_t textures,
                                                const webgl::AccelStages& stages) {
-  if (stages.gs || stages.tcs || stages.tes) return 0;
-  return create_program(vs_tgsi, fs_tgsi, attributes, varyings, textures);
+  if (!ok_ || !vs_tgsi || !fs_tgsi || !stages.gs && !stages.tcs && !stages.tes) return create_program(vs_tgsi, fs_tgsi, attributes, varyings, textures);
+  if (attributes > limits_.attributes || varyings > limits_.varyings || textures > limits_.textures) return 0;
+  if (stages.gs && !limits_.geometry) return 0;
+  if ((stages.tcs != nullptr) != (stages.tes != nullptr)) return 0;
+  if (stages.tes && !limits_.tessellation) return 0;
+  if (stages.gs && stages.tes) return 0;      // (the device does not take geometry after tessellation)
+  if (stages.tes && (stages.patch_vertices == 0 || stages.patch_vertices > graphics::kMaxPatchControlPoints)) return 0;
+  kernel::ScopedRecursiveMutex guard(lock_);
+  UniquePointer<Program> p = UniquePointer<Program>::make(allocator_, allocator_);
+  if (!p) return 0;
+  p->attributes = attributes;
+  p->varyings = varyings;
+  p->textures = textures;
+  p->patch_vertices = stages.patch_vertices;
+  p->control_points = stages.tcs_vertices ? stages.tcs_vertices : (stages.tes ? stages.patch_vertices : 0);
+  p->gs_input = stages.gs_input;
+  p->gs_output = stages.gs_output;
+  p->gs_max_vertices = stages.gs_max_vertices;
+  p->gs_invocations = stages.gs_invocations ? stages.gs_invocations : 1;
+  p->tess_domain = stages.tess_domain;
+  p->tess_partitioning = stages.tess_partitioning;
+  p->tess_output = stages.tess_output;
+  p->vs_tgsi.assign(StringView(vs_tgsi));
+  p->fs_tgsi.assign(StringView(fs_tgsi));
+  if (stages.gs) p->gs_tgsi.assign(StringView(stages.gs));
+  if (stages.tcs) p->tcs_tgsi.assign(StringView(stages.tcs));
+  if (stages.tes) p->tes_tgsi.assign(StringView(stages.tes));
+  if (!compile_program(*p, vs_tgsi, fs_tgsi, stages.gs, stages.tcs, stages.tes)) return 0;
+  if (textures && !pipeline_for(*p, webgl::AccelState(), 1)) {
+    release_program(*p);
+    return 0;
+  }
+  return add_program(static_cast<UniquePointer<Program>&&>(p));
 }
 
 void DxgAccelerator::release_program(Program& p) {
   for (Variant& v : p.variants)
     if (v.pipeline) kernel_.destroy_pipeline(p.pid, v.pipeline);
   p.variants.clear();
-  if (p.vs) kernel_.destroy_shader(p.pid, p.vs);
-  if (p.fs) kernel_.destroy_shader(p.pid, p.fs);
-  p.vs = p.fs = 0;
+  for (dxgk::Handle* h : {&p.vs, &p.fs, &p.gs, &p.hs, &p.ds})
+    if (*h) kernel_.destroy_shader(p.pid, *h), *h = 0;
   p.attributes = p.varyings = p.textures = 0;
 }
 
@@ -1502,6 +1548,9 @@ dxgk::Handle DxgAccelerator::pipeline_for(Program& p, const webgl::AccelState& s
   dxgk::PipelineDesc d;
   d.vertex_shader = p.vs;
   d.fragment_shader = p.fs;
+  d.geometry_shader = p.gs;
+  d.hull_shader = p.hs;
+  d.domain_shader = p.ds;
   uint32_t per_vertex = 0, per_instance = 0;
   d.attribute_count = p.attributes;
   if (s.use_streams) {
@@ -1602,7 +1651,18 @@ bool DxgAccelerator::draw_checks(const Program& p, const webgl::AccelState& s, C
     const uint64_t expected = uint64_t{vertex_count} * (p.attributes - instanced) * 16 + uint64_t{s.instances} * instanced * 16;
     if (vertices.size() != expected) return false;
   }
-  if (s.topology > 2 || (s.topology && !limits_.lines)) return false;
+  if (s.topology > 5) return false;
+  if ((s.topology == 1 || s.topology == 2) && !limits_.lines) return false;
+  if (s.topology == 3 && (!limits_.tessellation || !p.hs || !p.ds || s.patch_vertices != p.patch_vertices || !p.patch_vertices || vertex_count % p.patch_vertices)) return false;
+  if ((s.topology == 4 || s.topology == 5) && (!limits_.geometry || !p.gs)) return false;
+  if (p.hs || p.ds) {
+    if (s.topology != 3) return false;
+  } else if (s.topology == 3) return false;
+  if (p.gs && s.topology != 3) {
+    // (a geometry shader takes one primitive shape; the device checks the exact vertices per primitive)
+  }
+  if (s.topology == 4 && p.gs && p.gs_input != 3) return false;      // (GeometryPrimitive::LineAdjacency)
+  if (s.topology == 5 && p.gs && p.gs_input != 4) return false;      // (GeometryPrimitive::TriangleAdjacency)
   if (s.custom_blend && !limits_.blend_state) return false;
   if (s.per_target && !limits_.independent_blend) return false;
   if (s.clip_mask && !limits_.clip_distances) return false;
@@ -1793,7 +1853,13 @@ bool DxgAccelerator::draw_pass(dxgk::Handle color0, const dxgk::Handle* extra_co
       w.draw(vertex_count, state.streams.first);
     }
   } else {
-    w.set_topology(state.topology == 1 ? dxgk::Topology::LineList : state.topology == 2 ? dxgk::Topology::PointList : dxgk::Topology::TriangleList);
+    const dxgk::Topology topo = state.topology == 1 ? dxgk::Topology::LineList
+                                : state.topology == 2 ? dxgk::Topology::PointList
+                                : state.topology == 3 ? dxgk::patch_list(state.patch_vertices)
+                                : state.topology == 4 ? dxgk::Topology::LineListAdjacency
+                                : state.topology == 5 ? dxgk::Topology::TriangleListAdjacency
+                                                      : dxgk::Topology::TriangleList;
+    w.set_topology(topo);
     if (state.instanced || state.instances != 1)
       w.draw_instanced(vertex_count, state.instances ? state.instances : 1);
     else

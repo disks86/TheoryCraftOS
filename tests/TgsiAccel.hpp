@@ -47,7 +47,7 @@ struct TgsiAccel : IAccelerator {
   };
   struct Prog {
     std::string vs, fs, gs, tcs, tes; uint32_t attributes = 0, varyings = 0, textures = 0; bool flat[16] = {}; int position = -1, face = -1; bool depth_out = false, derivatives = false; int depth_reg = 1; AccelStages st;
-    UniquePointer<dxgk::D3d9Program> vsProgram, fsProgram;
+    UniquePointer<dxgk::D3d9Program> vsProgram, fsProgram, gsProgram, tcsProgram, tesProgram;
     Prog() = default;
     Prog(const Prog&) = delete;
     Prog& operator=(const Prog&) = delete;
@@ -204,11 +204,17 @@ struct TgsiAccel : IAccelerator {
     p.depth_out = p.depth_reg >= 0;
     p.derivatives = p.fs.find("DDX") != std::string::npos || p.fs.find("DDY") != std::string::npos || (dxbc && p.fs.find("TXB") != std::string::npos);
     if (dxbc) {
-      if (!p.gs.empty() || !p.tcs.empty() || !p.tes.empty()) { if (getenv("TGSI_TRACE")) printf("dxbc: staged program refused\n"); return 0; }
+      DxbcLimits dl;
+      dl.patch_vertices = p.st.patch_vertices ? p.st.patch_vertices : 3;
+      const int tcsOut = p.tcs.empty() ? 0 : property(p.tcs, "TCS_VERTICES_OUT");
+      dl.control_points = p.st.tcs_vertices ? p.st.tcs_vertices : (tcsOut > 0 ? static_cast<uint32_t>(tcsOut) : dl.patch_vertices);
+      dl.tess_domain = p.st.tess_domain;
+      dl.tess_partitioning = p.st.tess_partitioning;
+      dl.tess_output = p.st.tess_output;
       const auto convert = [&](const std::string& text, UniquePointer<dxgk::D3d9Program>* out) {
         ByteBuffer container(dxbcAllocator);
         const char* why = nullptr;
-        if (!webgl::translate_tgsi_to_dxbc(dxbcAllocator, StringView(text.data(), text.size()), &container, &why)) {
+        if (!webgl::translate_tgsi_to_dxbc(dxbcAllocator, StringView(text.data(), text.size()), &container, &why, dl)) {
           if (getenv("TGSI_TRACE")) printf("dxbc: %s\n", why ? why : "translation refused");
           return false;
         }
@@ -220,6 +226,9 @@ struct TgsiAccel : IAccelerator {
         return true;
       };
       if (!convert(p.vs, &p.vsProgram) || !convert(p.fs, &p.fsProgram)) return 0;
+      if (!p.gs.empty() && !convert(p.gs, &p.gsProgram)) return 0;
+      if (!p.tcs.empty() && !convert(p.tcs, &p.tcsProgram)) return 0;
+      if (!p.tes.empty() && !convert(p.tes, &p.tesProgram)) return 0;
     }
     progs.push_back(std::move(p));
     return static_cast<uint32_t>(progs.size());
@@ -719,6 +728,84 @@ struct TgsiAccel : IAccelerator {
     ++refused;
     return false;
   }
+  // The same two stages run as the DXBC programs through D3d9Program.
+  bool geometry_dxbc(const Prog& p, const float* cf, const uint32_t rows, const Vtx* const* in, uint32_t n, uint32_t primitive_id, std::vector<std::vector<Vtx>>* out) {
+    (void)rows;
+    graphics::GeometryInputData input;
+    input.primitive_id = primitive_id;
+    for (uint32_t v = 0; v < n && v < graphics::kMaxGeometryInputVertices; ++v) {
+      input.position[v] = {in[v]->r[0][0], -in[v]->r[0][1], in[v]->r[0][2], in[v]->r[0][3]};
+      for (uint32_t i = 0; i < graphics::kMaxVaryings; ++i)
+        input.varying[v][i] = {in[v]->r[1 + i][0], in[v]->r[1 + i][1], in[v]->r[1 + i][2], in[v]->r[1 + i][3]};
+    }
+    const uint32_t inst = p.gsProgram->geometry_instances() ? p.gsProgram->geometry_instances() : 1;
+    for (uint32_t k = 0; k < inst; ++k) {
+      input.instance_id = k;
+      graphics::GeometryOutputData go;
+      p.gsProgram->run_geometry(input, reinterpret_cast<const uint8_t*>(cf), &go);
+      std::vector<Vtx> strip;
+      for (uint32_t e = 0; e < go.count; ++e) {
+        if (go.restart[e]) strip.clear();
+        Vtx v;
+        v.r[0][0] = go.vertex[e].position.x; v.r[0][1] = -go.vertex[e].position.y; v.r[0][2] = go.vertex[e].position.z; v.r[0][3] = go.vertex[e].position.w;
+        for (uint32_t i = 0; i < graphics::kMaxVaryings; ++i) {
+          const graphics::Vec4 a = go.vertex[e].varying[i];
+          v.r[1 + i][0] = a.x; v.r[1 + i][1] = a.y; v.r[1 + i][2] = a.z; v.r[1 + i][3] = a.w;
+        }
+        strip.push_back(v);
+        const size_t c = strip.size();
+        switch (p.gsProgram->geometry_output()) {
+          case graphics::GeometryTopology::PointList: out->push_back({v}); break;
+          case graphics::GeometryTopology::LineStrip: if (c >= 2) out->push_back({strip[c - 2], v}); break;
+          default:
+            if (c >= 3) {
+              if ((c - 3) % 2 == 0) out->push_back({strip[c - 3], strip[c - 2], v});
+              else out->push_back({strip[c - 2], strip[c - 3], v});
+            }
+            break;
+        }
+      }
+    }
+    return true;
+  }
+  bool tessellation_dxbc(allocators::IAllocator& alloc, const Prog& p, const float* cf, uint32_t rows, const Vtx* const* in, uint32_t n, uint32_t primitive_id,
+                         std::vector<std::vector<Vtx>>* out) {
+    (void)rows;
+    graphics::HullInputData hin;
+    hin.control_points = n;
+    hin.primitive_id = primitive_id;
+    for (uint32_t v = 0; v < n && v < graphics::kMaxPatchControlPoints; ++v) {
+      hin.position[v] = {in[v]->r[0][0], -in[v]->r[0][1], in[v]->r[0][2], in[v]->r[0][3]};
+      for (uint32_t i = 0; i < graphics::kMaxVaryings; ++i)
+        hin.varying[v][i] = {in[v]->r[1 + i][0], in[v]->r[1 + i][1], in[v]->r[1 + i][2], in[v]->r[1 + i][3]};
+    }
+    graphics::HullOutputData hout;
+    p.tcsProgram->run_hull(hin, reinterpret_cast<const uint8_t*>(cf), &hout);
+    graphics::Tessellator tess(alloc);
+    if (!tess.tessellate(p.tcsProgram->tess_domain(), p.tcsProgram->tess_partitioning(), p.tcsProgram->tess_output(), hout.outer, hout.inner)) return true;
+    std::vector<Vtx> made;
+    const auto domain = p.tcsProgram->tess_domain();
+    for (const graphics::Tessellator::Point& pt : tess.points()) {
+      const float w = domain == graphics::TessDomain::Triangle ? 1.0f - pt.u - pt.v : 0.0f;
+      graphics::ShaderIo io = {};
+      p.tesProgram->run_domain(hout, pt.u, pt.v, w < 0 ? 0.0f : w, reinterpret_cast<const uint8_t*>(cf), &io);
+      Vtx v;
+      v.r[0][0] = io.position.x; v.r[0][1] = -io.position.y; v.r[0][2] = io.position.z; v.r[0][3] = io.position.w;
+      for (uint32_t i = 0; i < graphics::kMaxVaryings; ++i) {
+        const graphics::Vec4 a = io.varying[i];
+        v.r[1 + i][0] = a.x; v.r[1 + i][1] = a.y; v.r[1 + i][2] = a.z; v.r[1 + i][3] = a.w;
+      }
+      made.push_back(v);
+    }
+    const uint32_t per = p.tcsProgram->tess_output() == graphics::TessOutput::Point ? 1 : p.tcsProgram->tess_output() == graphics::TessOutput::Line ? 2 : 3;
+    const ArrayView<const uint16_t> ix = tess.indices();
+    for (uint64_t i = 0; i + per <= ix.size(); i += per) {
+      std::vector<Vtx> prim;
+      for (uint32_t k = 0; k < per; ++k) prim.push_back(made.at(ix[i + k]));
+      out->push_back(prim);
+    }
+    return true;
+  }
   // The geometry stage over one primitive: the primitives it makes (vertex lists of 1, 2 or 3).
   bool geometry(const Prog& p, const float* cf, uint32_t rows, const Vtx* const* in, uint32_t n, uint32_t primitive_id, std::vector<std::vector<Vtx>>* out) {
     static const char* const kOut[] = {"POINTS", "LINE_STRIP", "TRIANGLE_STRIP"};
@@ -901,7 +988,7 @@ struct TgsiAccel : IAccelerator {
         for (uint32_t k = 0; k < per; ++k) in[k] = &vouts[first + k];
         std::vector<std::vector<Vtx>> mid;
         if (!p.tes.empty()) {
-          if (!tessellation(alloc, p, cf, rows, in, per, id, &mid)) return false;
+          if (!(p.tesProgram ? tessellation_dxbc(alloc, p, cf, rows, in, per, id, &mid) : tessellation(alloc, p, cf, rows, in, per, id, &mid))) return false;
         } else {
           std::vector<Vtx> prim;
           for (uint32_t k = 0; k < per; ++k) prim.push_back(*in[k]);
@@ -914,7 +1001,9 @@ struct TgsiAccel : IAccelerator {
         for (size_t q = 0; q < mid.size(); ++q) {
           const Vtx* gin[6];
           for (size_t k = 0; k < mid[q].size() && k < 6; ++k) gin[k] = &mid[q][k];
-          if (!geometry(p, cf, rows, gin, static_cast<uint32_t>(mid[q].size()), p.tes.empty() ? id : gs_id++, &prims)) return false;
+          if (!(p.gsProgram ? geometry_dxbc(p, cf, rows, gin, static_cast<uint32_t>(mid[q].size()), p.tes.empty() ? id : gs_id++, &prims)
+                            : geometry(p, cf, rows, gin, static_cast<uint32_t>(mid[q].size()), p.tes.empty() ? id : gs_id++, &prims)))
+            return false;
         }
       }
     }

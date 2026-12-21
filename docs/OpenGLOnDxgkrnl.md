@@ -205,7 +205,7 @@ The CPU renderer satisfies GL 3.3, so a machine with no usable GPU still gets GL
 
 ### 8. What is deleted at the end
 
-- `WebGlAccelerator`, `GlAccel.cpp` and `IAccelerator`'s GL users, once WebGL in the browser has moved.
+- `WebGlAccelerator`, `GlAccel.cpp` and `IAccelerator`'s GL users, once WebGL in the browser has moved (done for `WebGlAccelerator`; `GlAccel.cpp` remains for selection/feedback and test reference).
   - `IAccelerator` stays only for WebGPU until that moves.
   - `TgsiTranslator.cpp` stays only for WebGPU and `translate_wgsl_to_tgsi`.
 - GL's rasterizer (`Raster.cpp`, `FragmentPipeline`, `GlSampler.cpp` for rasterizing) and GL's CPU geometry and tessellation stages.
@@ -268,8 +268,16 @@ Each phase is one change that builds, passes the existing GL tests, and leaves G
      be locked, so its new allocation starts empty), and logs the reason through `webgl::set_fallback_log`. `GlContext` asks for the switch when the hardware
      adapter refuses a shader, stage or draw. Browser WebGL contexts and the 3D Test's context open a reserved kernel-client process and bind a Dxgkrnl
      device and OpenGL context on the installed accelerator through `IAccelerator::bind_kernel_client`.
-   - Remaining for this phase: `DxbcTranslator` geometry and tessellation stages on the CPU-renderer adapter, then the deletion in section 8
-     (`GlAccel.cpp`, `WebGlAccelerator`, the GL rasterizer and CPU stage machines, and the private `NtTcosOpenGl` path).
+   - Implemented: `DxbcTranslator` maps geometry, hull and domain stages (including the device's +Y-down position convention), `DxgAccelerator`
+     compiles and binds all five stages and accepts patch and adjacency topologies, and `WebGlAccelerator` is removed; `main.cpp` installs
+     `DxgAccelerator` on the display adapter (else the first adapter). A production GL draw no longer falls back per draw to the CPU rasterizer:
+     a refusal moves the context once to the CPU-renderer adapter. The host tests compile the old CPU rasterizer only as their reference
+     (`TCOS_TEST_GL_CPU_REFERENCE`). Hull shaders that read control outputs across invocations or write user patch outputs from several invocations are
+     refused by the translator (they need cross-invocation storage DXBC hull stages do not have). The private `NtTcosOpenGl` path was already absent
+     (`WindowsGl.cpp` uses D3DKMT and `GlService`).
+   - Remaining source deletion: `GlAccel.cpp`, `GlStages.cpp`, `FragmentPipeline` and `GlSampler.cpp` are still compiled because selection and
+     transform feedback use the stage machines and because `Raster.cpp` and `GlSampler.cpp` are shared with WebGPU and the test reference;
+     removing them waits on the WebGPU move and the remaining test-reference users.
 
 ## Testing
 

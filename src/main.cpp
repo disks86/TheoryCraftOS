@@ -124,7 +124,6 @@
 #include "VideoEditor/Export.hpp"
 #endif
 #include "Graphics/Graphics3D/DxgAccelerator.hpp"
-#include "Graphics/Graphics3D/WebGlAccelerator.hpp"
 #include "Graphics/GraphicsPool.hpp"
 #include "Graphics/SystemDxg.hpp"
 #include "Process/Win32k/Win32kWindowPictures.hpp"
@@ -1612,22 +1611,23 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   if (dxg_fallbacks) Entry(Level::Warning, "Direct3D").dec(dxg_fallbacks).text(" GPU(s) failed the Direct3D self-test and use the CPU renderer");
   if (dxg_fallbacks)
     Entry(Level::Warning, "Direct3D").text("self-test: ").text(dxg_why.picture_wrong ? "the picture is wrong" : dxg_why.step).text(" status ").hex(static_cast<uint32_t>(dxg_why.status));
-  // WebGL and WebGPU draw on the 3D hardware when there is some (and on the CPU rasterizer in src/WebGl when there is not, or for a draw the hardware cannot do).
-  // The display GPU's GL work goes through its Dxgkrnl adapter (DxgAccelerator, docs/OpenGLOnDxgkrnl.md); without one, WebGlAccelerator drives the device directly.
-  graphics::WebGlAccelerator web_accelerator(system_graphics.device(), shared_allocator);
+  // The GL work goes through a Dxgkrnl adapter (DxgAccelerator, docs/OpenGLOnDxgkrnl.md): the display GPU's when it has one, else the CPU-renderer adapter.
   UniquePointer<graphics::DxgAccelerator> dxg_accelerator;
   webgl::IAccelerator* installed_accelerator = nullptr;
-  if (system_graphics.accelerated()) {
+  {
+    uint32_t chosen = dxgk::kInvalidIndex;
     for (uint32_t i = 0; i < dxg_kernel.adapter_count(); ++i) {
       dxgk::Adapter* a = dxg_kernel.adapter(i);
-      if (!a || &a->device() != &system_graphics.device()) continue;
-      dxg_accelerator = UniquePointer<graphics::DxgAccelerator>::make(shared_allocator, dxg_kernel, i, shared_allocator);
+      if (!a) continue;
+      if (&a->device() == &system_graphics.device()) { chosen = i; break; }
+      if (chosen == dxgk::kInvalidIndex) chosen = i;
+    }
+    if (chosen != dxgk::kInvalidIndex) {
+      dxg_accelerator = UniquePointer<graphics::DxgAccelerator>::make(shared_allocator, dxg_kernel, chosen, shared_allocator);
       if (dxg_accelerator && dxg_accelerator->ok()) installed_accelerator = dxg_accelerator.get();
       else dxg_accelerator.reset();
-      break;
     }
-    if (!installed_accelerator) installed_accelerator = &web_accelerator;
-    webgl::set_accelerator(installed_accelerator);
+    if (installed_accelerator) webgl::set_accelerator(installed_accelerator);
   }
   // What the GL contexts' hardware path (GLSL -> TGSI) draws on this GPU, against their CPU rasterizer (webgl::run_accel_conformance): the verdicts are in the log.
   if (installed_accelerator) kernel::run_on_large_stack([&] {

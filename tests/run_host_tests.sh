@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 out=${TMPDIR:-/tmp}/tcos-host-tests
 mkdir -p "$out"
 cxx=${CXX:-g++}
-flags="-std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -I src -Wall -Wextra -Wno-unused-parameter -Wno-misleading-indentation -Wno-unused-variable"
+flags="-std=c++20 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -DTCOS_TEST_GL_CPU_REFERENCE -I src -Wall -Wextra -Wno-unused-parameter -Wno-misleading-indentation -Wno-unused-variable"
 
 # The JIT the browser's two virtual machines run generated code with (src/Wasm/WasmJit.cpp, src/Script/VmJit.cpp): everything of src/Jit that does not need page tables.
 jit_rt="src/Jit/CodeCache.cpp src/Jit/CodeMemory.cpp src/Jit/JitCompiler.cpp src/Jit/JitRuntime.cpp src/Jit/KernelJit.cpp src/Jit/Backend/*.cpp src/Jit/Emitter/*.cpp src/Jit/Ir/*.cpp"
@@ -85,7 +85,7 @@ h264_enc="src/Hardware/VideoCodec/Software/H264Encoder.cpp src/Hardware/VideoCod
 gl_kernel="$(ls src/OpenGl/*.cpp | grep -v WindowsGl) src/OpenGl/generated/GlApiVariants.cpp"
 # The Dxgkrnl shader interpreter (D3d9Program::compile_dxbc, run_vertex_ex, run_fragment_ex) and the TGSI reader the DXBC translator uses, for the tests that run
 # translated shaders through tests/TgsiAccel.hpp with dxbc = true.
-dxbc_host="src/Kernel/Dxgkrnl/*.cpp src/Hardware/VideoCodec/Dxva/*.cpp src/Hardware/VideoCodec/VideoProcess.cpp src/Hardware/VideoCodec/Software/*.cpp src/Hardware/VideoCodec/ColorConvert.cpp src/Hardware/VideoCodec/VideoFrameBuffer.cpp src/Hardware/VideoCodec/VideoTypes.cpp src/Crypto/Crypto.cpp src/Graphics/Graphics3D/BuiltinShaders.cpp src/Graphics/Graphics3D/Software/*.cpp src/Graphics/Graphics2D/Software/*.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Graphics/Graphics3D/Venus/TgsiText.cpp src/Graphics/Graphics3D/WebGlAccelerator.cpp"
+dxbc_host="src/Kernel/Dxgkrnl/*.cpp src/Hardware/VideoCodec/Dxva/*.cpp src/Hardware/VideoCodec/VideoProcess.cpp src/Hardware/VideoCodec/Software/*.cpp src/Hardware/VideoCodec/ColorConvert.cpp src/Hardware/VideoCodec/VideoFrameBuffer.cpp src/Hardware/VideoCodec/VideoTypes.cpp src/Crypto/Crypto.cpp src/Graphics/Graphics3D/BuiltinShaders.cpp src/Graphics/Graphics3D/Software/*.cpp src/Graphics/Graphics2D/Software/*.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp src/Graphics/Graphics3D/Venus/TgsiText.cpp"
 # The App Manager (src/Desktop/AppManager.cpp, in src/Desktop/*.cpp) and what it stands on: AppMan's catalog and installer, the AppImage readers and the shell.
 appman_src="src/Msi/MsiDatabase.cpp src/Msi/MsiExpression.cpp src/Msi/MsiInstaller.cpp src/Desktop/AppMan/AppManCatalog.cpp src/Desktop/AppMan/AppManInstaller.cpp src/Desktop/AppMan/InstallFiles.cpp src/Desktop/AppMan/SqliteReader.cpp src/Desktop/AppMan/WingetCatalog.cpp src/Desktop/AppMan/WingetInstaller.cpp src/Desktop/AppMan/Yaml.cpp src/Program/AppRunScript.cpp src/Program/ShellTools.cpp src/Program/AppImageLaunch.cpp \
             src/FileSystem/Squash/*.cpp src/FileSystem/Dwarfs/*.cpp src/FileSystem/Iso/*.cpp src/FileSystem/Mount/GraftFileSystem.cpp src/Process/ProgramEnvironment.cpp"      # (the decoders come with $media)
@@ -622,7 +622,7 @@ for t in "${WANTED[@]}"; do
                    src/Graphics/Graphics3D/BuiltinShaders.cpp src/Graphics/Graphics3D/Software/*.cpp src/Graphics/Graphics2D/Software/*.cpp ;;
     VenusHostTest) build_and_run VenusHostTest tests/VenusHostTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Math/FloatMath.cpp src/Graphics/Graphics3D/Venus/TgsiText.cpp src/Graphics/Graphics3D/Venus/TgsiSpirv.cpp src/Graphics/Graphics3D/Venus/Spirv.cpp \
                    src/Graphics/Graphics3D/Venus/VenusContext.cpp src/Graphics/Graphics3D/Venus/VenusDevice.cpp src/Graphics/Graphics3D/Venus/VenusPipeline.cpp src/Graphics/Graphics3D/Venus/VenusSubmit.cpp \
-                   src/Graphics/Graphics3D/WebGlAccelerator.cpp src/WebGl/*.cpp src/Kernel/Dxgkrnl/*.cpp src/Hardware/VideoCodec/Dxva/*.cpp src/Hardware/VideoCodec/VideoProcess.cpp src/Hardware/VideoCodec/Software/*.cpp src/Hardware/VideoCodec/ColorConvert.cpp src/Hardware/VideoCodec/VideoFrameBuffer.cpp src/Hardware/VideoCodec/VideoTypes.cpp src/Crypto/Crypto.cpp \
+                   src/WebGl/*.cpp src/Kernel/Dxgkrnl/*.cpp src/Hardware/VideoCodec/Dxva/*.cpp src/Hardware/VideoCodec/VideoProcess.cpp src/Hardware/VideoCodec/Software/*.cpp src/Hardware/VideoCodec/ColorConvert.cpp src/Hardware/VideoCodec/VideoFrameBuffer.cpp src/Hardware/VideoCodec/VideoTypes.cpp src/Crypto/Crypto.cpp \
                    src/Graphics/Graphics3D/BuiltinShaders.cpp src/Graphics/Graphics3D/Software/*.cpp src/Graphics/Graphics2D/Software/*.cpp src/Hardware/GraphicsProcessingUnit/Font8x16.cpp -ldl
                    DXGK_SLICES=1 "$out/VenusHostTest" ;;      # (again, with every command stream run in slices: a pass ended and opened again on this device)
     TgsiSpirvTest) build_and_run TgsiSpirvTest tests/TgsiSpirvTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp src/Math/FloatMath.cpp src/Graphics/Graphics3D/Venus/TgsiText.cpp src/Graphics/Graphics3D/Venus/TgsiSpirv.cpp src/Graphics/Graphics3D/Venus/Spirv.cpp \
