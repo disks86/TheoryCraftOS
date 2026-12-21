@@ -687,6 +687,7 @@ class Gen {
   List<StageVar> stage_vars_;
   int32_t clip_row_ = -1;        // the user clip planes' first CONST row (write_clip_distances)
   int32_t invocation_gi_ = -1;   // a control stage's gl_InvocationID (always in a variable: its outputs are written by it)
+  bool barrier_seen_ = false;    // a control stage has reached barrier()
   uint32_t ntemp_ = 0;
   uint32_t inst_ = 0;
   List<Var> locals_;
@@ -1902,6 +1903,7 @@ bool Gen::builtin(const Node& n, Val* out) {
       if (!control_end() || !mark_unwritten()) return false;      // (what it wrote is in the output registers now, which the reads take)
       begin_inst("BARRIER");
       end_inst();
+      barrier_seen_ = true;
       *out = Val();
       return true;
     default: break;
@@ -4542,6 +4544,8 @@ bool Gen::own_point(const Node& index, int32_t* inner_index) {
 
 // gl_out[j].x / x[j] of a control stage, j not its own invocation: OUT[k][r] of control point k (what invocation k put out at its last barrier()), chosen by j.
 bool Gen::control_read(const Node& index, Val* out) {
+  // (before barrier(), a read of an output through a variable can name this invocation's own output: put it out first)
+  if (!barrier_seen_ && !control_end()) return false;
   const int32_t gi = m_.nodes[static_cast<uint64_t>(index.a)].ival;
   const Global& g = *m_.globals[static_cast<uint64_t>(gi)];
   if (g.inner && (index.flags & kPartialIndex)) [[unlikely]] return fail("an array of arrays of another invocation as a whole");

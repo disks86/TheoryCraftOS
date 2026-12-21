@@ -471,8 +471,56 @@ void test_hull_refusals() {
     if (why && strcmp(why, expected) != 0) printf("hull refusal: %s\n", why);
     CHECK(why != nullptr && strcmp(why, expected) == 0);
   };
-  refused(tcsReadsOut, tesNoPatch, "a control shader reading its output registers is not supported");
+  refused(tcsReadsOut, tesNoPatch, "a control shader reading output registers across invocations after barrier() is not supported");
   refused(tcsPatchEach, tes, "patch outputs written by control shader invocations are not supported");
+  // Focused TGSI cases: an own output read before barrier() uses the shadow temporary; after barrier() the refusal stays.
+  {
+    HostAllocator ta;
+    const char* beforeBarrier = "TESS_CTRL\nPROPERTY TCS_VERTICES_OUT 3\nDCL SV[0], INVOCATIONID\n"
+                                "DCL IN[][0], POSITION\nDCL IN[][1], GENERIC[0]\n"
+                                "DCL OUT[][0], POSITION\nDCL OUT[][1], GENERIC[0]\n"
+                                "DCL OUT[2], TESSOUTER\nDCL OUT[3], TESSINNER\n"
+                                "DCL TEMP[0..1]\nIMM[0] UINT32 {0, 1, 2, 0}\nIMM[1] FLT32 {2.0, 1.0, 0.0, 0.0}\n"
+                                "  0: USEQ TEMP[0].x, SV[0].xxxx, IMM[0].xxxx\n"
+                                "  1: UIF TEMP[0].xxxx\n"
+                                "  2: MOV OUT[0][0], IN[0][0]\n"
+                                "  3: MOV OUT[0][1], IN[0][1]\n"
+                                "  4: ENDIF\n"
+                                "  5: MOV TEMP[1], OUT[0][1]\n"
+                                "  6: MOV OUT[2].xyz, IMM[1].xxxx\n"
+                                "  7: MOV OUT[3].x, IMM[1].yyyy\n"
+                                "  8: END\n";
+    ByteBuffer hs(ta);
+    const char* why = nullptr;
+    DxbcLimits lim;
+    CHECK(translate_tgsi_to_dxbc(ta, StringView(beforeBarrier), &hs, &why, lim, true));
+    if (why) printf("hull before-barrier translate: %s\n", why);
+    CHECK(hs.size() > 32);
+    UniquePointer<dxgk::D3d9Program> program;
+    const auto st = dxgk::D3d9Program::compile_dxbc(ta, ConstByteView(hs.view()), &program);
+    if (st != status::kSuccess) printf("hull before-barrier compile: %08x line %u\n", st, dxgk::dxbc_refused_line());
+    CHECK(st == status::kSuccess);
+    if (program) CHECK(program->stage() == graphics::ShaderStage::Hull);
+    const char* afterBarrier = "TESS_CTRL\nPROPERTY TCS_VERTICES_OUT 3\nDCL SV[0], INVOCATIONID\n"
+                               "DCL IN[][0], POSITION\nDCL IN[][1], GENERIC[0]\n"
+                               "DCL OUT[][0], POSITION\nDCL OUT[][1], GENERIC[0]\n"
+                               "DCL OUT[2], TESSOUTER\nDCL OUT[3], TESSINNER\n"
+                               "DCL TEMP[0..1]\nIMM[0] UINT32 {0, 1, 2, 0}\nIMM[1] FLT32 {2.0, 1.0, 0.0, 0.0}\n"
+                               "  0: USEQ TEMP[0].x, SV[0].xxxx, IMM[0].xxxx\n"
+                               "  1: UIF TEMP[0].xxxx\n"
+                               "  2: MOV OUT[0][0], IN[0][0]\n"
+                               "  3: MOV OUT[0][1], IN[0][1]\n"
+                               "  4: ENDIF\n"
+                               "  5: BARRIER\n"
+                               "  6: MOV TEMP[1], OUT[1][1]\n"
+                               "  7: MOV OUT[2].xyz, IMM[1].xxxx\n"
+                               "  8: MOV OUT[3].x, IMM[1].yyyy\n"
+                               "  9: END\n";
+    ByteBuffer after(ta);
+    why = nullptr;
+    CHECK(!translate_tgsi_to_dxbc(ta, StringView(afterBarrier), &after, &why, lim, true));
+    CHECK(why != nullptr && strcmp(why, "a control shader reading output registers across invocations after barrier() is not supported") == 0);
+  }
 }
 
 void test_stage_pixels() {
@@ -507,6 +555,12 @@ void test_stage_pixels() {
   const char* tes = "#version 400 core\nlayout(triangles) in;\nin vec3 tv[]; out vec3 g;\n"
                     "void main(){ vec3 c = gl_TessCoord; gl_Position = gl_in[0].gl_Position * c.x + gl_in[1].gl_Position * c.y + gl_in[2].gl_Position * c.z; g = tv[0] * 0.5 + c * 0.5; }\n";
   check_same("tessellation stages", 16, [&](GlContext& gl) { setup(gl, tcs, tes, nullptr, 0xE, 6); }, true);
+  const char* tcsOwn = "#version 400 core\nlayout(vertices = 3) out;\nin vec3 v[]; out vec3 tv[];\n"
+                       "void main(){ tv[gl_InvocationID] = v[gl_InvocationID]; int me = int(gl_InvocationID); vec3 own = tv[me];"
+                       "  tv[gl_InvocationID] = own * 0.4 + v[gl_InvocationID].gbr * 0.6;"
+                       "  gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position;"
+                       "  gl_TessLevelOuter[0] = 2.0; gl_TessLevelOuter[1] = 2.0; gl_TessLevelOuter[2] = 2.0; gl_TessLevelInner[0] = 1.0; }\n";
+  check_same("tessellation own output before barrier", 16, [&](GlContext& gl) { setup(gl, tcsOwn, tes, nullptr, 0xE, 6); }, true);
 }
 }  // namespace
 

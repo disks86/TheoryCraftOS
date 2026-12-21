@@ -272,8 +272,9 @@ Each phase is one change that builds, passes the existing GL tests, and leaves G
      compiles and binds all five stages and accepts patch and adjacency topologies, and `WebGlAccelerator` is removed; `main.cpp` installs
      `DxgAccelerator` on the display adapter (else the first adapter). A production GL draw no longer falls back per draw to the CPU rasterizer:
      a refusal moves the context once to the CPU-renderer adapter. The host tests compile the old CPU rasterizer only as their reference
-     (`TCOS_TEST_GL_CPU_REFERENCE`). Hull shaders that read control outputs across invocations or write user patch outputs from several invocations are
-     refused by the translator (they need cross-invocation storage DXBC hull stages do not have). The exact refusal reason is carried in
+     (`TCOS_TEST_GL_CPU_REFERENCE`). Hull shaders that read their own control outputs before `barrier()` use the DXBC hull shadow temporaries;
+     reads of output registers after `barrier()` (cross-invocation reads) and user patch outputs written from several invocations are refused by the
+     translator (they need cross-invocation storage DXBC hull stages do not have). The exact refusal reason is carried in
      `DxgAccelerator::last_failure()` (with its stage), into the context's `last_refusal` and fallback log, and into `accelerator_log()`; the
      conformance scenes and host tests check the hull refusal reasons and that a refusal on the CPU-renderer adapter does not switch again. The private `NtTcosOpenGl` path was already absent
      (`WindowsGl.cpp` uses D3DKMT and `GlService`).

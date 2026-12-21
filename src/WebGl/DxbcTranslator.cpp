@@ -869,8 +869,15 @@ class Converter {
     }
     if (o.file == File::Out) {
       if (!hull_) return fail("an output register read outside a control shader");
-      // (a control point output read back can name another invocation after barrier(): DXBC's control point phase runs one invocation at a time)
-      return fail("a control shader reading its output registers is not supported");
+      // (before barrier(), a control shader reads its own outputs from the shadow temporaries; after barrier() an output
+      // read can name what another invocation wrote, which DXBC's control point phase cannot do)
+      if (hullBarrierSeen_) return fail("a control shader reading output registers across invocations after barrier() is not supported");
+      if (o.index.indirect || o.index.value < 0 || static_cast<uint32_t>(o.index.value) >= 64) return fail("an indirect control output read");
+      const uint32_t shadow = o.two_dimensional ? hull2dShadow_[static_cast<uint32_t>(o.index.value)] : hull1dShadow_[static_cast<uint32_t>(o.index.value)];
+      if (shadow == kNoReg) return fail("a control output without its shadow");
+      s->type = kOpTemp;
+      s->index = shadow;
+      return true;
     }
     if (o.file == File::Sv) {
       if (vertex_) {
@@ -1091,6 +1098,7 @@ class Converter {
     // Control point phase: the shader runs for each control point. 2D writes go to the output registers, and every
     // output is copied into its shadow temporary for reads in the same invocation.
     hullFork_ = false;
+    hullBarrierSeen_ = false;
     bool ended = false;
     begin(kDclHsControlPointPhase);
     end();
@@ -1104,9 +1112,11 @@ class Converter {
       begin(kDclRet);
       end();
     }
-    // Fork phase: patch constants run once (as invocation 0). Per-control-point writes are dropped; patch outputs are
-    // collected in shadow temporaries, then copied into the DXBC patch output registers and tessellation factors.
+    // Fork phase: patch constants run once (as invocation 0). Per-control-point writes stay in the shadow temporaries (not the
+    // DXBC output registers); patch outputs are collected in shadow temporaries, then copied into the DXBC patch output registers
+    // and tessellation factors.
     hullFork_ = true;
+    hullBarrierSeen_ = false;
     ended = false;
     begin(kDclHsForkPhase);
     end();
@@ -1236,6 +1246,7 @@ class Converter {
     }
     if (ins.op == Op::Barrier) {
       if (!hull_) return fail("BARRIER outside a control shader");
+      hullBarrierSeen_ = true;
       return true;
     }
     if (ins.op == Op::End || ins.op == Op::Ret) {
@@ -1283,16 +1294,11 @@ class Converter {
         const uint32_t reg = static_cast<uint32_t>(d.index.value);
         if (reg >= 64) return fail("a control output register");
         if (d.two_dimensional) {
-          if (hullFork_) {
-            dstOut = false;
-            dstTemp = scr();
-          } else {
-            if (hull2dShadow_[reg] == kNoReg) return fail("a control output without its shadow");
-            hull2dWrite = true;
-            hull2dReg = reg;
-            dstOut = false;
-            dstTemp = scr();
-          }
+          if (hull2dShadow_[reg] == kNoReg) return fail("a control output without its shadow");
+          hull2dWrite = true;
+          hull2dReg = reg;
+          dstOut = false;
+          dstTemp = scr();
         } else {
           if (hull1dShadow_[reg] == kNoReg) return fail("a patch output without its shadow");
           dstOut = false;
@@ -1334,7 +1340,13 @@ class Converter {
       v.type = kOpTemp;
       v.index = dstTemp;
       memcpy(v.sw, kIdentity, 4);
-      if (flipY_ && hull2dReg == 0) {
+      if (hullFork_) {
+        // (the fork phase runs once as invocation 0: keep its control point outputs in the shadows for reads before barrier())
+        begin(kDclMov);
+        wdst_temp(hull2dShadow_[hull2dReg], mask);
+        wsrc(v);
+        end();
+      } else if (flipY_ && hull2dReg == 0) {
         begin(kDclMov);
         wdst_temp(hull2dShadow_[0], mask);
         wsrc(v);
@@ -1983,6 +1995,7 @@ class Converter {
   const DxbcLimits& limits_;
   bool vertex_, fragment_, geometry_, hull_, domain_;
   bool hullFork_ = false;
+  bool hullBarrierSeen_ = false;
   bool hullUsesInvocationId_ = false, hullWritesPatch_ = false;
   bool flipY_ = false;
   const char* why_ = nullptr;

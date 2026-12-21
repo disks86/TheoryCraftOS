@@ -406,7 +406,7 @@ void test_transfers() {
       CHECK(seen.quads_why && strcmp(seen.quads_why, "patch outputs written by control shader invocations are not supported") == 0);
       CHECK(seen.eval_alone_why && strcmp(seen.eval_alone_why, "patch outputs written by control shader invocations are not supported") == 0);
       CHECK(seen.barrier_why && strcmp(seen.barrier_why, "patch outputs written by control shader invocations are not supported") == 0);
-      CHECK(seen.arrays_why && strcmp(seen.arrays_why, "a control shader reading its output registers is not supported") == 0);
+      CHECK(seen.arrays_why && strcmp(seen.arrays_why, "a control shader reading output registers across invocations after barrier() is not supported") == 0);
       CHECK(seen.patch_each_why && strcmp(seen.patch_each_why, "patch outputs written by control shader invocations are not supported") == 0);
       CHECK(seen.tess_geometry_why && strcmp(seen.tess_geometry_why, "geometry after tessellation is not supported by the device") == 0);
       printf("DxgAccelerator: %d conformance scene(s), %d on the CPU, %u wrong\n", seen.scenes, seen.not_taken, wrong);
