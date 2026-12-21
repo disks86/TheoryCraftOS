@@ -787,6 +787,7 @@ void GlContext::renderbuffer_storage(uint32_t internal, uint32_t w, uint32_t h, 
   rb->image.ss = ss;
   rb->internal = internal;
   rb->samples = samples;
+  hw_resident_image(rb->image);
 }
 
 bool GlContext::get_renderbuffer_parameter(uint32_t pname, double* out) {

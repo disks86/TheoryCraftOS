@@ -8,6 +8,7 @@
 #include "Graphics/Graphics3D/Software/SoftwareDevice.hpp"
 #include "Kernel/Dxgkrnl/DxgKernel.hpp"
 #include "WebGl/AccelConformance.hpp"
+#include "WebGl/GlContext.hpp"
 
 using namespace dxgk;
 
@@ -233,10 +234,92 @@ void test_transfers() {
   CHECK(a.live == 0);
 }
 
+uint32_t make_program(webgl::GlContext& gl, const char* vs, const char* fs) {
+  const uint32_t v = gl.create_shader(0x8B31), f = gl.create_shader(0x8B30), p = gl.create_program();
+  gl.shader_source(v, vs);
+  gl.compile_shader(v);
+  gl.shader_source(f, fs);
+  gl.compile_shader(f);
+  gl.attach_shader(p, v);
+  gl.attach_shader(p, f);
+  gl.link_program(p);
+  return p;
+}
+
+uint32_t pixel(webgl::GlContext& gl, int x, int y) {
+  uint8_t px[4] = {};
+  gl.read_pixels(x, y, 1, 1, 0x1908, 0x1401, ByteView(px, 4));
+  return (uint32_t{px[3]} << 24) | (uint32_t{px[0]} << 16) | (uint32_t{px[1]} << 8) | px[2];
+}
+
+// Phase 5: GL buffer objects are device allocations; a draw binds them in place and records into the context's stream (no CPU vertex assembly).
+void test_resident_streams() {
+  HostAllocator a;
+  {
+    FakeScreen screen(8, 6);
+    graphics::SoftwareDevice device(a, &screen);
+    dxgk::Kernel kernel(a);
+    AdapterConfig cfg;
+    cfg.local_memory_budget = 64ull << 20;
+    cfg.display = &screen;
+    const uint32_t index = kernel.add_adapter(device, cfg);
+    CHECK(index != dxgk::kInvalidIndex);
+    if (index == dxgk::kInvalidIndex) return;
+    {
+      graphics::DxgAccelerator acc(kernel, index, a);
+      CHECK(acc.ok());
+      if (!acc.ok()) return;
+      CHECK(acc.limits().resident_buffers);
+      webgl::set_accelerator(&acc);
+      {
+        webgl::GlContext::Attributes attrs;
+        attrs.antialias = false;
+        webgl::GlContext gl(a, false, 64, 64, attrs);
+        CHECK(gl.valid());
+        const char* vs = "attribute vec2 pos; attribute vec3 col; varying vec3 vcol; void main() { vcol = col; gl_Position = vec4(pos, 0.0, 1.0); }";
+        const char* fs = "precision mediump float; varying vec3 vcol; void main() { gl_FragColor = vec4(vcol, 1.0); }";
+        const uint32_t prog = make_program(gl, vs, fs);
+        double linked = 0;
+        gl.program_status(prog, 0x8B82, &linked);
+        CHECK(linked != 0);
+        gl.use_program(prog);
+        gl.clear_color(0, 0, 0, 1);
+        gl.clear(0x4000);
+        const float verts[] = {-1, -1, 1, 0, 0, 1, -1, 1, 0, 0, -1, 1, 1, 0, 0};
+        const uint32_t vb = gl.create_buffer();
+        gl.bind_buffer(0x8892, vb);
+        gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(verts), sizeof verts), 0, 0x88E4);
+        const int32_t pl = gl.get_attrib_location(prog, "pos"), cl = gl.get_attrib_location(prog, "col");
+        CHECK(pl >= 0 && cl >= 0);
+        gl.enable_vertex_attrib(static_cast<uint32_t>(pl), true);
+        gl.vertex_attrib_pointer(static_cast<uint32_t>(pl), 2, 0x1406, false, 20, 0, false);
+        gl.enable_vertex_attrib(static_cast<uint32_t>(cl), true);
+        gl.vertex_attrib_pointer(static_cast<uint32_t>(cl), 3, 0x1406, false, 20, 8, false);
+        gl.draw_arrays(4, 0, 3, 1);
+        CHECK(gl.get_error() == 0);
+        CHECK(gl.hardware_stats().gpu_draws > 0);
+        CHECK(gl.hardware_stats().vertex_layouts == 0);      // (no CPU assembly: drawn from the resident GL buffer)
+        CHECK(pixel(gl, 10, 10) == 0xFFFF0000u);
+        CHECK(pixel(gl, 55, 55) == 0xFF000000u);
+        // Buffer update: new bytes are written to the allocation before the next draw.
+        const float red[] = {-1, -1, 0, 1, 0, 1, -1, 0, 1, 0, -1, 1, 0, 1, 0};
+        gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(red), sizeof red), 0, 0x88E4);
+        gl.draw_arrays(4, 0, 3, 1);
+        CHECK(gl.get_error() == 0);
+        CHECK(pixel(gl, 10, 10) == 0xFF00FF00u);      // (the update reached the device allocation)
+        CHECK(pixel(gl, 2, 60) == 0xFF00FF00u);
+      }
+      webgl::set_accelerator(nullptr);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 }  // namespace
 
 int main() {
   test_transfers();
+  test_resident_streams();
   if (g_failed) {
     printf("%d check(s) failed\n", g_failed);
     return 1;

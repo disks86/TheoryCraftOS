@@ -21,6 +21,7 @@
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
 #include "Kernel/Sync.hpp"
+#include "Network/RcuSocketTable.hpp"
 #include "ObjectContainer/List.hpp"
 #include "OpenGl/GlApi.hpp"
 #include "OpenGl/GlSurface.hpp"
@@ -121,6 +122,7 @@ class GlService {
     Surface* surface(uint64_t window);
   };
   SharedPointer<Process> process(uint64_t pid, bool create);
+  static uint32_t process_hash(uint64_t pid) { return static_cast<uint32_t>(pid) * 2654435761u ^ static_cast<uint32_t>(pid >> 32); }
   Surface* surface_for(Process& p, const SurfaceRequest& request);
   static void sync_hardware(Process& p, GlSurface* surface);
   static SharedPointer<graphics::ShownPicture> show_hardware(Process& p, GlSurface* surface);
@@ -130,8 +132,8 @@ class GlService {
   allocators::IAllocator& a_;
   ReportFunction report_ = nullptr;
   uint64_t memory_budget_ = 0;
-  kernel::Mutex lock_;      // the list of processes only
-  List<SharedPointer<Process>> processes_;
+  kernel::Mutex lock_;      // writers of the process table only
+  network::RcuSocketTable<Process, 16> processes_;
 };
 
 void set_system_gl(GlService* service);

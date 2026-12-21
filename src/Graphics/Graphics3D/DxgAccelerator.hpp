@@ -3,6 +3,7 @@
 
 #include "Graphics/Graphics3D/IGraphicsDevice.hpp"
 #include "Kernel/Dxgkrnl/DxgKernel.hpp"
+#include "Kernel/Dxgkrnl/CommandStream.hpp"
 #include "Kernel/Sync.hpp"
 #include "ObjectContainer/List.hpp"
 #include "Utility/UniquePointer.hpp"
@@ -48,6 +49,10 @@ class DxgAccelerator final : public webgl::IAccelerator {
   bool clear_images(const webgl::AccelAttachments& a, bool color, const float rgba[4], bool depth, float depth_value) override;
   bool draw_images(const webgl::AccelAttachments& a, uint32_t program, const webgl::AccelState& state, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants) override;
   const char* last_failure() const override { return failure_; }
+  void flush() override;
+  uint32_t create_buffer(uint64_t size, uint32_t flags) override;
+  bool write_buffer(uint32_t buffer, uint64_t offset, ConstByteView data) override;
+  void destroy_buffer(uint32_t buffer) override;
 
  private:
   struct Texture {
@@ -65,7 +70,7 @@ class DxgAccelerator final : public webgl::IAccelerator {
     uint32_t width = 0, height = 0;
   };
   struct Variant {
-    uint64_t key = 0, key2 = 0;
+    uint64_t key = 0, key2 = 0, layout = 0;
     float bias_slope = 0, bias_units = 0;
     bool per_target = false;
     webgl::AccelState::TargetBlend targets[webgl::kAccelMaxColors] = {};
@@ -80,6 +85,11 @@ class DxgAccelerator final : public webgl::IAccelerator {
   struct Blank {
     dxgk::Handle alloc = 0;
     uint32_t width = 0, height = 0;
+  };
+  struct Buffer {
+    dxgk::Handle alloc = 0;
+    uint64_t size = 0;
+    uint32_t flags = 0;
   };
   struct AllocList {
     dxgk::Handle handles[40] = {};
@@ -98,6 +108,8 @@ class DxgAccelerator final : public webgl::IAccelerator {
   Program* program_at(uint32_t handle);
   Texture* texture_at(uint32_t handle);
   Target* target_at(uint32_t handle);
+  Buffer* buffer_at(uint32_t handle);
+  uint32_t add_buffer(UniquePointer<Buffer>&& b);
   dxgk::Handle create_allocation(const dxgk::AllocationDesc& desc);
   dxgk::Handle blank_for(uint32_t w, uint32_t h);
   void release_program(Program& p);
@@ -110,6 +122,8 @@ class DxgAccelerator final : public webgl::IAccelerator {
   bool download_color(dxgk::Handle alloc, uint32_t w, uint32_t h, ByteView rgba);
   bool upload_color(dxgk::Handle alloc, uint32_t w, uint32_t h, ConstByteView rgba, bool discard);
   dxgk::Handle make_image(webgl::AccelFormat format, uint32_t w, uint32_t h, uint32_t layers, webgl::AccelKind kind, uint32_t levels, uint64_t flags);
+  bool flush_stream();
+  bool ensure_stream_room(uint32_t allocations, uint64_t bytes);
   uint32_t add_texture(UniquePointer<Texture>&& t);
   uint32_t add_program(UniquePointer<Program>&& p);
 
@@ -124,8 +138,13 @@ class DxgAccelerator final : public webgl::IAccelerator {
   List<UniquePointer<Target>> targets_;
   List<UniquePointer<Texture>> textures_;
   List<Blank> blanks_;
+  List<UniquePointer<Buffer>> buffers_;
   dxgk::Handle vertex_handle_ = 0;
   uint64_t vertex_capacity_ = 0;
+  dxgk::CommandWriter stream_;
+  AllocList stream_allocs_;
+  dxgk::Handle stream_owned_[40] = {};
+  uint32_t stream_owned_count_ = 0;
   const char* failure_ = nullptr;
   bool ok_ = false;
 };

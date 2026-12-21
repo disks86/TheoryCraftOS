@@ -288,7 +288,10 @@ void GlApi::texture_image(uint32_t target, int32_t level, int32_t internal, uint
   im->requested_internal = static_cast<uint32_t>(internal);
   ++gl_.version_;
   (void)dims;
-  if (pixels.null() && gl_.pixel_unpack_ == 0) return;
+  if (pixels.null() && gl_.pixel_unpack_ == 0) {
+    gl_.hw_resident_image(*im);
+    return;
+  }
   bool failed = false;
   if (!int_data && pixels_direct(*im, 0, 0, 0, w, h, d, format, type, pixels, unpack_, &failed)) {
     if (failed) return;
@@ -301,6 +304,7 @@ void GlApi::texture_image(uint32_t target, int32_t level, int32_t internal, uint
     store_floats(*im, 0, 0, 0, w, h, d, data.view(), false);
   }
   if (t->generate_mipmap_auto && level == t->base_level) { uint32_t real = t->target; gl_.generate_mipmap(real); }
+  gl_.hw_resident_image(*im);
 }
 
 void GlApi::texture_sub_image(uint32_t target, int32_t level, int32_t xo, int32_t yo, int32_t zo, uint32_t w, uint32_t h, uint32_t d, uint32_t format, uint32_t type, UserPtr pixels) {
@@ -325,6 +329,7 @@ void GlApi::texture_sub_image(uint32_t target, int32_t level, int32_t xo, int32_
   }
   if (t->generate_mipmap_auto && level == t->base_level) gl_.generate_mipmap(t->target);
   ++gl_.version_;
+  gl_.hw_resident_image(*im);
 }
 
 void GlApi::glTexImage1D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLint border, GLenum format, GLenum type, UserPtr pixels) {

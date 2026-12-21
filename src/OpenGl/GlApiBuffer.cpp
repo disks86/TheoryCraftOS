@@ -653,8 +653,15 @@ void GlApi::glClampColor(GLenum target, GLenum clamp) {
   // (GL_FIXED_ONLY: clamped, as the default framebuffer is fixed-point)
   if (target == GL_CLAMP_VERTEX_COLOR) gl_.desktop.clamp_vertex_color = clamp != GL_FALSE;
 }
-void GlApi::glFlush() { flush_to_surface(); }
-void GlApi::glFinish() { gl_.finish(); flush_to_surface(); }
+void GlApi::glFlush() {
+  if (webgl::IAccelerator* acc = webgl::accelerator()) acc->flush();
+  flush_to_surface();
+}
+void GlApi::glFinish() {
+  if (webgl::IAccelerator* acc = webgl::accelerator()) acc->flush();
+  gl_.finish();
+  flush_to_surface();
+}
 void GlApi::glClearBufferfv(GLenum buffer, GLint drawbuffer, UserPtr value) {
   if (buffer == GL_DEPTH) {
     float d = 0;

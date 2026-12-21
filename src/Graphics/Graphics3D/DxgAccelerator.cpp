@@ -97,7 +97,7 @@ graphics::TextureKind dxg_kind(webgl::AccelKind kind) {
 }  // namespace
 
 DxgAccelerator::DxgAccelerator(dxgk::Kernel& kernel, uint32_t adapter_index, allocators::IAllocator& allocator)
-    : kernel_(kernel), allocator_(allocator), programs_(allocator), targets_(allocator), textures_(allocator), blanks_(allocator) {
+    : kernel_(kernel), allocator_(allocator), programs_(allocator), targets_(allocator), textures_(allocator), blanks_(allocator), buffers_(allocator), stream_(allocator) {
   if (kernel_.open_webgl_client(&pid_) != dxgk::status::kSuccess) {
     pid_ = 0;
     return;
@@ -114,7 +114,39 @@ DxgAccelerator::DxgAccelerator(dxgk::Kernel& kernel, uint32_t adapter_index, all
 }
 
 DxgAccelerator::~DxgAccelerator() {
-  if (pid_) kernel_.close_process(pid_);
+  if (pid_) {
+    flush_stream();
+    kernel_.close_process(pid_);
+  }
+}
+
+bool DxgAccelerator::flush_stream() {
+  if (!ok_) return false;
+  if (!stream_.ok()) {
+    for (uint32_t i = 0; i < stream_owned_count_; ++i) kernel_.destroy_allocation(pid_, stream_owned_[i]);
+    stream_owned_count_ = 0;
+    stream_.clear();
+    stream_allocs_.count = 0;
+    return failed("out of memory for the command stream");
+  }
+  if (stream_.view().size() == 0) return true;
+  const dxgk::NtStatus st = kernel_.render(pid_, context_, stream_.view(), ArrayView<const dxgk::Handle>(stream_allocs_.handles, stream_allocs_.count));
+  for (uint32_t i = 0; i < stream_owned_count_; ++i) kernel_.destroy_allocation(pid_, stream_owned_[i]);
+  stream_owned_count_ = 0;
+  stream_.clear();
+  stream_allocs_.count = 0;
+  if (st != dxgk::status::kSuccess) return failed("the kernel refused the recorded stream");
+  return true;
+}
+
+bool DxgAccelerator::ensure_stream_room(uint32_t allocations, uint64_t bytes) {
+  if (!stream_.ok() || stream_allocs_.count + allocations > 40 || stream_owned_count_ + 1 >= 40 || stream_.view().size() + bytes > (512u << 10)) return flush_stream();
+  return true;
+}
+
+void DxgAccelerator::flush() {
+  kernel::ScopedMutex guard(lock_);
+  flush_stream();
 }
 
 webgl::AccelLimits DxgAccelerator::limits_of(const dxgk::AdapterCaps& caps) {
@@ -151,6 +183,9 @@ webgl::AccelLimits DxgAccelerator::limits_of(const dxgk::AdapterCaps& caps) {
   l.max_anisotropy = l.sampler_state ? 16 : 1;
   l.texture_levels = (f & graphics::kFeatureTextureKinds) && (f2 & graphics::kFeature2MipmappedLayers) && caps.mipmaps;
   l.kept_vertices = false;
+  l.resident_buffers = true;
+  l.vertex_buffers = caps.max_vertex_buffers < webgl::kAccelMaxStreamBuffers ? caps.max_vertex_buffers : webgl::kAccelMaxStreamBuffers;
+  if (l.vertex_buffers == 0) l.vertex_buffers = 1;
   return l;
 }
 
@@ -167,6 +202,65 @@ DxgAccelerator::Texture* DxgAccelerator::texture_at(uint32_t handle) {
 }
 DxgAccelerator::Target* DxgAccelerator::target_at(uint32_t handle) {
   return handle && handle <= targets_.count() ? targets_[handle - 1].get() : nullptr;
+}
+
+DxgAccelerator::Buffer* DxgAccelerator::buffer_at(uint32_t handle) {
+  return handle && handle <= buffers_.count() ? buffers_[handle - 1].get() : nullptr;
+}
+
+uint32_t DxgAccelerator::add_buffer(UniquePointer<Buffer>&& b) {
+  for (uint64_t i = 0; i < buffers_.count(); ++i)
+    if (!buffers_[i]) {
+      buffers_[i] = static_cast<UniquePointer<Buffer>&&>(b);
+      return static_cast<uint32_t>(i + 1);
+    }
+  if (!buffers_.push_back(static_cast<UniquePointer<Buffer>&&>(b))) return 0;
+  return static_cast<uint32_t>(buffers_.count());
+}
+
+uint32_t DxgAccelerator::create_buffer(uint64_t size, uint32_t flags) {
+  if (!ok_ || !size || !(flags & 3)) return 0;
+  kernel::ScopedMutex guard(lock_);
+  dxgk::AllocationDesc desc;
+  desc.flags = ((flags & 1) ? dxgk::kAllocVertexBuffer : 0) | ((flags & 2) ? dxgk::kAllocIndexBuffer : 0);
+  desc.size = (size + 15) & ~uint64_t{15};
+  const dxgk::Handle alloc = create_allocation(desc);
+  if (!alloc) return 0;
+  UniquePointer<Buffer> b = UniquePointer<Buffer>::make(allocator_);
+  if (!b) {
+    kernel_.destroy_allocation(pid_, alloc);
+    return 0;
+  }
+  b->alloc = alloc;
+  b->size = desc.size;
+  b->flags = flags;
+  const uint32_t handle = add_buffer(static_cast<UniquePointer<Buffer>&&>(b));
+  if (!handle) kernel_.destroy_allocation(pid_, alloc);
+  return handle;
+}
+
+bool DxgAccelerator::write_buffer(uint32_t handle, uint64_t offset, ConstByteView data) {
+  kernel::ScopedMutex guard(lock_);
+  Buffer* b = buffer_at(handle);
+  if (!b || offset > b->size || data.size() > b->size - offset) return false;
+  if (!data.size()) return true;
+  // (a recorded stream may still read the buffer: the write is ordered after it)
+  if (!flush_stream()) return false;
+  dxgk::LockResult lr;
+  if (kernel_.lock(pid_, b->alloc, 0, 0, &lr) != dxgk::status::kSuccess) return false;
+  bool ok = lr.data.size() >= offset + data.size();
+  if (ok) lr.data.subview(offset, data.size()).copy_from(data);
+  const bool unlocked = kernel_.unlock(pid_, b->alloc) == dxgk::status::kSuccess;
+  return ok && unlocked;
+}
+
+void DxgAccelerator::destroy_buffer(uint32_t handle) {
+  kernel::ScopedMutex guard(lock_);
+  flush_stream();
+  Buffer* b = buffer_at(handle);
+  if (!b) return;
+  if (b->alloc) kernel_.destroy_allocation(pid_, b->alloc);
+  buffers_[handle - 1].reset();
 }
 
 dxgk::Handle DxgAccelerator::create_allocation(const dxgk::AllocationDesc& desc) {
@@ -254,6 +348,7 @@ void DxgAccelerator::release_program(Program& p) {
 
 void DxgAccelerator::destroy_program(uint32_t handle) {
   kernel::ScopedMutex guard(lock_);
+  flush_stream();
   Program* p = program_at(handle);
   if (!p) return;
   release_program(*p);
@@ -313,6 +408,7 @@ uint32_t DxgAccelerator::create_texture_float(uint32_t w, uint32_t h) {
 
 void DxgAccelerator::destroy_texture(uint32_t handle) {
   kernel::ScopedMutex guard(lock_);
+  flush_stream();
   Texture* t = texture_at(handle);
   if (!t) return;
   if (t->alloc) kernel_.destroy_allocation(pid_, t->alloc);
@@ -448,6 +544,7 @@ uint32_t DxgAccelerator::create_target(uint32_t w, uint32_t h) {
 
 void DxgAccelerator::destroy_target(uint32_t handle) {
   kernel::ScopedMutex guard(lock_);
+  flush_stream();
   Target* t = target_at(handle);
   if (!t) return;
   if (t->color) kernel_.destroy_allocation(pid_, t->color);
@@ -550,6 +647,7 @@ bool DxgAccelerator::download_level(Texture& t, uint32_t level, uint32_t layer, 
 
 bool DxgAccelerator::write_texture(uint32_t handle, ConstByteView rgba) {
   kernel::ScopedMutex guard(lock_);
+  if (!flush_stream()) return false;
   Texture* t = texture_at(handle);
   if (!t || (t->format != webgl::AccelFormat::Rgba8 && t->format != webgl::AccelFormat::Rgba8Srgb) || t->layers != 1 || t->levels != 1) return false;
   if (rgba.size() != uint64_t{t->width} * t->height * 4) return false;
@@ -558,6 +656,7 @@ bool DxgAccelerator::write_texture(uint32_t handle, ConstByteView rgba) {
 
 bool DxgAccelerator::write_texture_float(uint32_t handle, ConstByteView rgba32f) {
   kernel::ScopedMutex guard(lock_);
+  if (!flush_stream()) return false;
   Texture* t = texture_at(handle);
   if (!t || !is_float_format(t->format) || t->layers != 1 || t->levels != 1) return false;
   if (rgba32f.size() != uint64_t{t->width} * t->height * 16) return false;
@@ -566,6 +665,7 @@ bool DxgAccelerator::write_texture_float(uint32_t handle, ConstByteView rgba32f)
 
 bool DxgAccelerator::write_image(uint32_t handle, uint32_t level, ConstByteView pixels) {
   kernel::ScopedMutex guard(lock_);
+  if (!flush_stream()) return false;
   Texture* t = texture_at(handle);
   if (!t || is_depth_format(t->format) || t->layers != 1 || t->kind != graphics::TextureKind::Texture2D) return false;
   if (level >= t->levels) return false;
@@ -574,6 +674,7 @@ bool DxgAccelerator::write_image(uint32_t handle, uint32_t level, ConstByteView 
 
 bool DxgAccelerator::read_image(uint32_t handle, ByteView pixels) {
   kernel::ScopedMutex guard(lock_);
+  if (!flush_stream()) return false;
   Texture* t = texture_at(handle);
   if (!t || is_depth_format(t->format) || t->layers != 1 || t->kind != graphics::TextureKind::Texture2D) return false;
   return download_level(*t, 0, 0, pixels);
@@ -581,6 +682,7 @@ bool DxgAccelerator::read_image(uint32_t handle, ByteView pixels) {
 
 bool DxgAccelerator::write_layer(uint32_t handle, uint32_t layer, ConstByteView rgba) {
   kernel::ScopedMutex guard(lock_);
+  if (!flush_stream()) return false;
   Texture* t = texture_at(handle);
   if (!t || t->format != webgl::AccelFormat::Rgba8 || t->levels != 1) return false;
   if (rgba.size() != uint64_t{t->width} * t->height * 4) return false;
@@ -589,6 +691,7 @@ bool DxgAccelerator::write_layer(uint32_t handle, uint32_t layer, ConstByteView 
 
 bool DxgAccelerator::write_level(uint32_t handle, uint32_t level, uint32_t layer, ConstByteView data) {
   kernel::ScopedMutex guard(lock_);
+  if (!flush_stream()) return false;
   Texture* t = texture_at(handle);
   if (!t) return false;
   return upload_level(*t, level, layer, data, false);
@@ -629,6 +732,7 @@ bool DxgAccelerator::download_color(dxgk::Handle alloc, uint32_t w, uint32_t h, 
 
 bool DxgAccelerator::write_color(uint32_t handle, ConstByteView rgba) {
   kernel::ScopedMutex guard(lock_);
+  if (!flush_stream()) return false;
   Target* t = target_at(handle);
   if (!t || rgba.size() != uint64_t{t->width} * t->height * 4) return failed("no such target, or colour data of the wrong size");
   if (!upload_color(t->color, t->width, t->height, rgba, true)) return failed("the target's colour image would not take the pixels");
@@ -637,6 +741,7 @@ bool DxgAccelerator::write_color(uint32_t handle, ConstByteView rgba) {
 
 bool DxgAccelerator::read_color(uint32_t handle, ByteView rgba) {
   kernel::ScopedMutex guard(lock_);
+  if (!flush_stream()) return false;
   Target* t = target_at(handle);
   if (!t || rgba.size() != uint64_t{t->width} * t->height * 4) return false;
   return download_color(t->color, t->width, t->height, rgba);
@@ -675,6 +780,17 @@ dxgk::Handle DxgAccelerator::pipeline_for(Program& p, const webgl::AccelState& s
   }
   const uint64_t key2 = uint64_t{s.instanced & 0xFFFF} | uint64_t{s.depth_bias_modes & 7u} << 16 | (s.per_target ? 1ull << 19 : 0) | stencil_key << 20;
   const float bias_slope = s.depth_bias_modes ? s.depth_bias_factor : 0.0f, bias_units = s.depth_bias_modes ? s.depth_bias_units : 0.0f;
+  uint64_t layout = 0;
+  if (s.use_streams) {
+    if (s.streams.attr_count != p.attributes || p.attributes > graphics::kMaxVertexBuffers || s.streams.buffer_count != p.attributes) return 0;
+    layout = 0x9E3779B97F4A7C15ull;
+    for (uint32_t i = 0; i < p.attributes; ++i) {
+      const webgl::AccelStreamFormat& a = s.streams.attrs[i];
+      layout = (layout ^ (uint64_t{a.format} | uint64_t{a.offset} << 8 | uint64_t{a.divisor} << 40)) * 0xBF58476D1CE4E5B9ull;
+      layout = (layout ^ (uint64_t{s.streams.stride[i]} << 16 | uint64_t{static_cast<uint32_t>(s.instanced >> i) & 1} << 48)) * 0x94D049BB133111EBull;
+    }
+    layout ^= layout >> 31;
+  }
   const auto same_targets = [&](const Variant& v) {
     if (!s.per_target) return true;
     for (uint32_t i = 0; i < color_count && i < webgl::kAccelMaxColors; ++i) {
@@ -686,23 +802,34 @@ dxgk::Handle DxgAccelerator::pipeline_for(Program& p, const webgl::AccelState& s
     return true;
   };
   for (const Variant& v : p.variants)
-    if (v.key == key && v.key2 == key2 && v.bias_slope == bias_slope && v.bias_units == bias_units && same_targets(v)) return v.pipeline;
+    if (v.key == key && v.key2 == key2 && v.layout == layout && v.bias_slope == bias_slope && v.bias_units == bias_units && same_targets(v)) return v.pipeline;
   dxgk::PipelineDesc d;
   d.vertex_shader = p.vs;
   d.fragment_shader = p.fs;
   uint32_t per_vertex = 0, per_instance = 0;
   d.attribute_count = p.attributes;
-  for (uint32_t i = 0; i < p.attributes; ++i) {
-    if (s.instanced & (1u << i)) {
-      d.attributes[i] = {i, graphics::VertexFormat::Float4, per_instance * 16, true, 1};
-      ++per_instance;
-    } else {
-      d.attributes[i] = {i, graphics::VertexFormat::Float4, per_vertex * 16};
-      ++per_vertex;
+  if (s.use_streams) {
+    for (uint32_t i = 0; i < p.attributes; ++i) {
+      const webgl::AccelStreamFormat& a = s.streams.attrs[i];
+      if (a.format >= graphics::kVertexFormatCount) return 0;
+      const bool per_inst = (s.instanced & (1u << i)) != 0;
+      d.attributes[i] = {i, static_cast<graphics::VertexFormat>(a.format), a.offset, per_inst, static_cast<uint8_t>(i), per_inst ? a.divisor : 1};
+      d.slot_strides[i] = s.streams.stride[i];
     }
+    d.vertex_stride = s.streams.stride[0];
+  } else {
+    for (uint32_t i = 0; i < p.attributes; ++i) {
+      if (s.instanced & (1u << i)) {
+        d.attributes[i] = {i, graphics::VertexFormat::Float4, per_instance * 16, true, 1};
+        ++per_instance;
+      } else {
+        d.attributes[i] = {i, graphics::VertexFormat::Float4, per_vertex * 16};
+        ++per_vertex;
+      }
+    }
+    d.vertex_stride = (per_vertex ? per_vertex : 1) * 16;
+    d.slot_strides[1] = per_instance * 16;
   }
-  d.vertex_stride = (per_vertex ? per_vertex : 1) * 16;
-  d.slot_strides[1] = per_instance * 16;
   d.color_target_count = color_count;
   d.varying_count = p.varyings;
   d.texture_count = p.textures;
@@ -752,6 +879,7 @@ dxgk::Handle DxgAccelerator::pipeline_for(Program& p, const webgl::AccelState& s
   Variant variant;
   variant.key = key;
   variant.key2 = key2;
+  variant.layout = layout;
   variant.bias_slope = bias_slope;
   variant.bias_units = bias_units;
   variant.per_target = s.per_target;
@@ -770,8 +898,14 @@ bool DxgAccelerator::draw_checks(const Program& p, const webgl::AccelState& s, C
   const uint32_t instanced = static_cast<uint32_t>(__builtin_popcount(s.instanced));
   if ((s.instanced || s.instances != 1) && (!limits_.instancing || s.instances == 0)) return false;
   if (instanced && instanced == p.attributes) return false;
-  const uint64_t expected = uint64_t{vertex_count} * (p.attributes - instanced) * 16 + uint64_t{s.instances} * instanced * 16;
-  if (vertices.size() != expected) return false;
+  if (s.use_streams) {
+    if (s.streams.attr_count != p.attributes || s.streams.buffer_count != s.streams.attr_count || s.streams.attr_count == 0 ||
+        s.streams.attr_count > limits_.vertex_buffers || !vertices.empty())
+      return false;
+  } else {
+    const uint64_t expected = uint64_t{vertex_count} * (p.attributes - instanced) * 16 + uint64_t{s.instances} * instanced * 16;
+    if (vertices.size() != expected) return false;
+  }
   if (s.topology > 2 || (s.topology && !limits_.lines)) return false;
   if (s.custom_blend && !limits_.blend_state) return false;
   if (s.per_target && !limits_.independent_blend) return false;
@@ -791,17 +925,14 @@ bool DxgAccelerator::clear(uint32_t handle, bool color, const float rgba[4], boo
   float cd = depth_value;
   if (!(cd >= 0.0f)) cd = 0.0f;
   if (cd > 1.0f) cd = 1.0f;
-  AllocList list;
-  const uint32_t ci = list.add(t->color);
-  const uint32_t di = list.add(t->depth);
+  if (!ensure_stream_room(2, 64)) return false;
+  const uint32_t ci = stream_allocs_.add(t->color);
+  const uint32_t di = stream_allocs_.add(t->depth);
   if (ci == 0xFFFFFFFFu || di == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
   const uint32_t flags = (color ? dxgk::kPassClearColor : 0) | (depth ? dxgk::kPassClearDepth : 0);
-  dxgk::CommandWriter w(allocator_);
-  w.begin_pass(ci, di, flags, graphics::Vec4{color ? rgba[0] : 0.0f, color ? rgba[1] : 0.0f, color ? rgba[2] : 0.0f, color ? rgba[3] : 0.0f}, cd, 0);
-  w.end_pass();
-  if (!w.ok()) return failed("out of memory for the command stream");
-  if (kernel_.render(pid_, context_, w.view(), ArrayView<const dxgk::Handle>(list.handles, list.count)) != dxgk::status::kSuccess)
-    return failed("the kernel refused the clear stream");
+  stream_.begin_pass(ci, di, flags, graphics::Vec4{color ? rgba[0] : 0.0f, color ? rgba[1] : 0.0f, color ? rgba[2] : 0.0f, color ? rgba[3] : 0.0f}, cd, 0);
+  stream_.end_pass();
+  if (!stream_.ok()) return failed("out of memory for the command stream");
   return true;
 }
 
@@ -832,57 +963,86 @@ bool DxgAccelerator::draw_pass(dxgk::Handle color0, const dxgk::Handle* extra_co
   dxgk::Handle pipeline = pipeline_for(*p, state, color_count);
   if (!pipeline) return failed("the device refused the pipeline");
   uint64_t per_vertex_bytes = vertices.size();
-  if (state.instanced) {
+  uint32_t stream_vb[webgl::kAccelMaxStreamBuffers] = {};
+  uint32_t stream_ib = 0xFFFFFFFFu;
+  if (state.use_streams) {
+    for (uint32_t i = 0; i < state.streams.buffer_count; ++i) {
+      Buffer* b = buffer_at(state.streams.buffer[i]);
+      if (!b || !(b->flags & 1)) return failed("a stream vertex buffer that is not there");
+      if (state.streams.offset[i] > b->size) return failed("a vertex buffer offset past its buffer");
+      if (i < webgl::kAccelMaxStreamBuffers) stream_vb[i] = b->alloc;
+    }
+    if (state.streams.index_buffer) {
+      Buffer* b = buffer_at(state.streams.index_buffer);
+      if (!b || !(b->flags & 2)) return failed("a stream index buffer that is not there");
+      if (state.streams.index_offset > b->size) return failed("an index buffer offset past its buffer");
+      stream_ib = b->alloc;
+    }
+  }
+  if (state.instanced && !state.use_streams) {
     const uint32_t instanced = static_cast<uint32_t>(__builtin_popcount(state.instanced));
     const uint64_t instance_bytes = uint64_t{state.instances} * instanced * 16;
     if (instance_bytes > vertices.size()) return failed("instances past the vertices");
     per_vertex_bytes = vertices.size() - instance_bytes;
   }
-  AllocList list;
-  const uint32_t ci = list.add(color0);
+  const uint32_t need_allocs = (state.use_streams ? state.streams.buffer_count + (stream_ib != 0xFFFFFFFFu ? 1 : 0) : 1) + p->textures + 8;
+  if (!ensure_stream_room(need_allocs, vertices.size() + constants.size() + 512)) return false;
+  const uint32_t ci = stream_allocs_.add(color0);
   if (ci == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
   uint32_t ei[3] = {};
   for (uint32_t i = 0; i + 1 < color_count; ++i) {
-    ei[i] = list.add(extra_colors[i]);
+    ei[i] = stream_allocs_.add(extra_colors[i]);
     if (ei[i] == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
   }
   uint32_t di = dxgk::kNoAllocation;
   if (depth) {
-    di = list.add(depth);
+    di = stream_allocs_.add(depth);
     if (di == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
   }
-  uint32_t vbi = 0xFFFFFFFFu;
-  if (vertices.size()) {
-    if (!vertex_handle_ || vertices.size() > vertex_capacity_) {
-      if (vertex_handle_) {
-        kernel_.destroy_allocation(pid_, vertex_handle_);
-        vertex_handle_ = 0;
-        vertex_capacity_ = 0;
-      }
-      uint64_t want = 1024 * 1024;
-      while (want < vertices.size()) want *= 2;
-      dxgk::AllocationDesc vd;
-      vd.flags = dxgk::kAllocVertexBuffer;
-      vd.size = want;
-      vertex_handle_ = create_allocation(vd);
-      if (!vertex_handle_) return failed("the device refused a vertex buffer");
-      vertex_capacity_ = want;
+  uint32_t vbi[webgl::kAccelMaxStreamBuffers] = {};
+  uint32_t ibi = 0xFFFFFFFFu;
+  if (state.use_streams) {
+    for (uint32_t i = 0; i < state.streams.buffer_count && i < webgl::kAccelMaxStreamBuffers; ++i) {
+      vbi[i] = stream_allocs_.add(stream_vb[i]);
+      if (vbi[i] == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
     }
+    if (stream_ib != 0xFFFFFFFFu) {
+      ibi = stream_allocs_.add(stream_ib);
+      if (ibi == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
+    }
+  } else if (vertices.size()) {
+    uint64_t want = 1024 * 1024;
+    while (want < vertices.size()) want *= 2;
+    dxgk::AllocationDesc vd;
+    vd.flags = dxgk::kAllocVertexBuffer;
+    vd.size = want;
+    dxgk::Handle vh = create_allocation(vd);
+    if (!vh) return failed("the device refused a vertex buffer");
+    if (stream_owned_count_ >= 40) {
+      kernel_.destroy_allocation(pid_, vh);
+      return failed("out of memory for the allocation list");
+    }
+    stream_owned_[stream_owned_count_++] = vh;
     dxgk::LockResult lr;
-    if (kernel_.lock(pid_, vertex_handle_, dxgk::kLockDiscard, 0, &lr) != dxgk::status::kSuccess) return failed("a vertex buffer the device would not lock");
+    if (kernel_.lock(pid_, vh, dxgk::kLockDiscard, 0, &lr) != dxgk::status::kSuccess) return failed("a vertex buffer the device would not lock");
     bool copied = lr.data.size() >= vertices.size();
     if (copied) lr.data.first(vertices.size()).copy_from(vertices);
-    const bool unlocked = kernel_.unlock(pid_, vertex_handle_) == dxgk::status::kSuccess;
+    const bool unlocked = kernel_.unlock(pid_, vh) == dxgk::status::kSuccess;
     if (!copied || !unlocked) return failed("a vertex buffer the device would not take");
-    vbi = list.add(vertex_handle_);
-    if (vbi == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
+    vbi[0] = stream_allocs_.add(vh);
+    if (vbi[0] == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
   }
-  dxgk::CommandWriter w(allocator_);
+  dxgk::CommandWriter& w = stream_;
   begin_pass(w, ci, ei, color_count, di, 0, graphics::Vec4{0, 0, 0, 0}, 0, 0);
   w.bind_pipeline(pipeline);
-  if (vbi != 0xFFFFFFFFu) {
-    w.bind_vertex_buffer(vbi, 0);
-    if (state.instanced) w.bind_vertex_buffer_slot(1, vbi, static_cast<uint32_t>(per_vertex_bytes));
+  if (state.use_streams) {
+    for (uint32_t i = 0; i < state.streams.buffer_count && i < webgl::kAccelMaxStreamBuffers; ++i)
+      w.bind_vertex_buffer_slot(static_cast<uint8_t>(i), vbi[i], static_cast<uint32_t>(state.streams.offset[i]));
+    if (ibi != 0xFFFFFFFFu)
+      w.bind_index_buffer(ibi, state.streams.index_32 ? graphics::IndexType::Uint32 : graphics::IndexType::Uint16, static_cast<uint32_t>(state.streams.index_offset));
+  } else if (vertices.size()) {
+    w.bind_vertex_buffer(vbi[0], 0);
+    if (state.instanced) w.bind_vertex_buffer_slot(1, vbi[0], static_cast<uint32_t>(per_vertex_bytes));
   }
   if (constants.size()) w.push_constants(constants);
   for (uint32_t i = 0; i < p->textures; ++i) {
@@ -907,7 +1067,7 @@ bool DxgAccelerator::draw_pass(dxgk::Handle color0, const dxgk::Handle* extra_co
     sampler.min_lod = as.min_lod;
     sampler.max_lod = as.max_lod;
     sampler.lod_bias = as.lod_bias;
-    const uint32_t ti = list.add(textures[i]->alloc);
+    const uint32_t ti = stream_allocs_.add(textures[i]->alloc);
     if (ti == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
     w.bind_texture(i, ti, sampler);
   }
@@ -922,15 +1082,29 @@ bool DxgAccelerator::draw_pass(dxgk::Handle color0, const dxgk::Handle* extra_co
   graphics::Rect2D sc{0, 0, width, height};
   if (state.scissor) sc = graphics::Rect2D{state.sc_x, state.sc_y, state.sc_w, state.sc_h};
   w.set_scissor(sc);
-  w.set_topology(state.topology == 1 ? dxgk::Topology::LineList : state.topology == 2 ? dxgk::Topology::PointList : dxgk::Topology::TriangleList);
-  if (state.instanced || state.instances != 1)
-    w.draw_instanced(vertex_count, state.instances ? state.instances : 1);
-  else
-    w.draw(vertex_count);
+  if (state.use_streams) {
+    const dxgk::Topology topo = static_cast<dxgk::Topology>(state.streams.topology);
+    w.set_topology(topo, static_cast<dxgk::StripCut>(state.streams.strip_cut));
+    const uint32_t instance_count = state.instances ? state.instances : 1;
+    if (ibi != 0xFFFFFFFFu) {
+      if (instance_count != 1)
+        w.draw_indexed_instanced(vertex_count, instance_count, 0, state.streams.vertex_offset, 0);
+      else
+        w.draw_indexed(vertex_count, 0, state.streams.vertex_offset);
+    } else if (instance_count != 1) {
+      w.draw_instanced(vertex_count, instance_count, state.streams.first, 0);
+    } else {
+      w.draw(vertex_count, state.streams.first);
+    }
+  } else {
+    w.set_topology(state.topology == 1 ? dxgk::Topology::LineList : state.topology == 2 ? dxgk::Topology::PointList : dxgk::Topology::TriangleList);
+    if (state.instanced || state.instances != 1)
+      w.draw_instanced(vertex_count, state.instances ? state.instances : 1);
+    else
+      w.draw(vertex_count);
+  }
   w.end_pass();
   if (!w.ok()) return failed("out of memory for the command stream");
-  if (kernel_.render(pid_, context_, w.view(), ArrayView<const dxgk::Handle>(list.handles, list.count)) != dxgk::status::kSuccess)
-    return failed("the kernel refused the draw stream");
   return true;
 }
 
@@ -985,18 +1159,18 @@ bool DxgAccelerator::clear_images(const webgl::AccelAttachments& a, bool color, 
     if (!b) return failed("the device refused a blank colour image");
     colors[0] = b;
   }
-  AllocList list;
-  const uint32_t ci = list.add(colors[0]);
+  if (!ensure_stream_room(5, 96)) return false;
+  const uint32_t ci = stream_allocs_.add(colors[0]);
   if (ci == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
   uint32_t ei[3] = {};
   const uint32_t count = a.color_count ? a.color_count : 1;
   for (uint32_t i = 1; i < count; ++i) {
-    ei[i - 1] = list.add(colors[i]);
+    ei[i - 1] = stream_allocs_.add(colors[i]);
     if (ei[i - 1] == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
   }
   uint32_t di = dxgk::kNoAllocation;
   if (dep) {
-    di = list.add(dep);
+    di = stream_allocs_.add(dep);
     if (di == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
   }
   float cd = depth_value;
@@ -1004,14 +1178,12 @@ bool DxgAccelerator::clear_images(const webgl::AccelAttachments& a, bool color, 
   if (cd > 1.0f) cd = 1.0f;
   const uint32_t flags =
       (clear_color ? dxgk::kPassClearColor : 0) | (clear_depth ? dxgk::kPassClearDepth : 0) | (clear_stencil ? dxgk::kPassClearStencil : 0);
-  dxgk::CommandWriter wcmd(allocator_);
+  dxgk::CommandWriter& wcmd = stream_;
   begin_pass(wcmd, ci, ei, count, di, flags,
              graphics::Vec4{clear_color ? rgba[0] : 0.0f, clear_color ? rgba[1] : 0.0f, clear_color ? rgba[2] : 0.0f, clear_color ? rgba[3] : 0.0f}, cd,
              clear_stencil ? static_cast<uint32_t>(a.stencil_clear) : 0);
   wcmd.end_pass();
   if (!wcmd.ok()) return failed("out of memory for the command stream");
-  if (kernel_.render(pid_, context_, wcmd.view(), ArrayView<const dxgk::Handle>(list.handles, list.count)) != dxgk::status::kSuccess)
-    return failed("the kernel refused the clear stream");
   return true;
 }
 

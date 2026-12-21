@@ -88,6 +88,32 @@ struct AccelLimits {
   // create_texture_levels: sampled textures of every kind with levels (and their formats: colour, float, blocks the device takes - takes_blocks)
   bool texture_levels = false;
   bool kept_vertices = false;   // keep_vertices: vertex data the device holds, drawn again without being sent again (AccelState::kept_vertices)
+  bool resident_buffers = false;   // create_buffer / write_buffer / destroy_buffer and AccelState::use_streams (GL buffers used in place)
+  uint32_t vertex_buffers = 1;     // vertex buffer slots (AccelStreams)
+};
+
+constexpr uint32_t kAccelMaxStreamBuffers = 8;
+struct AccelStreamFormat {
+  uint8_t format = 0;      // graphics::VertexFormat
+  uint32_t offset = 0;
+  uint32_t divisor = 1;    // per-instance step rate (GL divisor)
+};
+// The resident buffers of a draw: one slot per shader attribute, and an index buffer when indexed. `topology` is the graphics Topology number (0 triangle list,
+// 1 strip, 2 fan, 3 line list, 4 line strip, 5 point list); `strip_cut` is the graphics StripCut number (0 none, 3 the index buffer's largest index).
+struct AccelStreams {
+  uint32_t buffer[kAccelMaxStreamBuffers] = {};
+  uint64_t offset[kAccelMaxStreamBuffers] = {};
+  uint32_t stride[kAccelMaxStreamBuffers] = {};
+  uint8_t buffer_count = 0;
+  AccelStreamFormat attrs[16];
+  uint8_t attr_count = 0;
+  uint32_t index_buffer = 0;
+  uint64_t index_offset = 0;
+  uint8_t index_32 = 0;
+  uint8_t topology = 0;
+  uint8_t strip_cut = 0;
+  uint32_t first = 0;
+  int32_t vertex_offset = 0;
 };
 
 // The kinds of device image (create_image). Rgba8 (Srgb: sRGB encoded) has 8-bit channels; Rgba16F and Rgba32F floats; Depth a float depth image. Pixels go in and out
@@ -184,6 +210,9 @@ struct AccelState {
   bool stencil_test = false;
   uint8_t stencil_compare = 7, stencil_fail = 0, stencil_depth_fail = 0, stencil_pass = 0;
   uint8_t stencil_reference = 0, stencil_read_mask = 0xFF, stencil_write_mask = 0xFF;
+  // AccelLimits::resident_buffers: the draw reads AccelStreams (vertex_count, vertices and the per-attribute layout come from `streams`).
+  bool use_streams = false;
+  AccelStreams streams;
 };
 
 class IAccelerator {
@@ -246,6 +275,18 @@ class IAccelerator {
     (void)target, (void)into;
     return SharedPointer<graphics::ShownPicture>();
   }
+  // Submits the draws and clears the device recorded since the last flush (glFlush, a result needed, a swap).
+  virtual void flush() {}
+  // AccelLimits::resident_buffers: device allocations for GL buffer objects (flags bit 0 vertex, bit 1 index). 0: the device cannot.
+  virtual uint32_t create_buffer(uint64_t size, uint32_t flags) {
+    (void)size, (void)flags;
+    return 0;
+  }
+  virtual bool write_buffer(uint32_t buffer, uint64_t offset, ConstByteView data) {
+    (void)buffer, (void)offset, (void)data;
+    return false;
+  }
+  virtual void destroy_buffer(uint32_t buffer) { (void)buffer; }
   // Draws `vertex_count` vertices (a list of AccelState::topology: triangles by default) of `attributes` float4 each from `vertices`, with `constants` (a multiple of 16 bytes: the CONST rows).
   virtual bool draw(uint32_t target, uint32_t program, const AccelState& state, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants) = 0;
   // Copies the color image to `rgba` (width * height * 4 bytes: R, G, B, A of each pixel), the rows in the order the GL window has them - the bottom row first.

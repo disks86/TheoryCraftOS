@@ -41,13 +41,19 @@ GlService::Surface* GlService::Process::surface(uint64_t window) {
 }
 
 SharedPointer<GlService::Process> GlService::process(uint64_t pid, bool create) {
+  const uint32_t hash = process_hash(pid);
+  SharedPointer<Process> found = processes_.find(hash, [pid](const network::SocketKey&, const Process& process) { return process.pid == pid; });
+  if (found || !create) return found;
   kernel::ScopedMutex g(lock_);
-  for (auto& p : processes_) if (p->pid == pid) return p;
-  if (!create) return SharedPointer<Process>();
+  found = processes_.find(hash, [pid](const network::SocketKey&, const Process& process) { return process.pid == pid; });
+  if (found) return found;
   SharedPointer<Process> made = SharedPointer<Process>::make(a_, a_);
   if (!made) return made;
   made->pid = pid;
-  if (!processes_.push_back(made)) [[unlikely]] return SharedPointer<Process>();
+  network::SocketKey key;
+  key.local_port = static_cast<uint16_t>(pid);
+  key.remote_port = static_cast<uint16_t>(pid >> 16);
+  if (!processes_.insert(hash, key, made)) [[unlikely]] return SharedPointer<Process>();
   return made;
 }
 
@@ -345,13 +351,8 @@ void GlService::process_exited(uint64_t pid) {
   SharedPointer<Process> gone;
   {
     kernel::ScopedMutex g(lock_);
-    for (uint64_t i = 0; i < processes_.count(); ++i) {
-      if (processes_[i]->pid == pid) {
-        gone = processes_[i];
-        processes_.remove_at(i);
-        break;
-      }
-    }
+    gone = processes_.find(process_hash(pid), [pid](const network::SocketKey&, const Process& process) { return process.pid == pid; });
+    if (gone) processes_.remove(process_hash(pid), gone.get());
   }
   if (!gone) return;
   kernel::ScopedMutex g(gone->lock);      // (a thread still inside a call finishes first)

@@ -149,6 +149,17 @@ AccelImage* GlContext::hw_image(Image& im, AccelFormat format, const char** why)
   return im.hw.get();
 }
 
+// Phase 5: a GL texture or renderbuffer's storage is a device allocation as soon as it is defined (when the accelerator is resident-buffer capable).
+void GlContext::hw_resident_image(Image& im) {
+  IAccelerator* acc = accelerator();
+  if (!acc || !acc->limits().resident_buffers || !im.defined() || im.ss != 1 || im.lazy()) return;
+  AccelFormat format;
+  const char* why = nullptr;
+  if (!hw_format(im, &format, &why)) return;
+  if (im.hw && im.hw->owner == acc && im.hw->format == format && im.hw->w == im.w && im.hw->h == im.h && im.hw->levels == 1 && im.hw->layers == im.d) return;
+  hw_image(im, format, &why);
+}
+
 // Brings the device copy up to date with the CPU's pixels if they are newer (a colour image: written up; a depth image cannot be, and is then out of date).
 bool GlContext::hw_current(Image& im, AccelImage& copy) {
   if (copy.ahead) {
@@ -1063,8 +1074,40 @@ bool GlContext::hw_texture_kept(const TgsiSampler& ts, uint32_t unit, uint32_t* 
   return true;
 }
 
+void GlContext::hw_release_buffers() {
+  for (const UniquePointer<Buffer>& b : objects_->buffers)
+    if (b) b->release_hw();
+}
+
+bool GlContext::hw_buffer(Buffer& b, IAccelerator& acc, uint32_t flags, uint32_t* out) {
+  if (b.hw_owner && b.hw_owner != &acc) b.release_hw();
+  const uint64_t size = b.data.size();
+  if (!size) return false;
+  const uint32_t want = b.hw_flags | flags;
+  if (b.hw_owner && (b.hw_size != size || b.hw_flags != want)) b.release_hw();
+  if (!b.hw_owner) {
+    const uint32_t handle = acc.create_buffer(size, want);
+    if (!handle) return false;
+    b.hw_owner = &acc;
+    b.hw_handle = handle;
+    b.hw_flags = want;
+    b.hw_size = size;
+    b.hw_stamp = 0;
+  }
+  if (b.hw_stamp != b.stamp) {
+    if (!acc.write_buffer(b.hw_handle, 0, b.data.view())) {
+      b.release_hw();
+      return false;
+    }
+    b.hw_stamp = b.stamp;
+  }
+  *out = b.hw_handle;
+  return true;
+}
+
 void GlContext::hw_drop() {
   hw_vertex_release();
+  hw_release_buffers();
   if (hw_owner_) hw_textures_.release(*hw_owner_);
   if (hw_owner_ && hw_target_) hw_owner_->destroy_target(hw_target_);
   hw_owner_ = nullptr;
@@ -1727,6 +1770,103 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     }
   }
 
+  // Resident buffer streams (AccelLimits::resident_buffers): the GL buffers are device allocations, bound in place with the attributes' own formats.
+  uint8_t topology = static_cast<uint8_t>(points ? 2 : (lines ? 1 : 0));
+  uint32_t kept_device = 0;      // (the device's copy of the vertex data, when it has one)
+  ConstByteView vertex_data;      // (the draw's vertex data: `vertices`, or what an earlier draw of the same vertices left)
+  uint64_t drawn_vertices = 0;
+  bool use_streams = false;
+  ByteBuffer vertices(a_);
+  AccelStreams streams;
+  {
+    bool ok = limits.resident_buffers && !p.has_extra() && nattr > 0 && nattr <= limits.vertex_buffers && nattr <= kAccelMaxStreamBuffers;
+    if (mode != 0 && mode != 1 && mode != 4 && mode != 5 && mode != 6) ok = false;
+    if (indexed && index_type != 0x1403 && index_type != 0x1405) ok = false;
+    if (desktop.base_instance != 0) ok = false;
+    for (const VaryingLink& l : p.links)
+      if (l.flat && desktop.active && desktop.first_vertex_convention) ok = false;
+    if (ok) {
+      streams.attr_count = static_cast<uint8_t>(nattr);
+      streams.buffer_count = static_cast<uint8_t>(nattr);
+      streams.topology = mode == 4 ? 0 : (mode == 5 ? 1 : (mode == 6 ? 2 : (mode == 1 ? 3 : 5)));
+      for (uint32_t k = 0; k < nattr && ok; ++k) {
+        if (!attribs[k] || !attribs[k]->enabled || t.attributes[k].convert != kTgsiAsIs || t.attributes[k].slot == kTgsiVertexId || t.attributes[k].slot == kTgsiNoAttribute) {
+          ok = false;
+          break;
+        }
+        const VertexAttrib& at = *attribs[k];
+        Buffer* b = buffer_at(at.buffer);
+        const uint32_t comps = at.bgra && at.size > 4 ? 4u : at.size;
+        if (!b || b->data.size() == 0 || comps == 0 || comps > 4 || at.offset > 0xFFFFFFFFull) {
+          ok = false;
+          break;
+        }
+        uint8_t fmt = 0xFF;
+        if (at.type == 0x1406 && !at.bgra) fmt = static_cast<uint8_t>(comps - 1);
+        else if (at.type == 0x140B && !at.bgra) fmt = static_cast<uint8_t>(36 + comps - 1);
+        else if (at.type == 0x1401 && at.normalized) fmt = at.bgra ? 48 : static_cast<uint8_t>(4 + comps - 1);
+        else if (at.type == 0x1403 && at.normalized && !at.bgra) fmt = static_cast<uint8_t>(20 + comps - 1);
+        else if (at.type == 0x1402 && at.normalized && !at.bgra) fmt = static_cast<uint8_t>(24 + comps - 1);
+        else if (at.type == 0x1400 && at.normalized && !at.bgra) fmt = static_cast<uint8_t>(8 + comps - 1);
+        if (fmt == 0xFF || (at.bgra && comps != 4)) {
+          ok = false;
+          break;
+        }
+        const uint32_t esize = vertex_attrib_element_bytes(at);
+        const uint32_t stride = at.stride ? at.stride : esize;
+        if (!stride || stride > 2048 || at.offset + esize > b->data.size() || at.offset + esize > stride || (at.divisor && !limits.instancing)) {
+          ok = false;
+          break;
+        }
+        uint32_t handle = 0;
+        if (!hw_buffer(*b, *acc, 1, &handle)) {
+          ok = false;
+          break;
+        }
+        streams.buffer[k] = handle;
+        streams.offset[k] = 0;
+        streams.stride[k] = stride;
+        streams.attrs[k].format = fmt;
+        streams.attrs[k].offset = static_cast<uint32_t>(at.offset);
+        streams.attrs[k].divisor = at.divisor ? at.divisor : 1;
+      }
+      if (ok && indexed) {
+        const Vao* v = current_vao_ptr();
+        Buffer* eb = v ? buffer_at(v->element_buffer) : nullptr;
+        const uint32_t ibytes = index_type == 0x1403 ? 2u : 4u;
+        const ConstByteView all = eb ? eb->data.view() : ConstByteView();
+        if (!eb || !idx || idx < all.data() || static_cast<uint64_t>(idx - all.data()) > all.size() ||
+            uint64_t{static_cast<uint32_t>(count)} * ibytes > all.size() - static_cast<uint64_t>(idx - all.data()) ||
+            static_cast<uint64_t>(idx - all.data()) % ibytes || static_cast<uint64_t>(idx - all.data()) > 0xFFFFFFFFull) {
+          ok = false;
+        } else {
+          uint32_t handle = 0;
+          if (!hw_buffer(*eb, *acc, 2, &handle)) {
+            ok = false;
+          } else {
+            streams.index_buffer = handle;
+            streams.index_offset = static_cast<uint64_t>(idx - all.data());
+            streams.index_32 = ibytes == 4 ? 1 : 0;
+            const bool restarts = !desktop.active || desktop.primitive_restart || desktop.primitive_restart_fixed;
+            const uint32_t max_idx = ibytes == 2 ? 0xFFFFu : 0xFFFFFFFFu;
+            const uint32_t restart = !desktop.active || desktop.primitive_restart_fixed ? max_idx : desktop.restart_index;
+            if (restarts && restart != max_idx) ok = false;
+            else streams.strip_cut = restarts ? 3 : 0;
+          }
+        }
+      }
+      if (ok) {
+        streams.first = static_cast<uint32_t>(first);
+        streams.vertex_offset = desktop.base_vertex;
+      }
+    }
+    use_streams = ok;
+    if (use_streams) {
+      drawn_vertices = static_cast<uint32_t>(count);
+      vertex_data = ConstByteView();
+    }
+  }
+  if (!use_streams) {
   // the primitives of the draw, as a list of vertex indices (the primitive modes and restart markers of the software path)
   const uint32_t fixed_restart = index_type == 0x1401 ? 0xFF : (index_type == 0x1403 ? 0xFFFF : 0xFFFFFFFFu);
   const bool restarts = indexed && (!desktop.active || desktop.primitive_restart || desktop.primitive_restart_fixed);
@@ -1759,17 +1899,13 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     return tris.push_back(a0) && tris.push_back(a1);
   };
   bool ok = true;
-  uint8_t topology = static_cast<uint8_t>(points ? 2 : (lines ? 1 : 0));
-  ByteBuffer vertices(a_);
-  ConstByteView vertex_data;      // (the draw's vertex data: `vertices`, or what an earlier draw of the same vertices left)
-  uint64_t drawn_vertices = 0;
+  topology = static_cast<uint8_t>(points ? 2 : (lines ? 1 : 0));
   // The draw's vertex data as an earlier draw of the same vertices laid it out (hw_vertex_cache_): looked for by everything the layout below reads - the
   // arrays, how the draw walks them, and the index and vertex bytes themselves. Left out (laid out each time) when an array would be read past its buffer:
   // the layout says so.
   uint64_t layout_state = 0, layout_data[2] = {0, 0}, layout_stamps[2] = {0, 0};
   bool layout_known = false, stamps_known = false;
   HwVertexEntry* kept = nullptr;
-  uint32_t kept_device = 0;      // (the device's copy of the vertex data, when it has one)
   if (count > 0) {
     const uint32_t index_bytes = index_type == 0x1401 ? 1u : (index_type == 0x1403 ? 2u : 4u);
     // what shapes the layout, and the stamps of the buffers it reads
@@ -2104,6 +2240,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   if (layout_known) hw_vertex_keep(layout_state, layout_data, stamps_known ? layout_stamps : nullptr, drawn_vertices, topology, vertices.view());
   }      // (laid out)
   if (!kept) vertex_data = vertices.view();
+  }
 
   // uniforms: the CONST rows (ProgramObj::hw_constants: zero where no constant is; the constants written into their rows, a stretch of them at a time)
   if (!p.hw_const_planned && !hw_plan_constants(p)) return no("out of memory");
@@ -2273,7 +2410,11 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     st.color_mask = st.targets[0].color_mask;
   }
   st.kept_vertices = kept_device;
-  if (!kept_device) ++hw_stats_.vertex_sends;
+  if (use_streams) {
+    st.use_streams = true;
+    st.streams = streams;
+  }
+  if (!kept_device && !use_streams) ++hw_stats_.vertex_sends;
   if (fbo) {
     // (a draw that samples one of its own images is the CPU's: the device refuses it, and nothing is drawn)
     for (uint32_t k = 0; k < st.texture_count; ++k) {

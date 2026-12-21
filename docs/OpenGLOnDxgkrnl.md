@@ -228,9 +228,11 @@ Each phase is one change that builds, passes the existing GL tests, and leaves G
    - Measure Unigine Heaven GL and the 3D Test window before and after.
 4. **Transport.** `opengl32.dll` and `libEGL` move to the D3DKMT services and the OpenGL client hint (section 1). Dxgkrnl gains the GL submission type.
    `gl-worker` and the private entries are deleted. Wine's `opengl32` tests and the Linux EGL tests must pass unchanged.
-5. **GPU-resident objects and recorded streams.** Sections 2 and 4.
-   - Buffers, textures and framebuffers become allocations, and draws are recorded into `CommandStream`s on the GL context's `dxgk` context.
-   - The bridge's CPU-side image copies, vertex assembly and texture hashing go.
+5. **GPU-resident objects and recorded streams.** Sections 2 and 4. Implemented on `DxgAccelerator`: GL buffers are allocations (`create_buffer` /
+   `write_buffer` / `destroy_buffer`) bound in place (`AccelStreams`), textures and renderbuffers allocate when their storage is defined, draws and clears record
+   into a `dxgk::CommandWriter` stream submitted on flush / result needed / swap / when full, and the `GlService` process list is an `RcuReader` table.
+   - Remaining for later phases: every framebuffer/default-framebuffer image as a share-group allocation, client-array ring allocation, and removing all CPU
+     fallback paths (image copies and texture hashing for layouts the accelerator refuses remain until phase 7).
 6. **Presentation** (section 6): the window-picture present on Windows, dmabuf export on Linux.
 7. **Retire GL's rasterizer** (section 8).
    - The fallback for a pipeline a hardware adapter refuses becomes Dxgkrnl's: the context is re-created on the CPU-renderer adapter and its objects are

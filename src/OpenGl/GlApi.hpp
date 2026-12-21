@@ -118,7 +118,10 @@ class GlApi {
   void bind_surface(GlSurface* surface);
   GlSurface* surface() const { return surface_; }
   // What the 3D hardware drew is brought into the surface's images (GlService, before a swap or a read of the front buffer).
-  void sync_hardware() { gl_.hw_sync(); }
+  void sync_hardware() {
+    if (webgl::IAccelerator* acc = webgl::accelerator()) acc->flush();
+    gl_.hw_sync();
+  }
   // The frame the context drew into the window's back buffer, as a picture on the device (GlContext::hw_show); empty when it draws elsewhere or the device
   // has not the frame.
   SharedPointer<graphics::ShownPicture> show_hardware(const SharedPointer<graphics::ShownPicture>& into) {

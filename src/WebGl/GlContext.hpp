@@ -238,6 +238,9 @@ uint64_t next_buffer_stamp();
 
 struct Buffer {
   explicit Buffer(allocators::IAllocator& a) : store_(a), stamp(next_buffer_stamp()) {}
+  ~Buffer() { release_hw(); }
+  Buffer(const Buffer&) = delete;
+  Buffer& operator=(const Buffer&) = delete;
   // The bytes to read. Every change of them goes through writable(), which gives the contents a new stamp: two reads under one stamp saw the same bytes (what the
   // kept vertex data of a draw is known by, GlContext::HwVertexEntry). A view from writable() is written at once, not kept past the call that asked for it.
   const ByteBuffer& data = store_;
@@ -246,6 +249,16 @@ struct Buffer {
     return store_;
   }
   uint64_t stamp;
+  // The device allocation of the buffer (GlContext::hw_buffer), when the accelerator keeps one.
+  IAccelerator* hw_owner = nullptr;
+  uint32_t hw_handle = 0, hw_flags = 0;
+  uint64_t hw_stamp = 0, hw_size = 0;
+  void release_hw() {
+    if (hw_owner && hw_handle) hw_owner->destroy_buffer(hw_handle);
+    hw_owner = nullptr;
+    hw_handle = hw_flags = 0;
+    hw_stamp = hw_size = 0;
+  }
 
  private:
   ByteBuffer store_;
@@ -1244,6 +1257,9 @@ class GlContext final : public shader::ITextureHost {
   void fresh_drawing_buffer(uint32_t w, uint32_t h);
   void hw_retarget(uint32_t w, uint32_t h, bool swapped);
   void hw_sync();
+  void hw_resident_image(Image& im);
+  bool hw_buffer(Buffer& b, IAccelerator& acc, uint32_t flags, uint32_t* out);
+  void hw_release_buffers();
   // The default framebuffer's picture as the device has it, copied there for showing (IAccelerator::show_target; `into`: the picture of the frame before).
   // Empty when the device has not the picture or cannot: the caller brings it back (hw_sync) and shows the CPU's image.
   SharedPointer<graphics::ShownPicture> hw_show(const SharedPointer<graphics::ShownPicture>& into);

@@ -188,8 +188,10 @@ the one copy of the state in `libEGL.so.1`.
 ## The 3D hardware
 
 When the machine has a GPU whose 3D engine takes TGSI (in QEMU the Venus device - the host's Vulkan, which compiles the TGSI to SPIR-V, docs/Venus.md - or virgl
-without Venus; `webgl::IAccelerator`, installed by `main.cpp` as `graphics::WebGlAccelerator` over the system's graphics device), a context draws its window's default
-framebuffer there, the same way WebGL canvases do (`src/WebGl/GlAccel.cpp`, `TgsiTranslator.cpp`). Each
+without Venus; `webgl::IAccelerator`, installed by `main.cpp` as `graphics::DxgAccelerator` over a Dxgkrnl adapter), a context draws its window's default
+framebuffer there, the same way WebGL canvases do (`src/WebGl/GlAccel.cpp`, `DxbcTranslator.cpp`). On `DxgAccelerator` (phase 5 of docs/OpenGLOnDxgkrnl.md) GL buffer
+objects are device allocations bound in place by the draw (`AccelLimits::resident_buffers`, `AccelStreams`), textures and renderbuffers get their device allocation
+when their storage is defined, and draws are recorded in `dxgk::CommandWriter` streams, submitted on flush, a result needed, swap, or when full. Each
 draw is offered to the device and runs on the CPU rasterizer when the device cannot do it; the choice is per draw and never changes the result, only where the work runs.
 
 - The program's shaders become TGSI once (`translate_to_tgsi`, with the device's `AccelLimits`: virgl takes 256 constant rows, 16 attributes, 14 varyings and 16
@@ -428,7 +430,8 @@ The desktop's 3D Test can draw its cube through the kernel GL path (the command 
 - The 3D hardware takes only part of GL (see "The 3D hardware"): the translator has no vertex streams, structure varyings between the extra stages, samplers in
   structures, `~` of unsigned integers, shifts past 23 bits, fragment `gl_PrimitiveID`, point sizes, texture kinds other than 1D / 2D / rectangle,
   vertex-shader textures, recursion, `continue` inside a `switch` or 4 x 4 `inverse`; no stencil on the device, no mipmaps of 3D, cube or array textures there,
-  no shadow lookups of them, no multisampled framebuffer objects; vertices are assembled on the CPU the first time a draw is seen and kept from then on (no device-resident index buffers); the picture is read
+  no shadow lookups of them, no multisampled framebuffer objects; for layouts the adapter's vertex fetch cannot express (integer-converted, BGRA, client arrays,
+  quads/polygons, selection/feedback) vertices are still assembled on the CPU and kept; the picture is read
   back at each swap (no zero-copy present into the window). Only virgl takes TGSI today (the AMD GCN compiler takes a subset).
 - No `KHR_debug` callbacks (a kernel cannot call into the program), no multisampling, `wglUseFontOutlines`, overlay planes, `wglCopyContext`, GL 4.x beyond the few 4.3/4.5
   queries programs call unconditionally, compressed images are not kept as blocks (`glGetCompressedTexImage` fails).
