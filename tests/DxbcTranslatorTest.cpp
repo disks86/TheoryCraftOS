@@ -435,6 +435,46 @@ void test_stage_translation() {
   }
 }
 
+void test_hull_refusals() {
+  HostAllocator a;
+  GlContext gl(a, true, 16, 16, noaa());
+  gl.desktop.active = true;
+  const char* vs = "#version 400 core\nin vec2 pos; in vec4 col; out vec4 v;\nvoid main(){ v = col; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+  const char* fs = "#version 400 core\nin vec4 g; out vec4 o;\nvoid main(){ o = g; }\n";
+  const char* tesNoPatch = "#version 400 core\nlayout(triangles, equal_spacing, cw) in;\nin vec4 tv[]; out vec4 g;\n"
+                           "void main(){ vec3 c = gl_TessCoord; gl_Position = gl_in[0].gl_Position * c.x + gl_in[1].gl_Position * c.y + gl_in[2].gl_Position * c.z; g = tv[0]; }\n";
+  const char* tes = "#version 400 core\nlayout(triangles, equal_spacing, cw) in;\nin vec4 tv[]; patch in vec4 pc; out vec4 g;\n"
+                    "void main(){ vec3 c = gl_TessCoord; gl_Position = gl_in[0].gl_Position * c.x + gl_in[1].gl_Position * c.y + gl_in[2].gl_Position * c.z; g = tv[0] + pc; }\n";
+  const char* tcsReadsOut = "#version 400 core\nlayout(vertices = 3) out;\nin vec4 v[]; out vec4 tv[];\n"
+                             "void main(){ gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position; tv[gl_InvocationID] = v[gl_InvocationID];\n"
+                             "  gl_TessLevelOuter[0] = 2.0; gl_TessLevelOuter[1] = 2.0; gl_TessLevelOuter[2] = 2.0; gl_TessLevelInner[0] = 2.0;\n"
+                             "  barrier();\n"
+                             "  tv[gl_InvocationID] = tv[(gl_InvocationID + 1) % 3]; }\n";
+  const char* tcsPatchEach = "#version 400 core\nlayout(vertices = 3) out;\nin vec4 v[]; out vec4 tv[]; patch out vec4 pc;\n"
+                              "void main(){ gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position; tv[gl_InvocationID] = v[gl_InvocationID];\n"
+                              "  pc = v[gl_InvocationID];\n"
+                              "  gl_TessLevelOuter[0] = 2.0; gl_TessLevelOuter[1] = 2.0; gl_TessLevelOuter[2] = 2.0; gl_TessLevelInner[0] = 2.0; }\n";
+  const auto refused = [&](const char* tcs, const char* tesSource, const char* expected) {
+    const uint32_t prog = make_stage_program(gl, vs, tcs, tesSource, nullptr, fs);
+    CHECK(gl.program(prog) && gl.program(prog)->linked);
+    if (!gl.program(prog) || !gl.program(prog)->linked) return;
+    const ProgramObj* p = gl.program(prog);
+    List<TgsiLink> links(a);
+    for (const VaryingLink& l : p->links) links.push_back(TgsiLink{l.vs_slot, l.fs_slot, l.count});
+    DxbcStages st;
+    st.tcs = p->extra[kStageTessControl]->module.get();
+    st.tes = p->extra[kStageTessEval]->module.get();
+    st.patch_vertices = 3;
+    DxbcProgram dp(a);
+    const char* why = nullptr;
+    CHECK(!translate_to_dxbc(a, *p->vsm, *p->fsm, st, links.view(), &dp, &why));
+    if (why && strcmp(why, expected) != 0) printf("hull refusal: %s\n", why);
+    CHECK(why != nullptr && strcmp(why, expected) == 0);
+  };
+  refused(tcsReadsOut, tesNoPatch, "a control shader reading its output registers is not supported");
+  refused(tcsPatchEach, tes, "patch outputs written by control shader invocations are not supported");
+}
+
 void test_stage_pixels() {
   const char* vs = "#version 400 core\nin vec2 pos; in vec3 col; out vec3 v;\nvoid main(){ v = col; gl_Position = vec4(pos, 0.0, 1.0); }\n";
   const char* fs = "#version 400 core\nin vec3 g; out vec4 o;\nvoid main(){ o = vec4(g, 1.0); }\n";
@@ -480,6 +520,7 @@ int main() {
   test_texel_fetch();
   test_translate_metadata();
   test_stage_translation();
+  test_hull_refusals();
   test_stage_pixels();
   test_damaged_containers();
   printf("%d checks, %d failed\n", g_checks, g_failed);

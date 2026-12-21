@@ -96,6 +96,13 @@ void note_fallback(uint64_t pid, const char* reason) {
   g_fallback_pid = pid;
   g_fallback_why = reason;
 }
+const char* g_accel_why = nullptr;
+uint32_t g_accel_stage = 0, g_accel_line = 0;
+void note_accel_log(const char* why, uint32_t stage, uint32_t line, StringView) {
+  g_accel_why = why;
+  g_accel_stage = stage;
+  g_accel_line = line;
+}
 
 uint32_t make_program(webgl::GlContext& gl, const char* vs, const char* fs);
 uint32_t pixel(webgl::GlContext& gl, int x, int y);
@@ -366,6 +373,12 @@ void test_transfers() {
       // GL conformance: each scene draws once on this accelerator and once on the CPU rasterizer and must agree.
       struct Seen {
         int scenes = 0, not_taken = 0;
+        const char* quads_why = nullptr;
+        const char* eval_alone_why = nullptr;
+        const char* barrier_why = nullptr;
+        const char* arrays_why = nullptr;
+        const char* patch_each_why = nullptr;
+        const char* tess_geometry_why = nullptr;
       } seen;
       const uint32_t wrong = webgl::run_accel_conformance(a, acc, [](void* c, const webgl::AccelSceneResult& r) {
         Seen* s = static_cast<Seen*>(c);
@@ -380,10 +393,22 @@ void test_transfers() {
         } else if (r.verdict == webgl::AccelVerdict::NotTaken) {
           ++s->not_taken;
           printf("note: scene \"%s\" stayed on the CPU (%s)\n", r.name, r.why ? r.why : "-");
+          if (strstr(r.name, "tessellation: quads, odd spacing")) s->quads_why = r.why;
+          if (strstr(r.name, "tessellation: an evaluation stage alone")) s->eval_alone_why = r.why;
+          if (strstr(r.name, "tessellation: outputs read across barrier")) s->barrier_why = r.why;
+          if (strstr(r.name, "tessellation: arrays per control point")) s->arrays_why = r.why;
+          if (strstr(r.name, "tessellation: levels and a patch vector written by each invocation")) s->patch_each_why = r.why;
+          if (strstr(r.name, "tessellation and geometry together")) s->tess_geometry_why = r.why;
         }
       }, &seen);
       CHECK(wrong == 0);
       CHECK(seen.scenes == static_cast<int>(webgl::accel_scene_count()));
+      CHECK(seen.quads_why && strcmp(seen.quads_why, "patch outputs written by control shader invocations are not supported") == 0);
+      CHECK(seen.eval_alone_why && strcmp(seen.eval_alone_why, "patch outputs written by control shader invocations are not supported") == 0);
+      CHECK(seen.barrier_why && strcmp(seen.barrier_why, "patch outputs written by control shader invocations are not supported") == 0);
+      CHECK(seen.arrays_why && strcmp(seen.arrays_why, "a control shader reading its output registers is not supported") == 0);
+      CHECK(seen.patch_each_why && strcmp(seen.patch_each_why, "patch outputs written by control shader invocations are not supported") == 0);
+      CHECK(seen.tess_geometry_why && strcmp(seen.tess_geometry_why, "geometry after tessellation is not supported by the device") == 0);
       printf("DxgAccelerator: %d conformance scene(s), %d on the CPU, %u wrong\n", seen.scenes, seen.not_taken, wrong);
       CHECK(webgl::accelerator() == nullptr);
     }
@@ -407,6 +432,95 @@ uint32_t pixel(webgl::GlContext& gl, int x, int y) {
   uint8_t px[4] = {};
   gl.read_pixels(x, y, 1, 1, 0x1908, 0x1401, ByteView(px, 4));
   return (uint32_t{px[3]} << 24) | (uint32_t{px[0]} << 16) | (uint32_t{px[1]} << 8) | px[2];
+}
+
+// Hull shader gaps: the exact translator reason reaches the fallback log and the device log, and a refusal on the CPU-renderer adapter does not switch again.
+void test_hull_refusal_logging() {
+  HostAllocator a;
+  {
+    FakeScreen screen(8, 6), screen2(8, 6);
+    graphics::SoftwareDevice software(a, &screen);
+    graphics::SoftwareDevice cpu_device(a, &screen2);
+    FrontDevice front(software);
+    front.feature_mask = 0xFFFFFFFFu;
+    dxgk::Kernel kernel(a);
+    AdapterConfig cfg;
+    cfg.local_memory_budget = 64ull << 20;
+    cfg.display = &screen;
+    const uint32_t hw_index = kernel.add_adapter(front, cfg);
+    AdapterConfig cpu_cfg;
+    cpu_cfg.local_memory_budget = 64ull << 20;
+    cpu_cfg.display = &screen2;
+    const uint32_t cpu_index = kernel.add_adapter(cpu_device, cpu_cfg);
+    CHECK(hw_index != dxgk::kInvalidIndex && cpu_index != dxgk::kInvalidIndex);
+    if (hw_index == dxgk::kInvalidIndex || cpu_index == dxgk::kInvalidIndex) return;
+    {
+      graphics::DxgAccelerator acc(kernel, hw_index, a);
+      CHECK(acc.ok());
+      if (!acc.ok()) return;
+      webgl::set_fallback_log(&note_fallback);
+      webgl::set_accelerator_log(&note_accel_log);
+      g_fallback_pid = 0;
+      g_fallback_why = nullptr;
+      g_accel_why = nullptr;
+      g_accel_stage = 0;
+      g_accel_line = 0;
+      webgl::set_accelerator(&acc);
+      {
+        webgl::GlContext::Attributes attrs;
+        attrs.antialias = false;
+        webgl::GlContext gl(a, true, 64, 64, attrs);
+        CHECK(gl.valid());
+        gl.desktop.active = true;
+        const char* vs = "#version 400 core\nin vec2 pos; in vec4 col; out vec4 v;\nvoid main(){ v = col; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+        const char* fs = "#version 400 core\nin vec4 g; out vec4 o;\nvoid main(){ o = g; }\n";
+        const char* tcs = "#version 400 core\nlayout(vertices = 3) out;\nin vec4 v[]; out vec4 tv[]; patch out vec4 pc;\n"
+                          "void main(){ gl_out[gl_InvocationID].gl_Position = gl_in[gl_InvocationID].gl_Position; tv[gl_InvocationID] = v[gl_InvocationID];\n"
+                          "  pc = v[gl_InvocationID];\n"
+                          "  gl_TessLevelOuter[0] = 2.0; gl_TessLevelOuter[1] = 2.0; gl_TessLevelOuter[2] = 2.0; gl_TessLevelInner[0] = 2.0; }\n";
+        const char* tes = "#version 400 core\nlayout(triangles, equal_spacing, cw) in;\nin vec4 tv[]; patch in vec4 pc; out vec4 g;\n"
+                          "void main(){ vec3 c = gl_TessCoord; gl_Position = gl_in[0].gl_Position * c.x + gl_in[1].gl_Position * c.y + gl_in[2].gl_Position * c.z; g = tv[0] + pc; }\n";
+        const uint32_t prog = gl.create_program();
+        const struct { uint32_t type; const char* source; } stages[5] = {{0x8B31, vs}, {0x8B30, fs}, {0x8DD9, nullptr}, {0x8E88, tcs}, {0x8E87, tes}};
+        for (const auto& st : stages) {
+          if (!st.source) continue;
+          const uint32_t s = gl.create_shader(st.type);
+          gl.shader_source(s, st.source);
+          gl.compile_shader(s);
+          gl.attach_shader(prog, s);
+        }
+        gl.link_program(prog);
+        double linked = 0;
+        gl.program_status(prog, 0x8B82, &linked);
+        CHECK(linked != 0);
+        gl.use_program(prog);
+        gl.clear_color(0, 0, 0, 1);
+        gl.clear(0x4000);
+        const float verts[] = {-1, -1, 1, 0, 0, 1, -1, 0, 1, 0, 1, 1, 0, 0, 1,
+                               -1, -1, 1, 0, 0, 1, 1, 0, 0, 1, -1, 1, 0, 1, 0};
+        const uint32_t vb = gl.create_buffer();
+        gl.bind_buffer(0x8892, vb);
+        gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(verts), sizeof verts), 0, 0x88E4);
+        const int32_t pl = gl.get_attrib_location(prog, "pos"), cl = gl.get_attrib_location(prog, "col");
+        gl.enable_vertex_attrib(static_cast<uint32_t>(pl), true);
+        gl.vertex_attrib_pointer(static_cast<uint32_t>(pl), 2, 0x1406, false, 20, 0, false);
+        gl.enable_vertex_attrib(static_cast<uint32_t>(cl), true);
+        gl.vertex_attrib_pointer(static_cast<uint32_t>(cl), 3, 0x1406, false, 20, 8, false);
+        gl.desktop.patch_vertices = 3;
+        gl.draw_arrays(0xE, 0, 6, 1);
+        CHECK(gl.get_error() == 0);
+        const char* expected = "patch outputs written by control shader invocations are not supported";
+        CHECK(g_fallback_pid != 0 && g_fallback_why != nullptr && strcmp(g_fallback_why, expected) == 0);
+        CHECK(g_accel_why != nullptr && strcmp(g_accel_why, expected) == 0 && g_accel_stage == 3 && g_accel_line == 0);
+        CHECK(acc.fallback_reason() != nullptr && strcmp(acc.fallback_reason(), expected) == 0);
+        gl.desktop.active = false;
+      }
+      webgl::set_fallback_log(nullptr);
+      webgl::set_accelerator_log(nullptr);
+      webgl::set_accelerator(nullptr);
+    }
+  }
+  CHECK(a.live == 0);
 }
 
 // Phase 5: GL buffer objects are device allocations; a draw binds them in place and records into the context's stream (no CPU vertex assembly).
@@ -784,6 +898,7 @@ void test_bound_contexts_multithreaded() {
 
 int main() {
   test_cpu_adapter_fallback();
+  test_hull_refusal_logging();
   test_kernel_client_binding();
   test_transfers();
   test_resident_streams();

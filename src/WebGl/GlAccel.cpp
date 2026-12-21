@@ -1493,9 +1493,20 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc) {
     p.tgsi = static_cast<UniquePointer<TgsiProgram>&&>(t);
     p.hw_const_planned = false;      // (the rows of the translation before)
     p.accel_why = nullptr;
-  } else if (acc.ensure_fallback(p.accel_why ? p.accel_why : "the device refused the shaders")) {
-    p.accel_tried = false;
-    return hw_program(p, acc);
+  } else {
+    const char* refused = acc.last_failure();
+    if (refused && refused[0]) {
+      p.accel_why = refused;
+      // (the device's exact reason: why the shaders were refused, and in which stage, for the log - see set_accelerator_log)
+      if (accelerator_log() && hw_logged_ < kMaxLoggedPrograms) {
+        ++hw_logged_;
+        accelerator_log()(refused, acc.last_failure_stage(), 0, StringView());
+      }
+    }
+    if (acc.ensure_fallback(p.accel_why ? p.accel_why : "the device refused the shaders")) {
+      p.accel_tried = false;
+      return hw_program(p, acc);
+    }
   }
   return p.accel_program != 0;
 }

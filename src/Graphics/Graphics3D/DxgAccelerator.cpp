@@ -188,6 +188,7 @@ class DxgAccelerator::Bound final : public webgl::IAccelerator {
     return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.draw_images(a, p, s, v, n, k); });
   }
   const char* last_failure() const override { return core_.last_failure(); }
+  uint32_t last_failure_stage() const override { return core_.last_failure_stage(); }
   void flush() override { core_.with_binding(binding_, [&](DxgAccelerator& c) { c.flush(); }); }
   uint32_t create_buffer(uint64_t size, uint32_t flags) override {
     return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.create_buffer(size, flags); });
@@ -286,8 +287,10 @@ bool DxgAccelerator::ensure_fallback_for(const Binding& requested, const char* r
   kernel::ScopedRecursiveMutex guard(lock_);
   if (!ok_ || !hardware_adapter_ || fallback_index_ == dxgk::kInvalidIndex) return false;
   const Binding from = resolve_binding(requested);
-  for (const BindingFallback& f : fallbacks_)
+  for (const BindingFallback& f : fallbacks_) {
     if (f.from.pid == from.pid && f.from.device == from.device && f.from.context == from.context) return false;
+    if (f.to.pid == from.pid && f.to.device == from.device && f.to.context == from.context) return false;      // (already on the CPU-renderer adapter)
+  }
   if (!flush_stream()) return false;
   dxgk::Handle adapter = 0, device = 0, context = 0;
   if (kernel_.open_adapter_from_index(from.pid, fallback_index_, &adapter) != dxgk::status::kSuccess) return false;
@@ -618,8 +621,9 @@ webgl::AccelLimits DxgAccelerator::limits_of(const dxgk::AdapterCaps& caps) {
   return l;
 }
 
-bool DxgAccelerator::failed(const char* why) {
+bool DxgAccelerator::failed(const char* why, uint32_t stage) {
   failure_ = why;
+  failure_stage_ = stage;
   return false;
 }
 
@@ -739,12 +743,15 @@ bool DxgAccelerator::compile_program(Program& p, const char* vs_tgsi, const char
   dl.tess_output = p.tess_output;
   ByteBuffer vs(allocator_), fs(allocator_), gs(allocator_), tcs(allocator_), tes(allocator_);
   const char* why = nullptr;
-  const auto translate = [&](const char* text, ByteBuffer* out) {
+  uint32_t stage = 0;
+  const auto translate = [&](const char* text, ByteBuffer* out, uint32_t at) {
+    stage = at;
     return webgl::translate_tgsi_to_dxbc(allocator_, StringView(text), out, &why, dl, true);
   };
-  if (!translate(vs_tgsi, &vs) || !translate(fs_tgsi, &fs) || (gs_tgsi && !translate(gs_tgsi, &gs)) || (tcs_tgsi && !translate(tcs_tgsi, &tcs)) ||
-      (tes_tgsi && !translate(tes_tgsi, &tes))) {
+  if (!translate(vs_tgsi, &vs, 0) || !translate(fs_tgsi, &fs, 1) || (gs_tgsi && !translate(gs_tgsi, &gs, 2)) || (tcs_tgsi && !translate(tcs_tgsi, &tcs, 3)) ||
+      (tes_tgsi && !translate(tes_tgsi, &tes, 4))) {
     failure_ = why ? why : "the shader translator refused a shader";
+    failure_stage_ = stage;
     return false;
   }
   dxgk::ShaderDesc sd;
@@ -786,6 +793,7 @@ uint32_t DxgAccelerator::create_program(const char* vs_tgsi, const char* fs_tgsi
   if (!compile_program(*p, vs_tgsi, fs_tgsi, nullptr, nullptr, nullptr)) return 0;
   if (textures && !pipeline_for(*p, webgl::AccelState(), 1)) {
     release_program(*p);
+    failed("the device refused the pipeline");
     return 0;
   }
   return add_program(static_cast<UniquePointer<Program>&&>(p));
@@ -794,12 +802,31 @@ uint32_t DxgAccelerator::create_program(const char* vs_tgsi, const char* fs_tgsi
 uint32_t DxgAccelerator::create_program_stages(const char* vs_tgsi, const char* fs_tgsi, uint32_t attributes, uint32_t varyings, uint32_t textures,
                                                const webgl::AccelStages& stages) {
   if (!ok_ || !vs_tgsi || !fs_tgsi || !stages.gs && !stages.tcs && !stages.tes) return create_program(vs_tgsi, fs_tgsi, attributes, varyings, textures);
-  if (attributes > limits_.attributes || varyings > limits_.varyings || textures > limits_.textures) return 0;
-  if (stages.gs && !limits_.geometry) return 0;
-  if ((stages.tcs != nullptr) != (stages.tes != nullptr)) return 0;
-  if (stages.tes && !limits_.tessellation) return 0;
-  if (stages.gs && stages.tes) return 0;      // (the device does not take geometry after tessellation)
-  if (stages.tes && (stages.patch_vertices == 0 || stages.patch_vertices > graphics::kMaxPatchControlPoints)) return 0;
+  if (attributes > limits_.attributes || varyings > limits_.varyings || textures > limits_.textures) {
+    failed("the program needs more attributes, varyings or textures than the device has");
+    return 0;
+  }
+  if (stages.gs && !limits_.geometry) {
+    failed("geometry shaders on a device without them", 2);
+    return 0;
+  }
+  if ((stages.tcs != nullptr) != (stages.tes != nullptr)) {
+    failed(stages.tes ? "an evaluation shader without a control shader is not supported by the device" : "a control shader without an evaluation shader is not supported by the device",
+           stages.tes ? 4 : 3);
+    return 0;
+  }
+  if (stages.tes && !limits_.tessellation) {
+    failed("tessellation shaders on a device without them", 4);
+    return 0;
+  }
+  if (stages.gs && stages.tes) {
+    failed("geometry after tessellation is not supported by the device", 2);
+    return 0;
+  }
+  if (stages.tes && (stages.patch_vertices == 0 || stages.patch_vertices > graphics::kMaxPatchControlPoints)) {
+    failed("a patch size the device does not support", 4);
+    return 0;
+  }
   kernel::ScopedRecursiveMutex guard(lock_);
   UniquePointer<Program> p = UniquePointer<Program>::make(allocator_, allocator_);
   if (!p) return 0;
@@ -823,6 +850,7 @@ uint32_t DxgAccelerator::create_program_stages(const char* vs_tgsi, const char* 
   if (!compile_program(*p, vs_tgsi, fs_tgsi, stages.gs, stages.tcs, stages.tes)) return 0;
   if (textures && !pipeline_for(*p, webgl::AccelState(), 1)) {
     release_program(*p);
+    failed("the device refused the pipeline");
     return 0;
   }
   return add_program(static_cast<UniquePointer<Program>&&>(p));

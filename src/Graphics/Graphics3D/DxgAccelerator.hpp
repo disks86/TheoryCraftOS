@@ -69,6 +69,7 @@ class DxgAccelerator final : public webgl::IAccelerator {
   bool clear_images(const webgl::AccelAttachments& a, bool color, const float rgba[4], bool depth, float depth_value) override;
   bool draw_images(const webgl::AccelAttachments& a, uint32_t program, const webgl::AccelState& state, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants) override;
   const char* last_failure() const override { return failure_; }
+  uint32_t last_failure_stage() const override { return failure_stage_; }
   void flush() override;
   uint32_t create_buffer(uint64_t size, uint32_t flags) override;
   bool write_buffer(uint32_t buffer, uint64_t offset, ConstByteView data) override;
@@ -166,7 +167,7 @@ class DxgAccelerator final : public webgl::IAccelerator {
   };
 
   static webgl::AccelLimits limits_of(const dxgk::AdapterCaps& caps);
-  bool failed(const char* why);
+  bool failed(const char* why, uint32_t stage = ~0u);
   Program* program_at(uint32_t handle);
   Texture* texture_at(uint32_t handle);
   Target* target_at(uint32_t handle);
@@ -242,6 +243,7 @@ class DxgAccelerator final : public webgl::IAccelerator {
   dxgk::Handle stream_owned_[40] = {};
   uint32_t stream_owned_count_ = 0;
   const char* failure_ = nullptr;
+  uint32_t failure_stage_ = ~0u;
   bool ok_ = false;
   bool hardware_adapter_ = false;
 };

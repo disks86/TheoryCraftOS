@@ -1567,7 +1567,12 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   media::install_windows_cabinet();      // (cabinet.dll's FDI reaches the cabinet reader with NtTcosCabinet)
   desktop::install_linux_builtin_shell();      // (the Linux tree's /bin/sh: launcher scripts run by the OS's own shell)
   webgl::set_accelerator_log([](const char* why, uint32_t stage, uint32_t line, StringView text) {
-    Entry(Level::Info, "OpenGL").text("the device refused a program: ").text(why).text(" (stage ").dec(stage).text(", line ").dec(line).text(")");
+    if (stage == ~0u)
+      Entry(Level::Info, "OpenGL").text("the device refused a program: ").text(why);
+    else if (line == 0)
+      Entry(Level::Info, "OpenGL").text("the device refused a program: ").text(why).text(" (stage ").dec(stage).text(")");
+    else
+      Entry(Level::Info, "OpenGL").text("the device refused a program: ").text(why).text(" (stage ").dec(stage).text(", line ").dec(line).text(")");
     if (!text.empty()) Entry(Level::Info, "OpenGL").text("  ").text(text);
   });
   webgl::set_fallback_log([](uint64_t pid, const char* reason) {
