@@ -43,6 +43,8 @@ __declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDIDestroyContext(void *);
 __declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDIEscape(void *);
 __declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDIPresent(void *);
 __declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDISubmitCommand(void *);
+__declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDILock(void *);
+__declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDIUnlock(void *);
 #define GL_KMT_ENUM_ADAPTERS2 NtGdiDdDDIEnumAdapters2
 #define GL_KMT_CREATE_DEVICE NtGdiDdDDICreateDevice
 #define GL_KMT_CREATE_CONTEXT_VIRTUAL NtGdiDdDDICreateContextVirtual
@@ -50,10 +52,14 @@ __declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDISubmitCommand(void *);
 #define GL_KMT_ESCAPE NtGdiDdDDIEscape
 #define GL_KMT_PRESENT NtGdiDdDDIPresent
 #define GL_KMT_SUBMIT_COMMAND NtGdiDdDDISubmitCommand
+#define GL_KMT_LOCK NtGdiDdDDILock
+#define GL_KMT_LOCK_READ_ONLY 1u
+#define GL_KMT_UNLOCK NtGdiDdDDIUnlock
 
 static void put32(void *block, UINT at, ULONG v) { memcpy((BYTE *)block + at, &v, 4); }
 static void put64(void *block, UINT at, ULONGLONG v) { memcpy((BYTE *)block + at, &v, 8); }
 static ULONG get32(const void *block, UINT at) { ULONG v = 0; memcpy(&v, (const BYTE *)block + at, 4); return v; }
+static ULONGLONG get64(const void *block, UINT at) { ULONGLONG v = 0; memcpy(&v, (const BYTE *)block + at, 8); return v; }
 
 static CRITICAL_SECTION g_device_lock;
 static ULONG g_adapter, g_device;
@@ -348,7 +354,58 @@ EXPORT BOOL WINAPI wglCopyContext(HGLRC source, HGLRC target, UINT mask) {
 }
 
 /* ---- Presenting */
+static void dib_front(HDC dc, ULONG width, ULONG height, const void *pixels) {
+  BITMAPINFO bi;
+  memset(&bi, 0, sizeof(bi));
+  bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+  bi.bmiHeader.biWidth = (LONG)width;
+  bi.bmiHeader.biHeight = -(LONG)height;      /* top row first */
+  bi.bmiHeader.biPlanes = 1;
+  bi.bmiHeader.biBitCount = 32;
+  bi.bmiHeader.biCompression = BI_RGB;
+  SetDIBitsToDevice(dc, 0, 0, width, height, 0, 0, 0, height, pixels, &bi, DIB_RGB_COLORS);
+}
+
+/* The front buffer through D3DKMTLock of its device allocation (rows bottom first in the allocation, B, G, R, A bytes): copied top row first into
+ * SetDIBitsToDevice. False when the surface has no device allocation or the lock failed (the caller then reads it through the escape). */
+static BOOL blit_front_locked(HDC dc, ULONGLONG drawable) {
+  if (!g_device) return FALSE;
+  TcosGlSurfaceBuffer r;
+  memset(&r, 0, sizeof(r));
+  r.op = TCOS_GL_OP_SURFACE_BUFFER;
+  r.window = drawable;
+  r.back = 0;
+  if (gl_escape(&r, sizeof(r)) < 0 || !r.allocation || !r.width || !r.height || r.width > 16384 || r.height > 16384) return FALSE;
+  BYTE block[48] __attribute__((aligned(16)));
+  memset(block, 0, sizeof(block));
+  put32(block, 0, g_device);
+  put32(block, 4, r.allocation);
+  put32(block, 32, GL_KMT_LOCK_READ_ONLY);
+  if (GL_KMT_LOCK(block) < 0) return FALSE;
+  const BYTE *locked = (const BYTE *)(UINT_PTR)get64(block, 24);
+  BOOL done = FALSE;
+  if (locked) {
+    const SIZE_T row = (SIZE_T)r.width * 4, bytes = row * r.height;
+    BYTE *pixels = (BYTE *)HeapAlloc(GetProcessHeap(), 0, bytes);
+    if (pixels) {
+      for (ULONG y = 0; y < r.height; ++y) memcpy(pixels + (SIZE_T)y * row, locked + (SIZE_T)(r.height - 1 - y) * row, row);
+      dib_front(dc, r.width, r.height, pixels);
+      HeapFree(GetProcessHeap(), 0, pixels);
+      done = TRUE;
+    }
+  }
+  BYTE unlock_block[16] __attribute__((aligned(16)));
+  memset(unlock_block, 0, sizeof(unlock_block));
+  ULONG list[2] = {r.allocation, 0};
+  put32(unlock_block, 0, g_device);
+  put32(unlock_block, 4, 1);
+  put64(unlock_block, 8, (ULONGLONG)(ULONG_PTR)list);
+  GL_KMT_UNLOCK(unlock_block);
+  return done;
+}
+
 static void blit_front(HDC dc, ULONGLONG drawable) {
+  if (blit_front_locked(dc, drawable)) return;
   TcosGlReadFront r;
   memset(&r, 0, sizeof(r));
   r.op = TCOS_GL_OP_READ_FRONT;
@@ -359,17 +416,7 @@ static void blit_front(HDC dc, ULONGLONG drawable) {
   if (!pixels) return;
   r.data = (ULONGLONG)(ULONG_PTR)pixels;
   r.length = (ULONG)bytes;
-  if (gl_escape(&r, sizeof(r)) >= 0) {
-    BITMAPINFO bi;
-    memset(&bi, 0, sizeof(bi));
-    bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
-    bi.bmiHeader.biWidth = (LONG)r.width;
-    bi.bmiHeader.biHeight = -(LONG)r.height;      /* top row first */
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = BI_RGB;
-    SetDIBitsToDevice(dc, 0, 0, (UINT)r.width, (UINT)r.height, 0, 0, 0, (UINT)r.height, pixels, &bi, DIB_RGB_COLORS);
-  }
+  if (gl_escape(&r, sizeof(r)) >= 0) dib_front(dc, (ULONG)r.width, (ULONG)r.height, pixels);
   HeapFree(GetProcessHeap(), 0, pixels);
 }
 

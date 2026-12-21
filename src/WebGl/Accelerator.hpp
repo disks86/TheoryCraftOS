@@ -29,7 +29,6 @@
 #pragma once
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
-#include "Graphics/Graphics3D/ShownPicture.hpp"
 #include "Utility/SharedPointer.hpp"
 #include "ObjectContainer/List.hpp"
 #include "Utility/ArrayView.hpp"
@@ -222,6 +221,15 @@ struct AccelSurfaceDesc {
   bool depth = false, stencil = false, accum = false;
 };
 
+// A surface's colour images as the accelerator keeps them (IAccelerator::surface_buffers): handle 0 when it has no such allocations. `fence` is raised after
+// each swap (0: none). `format` is the dxgk::Format number of the images.
+struct AccelSurfaceBuffers {
+  uint32_t front = 0, back = 0;
+  uint32_t fence = 0;
+  uint32_t width = 0, height = 0;
+  uint32_t format = 0;
+};
+
 class IAccelerator {
  public:
   virtual const char* name() const = 0;
@@ -313,12 +321,22 @@ class IAccelerator {
     return 0;
   }
   virtual void release_vertices(uint32_t kept) { (void)kept; }
-  // The colour of a target as it is now, copied on the device into a picture for showing (graphics::ShownPicture: a window's frame, which the desktop draws
-  // from the device). `into`: the picture of the frame before, copied into again when it is this device's and of the target's size; otherwise a new one is
-  // made. Empty: the device cannot (the caller reads the colour back and shows that).
-  virtual SharedPointer<graphics::ShownPicture> show_target(uint32_t target, const SharedPointer<graphics::ShownPicture>& into) {
-    (void)target, (void)into;
-    return SharedPointer<graphics::ShownPicture>();
+  // A surface's colour allocations (create_surface / swap_surface): its front and back images, the size of the surface, and the fence raised after each
+  // swap. False when the accelerator does not keep surfaces as named allocations.
+  virtual bool surface_buffers(uint32_t surface, AccelSurfaceBuffers* out) {
+    (void)surface, (void)out;
+    return false;
+  }
+  // Copies the front image on the device into the window's shared picture image, raises the picture fence and tells the window system
+  // (window_picture_present). False: the window cannot show it from the device (the caller reads the front back).
+  virtual bool present_surface(uint32_t surface, uint64_t window) {
+    (void)surface, (void)window;
+    return false;
+  }
+  // The front image of a surface as RGBA bytes, rows as the device has them (the same order as read_color).
+  virtual bool read_front(uint32_t surface, ByteView rgba) {
+    (void)surface, (void)rgba;
+    return false;
   }
   // Submits the draws and clears the device recorded since the last flush (glFlush, a result needed, a swap).
   virtual void flush() {}
@@ -455,5 +473,11 @@ IAccelerator* accelerator();
 using AcceleratorLog = void (*)(const char* why, uint32_t stage, uint32_t line, StringView text);
 void set_accelerator_log(AcceleratorLog log);
 AcceleratorLog accelerator_log();
+
+// Where a presented surface goes on Windows: win32k shows `source` (a shared render target + texture allocation of process `pid`) in `window`, with `fence`
+// raised by the context after each frame's copy into it (see Process/Win32k/Win32kWindowPictures.hpp). False when the window cannot show a picture.
+using WindowPicturePresent = bool (*)(uint64_t pid, uint64_t window, uint32_t source, uint32_t fence);
+void set_window_picture_present(WindowPicturePresent present);
+WindowPicturePresent window_picture_present();
 
 }  // namespace webgl

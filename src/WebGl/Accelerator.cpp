@@ -23,6 +23,7 @@ namespace webgl {
 namespace {
 IAccelerator* g_accelerator = nullptr;
 AcceleratorLog g_log = nullptr;
+WindowPicturePresent g_window_picture_present = nullptr;
 KernelClientOpen g_kernel_client_open = nullptr;
 KernelClientClose g_kernel_client_close = nullptr;
 }
@@ -85,6 +86,8 @@ void set_accelerator(IAccelerator* accelerator) { g_accelerator = accelerator; }
 IAccelerator* accelerator() { return g_accelerator; }
 void set_accelerator_log(AcceleratorLog log) { g_log = log; }
 AcceleratorLog accelerator_log() { return g_log; }
+void set_window_picture_present(WindowPicturePresent present) { g_window_picture_present = present; }
+WindowPicturePresent window_picture_present() { return g_window_picture_present; }
 
 void set_kernel_client_hooks(KernelClientOpen open, KernelClientClose close) {
   g_kernel_client_open = open;

@@ -122,7 +122,7 @@ __attribute__((weak)) uint64_t nt_callback_return(Process&, const SyscallRequest
 }  // namespace process::win32k::user
 
 namespace process::win32k::pictures {
-__attribute__((weak)) bool present_shown_locked(uint64_t, uint32_t, const SharedPointer<graphics::ShownPicture>&) { return false; }      // (no window is redirected)
+__attribute__((weak)) void install_gl_present() {}
 }  // namespace process::win32k::pictures
 
 // ---------------------------------------------------------------------------------------------------------------------------------------------------------------------

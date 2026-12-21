@@ -83,11 +83,7 @@ bool linux_export(Process& process, uint32_t allocation, SharedPointer<dxgk::Exp
     *status = s.failure();
     return true;
   }
-  kernel::ScopedMutex g(s.state().lock);
-  if (!s.state().find_allocation(allocation)) {
-    *status = dxgk::status::kInvalidHandle;
-    return true;
-  }
+  (void)s;      // (the kernel checks that the allocation is the process's and shareable: it can also be one of the GL accelerator's)
   *status = s.kernel().export_allocation(s.pid(), allocation, out);
   if (*status == dxgk::status::kSuccess) *bytes = dxgk::export_info(**out).bytes;
   return true;
@@ -138,11 +134,7 @@ bool linux_export_sync(Process& process, uint32_t sync, SharedPointer<dxgk::Expo
     *status = s.failure();
     return true;
   }
-  kernel::ScopedMutex g(s.state().lock);
-  if (!s.state().find_sync(sync)) {
-    *status = dxgk::status::kInvalidHandle;
-    return true;
-  }
+  (void)s;      // (the kernel checks that the fence is the process's: it can also be one of the GL accelerator's)
   *status = s.kernel().export_sync(s.pid(), sync, out);
   return true;
 }

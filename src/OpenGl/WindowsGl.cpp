@@ -26,7 +26,6 @@
 #include "OpenGl/GlStream.hpp"
 #include "OpenGl/GlTransport.h"
 #include "Process/DxgBufferFile.hpp"
-#include "Process/GlPresent.hpp"
 #include "Process/LinuxFiles.hpp"
 #include "Process/ProcessFiles.hpp"
 #include "Process/Syscall.hpp"
@@ -83,24 +82,6 @@ uint64_t thread_of(process::Process& p) {
 
 bool linux_process_of(process::Process& p) { return p.abi() != process::SyscallAbi::Windows; }
 
-struct PresentState {
-  uint64_t pid = 0;
-  bool shown = false;
-};
-
-bool present_picture_to_window(void* context, uint64_t window, const SharedPointer<graphics::ShownPicture>& picture) {
-  PresentState& st = *static_cast<PresentState*>(context);
-  process::windowsabi::GlWindowPresentPicture present = process::windowsabi::gl_window_present_picture();
-  st.shown = present && present(st.pid, window, picture);
-  return st.shown;
-}
-
-void present_to_window(void* context, uint64_t window, ConstByteView rgba, uint32_t width, uint32_t height) {
-  PresentState& st = *static_cast<PresentState*>(context);
-  process::windowsabi::GlWindowPresent present = process::windowsabi::gl_window_present();
-  st.shown = present && present(window, rgba, width, height);
-}
-
 // Maps a dxgk context handle of the process to the OpenGL service's context (0 if it is not an OpenGL context).
 bool gl_token_of(process::win32k::dxg::Session& s, dxgk::Handle context, uint32_t* token) {
   kernel::ScopedMutex g(s.state().lock);
@@ -108,45 +89,6 @@ bool gl_token_of(process::win32k::dxg::Session& s, dxgk::Handle context, uint32_
   if (!rec || !rec->gl) return false;
   *token = rec->gl_token;
   return true;
-}
-
-// FRONT_TO_BUFFER: the window's front image into the GPU image of dmabuf `fd`, in the image's channel order and rows (8-bit, four channels).
-uint32_t front_to_buffer(GlService& service, process::Process& p, process::win32k::Call& call, uint64_t data, uint64_t window, uint64_t fd) {
-  if (fd > 0x7FFFFFFFu || p.descriptor(fd) != process::DescriptorKind::File) return kInvalidHandle;
-  const SharedPointer<process::OpenObject> object = p.files().shared_object(fd);      // (held: another thread may close the descriptor meanwhile)
-  if (!object || !object->gpu_buffer) return kInvalidHandle;
-  process::DxgBufferImage image;
-  if (!object->gpu_buffer->describe(&image)) return kNotSupported;
-  const bool bgra = image.format == 1 || image.format == 2 || image.format == 9;      // (dxgk::Format A8R8G8B8, X8R8G8B8, A8R8G8B8Srgb: B, G, R, A bytes as the front)
-  const bool rgba = image.format == 3 || image.format == 4 || image.format == 10;     // (A8B8G8R8, X8B8G8R8, A8B8G8R8Srgb)
-  if ((!bgra && !rgba) || image.width == 0 || image.height == 0 || image.pitch / 4 < image.width) return kInvalidHandle;
-  uint32_t w = 0, h = 0;
-  GlStatus s = service.read_front(p.id(), window, ByteView(), 0, &w, &h);
-  if (s != GlStatus::Ok) return to_nt(s);
-  if (!call.write_u32(data + offsetof(TcosGlFrontToBuffer, width), w) || !call.write_u32(data + offsetof(TcosGlFrontToBuffer, height), h)) return kAccessViolation;
-  if (w == 0 || h == 0) return 0;
-  ByteBuffer front(service.allocator());
-  if (!front.put_zeros(uint64_t{w} * h * 4)) return kNoMemory;
-  s = service.read_front(p.id(), window, front.writable_view(), w * 4, &w, &h);
-  if (s != GlStatus::Ok) return to_nt(s);
-  // the image's own rows: the front's pixels where both have them, its old pixels elsewhere (read first, so a smaller front leaves them as they were)
-  const uint32_t rows = h < image.height ? h : image.height, columns = w < image.width ? w : image.width;
-  ByteBuffer pixels(service.allocator());
-  if (!pixels.put_zeros(uint64_t{image.pitch} * image.height)) return kNoMemory;
-  if ((columns < image.width || rows < image.height) && !object->gpu_buffer->copy_image(pixels.writable_view(), false)) return kResourceInUse;
-  ByteView out = pixels.writable_view();
-  const ConstByteView in = front.view();
-  for (uint32_t y = 0; y < rows; ++y) {
-    ByteView row = out.subview(uint64_t{y} * image.pitch, uint64_t{columns} * 4);
-    row.copy_from(in.subview(uint64_t{y} * w * 4, uint64_t{columns} * 4));
-    if (rgba)
-      for (uint32_t x = 0; x < columns; ++x) {      // (B, G, R, A -> R, G, B, A)
-        const uint8_t b = row[x * 4];
-        row[x * 4] = row[x * 4 + 2];
-        row[x * 4 + 2] = b;
-      }
-  }
-  return object->gpu_buffer->copy_image(pixels.writable_view(), true) ? 0 : kResourceInUse;
 }
 
 uint64_t g_streams_handed = 0, g_streams_full = 0, g_streams_waited = 0;
@@ -189,12 +131,10 @@ uint32_t gl_present(process::win32k::dxg::Session& s, process::win32k::Call& cal
   const bool linux_process = linux_process_of(p);
   // (the streams queued before the swap run first: the surface holds their frames)
   s.kernel().pump();
-  PresentState st;
-  st.pid = s.pid();
-  const GlStatus gs = service->swap(s.pid(), window, width, height, true, linux_process ? nullptr : &present_to_window, &st,
-                                    linux_process ? nullptr : &present_picture_to_window);
+  bool shown = false;
+  const GlStatus gs = service->swap(s.pid(), window, width, height, true, nullptr, nullptr, &shown, !linux_process);
   if (gs != GlStatus::Ok) return to_nt(gs);
-  *result = st.shown ? 1 : 0;
+  *result = shown ? 1 : 0;
   (void)gl_token;
   return 0;
 }
@@ -278,25 +218,28 @@ uint32_t gl_escape(process::win32k::dxg::Session& s, process::win32k::Call& call
       const uint32_t width = le32_at(q + offsetof(TcosGlFlushed, width)), height = le32_at(q + offsetof(TcosGlFlushed, height));
       if (width > 16384 || height > 16384) return kInvalidParameter;
       if (!service->take_flushed(pid, window)) return call.write_u32(data + offsetof(TcosGlFlushed, result), 2) ? 0 : kAccessViolation;
-      PresentState st;
-      st.pid = pid;
-      const GlStatus gs = service->swap(pid, window, width, height, false, linux_process ? nullptr : &present_to_window, &st,
-                                        linux_process ? nullptr : &present_picture_to_window);
+      bool shown = false;
+      const GlStatus gs = service->swap(pid, window, width, height, false, nullptr, nullptr, &shown, !linux_process);
       if (gs != GlStatus::Ok) return to_nt(gs);
-      return call.write_u32(data + offsetof(TcosGlFlushed, result), st.shown ? 1 : 0) ? 0 : kAccessViolation;
+      return call.write_u32(data + offsetof(TcosGlFlushed, result), shown ? 1 : 0) ? 0 : kAccessViolation;
     }
     case TCOS_GL_OP_DESTROY_SURFACE: {
       if (size < sizeof(TcosGlDestroySurface)) return kInvalidParameter;
       const uint64_t window = le64_at(q + offsetof(TcosGlDestroySurface, window));
       return to_nt(service->destroy_surface(pid, window));
     }
-    case TCOS_GL_OP_FRONT_TO_BUFFER: {
-      if (size < sizeof(TcosGlFrontToBuffer)) return kInvalidParameter;
-      if (!linux_process) return kNotSupported;
-      const uint64_t window = le64_at(q + offsetof(TcosGlFrontToBuffer, window));
-      const int32_t fd = static_cast<int32_t>(le32_at(q + offsetof(TcosGlFrontToBuffer, fd)));
-      if (fd < 0) return kInvalidHandle;
-      return front_to_buffer(*service, p, call, data, window, static_cast<uint64_t>(fd));
+    case TCOS_GL_OP_SURFACE_BUFFER: {
+      if (size < sizeof(TcosGlSurfaceBuffer)) return kInvalidParameter;
+      const uint64_t window = le64_at(q + offsetof(TcosGlSurfaceBuffer, window));
+      const bool back = le32_at(q + offsetof(TcosGlSurfaceBuffer, back)) != 0;
+      uint32_t allocation = 0, sync = 0, width = 0, height = 0, format = 0;
+      const GlStatus gs = service->surface_buffer(pid, window, back, &allocation, &sync, &width, &height, &format);
+      if (gs != GlStatus::Ok) return to_nt(gs);
+      if (!call.write_u32(data + offsetof(TcosGlSurfaceBuffer, allocation), allocation) ||
+          !call.write_u32(data + offsetof(TcosGlSurfaceBuffer, sync), sync) || !call.write_u32(data + offsetof(TcosGlSurfaceBuffer, width), width) ||
+          !call.write_u32(data + offsetof(TcosGlSurfaceBuffer, height), height) || !call.write_u32(data + offsetof(TcosGlSurfaceBuffer, format), format))
+        return kAccessViolation;
+      return 0;
     }
     default: return kInvalidParameter;
   }

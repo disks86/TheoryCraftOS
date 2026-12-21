@@ -595,6 +595,26 @@ GBM_EXPORT struct gbm_bo *tcos_gbm_surface_take(struct gbm_surface *surface) {
   return bo;
 }
 
+GBM_EXPORT struct gbm_bo *tcos_gbm_surface_take_fd(struct gbm_surface *surface, int fd) {
+  if (!live_surface(surface) || fd < 0) return NULL;
+  pthread_mutex_lock(&surface->lock);
+  struct gbm_bo *bo = NULL;
+  for (int i = 0; i < SURFACE_BUFFERS && !bo; ++i) {
+    if (surface->state[i] != SLOT_FREE) continue;
+    if (surface->bo[i]) {
+      free_bo(surface->bo[i]);
+      surface->bo[i] = NULL;
+    }
+    surface->bo[i] = import_fd(surface->gbm, fd, surface->width, surface->height, surface->width * 4, surface->format, surface->flags);
+    if (!surface->bo[i]) break;
+    surface->bo[i]->surface = surface;
+    surface->state[i] = SLOT_DRAWING;
+    bo = surface->bo[i];
+  }
+  pthread_mutex_unlock(&surface->lock);
+  return bo;
+}
+
 static void set_state(struct gbm_surface *surface, struct gbm_bo *bo, int from, int to) {
   if (!bo || !live_surface(surface)) return;
   pthread_mutex_lock(&surface->lock);

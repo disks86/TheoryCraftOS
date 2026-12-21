@@ -245,6 +245,20 @@ Each phase is one change that builds, passes the existing GL tests, and leaves G
    - Remaining for later phases: share-group default-framebuffer images as exports/present pictures, client-array ring allocation, and removing all CPU
      fallback paths (image copies and texture hashing for layouts the accelerator refuses remain until phase 7).
 6. **Presentation** (section 6): the window-picture present on Windows, dmabuf export on Linux.
+   - `IAccelerator` gains `surface_buffers` (front/back colour allocation handles, size, format and swap fence), `present_surface` and `read_front`; the old
+     `ShownPicture`, `show_target`, `hw_show`, `sync_front`, `GlService::swap`'s picture path, `present_shown_locked`, `present_gl_frame` and `GlPresent` are
+     gone. Surface colour allocations are shared (`kAllocShared`) so the window picture and `/dev/dxg` can export them.
+   - `DxgAccelerator`: a target's surface keeps a per-surface swap fence and a cached shared window picture allocation (render target + texture, A8R8G8B8) with
+     a fence signalled after each copy; `present_surface` records the device copy, flushes, signals the picture fence and calls the window-picture callback.
+     `GlService::swap` flips device allocations with no CPU sync and presents the picture for Windows processes; only when the window refuses (or the surface has
+     no device allocations) does it read the front back and present pixels. Single-buffered surfaces present on `glFlush`/`glFinish`.
+   - Windows: `Win32k::install` registers `pictures::install_gl_present`, which routes the picture through `present_locked` (the D3DKMTPresent
+     `kPresentTcosPicture` path). `opengl32.dll` reads a front buffer that is not a shown window picture through `D3DKMTLock` of the front allocation (named
+     by the `SURFACE_BUFFER` escape) and `SetDIBitsToDevice`, with the `READ_FRONT` escape as fallback.
+   - Linux: `libEGL` gets the front allocation with `SURFACE_BUFFER`, exports it as a dmabuf with `TCOS_DXG_IOCTL_EXPORT` and makes a `wl_buffer` with
+     `create_immed`; `libgbm` imports the exported dmabuf into a `gbm_surface` buffer (`tcos_gbm_surface_take_fd`). `FRONT_TO_BUFFER` and
+     `DxgBufferFile::copy_image`'s use for GL frames are deleted. `DxgAllocations` lock/unlock and `Win32kDxg` export ioctls accept the GL accelerator's kernel
+     allocations/fences.
 7. **Retire GL's rasterizer** (section 8).
    - The fallback for a pipeline a hardware adapter refuses becomes Dxgkrnl's: the context is re-created on the CPU-renderer adapter and its objects are
      copied once, and the switch is logged with the reason.

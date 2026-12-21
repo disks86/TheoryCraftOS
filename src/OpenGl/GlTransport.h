@@ -59,7 +59,7 @@ typedef enum TcosGlEscapeOp {
   TCOS_GL_OP_READ_FRONT,             /* window, buffer, size; reply: width, height and pixels */
   TCOS_GL_OP_FLUSHED,                /* window; reply: 2 nothing drawn, 1 shown, 0 blit */
   TCOS_GL_OP_DESTROY_SURFACE,        /* window */
-  TCOS_GL_OP_FRONT_TO_BUFFER,        /* Linux: window, dmabuf fd; reply: width, height */
+  TCOS_GL_OP_SURFACE_BUFFER,         /* window, back (0 front, 1 back); reply: allocation, sync, width, height, format */
   TCOS_GL_OP_LAST
 } TcosGlEscapeOp;
 
@@ -97,11 +97,12 @@ typedef struct TcosGlDestroySurface {
   uint64_t window;
 } TcosGlDestroySurface;
 
-typedef struct TcosGlFrontToBuffer {
-  uint32_t op, reserved;
+/* A surface's device colour allocation (IAccelerator::surface_buffers): in `back` selects the back buffer (0: front), out the allocation handle, the swap fence
+ * handle (0: none), size and dxgk::Format number. */
+typedef struct TcosGlSurfaceBuffer {
+  uint32_t op, back;
   uint64_t window;
-  int32_t fd;
-  uint32_t width, height, reserved2;
-} TcosGlFrontToBuffer;
+  uint32_t allocation, sync, width, height, format;
+} TcosGlSurfaceBuffer;
 
 #endif

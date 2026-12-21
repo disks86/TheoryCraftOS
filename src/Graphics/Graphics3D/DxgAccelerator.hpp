@@ -40,6 +40,9 @@ class DxgAccelerator final : public webgl::IAccelerator {
   uint32_t create_surface(const webgl::AccelSurfaceDesc& desc) override;
   void destroy_surface(uint32_t surface) override;
   void swap_surface(uint32_t surface) override;
+  bool surface_buffers(uint32_t surface, webgl::AccelSurfaceBuffers* out) override;
+  bool present_surface(uint32_t surface, uint64_t window) override;
+  bool read_front(uint32_t surface, ByteView rgba) override;
   uint32_t create_fence() override;
   void destroy_fence(uint32_t fence) override;
   bool signal_fence(uint32_t fence) override;
@@ -91,9 +94,12 @@ class DxgAccelerator final : public webgl::IAccelerator {
   struct Target {
     dxgk::Handle color = 0, depth = 0;
     dxgk::Handle front = 0, back = 0, accum = 0;   // a surface's named images (color is its current draw buffer: back, or front when single-buffered)
+    dxgk::Handle fence = 0, picture = 0, picture_fence = 0;   // (surface swap fence; window picture render target + texture; picture fence)
     dxgk::ProcessId pid = 0;
     dxgk::Handle device = 0;
     uint32_t width = 0, height = 0;
+    uint32_t picture_width = 0, picture_height = 0;
+    uint64_t fence_value = 0, picture_value = 0;
     bool surface = false, double_buffered = false;
   };
   struct Variant {
@@ -167,6 +173,8 @@ class DxgAccelerator final : public webgl::IAccelerator {
   dxgk::Handle make_image(webgl::AccelFormat format, uint32_t w, uint32_t h, uint32_t layers, webgl::AccelKind kind, uint32_t levels, uint64_t flags);
   bool flush_stream();
   bool ensure_stream_room(uint32_t allocations, uint64_t bytes);
+  bool present_surface_locked(uint32_t surface, uint64_t window, dxgk::ProcessId* out_pid, dxgk::Handle* out_source, dxgk::Handle* out_fence);
+  void signal_target_fence(Target& t);
   uint32_t add_texture(UniquePointer<Texture>&& t);
   uint32_t add_program(UniquePointer<Program>&& p);
   bool owned(const dxgk::ProcessId pid, const dxgk::Handle device) const { return active_.pid == pid && active_.device == device; }

@@ -27,7 +27,8 @@
  * A Wayland window surface is a wl_egl_window (libwayland-egl): eglSwapBuffers swaps the kernel's images and copies the new front image into a buffer that it
  * attaches, damages and commits; with a swap interval of 1 it first waits for the frame callback of the frame before. When the compositor has
  * zwp_linux_dmabuf_v1 the buffers are GPU images (gbm buffer objects of /dev/dxg made wl_buffers with create_immed): the kernel copies the front image into
- * the image itself (the GL escape FRONT_TO_BUFFER, src/OpenGl/GlTransport.h) and the compositor draws it in place. Otherwise (or with TCOS_EGL_SHM=1 in the environment)
+ * the image itself (the GL surface's colour allocation exported as a dmabuf through TCOS_DXG_IOCTL_EXPORT; src/OpenGl/GlTransport.h SURFACE_BUFFER) and the
+ * compositor draws it in place. Otherwise (or with TCOS_EGL_SHM=1 in the environment)
  * they are wl_shm buffers the front image is read straight into. Each window surface keeps up to three buffers and its own event queue, so the program's own
  * queue and other threads never see its events. The wl_egl_window's resize takes effect at once when the surface is current on the calling thread, else at
  * the next swap.
@@ -173,7 +174,7 @@ typedef struct ShmBuffer {
   struct wl_buffer *buffer;
   void *data;              /* a wl_shm buffer's mapping (null for a GPU buffer) */
   size_t bytes;
-  struct gbm_bo *bo;       /* a GPU buffer: its image */
+  uint32_t allocation;     /* a GPU buffer: the GL surface allocation its dmabuf is of (0: not one) */
   int fd;                  /* ... and its dmabuf (-1: none) */
   uint32_t width, height;
   int busy;      /* attached and not yet released by the compositor */
@@ -961,11 +962,9 @@ static EglSurface *find_surface(EglDisplay *d, EGLSurface handle) {
 static void free_slot(ShmBuffer *b) {
   if (b->buffer) wl_buffer_destroy(b->buffer);
   if (b->data) munmap(b->data, b->bytes);
-  if (b->bo) {
-    if (b->fd >= 0) close(b->fd);
-    gbm_bo_destroy(b->bo);
-  }
+  if (b->fd >= 0) close(b->fd);
   memset(b, 0, sizeof(*b));
+  b->fd = -1;
 }
 
 static void free_surface(EglSurface *s) {
@@ -1041,6 +1040,8 @@ static int make_current_kernel(EglDisplay *d, EglContext *c, EglSurface *draw) {
 
 static EglSurface *new_surface(EglDisplay *d, const EglConfigInfo *cfg, int window) {
   EglSurface *s = (EglSurface *)calloc(1, sizeof(EglSurface));
+  if (s)
+    for (int i = 0; i < BUFFER_SLOTS; ++i) s->slots[i].fd = -1;
   if (!s) return NULL;
   s->display = d;
   s->config = cfg;
@@ -1382,34 +1383,41 @@ static void frame_done(void *data, struct wl_callback *callback, uint32_t time) 
 }
 static const struct wl_callback_listener kFrameListener = {frame_done};
 
-/* A GPU buffer in slot `b`: an image of /dev/dxg (a gbm buffer object) made a wl_buffer with create_immed (one plane, offset 0, linear). 0 when the image could
- * not be made (the surface then uses wl_shm buffers). */
-static int make_gpu_buffer(EglSurface *s, ShmBuffer *b, uint32_t width, uint32_t height) {
-  struct gbm_bo *bo = gbm_bo_create(s->display->buffers, width, height, s->config->fourcc, GBM_BO_USE_RENDERING);
-  if (!bo) return 0;
-  const int fd = gbm_bo_get_fd(bo);
-  if (fd < 0) {
-    gbm_bo_destroy(bo);
-    return 0;
-  }
+/* The front (or back) colour allocation of the surface on the D3DKMT device, and its swap fence. */
+static int query_surface_buffer(EglDisplay *d, uint64_t window, int back, TcosGlSurfaceBuffer *out) {
+  memset(out, 0, sizeof(*out));
+  out->op = TCOS_GL_OP_SURFACE_BUFFER;
+  out->window = window;
+  out->back = back ? 1u : 0u;
+  return gl_escape(d, out, sizeof(*out)) >= 0 && out->allocation;
+}
+
+/* A wl_buffer in slot `b` for the dmabuf of the GL colour allocation `allocation` (TCOS_DXG_IOCTL_EXPORT on /dev/dxg). 0 when the export or the wl_buffer
+ * could not be made. */
+static int make_gpu_buffer(EglSurface *s, ShmBuffer *b, uint32_t allocation, uint32_t width, uint32_t height) {
+  if (g_dxg < 0) return 0;
+  TcosDxgExport ex;
+  memset(&ex, 0, sizeof(ex));
+  ex.allocation = allocation;
+  ex.flags = TCOS_DXG_EXPORT_CLOEXEC;
+  if (ioctl(g_dxg, TCOS_DXG_IOCTL_EXPORT, &ex) != 0 || ex.status < 0 || ex.fd < 0) return 0;
   const uint32_t version = wl_proxy_get_version(s->dmabuf);
   struct wl_proxy *params = wl_proxy_marshal_flags(s->dmabuf, DMABUF_CREATE_PARAMS, &kParamsInterface, version, 0, NULL);
   struct wl_buffer *buffer = NULL;
   if (params) {
-    wl_proxy_marshal_flags(params, PARAMS_ADD, NULL, version, 0, fd, 0u, 0u, gbm_bo_get_stride(bo), 0u, 0u);
+    wl_proxy_marshal_flags(params, PARAMS_ADD, NULL, version, 0, ex.fd, 0u, 0u, width * 4, 0u, 0u);
     buffer = (struct wl_buffer *)wl_proxy_marshal_flags(params, PARAMS_CREATE_IMMED, &wl_buffer_interface, version, 0, NULL, (int32_t)width, (int32_t)height,
                                                         s->config->fourcc, 0u);
     wl_proxy_marshal_flags(params, PARAMS_DESTROY, NULL, version, WL_MARSHAL_FLAG_DESTROY);
   }
   if (!buffer) {
-    close(fd);
-    gbm_bo_destroy(bo);
+    close(ex.fd);
     return 0;
   }
   wl_buffer_add_listener(buffer, &kBufferListener, b);
   b->buffer = buffer;
-  b->bo = bo;
-  b->fd = fd;
+  b->allocation = allocation;
+  b->fd = ex.fd;
   b->width = width;
   b->height = height;
   return 1;
@@ -1438,8 +1446,31 @@ static int make_shm_buffer(EglSurface *s, ShmBuffer *b, uint32_t width, uint32_t
   return 1;
 }
 
+/* A wl_buffer of GL allocation `allocation` (dmabuf export): the slot that already has it when the compositor is done with it, else a free one. Null when the
+ * export failed or the connection went. */
+static ShmBuffer *dmabuf_buffer_for(EglSurface *s, uint32_t allocation, uint32_t width, uint32_t height) {
+  for (;;) {
+    ShmBuffer *same = NULL, *empty = NULL, *other = NULL;
+    for (int i = 0; i < BUFFER_SLOTS; ++i) {
+      ShmBuffer *b = &s->slots[i];
+      if (!b->buffer) { if (!empty) empty = b; continue; }
+      if (b->busy) continue;
+      if (b->allocation == allocation && b->width == width && b->height == height) { same = b; break; }
+      if (!other) other = b;
+    }
+    if (same) return same;
+    ShmBuffer *b = empty ? empty : other;
+    if (b) {
+      free_slot(b);
+      if (width > 16384 || height > 16384) return NULL;
+      return make_gpu_buffer(s, b, allocation, width, height) ? b : NULL;
+    }
+    if (wl_display_dispatch_queue(s->display->wl, s->queue) < 0) return NULL;
+  }
+}
+
 /* A buffer of `width` x `height` that the compositor does not hold, made when there is none (waiting for one to be released when all three are held); null when the
- * connection failed or there is no memory. A GPU buffer when the surface has them; when one cannot be made, the surface goes over to wl_shm buffers. */
+ * connection failed or there is no memory. A wl_shm buffer (the GL surface's device buffers are exported directly by dmabuf_buffer_for). */
 static ShmBuffer *free_buffer(EglSurface *s, uint32_t width, uint32_t height) {
   for (;;) {
     ShmBuffer *same = NULL, *other = NULL, *empty = NULL;
@@ -1450,13 +1481,13 @@ static ShmBuffer *free_buffer(EglSurface *s, uint32_t width, uint32_t height) {
       if (b->width == width && b->height == height) { if (!same) same = b; }
       else if (!other) other = b;
     }
-    if (same && (!s->dmabuf || same->bo)) return same;
+    if (same && s->dmabuf && same->allocation) return same;
+    if (same && !s->dmabuf && !same->allocation) return same;
     ShmBuffer *b = same ? same : empty ? empty : other;
     if (b) {
       free_slot(b);
       if (width > 16384 || height > 16384) return NULL;
-      if (s->dmabuf && make_gpu_buffer(s, b, width, height)) return b;
-      if (s->dmabuf) {      /* (no GPU image of this size or format: wl_shm from now on) */
+      if (s->dmabuf) {      /* (no GPU allocation on this surface: wl_shm from now on) */
         wl_proxy_wrapper_destroy(s->dmabuf);
         s->dmabuf = NULL;
       }
@@ -1467,36 +1498,70 @@ static ShmBuffer *free_buffer(EglSurface *s, uint32_t width, uint32_t height) {
   }
 }
 
-/* The kernel copies the front image of the surface into the GPU image of dmabuf `fd` (FRONT_TO_BUFFER); 0 when it did. While the GPU still works on the image
- * it is tried again for a while. */
-static int front_to_buffer(const EglSurface *s, int fd) {
-  for (int tries = 0; tries < 1000; ++tries) {
-    TcosGlFrontToBuffer r;
-    memset(&r, 0, sizeof(r));
-    r.op = TCOS_GL_OP_FRONT_TO_BUFFER;
-    r.window = s->kernel_window;
-    r.fd = fd;
-    const int32_t st = gl_escape(s->display, &r, sizeof(r));
-    if (st >= 0) return 0;
-    if (st != STATUS_RESOURCE_IN_USE) return -1;
-    sched_yield();
-  }
-  return -1;
-}
-
-/* A swap of a GBM window surface: the new front image into a buffer of the gbm_surface nobody holds. */
+/* A swap of a GBM window surface: the new front allocation exported as a dmabuf and imported into a buffer of the gbm_surface nobody holds; when the surface
+ * has no device allocation (or the export fails), the front pixels are read back into a plain surface buffer. */
 static EGLBoolean swap_gbm(EglSurface *s) {
   ThreadGl *t = thread_gl();
   if (!t->context || gl_present(s->display, t->context->kernel, s->kernel_window, (uint32_t)s->width, (uint32_t)s->height) < 0) return fail(EGL_BAD_SURFACE);
+  TcosGlSurfaceBuffer fb;
+  if (query_surface_buffer(s->display, s->kernel_window, 0, &fb) && g_dxg >= 0) {
+    TcosDxgExport ex;
+    memset(&ex, 0, sizeof(ex));
+    ex.allocation = fb.allocation;
+    ex.flags = TCOS_DXG_EXPORT_CLOEXEC;
+    if (ioctl(g_dxg, TCOS_DXG_IOCTL_EXPORT, &ex) == 0 && ex.status >= 0 && ex.fd >= 0) {
+      struct gbm_bo *bo = tcos_gbm_surface_take_fd(s->gbm, ex.fd);
+      close(ex.fd);
+      if (bo) {
+        tcos_gbm_surface_queue(s->gbm, bo);
+        return ok();
+      }
+    }
+  }
+  /* fallback: the CPU's copy of the front into a buffer of the gbm_surface */
   struct gbm_bo *bo = tcos_gbm_surface_take(s->gbm);
-  if (!bo) return fail(tcos_gbm_surface_info(s->gbm, NULL, NULL, NULL) ? EGL_BAD_ALLOC : EGL_BAD_NATIVE_WINDOW);      /* (every buffer held, or the gbm_surface is gone) */
-  const int fd = gbm_bo_get_fd(bo);
-  const int bad = fd < 0 || front_to_buffer(s, fd) != 0;
-  if (fd >= 0) close(fd);
-  if (bad) {
+  if (!bo) return fail(tcos_gbm_surface_info(s->gbm, NULL, NULL, NULL) ? EGL_BAD_ALLOC : EGL_BAD_NATIVE_WINDOW);
+  TcosGlReadFront r;
+  memset(&r, 0, sizeof(r));
+  r.op = TCOS_GL_OP_READ_FRONT;
+  r.window = s->kernel_window;
+  if (gl_escape(s->display, &r, sizeof(r)) < 0 || !r.width || !r.height) {
     tcos_gbm_surface_untake(s->gbm, bo);
     return fail(EGL_BAD_SURFACE);
   }
+  uint32_t stride = 0;
+  void *map = NULL;
+  uint8_t *pixels = (uint8_t *)gbm_bo_map(bo, 0, 0, (uint32_t)r.width, (uint32_t)r.height, GBM_BO_TRANSFER_WRITE, &stride, &map);
+  if (!pixels || stride < (uint32_t)r.width * 4) {
+    if (map) gbm_bo_unmap(bo, map);
+    tcos_gbm_surface_untake(s->gbm, bo);
+    return fail(EGL_BAD_SURFACE);
+  }
+  const uint32_t bytes = (uint32_t)r.width * (uint32_t)r.height * 4;
+  if (stride == (uint32_t)r.width * 4) {
+    r.data = (uint64_t)(uintptr_t)pixels;
+    r.length = bytes;
+    if (gl_escape(s->display, &r, sizeof(r)) < 0) {
+      gbm_bo_unmap(bo, map);
+      tcos_gbm_surface_untake(s->gbm, bo);
+      return fail(EGL_BAD_SURFACE);
+    }
+  } else {
+    uint8_t *tmp = (uint8_t *)malloc(bytes);
+    int bad = !tmp;
+    r.data = (uint64_t)(uintptr_t)tmp;
+    r.length = bytes;
+    if (!bad && gl_escape(s->display, &r, sizeof(r)) < 0) bad = 1;
+    if (!bad)
+      for (uint32_t y = 0; y < (uint32_t)r.height; ++y) memcpy(pixels + (size_t)y * stride, tmp + (size_t)y * r.width * 4, (size_t)r.width * 4);
+    free(tmp);
+    if (bad) {
+      gbm_bo_unmap(bo, map);
+      tcos_gbm_surface_untake(s->gbm, bo);
+      return fail(EGL_BAD_SURFACE);
+    }
+  }
+  gbm_bo_unmap(bo, map);
   tcos_gbm_surface_queue(s->gbm, bo);
   return ok();
 }
@@ -1527,21 +1592,33 @@ static EGLBoolean swap(EGLDisplay handle, EGLSurface surface, const EGLint *rect
   memset(&r, 0, sizeof(r));
   r.op = TCOS_GL_OP_READ_FRONT;
   r.window = s->kernel_window;
-  if (gl_escape(d, &r, sizeof(r)) < 0 || !r.width || !r.height) return fail(EGL_BAD_SURFACE);
-  const uint32_t width = (uint32_t)r.width, height = (uint32_t)r.height;
-  s->width = new_width;
-  s->height = new_height;
-  ShmBuffer *b = free_buffer(s, width, height);
-  if (!b) return fail(EGL_BAD_ALLOC);
-  if (b->bo) {
-    /* a GPU buffer: the kernel copies the picture into its image */
-    if (front_to_buffer(s, b->fd) != 0) return fail(EGL_BAD_SURFACE);
-  } else {
+  uint32_t width = 0, height = 0;
+  ShmBuffer *b = NULL;
+  TcosGlSurfaceBuffer fb;
+  if (s->dmabuf) {
+    if (query_surface_buffer(d, s->kernel_window, 0, &fb)) {
+      width = fb.width;
+      height = fb.height;
+      b = dmabuf_buffer_for(s, fb.allocation, width, height);
+    }
+    if (!b) {
+      wl_proxy_wrapper_destroy(s->dmabuf);
+      s->dmabuf = NULL;
+    }
+  }
+  if (!b) {
+    if (gl_escape(d, &r, sizeof(r)) < 0 || !r.width || !r.height) return fail(EGL_BAD_SURFACE);
+    width = (uint32_t)r.width;
+    height = (uint32_t)r.height;
+    b = free_buffer(s, width, height);
+    if (!b) return fail(EGL_BAD_ALLOC);
     /* the picture, top row first, B G R A bytes: ARGB8888 / XRGB8888 as wl_shm has them */
     r.data = (uint64_t)(uintptr_t)b->data;
     r.length = (uint32_t)b->bytes;
     if (gl_escape(d, &r, sizeof(r)) < 0) return fail(EGL_BAD_SURFACE);
   }
+  s->width = new_width;
+  s->height = new_height;
   const uint32_t version = wl_proxy_get_version((struct wl_proxy *)s->surface);
   if (version >= 5) {
     wl_surface_attach(s->surface, b->buffer, 0, 0);

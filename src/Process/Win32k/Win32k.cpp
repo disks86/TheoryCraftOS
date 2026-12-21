@@ -19,7 +19,6 @@
 #include "Process/Win32k/Win32k.hpp"
 #include "Process/WindowsObjects.hpp"
 #include "Process/WindowsStartup.hpp"
-#include "Process/GlPresent.hpp"
 #include "Process/Win32k/Win32kUser.hpp"
 #include "Process/Win32k/Win32kUserMisc.hpp"
 
@@ -349,25 +348,9 @@ bool wait_loop(Call& call, uint64_t timeout_ns, bool (*attempt)(void* context), 
   }
 }
 
-namespace {
-// The kernel's OpenGL puts its frames in windows through the window system (see GlPresent.hpp).
-bool present_gl_frame(uint64_t window, ConstByteView rgba, uint32_t width, uint32_t height) {
-  user_misc::SystemLock system;
-  if (window > 0xFFFFFFFFu || !user::window_redirected_locked(static_cast<uint32_t>(window))) return false;
-  return user::present_to_window_locked(static_cast<uint32_t>(window), rgba, width, height, width * 4, true);
-}
-// ... and, when a frame is a picture on the graphics device, shows it from there (Win32kWindowPictures.hpp).
-bool present_gl_picture(uint64_t pid, uint64_t window, const SharedPointer<graphics::ShownPicture>& picture) {
-  user_misc::SystemLock system;
-  if (window > 0xFFFFFFFFu || !user::window_redirected_locked(static_cast<uint32_t>(window))) return false;
-  return pictures::present_shown_locked(pid, static_cast<uint32_t>(window), picture);
-}
-}  // namespace
-
 void install() {
   if (g_table.installed) return;
-  windowsabi::set_gl_window_present(&present_gl_frame);
-  windowsabi::set_gl_window_present_picture(&present_gl_picture);
+  pictures::install_gl_present();
   g_table.installed = true;
   install_gdi();
   install_user();

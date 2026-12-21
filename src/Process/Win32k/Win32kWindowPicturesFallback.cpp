@@ -24,10 +24,7 @@
 
 namespace process::win32k::pictures {
 
-TCOS_WEAK bool present_shown_locked(uint64_t pid, uint32_t window, const SharedPointer<graphics::ShownPicture>& picture) {
-  (void)pid, (void)window, (void)picture;
-  return false;
-}
+TCOS_WEAK void install_gl_present() {}
 
 TCOS_WEAK bool lend_locked(uint32_t top, uint32_t surface_w, uint32_t surface_h, Lent* out) {
   (void)top, (void)surface_w, (void)surface_h, (void)out;

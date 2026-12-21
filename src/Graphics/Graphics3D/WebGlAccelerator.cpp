@@ -718,37 +718,6 @@ void WebGlAccelerator::release_vertices(uint32_t kept) {
   entry = Kept();
 }
 
-SharedPointer<ShownPicture> WebGlAccelerator::show_target(uint32_t handle, const SharedPointer<ShownPicture>& into) {
-  kernel::ScopedMutex guard(lock_);
-  Target* t = target_at(handle);
-  if (!t || !t->color || cannot_show_) return SharedPointer<ShownPicture>();
-  SharedPointer<ShownPicture> shown = into;
-  if (!shown || &shown->device != &device_ || shown->width != t->width || shown->height != t->height || !shown->image->copies_from(*t->color)) {
-    IImage* image = device_.create_image({{t->width, t->height}, Format::B8G8R8A8Unorm, kImageColorAttachment | kImageSampled});
-    if (!image) [[unlikely]] return SharedPointer<ShownPicture>();
-    if (!image->copies_from(*t->color)) {
-      device_.destroy_image(image);
-      cannot_show_ = true;
-      return SharedPointer<ShownPicture>();
-    }
-    shown = SharedPointer<ShownPicture>::make(allocator_, device_, image, t->width, t->height);
-    if (!shown) {
-      device_.destroy_image(image);
-      return SharedPointer<ShownPicture>();
-    }
-  }
-  // (after the draws recorded so far; the copy is the device's next work, so whoever draws the picture after this call draws this frame)
-  if (!flush_pending()) return SharedPointer<ShownPicture>();
-  if (!take_commands()) return SharedPointer<ShownPicture>();
-  commands_->begin();
-  commands_->copy_image(shown->image, 0, 0, 0, 0, t->color, 0, 0, Rect2D{0, 0, t->width, t->height});
-  if (!commands_->end() || !device_.submit(commands_)) {
-    (void)failed("the device's submit failed");
-    return SharedPointer<ShownPicture>();
-  }
-  return shown;
-}
-
 // commands_ is a command buffer to begin: one whose last recording the device is done with, else a new one, else (all of them at the device, or no memory
 // for another) the one in use, whose begin() then waits. False when there is none at all.
 bool WebGlAccelerator::take_commands() {

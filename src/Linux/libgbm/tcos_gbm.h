@@ -32,6 +32,9 @@ int tcos_gbm_is_device(const void *native);
 int tcos_gbm_surface_info(const void *native, uint32_t *width, uint32_t *height, uint32_t *format);
 /* A buffer of the surface nobody holds (made when the surface has fewer than its limit), to draw the next frame into; null when all are held. */
 struct gbm_bo *tcos_gbm_surface_take(struct gbm_surface *surface);
+/* A buffer of the surface nobody holds that imports dmabuf `fd` as its image instead of making one: for a frame the GL surface's own allocation holds.
+ * Null when all are held or the import failed. */
+struct gbm_bo *tcos_gbm_surface_take_fd(struct gbm_surface *surface, int fd);
 /* The frame drawn into `bo` (from tcos_gbm_surface_take) is ready: gbm_surface_lock_front_buffer gives it next. */
 void tcos_gbm_surface_queue(struct gbm_surface *surface, struct gbm_bo *bo);
 /* A buffer taken and not queued goes back (its frame failed). */

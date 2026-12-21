@@ -148,15 +148,16 @@ Two things under it were needed for this to be faster and not only different:
 Direct3D 9's swap chains (`d3d9/swapchain.inc`) present this way too when all of the back buffer goes to all of the window's client area (a part of either, a
 dirty region or a gamma ramp go through the pixels); `GetFrontBufferData` then reads the picture from the window through GDI.
 
-Not done: DirectDraw and OpenGL still present by copying; the virgl device has no `copy_image` and no
+Not done: DirectDraw still presents by copying; the virgl device has no `copy_image` and no
 present of its own; the desktop's frame is still read back whole to reach the display (no scan-out from the host's image, no damage rectangle).
 
-OpenGL programs use the same table. At `SwapBuffers` the kernel's OpenGL (`GlService::swap`) asks the accelerator to copy the default framebuffer's picture, on
-the device, into a `graphics::ShownPicture` (`IAccelerator::show_target`) and offers it to the window system (`pictures::present_shown_locked`); the desktop
-draws it with `IRenderer2D::draw_device_image_scaled(..., rows_up)` because OpenGL keeps the bottom row first. The front buffer's image on the CPU is filled from
-the picture only when something reads it (`GlSurface::sync_front`: `glReadBuffer(GL_FRONT)`, `read_front`, GDI through the window's surface). It needs a device
-that copies between its images (Venus), one context drawing to the window's back buffer, and a plain window of the desktop; otherwise the frame is read back and
-presented as pixels, as before.
+OpenGL programs use the same table. At `SwapBuffers` the kernel's OpenGL (`GlService::swap`) asks the accelerator to copy the default framebuffer's front colour
+allocation, on the device, into a shared render target + texture allocation (`IAccelerator::present_surface`; the same shape as a Direct3D 12 swap chain's
+window picture), raises a fence on the presenting context and tells win32k (`pictures::present_locked` through the window-picture callback, the D3DKMTPresent
+`kPresentTcosPicture` path). The desktop draws that image with `IRenderer2D::draw_device_image` (A8R8G8B8, top row first). GDI-drawn windows materialize the
+picture through `materialize_locked` before GDI draws or reads the surface. A window that cannot show a picture (a memory DC, a non-desktop window, a bitmap)
+leaves the frame readable: `opengl32.dll` locks the front allocation with `D3DKMTLock` (the `SURFACE_BUFFER` GL escape names it) and calls `SetDIBitsToDevice`
+as before, falling back to the `READ_FRONT` escape when the surface has no device allocation.
 
 ## Direct3D 10 and 11
 

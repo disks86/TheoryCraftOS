@@ -123,6 +123,23 @@ class DxgAccelerator::Bound final : public webgl::IAccelerator {
   uint32_t create_surface(const webgl::AccelSurfaceDesc& d) override { return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.create_surface(d); }); }
   void destroy_surface(uint32_t s) override { core_.with_binding(binding_, [&](DxgAccelerator& c) { c.destroy_surface(s); }); }
   void swap_surface(uint32_t s) override { core_.with_binding(binding_, [&](DxgAccelerator& c) { c.swap_surface(s); }); }
+  bool surface_buffers(uint32_t s, webgl::AccelSurfaceBuffers* o) override {
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.surface_buffers(s, o); });
+  }
+  bool present_surface(uint32_t s, uint64_t window) override {
+    dxgk::ProcessId pid = 0;
+    dxgk::Handle source = 0, fence = 0;
+    const bool ok = core_.with_binding(binding_, [&](DxgAccelerator& c) {
+      kernel::ScopedRecursiveMutex guard(c.lock_);
+      return c.present_surface_locked(s, window, &pid, &source, &fence);
+    });
+    if (!ok) return false;
+    const webgl::WindowPicturePresent present = webgl::window_picture_present();
+    return present && present(pid, window, source, fence);
+  }
+  bool read_front(uint32_t s, ByteView rgba) override {
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.read_front(s, rgba); });
+  }
   uint32_t create_fence() override { return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.create_fence(); }); }
   void destroy_fence(uint32_t f) override { core_.with_binding(binding_, [&](DxgAccelerator& c) { c.destroy_fence(f); }); }
   bool signal_fence(uint32_t f) override { return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.signal_fence(f); }); }
@@ -711,7 +728,7 @@ uint32_t DxgAccelerator::create_surface(const webgl::AccelSurfaceDesc& d) {
   UniquePointer<Target> t = UniquePointer<Target>::make(allocator_);
   if (!t) return 0;
   dxgk::AllocationDesc cd;
-  cd.flags = dxgk::kAllocRenderTarget | dxgk::kAllocTexture | dxgk::kAllocPresent;
+  cd.flags = dxgk::kAllocRenderTarget | dxgk::kAllocTexture | dxgk::kAllocPresent | dxgk::kAllocShared;
   cd.format = dxgk::Format::A8R8G8B8;
   cd.width = w;
   cd.height = h;
@@ -741,6 +758,7 @@ uint32_t DxgAccelerator::create_surface(const webgl::AccelSurfaceDesc& d) {
     if (t->accum) kernel_.destroy_allocation(active_.pid, t->accum);
     return 0;
   }
+  if (kernel_.create_sync(active_.pid, active_.device, dxgk::SyncType::Fence, 0, 0, &t->fence) != dxgk::status::kSuccess) t->fence = 0;
   t->surface = true;
   t->double_buffered = d.double_buffered;
   t->color = d.double_buffered ? t->back : t->front;
@@ -776,6 +794,9 @@ void DxgAccelerator::destroy_target(uint32_t handle) {
     if (t->double_buffered && t->back && t->back != t->front) kernel_.destroy_allocation(pid, t->back);
     if (t->depth) kernel_.destroy_allocation(pid, t->depth);
     if (t->accum) kernel_.destroy_allocation(pid, t->accum);
+    if (t->fence) kernel_.destroy_sync(pid, t->fence);
+    if (t->picture) kernel_.destroy_allocation(pid, t->picture);
+    if (t->picture_fence) kernel_.destroy_sync(pid, t->picture_fence);
   } else {
     if (t->color) kernel_.destroy_allocation(pid, t->color);
     if (t->depth) kernel_.destroy_allocation(pid, t->depth);
@@ -796,6 +817,83 @@ void DxgAccelerator::swap_surface(uint32_t handle) {
     t->back = old_front;
   }
   t->color = t->double_buffered ? t->back : t->front;
+  signal_target_fence(*t);
+}
+
+void DxgAccelerator::signal_target_fence(Target& t) {
+  if (!t.fence || !owned(t.pid, t.device)) return;
+  (void)kernel_.signal_sync_gpu(t.pid, active_.context, t.fence, ++t.fence_value);
+}
+
+bool DxgAccelerator::surface_buffers(uint32_t handle, webgl::AccelSurfaceBuffers* out) {
+  kernel::ScopedRecursiveMutex guard(lock_);
+  Target* t = target_at(handle);
+  if (!out || !t || !t->surface || !t->front || !owned(t->pid, t->device)) return false;
+  out->front = t->front;
+  out->back = t->back;
+  out->fence = t->fence;
+  out->width = t->width;
+  out->height = t->height;
+  out->format = static_cast<uint32_t>(dxgk::Format::A8R8G8B8);
+  return true;
+}
+
+bool DxgAccelerator::present_surface_locked(uint32_t handle, uint64_t window, dxgk::ProcessId* out_pid, dxgk::Handle* out_source, dxgk::Handle* out_fence) {
+  Target* t = target_at(handle);
+  if (!t || !t->surface || !t->front || !owned(t->pid, t->device) || window == 0 || window > 0xFFFFFFFFu) return false;
+  if (!t->picture || t->picture_width != t->width || t->picture_height != t->height) {
+    if (t->picture) {
+      flush_stream();
+      kernel_.destroy_allocation(t->pid, t->picture);
+      t->picture = 0;
+      t->picture_width = t->picture_height = 0;
+    }
+    dxgk::AllocationDesc pd;
+    pd.flags = dxgk::kAllocRenderTarget | dxgk::kAllocTexture | dxgk::kAllocShared;
+    pd.format = dxgk::Format::A8R8G8B8;
+    pd.width = t->width;
+    pd.height = t->height;
+    t->picture = create_allocation(pd);
+    if (!t->picture) return false;
+    t->picture_width = t->width;
+    t->picture_height = t->height;
+  }
+  if (!t->picture_fence && kernel_.create_sync(t->pid, t->device, dxgk::SyncType::Fence, 0, 0, &t->picture_fence) != dxgk::status::kSuccess) {
+    t->picture_fence = 0;
+    return false;
+  }
+  if (!ensure_stream_room(2, 64)) return false;
+  const uint32_t dst = stream_allocs_.add(t->picture), src = stream_allocs_.add(t->front);
+  if (dst == 0xFFFFFFFFu || src == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
+  stream_.copy_region(dst, 0, 0, src, 0, 0, t->width, t->height);
+  if (!stream_.ok()) return failed("out of memory for the command stream");
+  if (!flush_stream()) return false;
+  const uint64_t value = ++t->picture_value;
+  if (kernel_.signal_sync_gpu(t->pid, active_.context, t->picture_fence, value) != dxgk::status::kSuccess) return false;
+  if (out_pid) *out_pid = t->pid;
+  if (out_source) *out_source = t->picture;
+  if (out_fence) *out_fence = t->picture_fence;
+  return true;
+}
+
+bool DxgAccelerator::present_surface(uint32_t handle, uint64_t window) {
+  dxgk::ProcessId pid = 0;
+  dxgk::Handle source = 0, fence = 0;
+  {
+    kernel::ScopedRecursiveMutex guard(lock_);
+    if (!present_surface_locked(handle, window, &pid, &source, &fence)) return false;
+  }
+  const webgl::WindowPicturePresent present = webgl::window_picture_present();
+  return present && present(pid, window, source, fence);
+}
+
+bool DxgAccelerator::read_front(uint32_t handle, ByteView rgba) {
+  kernel::ScopedRecursiveMutex guard(lock_);
+  Target* t = target_at(handle);
+  if (!t || !t->surface || !t->front || !owned(t->pid, t->device)) return false;
+  if (rgba.size() != uint64_t{t->width} * t->height * 4) return false;
+  if (!flush_stream()) return false;
+  return download_color(t->front, t->width, t->height, rgba);
 }
 
 uint32_t DxgAccelerator::create_fence() {
@@ -1239,8 +1337,8 @@ bool DxgAccelerator::clear(uint32_t handle, bool color, const float rgba[4], boo
   if (cd > 1.0f) cd = 1.0f;
   if (!ensure_stream_room(2, 64)) return false;
   const uint32_t ci = stream_allocs_.add(t->color);
-  const uint32_t di = stream_allocs_.add(t->depth);
-  if (ci == 0xFFFFFFFFu || di == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
+  const uint32_t di = t->depth ? stream_allocs_.add(t->depth) : dxgk::kNoAllocation;
+  if (ci == 0xFFFFFFFFu || (t->depth && di == 0xFFFFFFFFu)) return failed("out of memory for the allocation list");
   const uint32_t flags = (color ? dxgk::kPassClearColor : 0) | (depth ? dxgk::kPassClearDepth : 0);
   stream_.begin_pass(ci, di, flags, graphics::Vec4{color ? rgba[0] : 0.0f, color ? rgba[1] : 0.0f, color ? rgba[2] : 0.0f, color ? rgba[3] : 0.0f}, cd, 0);
   stream_.end_pass();

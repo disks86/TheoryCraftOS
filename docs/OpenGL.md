@@ -120,9 +120,10 @@ the one copy of the state in `libEGL.so.1`.
   `CreateDevice` for the display's adapter, `CreateContextVirtual` with client hint OpenGL (`TcosGlCreateData`), `Escape` for the GL operations, `SubmitCommand`
   for queued streams, `Present` for swaps and `DestroyContext` for context deletion (`src/OpenGl/GlTransport.h`). For a Linux process, memory handed to the program
   (strings, mapped buffers) comes from its mmap area (`linuxabi::map_user_memory`) and the kernel never shows a window: Present's result is 0 and the library
-  reads the picture itself. `DESTROY_SURFACE` and `FRONT_TO_BUFFER` are GL escape operations (the latter Linux only): the window's front image is copied in the
-  kernel into the GPU image of a dmabuf of `/dev/dxg` (`process::DxgBufferFile::copy_image`, which calls the Direct3D layer's `copy_export`), in that image's
-  channel order and rows, with no copy through the program. It is how frames reach GBM surfaces and Wayland GPU buffers.
+  reads the picture itself. `DESTROY_SURFACE` and `SURFACE_BUFFER` are GL escape operations: `SURFACE_BUFFER` gives a window surface's front or back colour
+  allocation on the GPU device (with the swap fence, size and format). The default framebuffer's images are named device allocations (`IAccelerator` surface
+  targets); a Linux client exports the front allocation as a dmabuf with `TCOS_DXG_IOCTL_EXPORT` on `/dev/dxg` (the fence can be exported with
+  `TCOS_DXG_IOCTL_EXPORT_SYNC`), so the compositor draws the same image the GL context drew into, with no CPU copy.
 - **OpenGL ES.** A context made with the ES flag (8) reports `OpenGL ES 3.0` / `OpenGL ES GLSL ES 3.00`, 3.0 for `GL_MAJOR_VERSION`/`GL_MINOR_VERSION` and a list of
   `GL_OES_*`/`GL_EXT_*` extensions; its shaders are always GLSL ES (one without `#version` is 1.00, not desktop 1.10). Otherwise it is the compatibility context, which
   allows what ES allows (client arrays with the default vertex array). ES 2.0 and 3.0 are given (a 3.0 context for both), not 1.x or 3.1+.
@@ -137,16 +138,16 @@ the one copy of the state in `libEGL.so.1`.
   its own event queue and wrappers of the `wl_surface` and `wl_shm`, so the program's queues never see its events and two threads swapping two windows never share
   one. `wl_egl_window_resize` takes effect at once when the surface is current on the calling thread (the kernel's images are remade), else at the next swap; its
   `dx`/`dy` move the next buffer (`wl_surface.offset` from version 5).
-  - *GPU buffers* when the compositor has `zwp_linux_dmabuf_v1` (version 2 or 3 is bound): each buffer is a gbm buffer object of the display's own GBM device on
-    `/dev/dxg`, made a `wl_buffer` with `create_immed` (`'AR24'` or `'XR24'`, linear, one plane at offset 0), and a swap is `FRONT_TO_BUFFER` into it: the kernel
-    copies the frame into the GPU image, and the compositor draws that image in place (on virgl, on the GPU). A GPU image that cannot be made sends the surface over
-    to `wl_shm` for good.
+  - *GPU buffers* when the compositor has `zwp_linux_dmabuf_v1` (version 2 or 3 is bound): a swap flips the GL surface's front and back device allocations and
+    exports the front allocation as a dmabuf (`TCOS_DXG_IOCTL_EXPORT`), made a `wl_buffer` with `create_immed` (`'AR24'` or `'XR24'`, linear, one plane at offset
+    0); the compositor draws that image in place (on virgl, on the GPU). No pixels pass through the program. When the surface has no device allocation or the
+    export fails, the surface goes over to `wl_shm`.
   - *`wl_shm` buffers* otherwise, or with `TCOS_EGL_SHM=1` in the environment: the front image (top row first, B G R A) is read straight into the buffer
     (`ARGB8888`, or `XRGB8888` for a config without alpha; one copy through the program, and the compositor's).
-- **GBM window surfaces** are `gbm_surface`s: one EGL surface each, of the `gbm_surface`'s fixed size. A swap copies the frame (`FRONT_TO_BUFFER`) into one of its
-  buffers that nobody holds (`tcos_gbm_surface_take`, `src/Linux/libgbm/tcos_gbm.h`: the private functions libEGL uses), which `gbm_surface_lock_front_buffer`
-  then gives the program. With all three buffers held (locked, or queued and not yet locked) the swap is `EGL_BAD_ALLOC`; locking the newest frame lets go of
-  older queued ones.
+- **GBM window surfaces** are `gbm_surface`s: one EGL surface each, of the `gbm_surface`'s fixed size. A swap exports the GL front allocation as a dmabuf and
+  imports it into a buffer of the surface that nobody holds (`tcos_gbm_surface_take_fd`, `src/Linux/libgbm/tcos_gbm.h`: the private functions libEGL uses), which
+  `gbm_surface_lock_front_buffer` then gives the program; when there is no device allocation the front pixels are read back into a plain surface buffer. With all
+  three buffers held (locked, or queued and not yet locked) the swap is `EGL_BAD_ALLOC`; locking the newest frame lets go of older queued ones.
 - **Images** (`EGL_KHR_image_base`, `EGL_EXT_image_dma_buf_import`, `EGL_EXT_image_dma_buf_import_modifiers`, `GL_OES_EGL_image`). `eglCreateImage(KHR)` takes
   `EGL_LINUX_DMA_BUF_EXT` with one plane: `'AR24'`, `'XR24'`, `'AB24'` or `'XB24'`, linear (or no modifier), a pitch of at least the width's bytes, the plane inside
   the descriptor's bytes (checked with `lseek`), no context. The image holds a duplicate of the descriptor. `glEGLImageTargetTexture2DOES` maps it (between

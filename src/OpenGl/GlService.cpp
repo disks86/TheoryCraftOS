@@ -236,26 +236,14 @@ void GlService::sync_hardware(Process& p, GlSurface* surface) {
     if (c && c->api && c->api->surface() == surface) c->api->sync_hardware();
 }
 
-// The frame the one context drawing to `surface` has on the device, as a picture to show; empty when there are several, or it is not there.
-SharedPointer<graphics::ShownPicture> GlService::show_hardware(Process& p, GlSurface* surface) {
-  GlApi* only = nullptr;
-  for (const UniquePointer<Context>& c : p.contexts) {
-    if (!c || !c->api || c->api->surface() != surface) continue;
-    if (only) return SharedPointer<graphics::ShownPicture>();
-    only = c->api.get();
-  }
-  return only ? only->show_hardware(surface->shown()) : SharedPointer<graphics::ShownPicture>();
-}
-
 GlStatus GlService::swap(uint64_t pid, uint64_t window, uint32_t width, uint32_t height, bool do_swap, PresentFunction present, void* present_context,
-                         PresentPictureFunction present_picture) {
+                         bool* shown, bool window_pictures) {
   SharedPointer<Process> p = process(pid, false);
   if (!p) [[unlikely]] return GlStatus::InvalidHandle;
   ByteBuffer rows(a_);
   uint32_t w = 0, h = 0;
   // The front buffer's pixels for `present`: top row first (GL keeps the bottom row first).
   const auto front_rows = [&](GlSurface& surface) {
-    surface.sync_front();
     const webgl::Image& front = surface.front();
     if (!present || !front.defined()) return true;
     const uint64_t row = uint64_t{front.w} * 4;
@@ -272,51 +260,74 @@ GlStatus GlService::swap(uint64_t pid, uint64_t window, uint32_t width, uint32_t
   const auto resized = [&](GlSurface& surface) {
     if (width && height && (width != surface.width() || height != surface.height())) surface.resize(width, height);
   };
-  SharedPointer<graphics::ShownPicture> picture;
+  const webgl::WindowPicturePresent picture_present = window_pictures ? webgl::window_picture_present() : nullptr;
+  bool presented = false;
   {
     kernel::ScopedMutex g(p->lock);
     Surface* s = p->surface(window);
     if (!s) [[unlikely]] return GlStatus::InvalidHandle;
-    // The frame stays on the device when the window can show it from there; else it comes into the surface's images (before they are shown or swapped).
-    if (do_swap && present_picture && s->surface->double_buffered()) picture = show_hardware(*p, s->surface.get());
-    if (!picture) sync_hardware(*p, s->surface.get());
+    GlSurface* surface = s->surface.get();
+    webgl::IAccelerator* acc = nullptr;
+    for (const UniquePointer<Context>& c : p->contexts)
+      if (c && c->api && c->api->surface() == surface) {
+        acc = c->api->hardware_accelerator();
+        if (acc) break;
+      }
+    const uint32_t hw_surface = acc ? surface->hw_handle(acc) : 0;
+    webgl::AccelSurfaceBuffers buffers;
+    const bool on_device = hw_surface && acc->surface_buffers(hw_surface, &buffers) && buffers.front && buffers.width == surface->width() && buffers.height == surface->height();
     // A long-running program's draw statistics are reported every kReportFrames frames (and the rest when its context goes), so a run that is stopped still says them.
     for (const UniquePointer<Context>& c : p->contexts) {
-      if (!c || !c->api || c->api->surface() != s->surface.get() || ++c->frames_since_report < kReportFrames) continue;
+      if (!c || !c->api || c->api->surface() != surface || ++c->frames_since_report < kReportFrames) continue;
       c->frames_since_report = 0;
       report(pid, *c);
       c->api->reset_hardware_stats();
     }
-    if (do_swap) {
-      webgl::IAccelerator* acc = nullptr;
-      for (const UniquePointer<Context>& c : p->contexts)
-        if (c && c->api && c->api->surface() == s->surface.get()) {
-          acc = c->api->hardware_accelerator();
-          if (acc) break;
-        }
-      s->surface->swap(acc);
-    }
-    if (picture) {
-      s->surface->set_front_shown(picture);
+    if (on_device) {
+      if (do_swap) surface->swap(acc);
+      // (the window system's picture: on the device; no read-back)
+      if (picture_present) presented = acc->present_surface(surface->hw_handle(acc), window);
+      if (!presented && picture_present) {
+        // (a window that cannot show a picture - a bitmap, a non-desktop window: read the front allocation into the CPU image for SetDIBitsToDevice)
+        webgl::Image& f = surface->front();
+        if (f.defined() && f.px.size() == uint64_t{f.w} * f.h * 4 && acc->read_front(surface->hw_handle(acc), f.px.writable_view())) f.touched();
+        if (!front_rows(*surface)) [[unlikely]] return GlStatus::NoMemory;
+      }
+      resized(*surface);
     } else {
-      if (do_swap) s->surface->drop_shown();      // (the front is the CPU's frame: the picture of an earlier one is nobody's)
-      if (!front_rows(*s->surface)) [[unlikely]] return GlStatus::NoMemory;
-      resized(*s->surface);
+      sync_hardware(*p, surface);
+      if (do_swap) surface->swap(acc);
+      if (!front_rows(*surface)) [[unlikely]] return GlStatus::NoMemory;
+      resized(*surface);
     }
   }
-  if (picture) {
-    const bool taken = present_picture(present_context, window, picture);
-    kernel::ScopedMutex g(p->lock);
-    Surface* s = p->surface(window);
-    if (!s) return GlStatus::Ok;
-    // (a window that takes no picture: the frame through the CPU after all, read from the picture)
-    if (!taken && s->surface->shown() == picture && !front_rows(*s->surface)) [[unlikely]] return GlStatus::NoMemory;
-    if (!taken && s->surface->shown() == picture) s->surface->drop_shown();
-    resized(*s->surface);
-    if (taken) return GlStatus::Ok;
-  }
-  if (present && w) present(present_context, window, rows.view(), w, h);
+  if (shown) *shown = presented;
+  if (!presented && present && w) present(present_context, window, rows.view(), w, h);
   return GlStatus::Ok;
+}
+
+GlStatus GlService::surface_buffer(uint64_t pid, uint64_t window, bool back, uint32_t* allocation, uint32_t* sync, uint32_t* width, uint32_t* height,
+                                   uint32_t* format) {
+  SharedPointer<Process> p = process(pid, false);
+  if (!p) [[unlikely]] return GlStatus::InvalidHandle;
+  kernel::ScopedMutex g(p->lock);
+  Surface* s = p->surface(window);
+  if (!s) [[unlikely]] return GlStatus::InvalidHandle;
+  for (const UniquePointer<Context>& c : p->contexts) {
+    if (!c || !c->api || c->api->surface() != s->surface.get()) continue;
+    webgl::IAccelerator* acc = c->api->hardware_accelerator();
+    if (!acc) continue;
+    const uint32_t target = s->surface->hw_handle(acc);
+    webgl::AccelSurfaceBuffers buffers;
+    if (!target || !acc->surface_buffers(target, &buffers)) continue;
+    if (allocation) *allocation = back ? buffers.back : buffers.front;
+    if (sync) *sync = buffers.fence;
+    if (width) *width = buffers.width;
+    if (height) *height = buffers.height;
+    if (format) *format = buffers.format;
+    return GlStatus::Ok;
+  }
+  return GlStatus::NoContext;
 }
 
 GlStatus GlService::destroy_surface(uint64_t pid, uint64_t window) {
@@ -351,9 +362,22 @@ GlStatus GlService::read_front(uint64_t pid, uint64_t window, ByteView out, uint
   kernel::ScopedMutex g(p->lock);
   Surface* s = p->surface(window);
   if (!s) [[unlikely]] return GlStatus::InvalidHandle;
-  sync_hardware(*p, s->surface.get());
-  s->surface->sync_front();
-  const webgl::Image& front = s->surface->front();
+  GlSurface* surface = s->surface.get();
+  webgl::IAccelerator* acc = nullptr;
+  for (const UniquePointer<Context>& c : p->contexts)
+    if (c && c->api && c->api->surface() == surface) {
+      acc = c->api->hardware_accelerator();
+      if (acc) break;
+    }
+  const uint32_t hw_surface = acc ? surface->hw_handle(acc) : 0;
+  webgl::AccelSurfaceBuffers buffers;
+  const bool on_device = hw_surface && acc->surface_buffers(hw_surface, &buffers) && buffers.front && buffers.width == surface->width() && buffers.height == surface->height();
+  webgl::Image& front = surface->front();
+  if (on_device) {
+    if (front.defined() && front.px.size() == uint64_t{front.w} * front.h * 4 && acc->read_front(hw_surface, front.px.writable_view())) front.touched();
+  } else {
+    sync_hardware(*p, surface);
+  }
   *width = front.w;
   *height = front.h;
   if (out.empty()) return GlStatus::Ok;

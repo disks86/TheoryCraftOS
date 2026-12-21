@@ -438,6 +438,121 @@ void test_surface_fence_and_binding() {
   CHECK(a.live == 0);
 }
 
+struct PresentCall {
+  int calls = 0;
+  uint64_t pid = 0, window = 0;
+  uint32_t source = 0, fence = 0;
+};
+static PresentCall g_present_call;
+static bool record_present(uint64_t pid, uint64_t window, uint32_t source, uint32_t fence) {
+  ++g_present_call.calls;
+  g_present_call.pid = pid;
+  g_present_call.window = window;
+  g_present_call.source = source;
+  g_present_call.fence = fence;
+  return true;
+}
+static bool accept_present(uint64_t, uint64_t, uint32_t, uint32_t) { return true; }
+
+// Phase 6: surface buffers are the named front/back allocations with a swap fence; present copies the front on the device into a shared picture, raises the
+// picture fence and hands the window system (pid, window, picture allocation, fence); the picture is exportable and holds the front image; a window that refuses
+// the picture leaves the front readable.
+void test_presentation() {
+  HostAllocator a;
+  {
+    FakeScreen screen(8, 6);
+    graphics::SoftwareDevice device(a, &screen);
+    dxgk::Kernel kernel(a);
+    AdapterConfig cfg;
+    cfg.local_memory_budget = 64ull << 20;
+    cfg.display = &screen;
+    const uint32_t index = kernel.add_adapter(device, cfg);
+    CHECK(index != dxgk::kInvalidIndex);
+    if (index == dxgk::kInvalidIndex) return;
+    {
+      graphics::DxgAccelerator acc(kernel, index, a);
+      CHECK(acc.ok());
+      if (!acc.ok()) return;
+      webgl::AccelSurfaceDesc desc;
+      desc.width = 8;
+      desc.height = 6;
+      desc.double_buffered = true;
+      desc.depth = true;
+      const uint32_t surface = acc.create_surface(desc);
+      CHECK(surface != 0);
+      webgl::AccelSurfaceBuffers b0, b1;
+      CHECK(acc.surface_buffers(surface, &b0) && b0.front && b0.back && b0.front != b0.back && b0.fence);
+      CHECK(b0.width == 8 && b0.height == 6 && b0.format == static_cast<uint32_t>(dxgk::Format::A8R8G8B8));
+      const float red[4] = {1, 0, 0, 1}, green[4] = {0, 1, 0, 1}, blue[4] = {0, 0, 1, 1};
+      CHECK(acc.clear(surface, true, red, true, 1));
+      acc.swap_surface(surface);
+      CHECK(acc.surface_buffers(surface, &b1) && b1.front == b0.back && b1.back == b0.front && b1.fence == b0.fence);
+      // present: on the device into a shared picture, fence raised, window callback given the picture and fence
+      g_present_call = PresentCall();
+      webgl::set_window_picture_present(&record_present);
+      CHECK(acc.present_surface(surface, 0x1234));
+      CHECK(g_present_call.calls == 1 && g_present_call.window == 0x1234 && g_present_call.source && g_present_call.fence);
+      const dxgk::ProcessId pid = static_cast<dxgk::ProcessId>(g_present_call.pid);
+      CHECK(pid != 0);
+      SharedPointer<dxgk::ExportedAllocation> exported;
+      CHECK(kernel.export_allocation(pid, g_present_call.source, &exported) == dxgk::status::kSuccess && exported);
+      SharedPointer<dxgk::ExportedSync> exported_sync;
+      CHECK(kernel.export_sync(pid, g_present_call.fence, &exported_sync) == dxgk::status::kSuccess && exported_sync);
+      uint64_t fence_value = 0;
+      CHECK(kernel.query_sync(pid, g_present_call.fence, &fence_value) == dxgk::status::kSuccess && fence_value >= 1);
+      // picture holds the red front image (B, G, R, A bytes in the allocation)
+      dxgk::LockResult lr;
+      if (kernel.lock(pid, g_present_call.source, dxgk::kLockReadOnly, 0, &lr) == dxgk::status::kSuccess) {
+        CHECK(lr.data.size() >= 8 * 6 * 4 && lr.data[0] == 0 && lr.data[1] == 0 && lr.data[2] == 255 && lr.data[3] == 255);
+        CHECK(kernel.unlock(pid, g_present_call.source) == dxgk::status::kSuccess);
+      } else {
+        CHECK(false);
+      }
+      // the next frame (green) uses the same picture allocation and fence
+      const uint32_t picture = g_present_call.source, picture_fence = g_present_call.fence;
+      CHECK(acc.clear(surface, true, green, true, 1));
+      acc.swap_surface(surface);
+      CHECK(acc.present_surface(surface, 0x1234));
+      CHECK(g_present_call.calls == 2 && g_present_call.source == picture && g_present_call.fence == picture_fence);
+      uint64_t fence_value2 = 0;
+      CHECK(kernel.query_sync(pid, picture_fence, &fence_value2) == dxgk::status::kSuccess && fence_value2 >= fence_value + 1);
+      if (kernel.lock(pid, picture, dxgk::kLockReadOnly, 0, &lr) == dxgk::status::kSuccess) {
+        CHECK(lr.data.size() >= 8 * 6 * 4 && lr.data[0] == 0 && lr.data[1] == 255 && lr.data[2] == 0 && lr.data[3] == 255);
+        CHECK(kernel.unlock(pid, picture) == dxgk::status::kSuccess);
+      } else {
+        CHECK(false);
+      }
+      // read_front returns the displayed front image (rows as read_color; RGBA bytes)
+      uint8_t front[8 * 6 * 4] = {};
+      CHECK(acc.read_front(surface, ByteView(front, sizeof front)));
+      CHECK(front[0] == 0 && front[1] == 255 && front[2] == 0 && front[3] == 255);
+      // a window that takes no picture: present_surface is false; the front stays available
+      g_present_call.calls = 0;
+      webgl::set_window_picture_present([](uint64_t, uint64_t, uint32_t, uint32_t) { return false; });
+      CHECK(!acc.present_surface(surface, 0x1234) && g_present_call.calls == 0);
+      CHECK(acc.read_front(surface, ByteView(front, sizeof front)) && front[1] == 255);
+      // single-buffered surface: present_surface copies the drawn front without a swap
+      webgl::AccelSurfaceDesc single;
+      single.width = 4;
+      single.height = 4;
+      single.double_buffered = false;
+      const uint32_t one = acc.create_surface(single);
+      CHECK(one != 0);
+      CHECK(acc.clear(one, true, blue, false, 0));
+      g_present_call = PresentCall();
+      webgl::set_window_picture_present(&record_present);
+      CHECK(acc.present_surface(one, 0x55));
+      CHECK(g_present_call.calls == 1 && g_present_call.window == 0x55 && g_present_call.source);
+      webgl::AccelSurfaceBuffers sb;
+      CHECK(acc.surface_buffers(one, &sb) && sb.front == sb.back && sb.width == 4 && sb.height == 4);
+      acc.destroy_surface(one);
+      acc.destroy_surface(surface);
+      webgl::set_window_picture_present(nullptr);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 // Phase 5 concurrency: two GL contexts bound to two transport dxgk devices use one DxgAccelerator from two threads; their resources and submissions stay apart.
 void test_bound_contexts_multithreaded() {
   HostAllocator a;
@@ -467,6 +582,7 @@ void test_bound_contexts_multithreaded() {
         CHECK(bound[t] != nullptr);
       }
       if (bound[0] && bound[1]) {
+        webgl::set_window_picture_present(&accept_present);
         std::atomic<int> failures{0};
         auto work = [&](uint32_t t) {
           webgl::IAccelerator* b = bound[t];
@@ -483,6 +599,9 @@ void test_bound_contexts_multithreaded() {
             uint8_t px[8 * 6 * 4] = {};
             if (!b->read_color(surface, ByteView(px, sizeof px))) { printf("thread %u step read_color failed: %s\n", t, b->last_failure() ? b->last_failure() : "-"); ++failures; break; }
             if (px[0] != (t == 0 ? 255 : 0) || px[1] != (t == 0 ? 0 : 255)) { printf("thread %u step pixels failed: %u %u %u %u\n", t, px[0], px[1], px[2], px[3]); ++failures; break; }
+            webgl::AccelSurfaceBuffers sb;
+            if (!b->surface_buffers(surface, &sb) || !sb.front || !sb.fence) { printf("thread %u step surface_buffers failed\n", t); ++failures; break; }
+            if (!b->present_surface(surface, 1000 + t)) { printf("thread %u step present_surface failed: %s\n", t, b->last_failure() ? b->last_failure() : "-"); ++failures; break; }
             const uint32_t fence = b->create_fence();
             if (!fence) { printf("thread %u step create_fence failed\n", t); ++failures; break; }
             if (!b->signal_fence(fence)) { printf("thread %u step signal_fence failed: %s\n", t, b->last_failure() ? b->last_failure() : "-"); ++failures; break; }
@@ -497,6 +616,7 @@ void test_bound_contexts_multithreaded() {
         first.join();
         second.join();
         CHECK(failures.load() == 0);
+        webgl::set_window_picture_present(nullptr);
       }
       acc.release_process(200);
       acc.release_process(201);
@@ -511,6 +631,7 @@ int main() {
   test_transfers();
   test_resident_streams();
   test_surface_fence_and_binding();
+  test_presentation();
   test_bound_contexts_multithreaded();
   if (g_failed) {
     printf("%d check(s) failed\n", g_failed);

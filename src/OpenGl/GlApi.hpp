@@ -125,12 +125,6 @@ class GlApi {
   // The transport's dxgk context this GL context was bound to (GlService::bind_context): its view of the installed accelerator.
   void set_accelerator(webgl::IAccelerator* acc) { gl_.set_accelerator(acc); }
   webgl::IAccelerator* hardware_accelerator() const { return gl_.hw_accelerator(); }
-  // The frame the context drew into the window's back buffer, as a picture on the device (GlContext::hw_show); empty when it draws elsewhere or the device
-  // has not the frame.
-  SharedPointer<graphics::ShownPicture> show_hardware(const SharedPointer<graphics::ShownPicture>& into) {
-    if (default_draw_buffer_ != 0x0405 && default_draw_buffer_ != 0x0402) return SharedPointer<graphics::ShownPicture>();      // (GL_BACK, GL_BACK_LEFT)
-    return gl_.hw_show(into);
-  }
   void set_memory_budget(uint64_t bytes) { gl_.set_memory_budget(bytes); }
   const webgl::GlContext::HardwareStats& hardware_stats() const { return gl_.hardware_stats(); }
   void reset_hardware_stats() { gl_.reset_hardware_stats(); }

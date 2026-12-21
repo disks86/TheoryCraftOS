@@ -335,8 +335,9 @@ uint32_t lock_allocation(Session& s, Call& call, uint64_t arg, dxgk::Handle devi
   Locked g(s);
   ProcessState& ps = s.state();
   AllocationRecord* rec = ps.find_allocation(allocation);
-  if (!rec) [[unlikely]] return status::kInvalidHandle;
-  if (rec->device != device) return kStatusInvalidParameter;
+  if (rec) {
+    if (rec->device != device) return kStatusInvalidParameter;
+  } else if (!ps.find_device(device)) [[unlikely]] return status::kInvalidHandle;      // (a kernel allocation of the GL accelerator: named on a device of the process)
   if (!call.process().address_space()) return kStatusNotSupported;      // (no way to show the contents to a process without an address space of its own)
   uint32_t kernel_flags = 0;
   if (lock_flags & kLockReadOnly) kernel_flags |= dxgk::kLockReadOnly;
@@ -390,9 +391,15 @@ uint32_t lock2(Session& s, Call& call, uint64_t arg) {
 uint32_t unlock_one(Session& s, Call& call, dxgk::Handle device, dxgk::Handle allocation) {
   ProcessState& ps = s.state();
   AllocationRecord* rec = ps.find_allocation(allocation);
-  if (!rec) [[unlikely]] return status::kInvalidHandle;
-  if (rec->device != device) return kStatusInvalidParameter;
-  if (!ps.find_lock(allocation)) [[unlikely]] return status::kInvalidDeviceState;
+  LockRecord* lock = ps.find_lock(allocation);
+  if (rec) {
+    if (rec->device != device) return kStatusInvalidParameter;
+  } else {
+    if (!ps.find_device(device)) [[unlikely]] return status::kInvalidHandle;
+    if (!lock) [[unlikely]] return status::kInvalidHandle;      // (a kernel allocation of the GL accelerator is only known once locked)
+    if (lock->device != device) return kStatusInvalidParameter;
+  }
+  if (!lock) [[unlikely]] return status::kInvalidDeviceState;
   release_lock(s, call, allocation, true);
   return status::kSuccess;
 }
@@ -410,9 +417,15 @@ uint32_t unlock(Session& s, Call& call, uint64_t arg) {
   // All of them have to be locked by this device before any is unlocked.
   for (dxgk::Handle h : handles.view()) {
     AllocationRecord* rec = s.state().find_allocation(h);
-    if (!rec) [[unlikely]] return status::kInvalidHandle;
-    if (rec->device != device) return kStatusInvalidParameter;
-    if (!s.state().find_lock(h)) [[unlikely]] return status::kInvalidDeviceState;
+    LockRecord* lock = s.state().find_lock(h);
+    if (rec) {
+      if (rec->device != device) return kStatusInvalidParameter;
+    } else {
+      if (!s.state().find_device(device)) [[unlikely]] return status::kInvalidHandle;
+      if (!lock) [[unlikely]] return status::kInvalidHandle;
+      if (lock->device != device) return kStatusInvalidParameter;
+    }
+    if (!lock) [[unlikely]] return status::kInvalidDeviceState;
   }
   for (dxgk::Handle h : handles.view()) unlock_one(s, call, device, h);
   return status::kSuccess;

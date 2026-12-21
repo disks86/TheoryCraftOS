@@ -27,6 +27,7 @@
 #include "Process/Win32k/Win32kUserMisc.hpp"
 #include "Process/Win32k/Win32k.hpp"
 #include "Process/Win32k/Win32kWindowPictures.hpp"
+#include "WebGl/Accelerator.hpp"
 #include "Utility/AllocatedView.hpp"
 #include "Utility/ByteBuffer.hpp"
 
@@ -44,7 +45,6 @@ struct Picture {
   dxgk::Kernel* kernel = nullptr;
   dxgk::Handle source = 0, fence_handle = 0;      // (the program's handles: the same ones again need no new export)
   SharedPointer<dxgk::ExportedAllocation> image;
-  SharedPointer<graphics::ShownPicture> shown;    // an OpenGL program's picture (present_shown_locked) in place of `kernel`, `image` and `fence`
   SharedPointer<dxgk::ExportedSync> fence;        // raised by the program's queue after each frame's copy into the image; none: every present is a frame
   uint64_t reported = 0;                          // the fence's value the desktop was last told of
   bool fresh = false;                             // presented since the desktop was last told (a picture without a fence, or a new one)
@@ -83,9 +83,7 @@ void drop(Picture& p) {
 // A picture's pixels, read from the graphics device: what a present that copies would have put into the window's surface. Reading waits for the device and
 // needs no lock; putting them into the surface (put_locked) needs the system lock. An export's pixels are read in place and must be given back (done()).
 struct Fetched {
-  explicit Fetched(allocators::IAllocator& a) : rows(a) {}
-  ByteBuffer rows;            // an OpenGL picture's pixels, B, G, R, A bytes, top row first
-  ConstByteView data;         // the pixels: `rows`, or the export's own memory
+  ConstByteView data;         // the pixels: the export's own memory
   uint32_t width = 0, height = 0, pitch = 0;
   bool rgba = false;
   dxgk::Kernel* kernel = nullptr;                    // an export is being read: until done()
@@ -93,37 +91,7 @@ struct Fetched {
   bool ok = false;
 };
 
-void fetch(const SharedPointer<graphics::ShownPicture>& shown, const SharedPointer<dxgk::ExportedAllocation>& image, dxgk::Kernel* kernel, bool rgba, Fetched* out) {
-  if (shown) {
-    const graphics::ShownPicture& s = *shown;
-    const uint64_t pixels = uint64_t{s.width} * s.height;
-    allocators::IAllocator* a = system_allocator();
-    if (!a || pixels == 0) return;
-    ArrayView<uint32_t> device_rows = allocate_view<uint32_t>(*a, pixels);
-    if (device_rows.empty()) return;
-    if (out->rows.put_zeros(pixels * 4) && s.image->read_pixels(device_rows)) {
-      // (0xAARRGGBB words are B, G, R, A bytes; the picture's top row is the image's last when its rows run upwards)
-      ByteView to_all = out->rows.writable_view();
-      for (uint32_t y = 0; y < s.height; ++y) {
-        const ArrayView<uint32_t> from = device_rows.subview(uint64_t{s.rows_up ? s.height - 1 - y : y} * s.width, s.width);
-        ByteView to = to_all.subview(uint64_t{y} * s.width * 4, uint64_t{s.width} * 4);
-        for (uint32_t x = 0; x < s.width; ++x) {
-          const uint32_t v = s.opaque ? from[x] | 0xFF000000u : from[x];
-          to[x * 4] = static_cast<uint8_t>(v);
-          to[x * 4 + 1] = static_cast<uint8_t>(v >> 8);
-          to[x * 4 + 2] = static_cast<uint8_t>(v >> 16);
-          to[x * 4 + 3] = static_cast<uint8_t>(v >> 24);
-        }
-      }
-      out->data = out->rows.view();
-      out->width = s.width;
-      out->height = s.height;
-      out->pitch = s.width * 4;
-      out->ok = true;
-    }
-    release_view(*a, device_rows);
-    return;
-  }
+void fetch(const SharedPointer<dxgk::ExportedAllocation>& image, dxgk::Kernel* kernel, bool rgba, Fetched* out) {
   if (!image || !kernel) return;
   dxgk::LockResult view;
   if (kernel->read_export(*image, &view) != status::kSuccess) return;
@@ -152,10 +120,8 @@ void done(Fetched& f) {
 
 // The picture's pixels into the window's surface, with the system lock held throughout (GDI is about to use the surface, or the window is going).
 void read_into_surface(Picture& p) {
-  allocators::IAllocator* a = system_allocator();
-  if (!a) return;
-  Fetched f(*a);
-  fetch(p.shown, p.image, p.kernel, p.rgba, &f);
+  Fetched f;
+  fetch(p.image, p.kernel, p.rgba, &f);
   put_locked(p.window, f);
   done(f);
 }
@@ -222,29 +188,6 @@ uint32_t present_locked(dxgk::Kernel& kernel, uint64_t pid, dxgk::Handle source,
   return status::kSuccess;
 }
 
-bool present_shown_locked(uint64_t pid, uint32_t window, const SharedPointer<graphics::ShownPicture>& picture) {
-  uint32_t top = 0, surface = 0;
-  gdi::Rect client;
-  if (!picture || !picture->image || !user::window_picture_place_locked(window, &top, &surface, &client)) return false;
-  Picture* p = find(top);
-  if (!p)
-    for (Picture& free : table())
-      if (free.top == 0) {
-        p = &free;
-        break;
-      }
-  if (!p) return false;      // (more windows with pictures than the table has room for)
-  if (p->top) drop(*p);      // (what it showed before - a Direct3D image, or the frame before - is not read back: this frame takes its place)
-  p->shown = picture;
-  p->fresh = true;
-  p->top = top;
-  p->window = window;
-  p->surface = surface;
-  p->pid = pid;
-  gdi::set_window_surface_pictured(surface, true);
-  return true;
-}
-
 bool lend_locked(uint32_t top, uint32_t surface_w, uint32_t surface_h, Lent* out) {
   *out = Lent();
   Picture* p = find(top);
@@ -254,7 +197,6 @@ bool lend_locked(uint32_t top, uint32_t surface_w, uint32_t surface_h, Lent* out
   if (!user::window_picture_place_locked(p->window, &now_top, &surface, &client) || now_top != top) return false;      // (take_changed_locked drops it)
   if (client.right <= client.left || client.bottom <= client.top) return false;
   out->image = p->image;
-  out->shown = p->shown;
   out->kernel = p->kernel;
   out->rgba = p->rgba;
   out->left = client.left;
@@ -268,15 +210,7 @@ bool lend_locked(uint32_t top, uint32_t surface_w, uint32_t surface_h, Lent* out
 Drawn draw_lent(const Lent& lent, graphics::IRenderer2D& renderer, int32_t x, int32_t y) {
   const graphics::Rect2D place{x + lent.left, y + lent.top, lent.width, lent.height};
   bool drawn = false;
-  if (lent.shown) {
-    // An OpenGL program's frame: the device already has the copy that made it (its swap submitted it), so it is drawn as it is - rows upwards, over the
-    // client area, resampled when the two are not the same size (a drawing buffer with samples, a scaled desktop).
-    const graphics::ShownPicture& s = *lent.shown;
-    renderer.set_blend(graphics::BlendMode::Replace);
-    drawn = renderer.draw_device_image_scaled(s.device, *s.image, graphics::Rect2D{0, 0, s.width, s.height}, place,
-                                              lent.width == s.width && lent.height == s.height ? graphics::ImageFilter::Nearest : graphics::ImageFilter::Bilinear, s.rows_up);
-    renderer.set_blend(graphics::BlendMode::Alpha);
-  } else if (lent.image && lent.kernel) {
+  if (lent.image && lent.kernel) {
     dxgk::AcquiredImage image;
     const dxgk::NtStatus acquired = lent.kernel->acquire_export_image(*lent.image, &image, false);
     if (acquired == status::kGraphicsAllocationBusy) return Drawn::NotYet;      // (its first frame is still queued: the fence says when it was drawn)
@@ -297,15 +231,13 @@ Drawn draw_lent(const Lent& lent, graphics::IRenderer2D& renderer, int32_t x, in
 }
 
 void read_refused(uint32_t top, const Lent& lent) {
-  allocators::IAllocator* a = system_allocator();
-  if (!a) [[unlikely]] return;
-  Fetched f(*a);
-  fetch(lent.shown, lent.image, lent.kernel, lent.rgba, &f);      // (waits for the device: before the lock is taken)
+  Fetched f;
+  fetch(lent.image, lent.kernel, lent.rgba, &f);      // (waits for the device: before the lock is taken)
   {
     user_misc::SystemLock lock;
     Picture* p = find(top);
     // (the program may have presented another image, or the window lost its picture, while the desktop drew without the lock: that one is not this one)
-    if (p && p->image.get() == lent.image.get() && p->shown.get() == lent.shown.get()) {
+    if (p && p->image.get() == lent.image.get()) {
       put_locked(p->window, f);
       drop(*p);
     }
@@ -321,15 +253,13 @@ void materialize_locked(uint32_t top) {
 }
 
 void read_gone(const Gone& gone) {
-  allocators::IAllocator* a = system_allocator();
-  if (!a) [[unlikely]] return;
-  Fetched f(*a);
-  fetch(gone.lent.shown, gone.lent.image, gone.lent.kernel, gone.lent.rgba, &f);      // (waits for the device: before the lock is taken)
+  Fetched f;
+  fetch(gone.lent.image, gone.lent.kernel, gone.lent.rgba, &f);      // (waits for the device: before the lock is taken)
   {
     user_misc::SystemLock lock;
     Picture* p = find(gone.top);
     // (presented into again meanwhile, read by GDI, or its program ended: then it is not this one any more, or not leaving)
-    if (p && p->leaving && p->image.get() == gone.lent.image.get() && p->shown.get() == gone.lent.shown.get()) {
+    if (p && p->leaving && p->image.get() == gone.lent.image.get()) {
       put_locked(p->window, f);
       drop(*p);
     }
@@ -352,7 +282,6 @@ uint32_t take_changed_locked(ArrayView<uint32_t> tops, ArrayView<Gone> gone, uin
       out = Gone();
       out.top = p.top;
       out.lent.image = p.image;
-      out.lent.shown = p.shown;
       out.lent.kernel = p.kernel;
       out.lent.rgba = p.rgba;
       continue;
@@ -378,6 +307,18 @@ void process_exited_locked(uint64_t pid) {
   for (Picture& p : table())
     if (p.top && p.pid == pid) drop(p);
 }
+
+namespace {
+bool present_gl_picture(uint64_t pid, uint64_t window, uint32_t source, uint32_t fence) {
+  if (window == 0 || window > 0xFFFFFFFFu) return false;
+  dxgk::Kernel* kernel = dxgk::system_kernel();
+  if (!kernel) return false;
+  user_misc::SystemLock system;
+  return present_locked(*kernel, pid, source, fence, static_cast<uint32_t>(window)) == status::kSuccess;
+}
+}  // namespace
+
+void install_gl_present() { webgl::set_window_picture_present(&present_gl_picture); }
 
 Counts counts() {
   Counts c;

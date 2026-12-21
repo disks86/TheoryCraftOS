@@ -1441,7 +1441,6 @@ add_executable(BOOTX64
   src/Process/WindowsCrypto.cpp
   src/Process/WindowsDialogs.cpp
   src/Process/WindowsFonts.cpp
-  src/Process/GlPresent.cpp
   src/Process/WindowsAudio.cpp
   src/Process/WindowsCabinet.cpp
   src/Process/WindowsGamepad.cpp

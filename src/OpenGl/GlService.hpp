@@ -65,15 +65,15 @@ class GlService {
   GlStatus execute(uint64_t pid, uint64_t thread, ConstByteView stream, IClientMemory& memory, uint64_t* result);
   // Runs a command stream in a context by its handle (a queued GL submission or a synchronous escape: the transport names the context directly).
   GlStatus execute_handle(uint64_t pid, uint32_t context, ConstByteView stream, IClientMemory& memory, uint64_t* result);
-  // Swaps the surface of a window (swap false: only shows the front buffer as it is). `present` gets the picture to show (rows top first, R, G, B, A bytes) and may be null;
-  // it runs after the service's locks are let go, so it may take the window system's.
+  // Swaps the surface of a window (swap false: only shows the front buffer as it is). When the surface is kept as device allocations, the swap flips them on
+  // the device and the frame goes into the window's shared picture (IAccelerator::present_surface); only a window that cannot show a picture is read back
+  // and given to `present` (rows top first, R, G, B, A bytes). `present` may be null; it runs after the service's locks are let go, so it may take the
+  // window system's.
   using PresentFunction = void (*)(void* context, uint64_t window, ConstByteView rgba, uint32_t width, uint32_t height);
-  // `present_picture`, when given, is offered the frame first as a picture on the graphics device (the one context drawing to the window's back buffer has it
-  // there, and the device can copy it: GlApi::show_hardware) - true: the window shows it from there, and nothing is read back; the front buffer's image gets
-  // the frame when something on the CPU asks for it (GlSurface::sync_front). False, or no such picture: `present` with the pixels, as ever.
-  using PresentPictureFunction = bool (*)(void* context, uint64_t window, const SharedPointer<graphics::ShownPicture>& picture);
   GlStatus swap(uint64_t pid, uint64_t window, uint32_t width, uint32_t height, bool swap, PresentFunction present, void* present_context,
-                PresentPictureFunction present_picture = nullptr);
+                bool* shown = nullptr, bool window_pictures = true);
+  // A surface's device colour allocations (front or back buffer), the swap fence, size and format: for a window surface whose frame is a dmabuf of /dev/dxg.
+  GlStatus surface_buffer(uint64_t pid, uint64_t window, bool back, uint32_t* allocation, uint32_t* sync, uint32_t* width, uint32_t* height, uint32_t* format);
   // The picture a window shows, top row first, 0xAARRGGBB (B, G, R, A bytes), `pitch` bytes a row.
   GlStatus read_front(uint64_t pid, uint64_t window, ByteView out, uint32_t pitch, uint32_t* width, uint32_t* height);
   // A single-buffered surface that was flushed since the last call (glFlush): shown like a swap would.
@@ -129,7 +129,6 @@ class GlService {
   static uint32_t process_hash(uint64_t pid) { return static_cast<uint32_t>(pid) * 2654435761u ^ static_cast<uint32_t>(pid >> 32); }
   Surface* surface_for(Process& p, const SurfaceRequest& request);
   static void sync_hardware(Process& p, GlSurface* surface);
-  static SharedPointer<graphics::ShownPicture> show_hardware(Process& p, GlSurface* surface);
 
   void report(uint64_t pid, const Context& c) const;
   GlStatus execute_in(uint64_t pid, Process& p, Context& c, ConstByteView stream, IClientMemory& memory, uint64_t* result);

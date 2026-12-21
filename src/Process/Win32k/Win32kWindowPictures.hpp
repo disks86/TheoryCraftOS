@@ -26,7 +26,6 @@
 // Win32kWindowPicturesFallback.cpp (no window ever has a picture).
 #pragma once
 #include <stdint.h>
-#include "Graphics/Graphics3D/ShownPicture.hpp"
 #include "Utility/ArrayView.hpp"
 #include "Utility/SharedPointer.hpp"
 
@@ -46,14 +45,13 @@ namespace process::win32k::pictures {
 // What lend_locked hands out: the window's picture (kept alive by the references here, whatever the program does meanwhile) and where it shows - the window's
 // client area, in pixels of the window's surface.
 struct Lent {
-  SharedPointer<dxgk::ExportedAllocation> image;      // a Direct3D program's picture, with `kernel`
-  SharedPointer<graphics::ShownPicture> shown;        // an OpenGL program's
+  SharedPointer<dxgk::ExportedAllocation> image;      // the picture, with `kernel`
   dxgk::Kernel* kernel = nullptr;                     // (the system's: it lives as long as the system)
   int32_t left = 0, top = 0;
   uint32_t width = 0, height = 0;
   bool rgba = false;        // the image's bytes are R, G, B, A
   bool covers = false;      // it hides all of the surface, which then need not be drawn
-  bool valid() const { return image || shown; }
+  bool valid() const { return static_cast<bool>(image); }
 };
 // The picture of top-level window `top`, whose surface is surface_w x surface_h pixels. False: it has none (the surface is all there is to draw).
 bool lend_locked(uint32_t top, uint32_t surface_w, uint32_t surface_h, Lent* out);
@@ -81,10 +79,9 @@ uint32_t take_changed_locked(ArrayView<uint32_t> tops, ArrayView<Gone> gone, uin
 // lock, like read_refused: the pixels are read from the device first. Nothing happens when the window was presented into again meanwhile. The caller tells
 // the desktop that the surface of `gone.top` changed.
 void read_gone(const Gone& gone);
-// The frame an OpenGL program swapped into `window` is `picture`, on the graphics device: the window's picture from now on (until its next frame, or until
-// GDI needs the surface). False when the window cannot show one - it is not a plain window of the desktop, or the table is full -: the program's frame then
-// comes as pixels.
-bool present_shown_locked(uint64_t pid, uint32_t window, const SharedPointer<graphics::ShownPicture>& picture);
+// Registers the window-picture present with the OpenGL accelerator (DxgAccelerator::present_surface): its frames go into a shared picture allocation
+// and into this table through present_locked.
+void install_gl_present();
 // A process went: its pictures go (before the kernel closes the process).
 void process_exited_locked(uint64_t pid);
 
