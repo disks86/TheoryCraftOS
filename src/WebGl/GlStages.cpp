@@ -16,8 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-#ifdef TCOS_TEST_GL_CPU_REFERENCE
-// GL's CPU geometry and tessellation stages: the host tests' reference. Production GL uses DxgAccelerator's stages.
+// GL's CPU geometry and tessellation stage machines: transform feedback capture and the host tests' reference. Production rasterization uses DxgAccelerator's stages.
 #include "WebGl/GlStages.hpp"
 
 namespace webgl {
@@ -369,4 +368,3 @@ bool StagePipeline::tessellate(ArrayView<const uint32_t* const> records, uint32_
 }
 
 }  // namespace webgl
-#endif

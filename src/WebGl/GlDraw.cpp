@@ -21,9 +21,7 @@
 #include "WebGl/GlContext.hpp"
 #include "WebGl/GlAssemble.hpp"
 #include "WebGl/GlPixels.hpp"
-#ifdef TCOS_TEST_GL_CPU_REFERENCE
 #include "WebGl/GlStages.hpp"
-#endif
 
 namespace webgl {
 
@@ -579,7 +577,6 @@ static bool triangle_front(const gpu::RasterState& rs, const gpu::RVertex& a, co
   return rs.front_ccw ? area > 0 : area < 0;
 }
 
-#ifdef TCOS_TEST_GL_CPU_REFERENCE
 template <class RunVertex, class ShadeVertex, class EmitTriangle, class EmitLine, class Pipe>
 bool GlContext::draw_through_stages(ProgramObj& p, uint32_t mode, int32_t count, int32_t instances, int32_t first, const uint8_t* idx, uint32_t index_type, bool indexed,
                                     bool restart_ok, uint32_t restart_val, RunVertex& run_vertex, ShadeVertex& shade_vertex, EmitTriangle& emit_triangle, EmitLine& emit_line,
@@ -609,7 +606,11 @@ bool GlContext::draw_through_stages(ProgramObj& p, uint32_t mode, int32_t count,
       pipe.next_primitive();
       pipe.set_layer(a.layer);
       if (sink) sink->point(a);
+#ifdef TCOS_TEST_GL_CPU_REFERENCE
       else gpu::draw_point(rs, a, pipe);
+#else
+      else (void)rs;
+#endif
     }
     void line(const gpu::RVertex& a, const gpu::RVertex& b, bool first_of_strip) override { ln(a, b, first_of_strip); }
     void triangle(const gpu::RVertex& a, const gpu::RVertex& b, const gpu::RVertex& c) override { tri(a, b, c); }
@@ -671,7 +672,6 @@ bool GlContext::draw_through_stages(ProgramObj& p, uint32_t mode, int32_t count,
   if (!ok) set_error(INVALID_OPERATION);
   return ok;
 }
-#endif
 
 bool GlContext::run_draw(uint32_t mode, int32_t first, int32_t count, uint32_t index_type, uint64_t index_offset, int32_t instances, bool indexed) {
   using shader::Machine;
@@ -776,20 +776,24 @@ bool GlContext::run_draw(uint32_t mode, int32_t first, int32_t count, uint32_t i
   }
   hw_sync_for_cpu_draw(target);
 #else
-  // The hardware takes the draw. With no CPU rasterizer, any other draw is refused; selection and feedback still use the CPU vertex stage.
-  if (!desktop.primitive_sink && (mode <= 6 || p->has_extra())) {
+  // The hardware takes ordinary draws. Transform feedback capture and selection/feedback run the shader machines on the CPU without a rasterizer.
+  const bool capture_draw = tf_active_ || rasterizer_discard_;
+  if (!desktop.primitive_sink && !capture_draw && (mode <= 6 || p->has_extra())) {
     if (hw_draw(*p, target, mode, first, count, index_type, idx, indexed, instances)) return true;
     set_error(INVALID_OPERATION);
     return false;
   }
-  if (!desktop.primitive_sink) {
+  if (desktop.primitive_sink) {
+    if (target.is_default) hw_cpu_write("a draw in selection or feedback mode");
+    hw_textures_changed();
+    hw_stats_.refused("selection or feedback");
+  } else if (capture_draw) {
+    hw_stats_.refused(tf_active_ ? "transform feedback capture" : "rasterizer discard");
+  } else {
     hw_stats_.refused("adjacency or patches without a geometry or tessellation stage");
     set_error(INVALID_OPERATION);
     return false;
   }
-  if (target.is_default) hw_cpu_write("a draw in selection or feedback mode");
-  hw_textures_changed();
-  hw_stats_.refused("selection or feedback");
 #endif
 
   // varying flags for the rasterizer
@@ -983,18 +987,34 @@ bool GlContext::run_draw(uint32_t mode, int32_t first, int32_t count, uint32_t i
     (void)first;
 #endif
   };
+#ifndef TCOS_TEST_GL_CPU_REFERENCE
+  // After a CPU transform feedback capture, draw the same primitives on the hardware with its transform feedback state hidden.
+  auto tf_hw_raster = [&]() -> bool {
+    if (!tf_active_ || rasterizer_discard_ || desktop.primitive_sink) return true;
+    uint32_t saved_prim[2][4];
+    for (int k = 0; k < 2; ++k)
+      for (int s = 0; s < 4; ++s) { saved_prim[k][s] = prim_queries_[k][s]; prim_queries_[k][s] = 0; }
+    const bool was_tf = tf_active_;
+    tf_active_ = false;
+    const bool drawn = hw_draw(*p, target, mode, first, count, index_type, idx, indexed, instances);
+    tf_active_ = was_tf;
+    for (int k = 0; k < 2; ++k)
+      for (int s = 0; s < 4; ++s) prim_queries_[k][s] = saved_prim[k][s];
+    if (!drawn) { set_error(INVALID_OPERATION); return false; }
+    return true;
+  };
+#endif
   bool ok = true;
-#ifdef TCOS_TEST_GL_CPU_REFERENCE
   // Geometry and tessellation stages, adjacency and patches: GlStages.cpp.
   if (p->has_extra() || mode >= 0xA) {
     ok = draw_through_stages(*p, mode, count, instances, first, idx, index_type, indexed, restart_ok, restart_val, run_vertex, shade_vertex, emit_triangle, emit_line, rs, pipe, tf);
     if (pipe.occlusion) pipe.occlusion->result = pipe.samples ? 1 : pipe.occlusion->result;
+#ifndef TCOS_TEST_GL_CPU_REFERENCE
+    if (ok && !tf_hw_raster()) return false;
+#endif
     ++version_;
     return ok;
   }
-#else
-  if (p->has_extra() || mode >= 0xA) { set_error(INVALID_OPERATION); return false; }
-#endif
   for (int32_t inst = 0; inst < instances && ok; ++inst) {
     pipe.reset_primitives();
     // the list of vertex indices of this draw (with restart markers)
@@ -1031,7 +1051,7 @@ bool GlContext::run_draw(uint32_t mode, int32_t first, int32_t count, uint32_t i
 #ifdef TCOS_TEST_GL_CPU_REFERENCE
           else gpu::draw_point(rs, va, pipe);
 #else
-          else { ok = false; break; }
+          else (void)va;
 #endif
         }
         break;
@@ -1093,6 +1113,9 @@ bool GlContext::run_draw(uint32_t mode, int32_t first, int32_t count, uint32_t i
     }
   }
   if (!ok) set_error(INVALID_OPERATION);
+#ifndef TCOS_TEST_GL_CPU_REFERENCE
+  if (ok && !tf_hw_raster()) return false;
+#endif
   if (pipe.occlusion) pipe.occlusion->result = pipe.samples ? 1 : pipe.occlusion->result;
   ++version_;
   return ok;

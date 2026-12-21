@@ -208,7 +208,7 @@ The CPU renderer satisfies GL 3.3, so a machine with no usable GPU still gets GL
 - `WebGlAccelerator`, `GlAccel.cpp` and `IAccelerator`'s GL users, once WebGL in the browser has moved (done for `WebGlAccelerator`; `GlAccel.cpp` remains as the hardware glue around `IAccelerator`).
   - `IAccelerator` stays only for WebGPU until that moves.
   - `TgsiTranslator.cpp` stays only for WebGPU and `translate_wgsl_to_tgsi`.
-- GL's rasterizer (`Raster.cpp`, `FragmentPipeline`, `GlSampler.cpp` for rasterizing) and GL's CPU geometry and tessellation stages. (Isolated to the host tests' `TCOS_TEST_GL_CPU_REFERENCE` reference; WebGPU owns `GpuRaster.cpp` and `GpuSampler.cpp`.)
+- GL's rasterizer (`Raster.cpp`, `FragmentPipeline`, `GlSampler.cpp` for rasterizing). (Isolated to the host tests' `TCOS_TEST_GL_CPU_REFERENCE` reference; WebGPU owns `GpuRaster.cpp` and `GpuSampler.cpp`.) GL's CPU geometry and tessellation stage machines remain for transform feedback capture (and the test reference).
   - `shader::Machine` stays for selection and feedback, and as the test reference.
 - The GL-specific `NtTcosOpenGl` service, `TCOS_DXG_IOCTL_GL`, `gl-worker` and `GlStreamQueue`.
 - The second scheduler path for GL: GL work becomes Dxgkrnl entity work charged to its process, as `docs/GpuScheduling.md` already wants.
@@ -275,12 +275,13 @@ Each phase is one change that builds, passes the existing GL tests, and leaves G
      (`TCOS_TEST_GL_CPU_REFERENCE`). Hull shaders that read control outputs across invocations or write user patch outputs from several invocations are
      refused by the translator (they need cross-invocation storage DXBC hull stages do not have). The private `NtTcosOpenGl` path was already absent
      (`WindowsGl.cpp` uses D3DKMT and `GlService`).
-   - Source isolation: the production build no longer compiles GL's CPU rasterizer or CPU geometry/tessellation stages. `FragmentPipeline` and the CPU
-     draw path in `GlDraw.cpp` and `GlStages.cpp` compile only with `TCOS_TEST_GL_CPU_REFERENCE` (the host tests' reference). `Raster.cpp` is now
+   - Source isolation: the production build no longer compiles GL's CPU rasterizer. `FragmentPipeline` and the CPU rasterization calls in `GlDraw.cpp`
+     compile only with `TCOS_TEST_GL_CPU_REFERENCE` (the host tests' reference). `GlStages.cpp` stays for CPU transform feedback capture (geometry and
+     tessellation stages included) and the reference; production rasterization uses DxgAccelerator's stages. `Raster.cpp` is now
      WebGPU's `GpuRaster.cpp`, and `GlSampler.cpp` is split into WebGPU's `GpuSampler.cpp` and the GL host's `GlSamplerHost.cpp` (needed by the hardware
      completeness check and by `shader::Machine` for selection and feedback). `GlAccel.cpp` stays as the hardware glue; only its CPU draw sync helper is
-     test-reference-only. Selection and feedback still run the vertex stage on the CPU. Production transform feedback without the reference path is refused
-     until DxgAccelerator takes it.
+     test-reference-only. Selection and feedback still run the vertex stage on the CPU. Production transform feedback runs the shader machines on the CPU
+     for its capture (including geometry and tessellation stages), then draws the captured primitives on the hardware unless rasterizer discard is on.
 
 ## Testing
 

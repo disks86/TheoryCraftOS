@@ -3421,7 +3421,12 @@ static void test_answers_without_the_kernel() {
   g_track = GlTrack{};
 }
 
-int main() {
+int main(int argc, char** argv) {
+  if (argc > 1 && strcmp(argv[1], "--transform-feedback") == 0) {
+    test_transform_feedback_stages();      // (also runs without TCOS_TEST_GL_CPU_REFERENCE: production transform feedback)
+    printf("opengl transform feedback: %d checks, %d failed\n", g_checks, g_failed);
+    return g_failed ? 1 : 0;
+  }
   test_answers_without_the_kernel();
   test_status_in_a_core_profile();
   test_draw_tracking();
