@@ -80,7 +80,7 @@ void GlContext::hw_forget_texture(uint32_t name) {
 // The kind of device image an image's pixels go to: 8-bit RGBA (sRGB encoded or not), floats, or depth. False: the device has no such image (integer and signed
 // normalised formats).
 bool GlContext::hw_format(const Image& im, AccelFormat* format, const char** why) const {
-  const IAccelerator* acc = accelerator();
+  const IAccelerator* acc = hw_accelerator();
   const AccelLimits l = acc ? acc->limits() : AccelLimits();
   switch (im.info->store) {
     case Store::U8x4:
@@ -110,12 +110,15 @@ bool GlContext::hw_format(const Image& im, AccelFormat* format, const char** why
 
 // The device copy of `im` as a `format` image: the one it has, or a new one (which holds nothing yet: hw_current fills it).
 AccelImage* GlContext::hw_image(Image& im, AccelFormat format, const char** why) {
-  IAccelerator* acc = accelerator();
+  IAccelerator* acc = hw_accelerator();
   if (!acc) {
     *why = "no accelerator";
     return nullptr;
   }
-  if (im.hw && im.hw->owner == acc && im.hw->format == format && im.hw->w == im.w && im.hw->h == im.h && im.hw->levels == 1 && im.hw->layers == im.d) return im.hw.get();
+  if (im.hw && im.hw->owner && im.hw->owner->same_device(acc) && im.hw->format == format && im.hw->w == im.w && im.hw->h == im.h && im.hw->levels == 1 && im.hw->layers == im.d) {
+    im.hw->owner = acc;
+    return im.hw.get();
+  }
   if (im.hw && im.hw->ahead) hw_sync_image(im);      // (a copy of another kind that is newer: its pixels come back before it goes)
   im.hw.reset();
   // (several layers: a depth array - a cascade's shadow maps -, where the device draws into a layer of one and samples it: AccelLimits::layered_depth)
@@ -151,12 +154,15 @@ AccelImage* GlContext::hw_image(Image& im, AccelFormat format, const char** why)
 
 // Phase 5: a GL texture or renderbuffer's storage is a device allocation as soon as it is defined (when the accelerator is resident-buffer capable).
 void GlContext::hw_resident_image(Image& im) {
-  IAccelerator* acc = accelerator();
+  IAccelerator* acc = hw_accelerator();
   if (!acc || !acc->limits().resident_buffers || !im.defined() || im.ss != 1 || im.lazy()) return;
   AccelFormat format;
   const char* why = nullptr;
   if (!hw_format(im, &format, &why)) return;
-  if (im.hw && im.hw->owner == acc && im.hw->format == format && im.hw->w == im.w && im.hw->h == im.h && im.hw->levels == 1 && im.hw->layers == im.d) return;
+  if (im.hw && im.hw->owner && im.hw->owner->same_device(acc) && im.hw->format == format && im.hw->w == im.w && im.hw->h == im.h && im.hw->levels == 1 && im.hw->layers == im.d) {
+    im.hw->owner = acc;
+    return;
+  }
   hw_image(im, format, &why);
 }
 
@@ -300,7 +306,7 @@ uint8_t channels_kept(const Image& im) {
 // the clear depth. The device copies are then newer than the pixels; a stencil plane (which the device never uses) is cleared on the CPU when the depth comes back,
 // or now. False: the CPU clears (after hw_sync_target).
 bool GlContext::hw_fbo_clear(uint32_t mask, const Target& t) {
-  IAccelerator* acc = accelerator();
+  IAccelerator* acc = hw_accelerator();
   if (!acc || acc->limits().image_colors == 0) return false;
   // (why the CPU clears - its images come back from the device for it - is counted with the draws' reasons)
   if (t.ss != 1) return hw_stats_.note("a clear of a multisampled framebuffer object (on the CPU)"), false;
@@ -406,7 +412,7 @@ bool GlContext::hw_fbo_clear(uint32_t mask, const Target& t) {
 // A texture sampled with a mipmapped filter: one device image with its levels (from the base level up, as far as they are complete and the device takes them), each
 // written up when its pixels changed. Only 8-bit colour images have device mipmaps.
 bool GlContext::hw_mip_texture(Texture& t, const SamplerObj& so, uint32_t* handle, AccelSampler* sampler, const char** why) {
-  IAccelerator* acc = accelerator();
+  IAccelerator* acc = hw_accelerator();
   const auto no = [why](const char* reason) { *why = reason; return false; };
   if (!acc || !acc->limits().mip_images) return no("a mipmapped texture filter");
   const int32_t base = t.base_level < 0 ? 0 : t.base_level;
@@ -426,7 +432,7 @@ bool GlContext::hw_mip_texture(Texture& t, const SamplerObj& so, uint32_t* handl
     ++levels;
   }
   AccelImage* copy = t.hw_mips.get();
-  if (!copy || copy->owner != acc || copy->format != f || copy->w != b.w || copy->h != b.h || copy->levels != levels || t.hw_mip_base != base) {
+  if (!copy || !copy->owner || !copy->owner->same_device(acc) || copy->format != f || copy->w != b.w || copy->h != b.h || copy->levels != levels || t.hw_mip_base != base) {
     t.hw_mips.reset();
     const uint32_t made = acc->create_image(b.w, b.h, f, levels);
     if (!made) return no("the device refused a mipmapped texture");
@@ -470,7 +476,7 @@ bool GlContext::hw_mip_texture(Texture& t, const SamplerObj& so, uint32_t* handl
 // a level. 8-bit colour only.
 bool GlContext::hw_layered_texture(const TgsiSampler& ts, uint32_t unit, uint32_t* handle, AccelSampler* sampler, const char** why) {
   const auto no = [why](const char* reason) { *why = reason; return false; };
-  IAccelerator* acc = accelerator();
+  IAccelerator* acc = hw_accelerator();
   if (!acc || !acc->limits().layered_textures) return no("a 3D, cube or array texture on a device without them");
   const TextureUnit& u = units_[unit];
   const bool cube = ts.dim == shader::kDimCube, volume = ts.dim == shader::kDim3D, ms_array = ts.dim == shader::kDimMultisampledArray;
@@ -536,7 +542,7 @@ bool GlContext::hw_layered_texture(const TgsiSampler& ts, uint32_t unit, uint32_
   const uint32_t layers = cube ? 6 : b.d;
   if (layers == 0 || layers > 256 || (!cube && b.d < 1)) return no("a texture of more layers than the device takes");
   AccelImage* copy = t->hw_layers.get();
-  if (!copy || copy->owner != acc || copy->w != b.w || copy->h != b.h || copy->levels != layers || t->hw_layer_kind != ts.dim) {
+  if (!copy || !copy->owner || !copy->owner->same_device(acc) || copy->w != b.w || copy->h != b.h || copy->levels != layers || t->hw_layer_kind != ts.dim) {
     t->hw_layers.reset();
     const uint32_t made = acc->create_layered(b.w, b.h, layers, cube ? AccelKind::Cube : (volume ? AccelKind::Volume : AccelKind::Array));
     if (!made) return no("the device refused a 3D, cube or array texture");
@@ -592,7 +598,7 @@ SamplerObj GlContext::unit_sampler(const TextureUnit& u, const Texture& t) const
 
 bool GlContext::hw_sampler_state(const SamplerObj& so, AccelSampler* sampler, bool* mipmapped, const char** why) {
   const auto no = [why](const char* reason) { *why = reason; return false; };
-  IAccelerator* acc = accelerator();
+  IAccelerator* acc = hw_accelerator();
   if (!acc) return no("no accelerator");
   const AccelLimits l = acc->limits();
   const uint32_t minf = so.min_filter, magf = so.mag_filter;
@@ -639,7 +645,7 @@ bool GlContext::hw_sampler_state(const SamplerObj& so, AccelSampler* sampler, bo
 }
 
 AccelBlocks GlContext::hw_blocks_of(Image& im) const {
-  const IAccelerator* acc = accelerator();
+  const IAccelerator* acc = hw_accelerator();
   if (!acc || !im.codec || !im.blocks_current()) return AccelBlocks::None;
   const bool srgb = im.info && im.info->srgb;
   AccelBlocks b = AccelBlocks::None;
@@ -681,16 +687,18 @@ AccelBlocks GlContext::hw_blocks_of(Image& im) const {
 }
 
 bool GlContext::hw_incomplete_texture(AccelKind kind, uint32_t* handle, const char** why) {
-  IAccelerator* acc = accelerator();
+  IAccelerator* acc = hw_accelerator();
   if (!acc || !acc->limits().texture_levels) {
     *why = "an incomplete texture";
     return false;
   }
-  if (hw_incomplete_owner_ != acc) {
+  if (!hw_incomplete_owner_ || !hw_incomplete_owner_->same_device(acc)) {
     if (hw_incomplete_owner_)
       for (uint32_t& h : hw_incomplete_)
         if (h) hw_incomplete_owner_->destroy_texture(h);
     for (uint32_t& h : hw_incomplete_) h = 0;
+    hw_incomplete_owner_ = acc;
+  } else {
     hw_incomplete_owner_ = acc;
   }
   uint32_t& h = hw_incomplete_[static_cast<uint32_t>(kind) & 3];
@@ -716,7 +724,7 @@ bool GlContext::hw_incomplete_texture(AccelKind kind, uint32_t* handle, const ch
 
 bool GlContext::hw_sampled_texture(Texture& t, uint8_t dim, bool mipmapped, uint32_t* handle, const char** why) {
   const auto no = [why](const char* reason) { *why = reason; return false; };
-  IAccelerator* acc = accelerator();
+  IAccelerator* acc = hw_accelerator();
   if (!acc || !acc->limits().texture_levels) return no("a mipmapped texture filter");
   const AccelLimits l = acc->limits();
   const bool cube = dim == shader::kDimCube, volume = dim == shader::kDim3D, array = dim == shader::kDim2DArray || dim == shader::kDimMultisampledArray;
@@ -778,7 +786,7 @@ bool GlContext::hw_sampled_texture(Texture& t, uint8_t dim, bool mipmapped, uint
     }
   }
   AccelImage* copy = t.hw_mips.get();
-  if (!copy || copy->owner != acc || copy->format != format || copy->blocks != blocks || copy->kind != kind || copy->w != b->w || copy->h != b->h || copy->levels != levels ||
+  if (!copy || !copy->owner || !copy->owner->same_device(acc) || copy->format != format || copy->blocks != blocks || copy->kind != kind || copy->w != b->w || copy->h != b->h || copy->levels != levels ||
       copy->layers != layers || t.hw_mip_base != base) {
     t.hw_mips.reset();
     AccelTextureDesc d;
@@ -837,7 +845,7 @@ bool GlContext::hw_sampled_texture(Texture& t, uint8_t dim, bool mipmapped, uint
 // into, or the CPU's depth written up -, sampled as a 2D array with the depth in R; the comparison and its filtering are the shader's (params, as hw_texture).
 bool GlContext::hw_shadow_array(const TgsiSampler& ts, uint32_t unit, uint32_t* handle, AccelSampler* sampler, float params[16], const char** why) {
   const auto no = [why](const char* reason) { *why = reason; return false; };
-  IAccelerator* acc = accelerator();
+  IAccelerator* acc = hw_accelerator();
   if (!acc || !acc->limits().layered_depth) return no("a depth array texture on a device that cannot sample one");
   const TextureUnit& u = units_[unit];
   Texture* t = u.array && u.array <= objects_->textures.count() ? objects_->textures[u.array - 1].get() : nullptr;
@@ -918,7 +926,7 @@ bool GlContext::hw_texture(const TgsiSampler& ts, uint32_t unit, uint32_t* handl
   Image& im = *t->images[static_cast<uint64_t>(base)];
   if (im.w > kMaxSide || im.h > kMaxSide) return no("a texture larger than the device takes");
   if (im.d != 1 || im.ss != 1) return no("a layered or multisampled texture");
-  IAccelerator* acc = accelerator();
+  IAccelerator* acc = hw_accelerator();
   if (!acc) return no("no accelerator");
   if (ts.params >= 0) {
     for (uint32_t i = 0; i < 16; ++i) params[i] = 0;
@@ -974,7 +982,8 @@ bool GlContext::hw_texture(const TgsiSampler& ts, uint32_t unit, uint32_t* handl
   // A depth texture: its copy the device drew into, if it can sample that; else the CPU's depth as floats in R.
   sampler->linear = false;
   sampler->mip = 0;
-  if (im.hw && (im.hw->format == AccelFormat::Depth || im.hw->format == AccelFormat::DepthStencil) && im.hw->owner == acc && acc->limits().sampled_depth && (im.hw->ahead || im.hw->synced == im.version())) {
+  if (im.hw && (im.hw->format == AccelFormat::Depth || im.hw->format == AccelFormat::DepthStencil) && im.hw->owner && im.hw->owner->same_device(acc) && acc->limits().sampled_depth &&
+      (im.hw->ahead || im.hw->synced == im.version())) {
     *handle = im.hw->handle;
     return true;
   }
@@ -1045,7 +1054,7 @@ bool GlContext::hw_texture_kept(const TgsiSampler& ts, uint32_t unit, uint32_t* 
   Texture* t = name && name <= objects_->textures.count() ? objects_->textures[name - 1].get() : nullptr;
   if (!t || t->target == 0) return hw_texture(ts, unit, handle, sampler, params, why);
   const uint64_t now = hw_textures_time();
-  const IAccelerator* acc = accelerator();
+  const IAccelerator* acc = hw_accelerator();
   const bool with_params = ts.params >= 0;
   for (const Texture::HwResolved& r : t->hw_resolved) {
     if (r.time != now || r.accelerator != acc || r.sampler_object != u.sampler || r.dim != ts.dim || r.shadow != ts.shadow || r.fetch != ts.fetch || r.with_params != with_params) continue;
@@ -1079,8 +1088,33 @@ void GlContext::hw_release_buffers() {
     if (b) b->release_hw();
 }
 
+void GlContext::set_accelerator(IAccelerator* acc) {
+  if (acc == bound_accel_) return;
+  hw_drop();
+  bound_accel_ = acc;
+}
+
+void GlContext::set_default_surface_target(IAccelerator* owner, uint32_t target) {
+  if (owner == hw_surface_owner_ && target == hw_surface_target_) return;
+  const bool borrowed = hw_target_ && hw_target_ == hw_surface_target_;
+  if (borrowed) {
+    // (the surface's target went with a resize: forget the borrowed handle, it is not ours to destroy)
+    hw_owner_ = nullptr;
+    hw_target_ = 0;
+    hw_w_ = hw_h_ = 0;
+    hw_valid_ = false;
+    hw_ahead_ = false;
+    hw_depth_ahead_ = false;
+  } else {
+    hw_drop();
+  }
+  hw_surface_owner_ = owner;
+  hw_surface_target_ = target;
+}
+
 bool GlContext::hw_buffer(Buffer& b, IAccelerator& acc, uint32_t flags, uint32_t* out) {
-  if (b.hw_owner && b.hw_owner != &acc) b.release_hw();
+  if (b.hw_owner && b.hw_owner->same_device(&acc)) b.hw_owner = &acc;
+  else if (b.hw_owner) b.release_hw();
   const uint64_t size = b.data.size();
   if (!size) return false;
   const uint32_t want = b.hw_flags | flags;
@@ -1109,7 +1143,7 @@ void GlContext::hw_drop() {
   hw_vertex_release();
   hw_release_buffers();
   if (hw_owner_) hw_textures_.release(*hw_owner_);
-  if (hw_owner_ && hw_target_) hw_owner_->destroy_target(hw_target_);
+  if (hw_owner_ && hw_target_ && hw_target_ != hw_surface_target_) hw_owner_->destroy_target(hw_target_);
   hw_owner_ = nullptr;
   hw_target_ = 0;
   hw_w_ = hw_h_ = 0;
@@ -1128,7 +1162,15 @@ void GlContext::hw_retarget(uint32_t w, uint32_t h, bool swapped) {
     hw_drop();
     return;
   }
-  if (swapped && hw_valid_) {
+  if (hw_surface_target_ && hw_target_ == hw_surface_target_) {
+    // (a swapped surface's new back buffer is its other named allocation: its contents are undefined, as GL says)
+    if (swapped) {
+      hw_valid_ = false;
+      hw_ahead_ = false;
+      hw_depth_ahead_ = false;
+      return;
+    }
+  } else if (swapped && hw_valid_) {
     hw_ahead_ = true;
     all_dirty_ = true;
     return;
@@ -1218,9 +1260,23 @@ void GlContext::hw_cpu_write(const char* why) {
 }
 
 bool GlContext::hw_target(IAccelerator* acc) {
-  if (hw_owner_ != acc) hw_drop();
+  if (hw_owner_ && !hw_owner_->same_device(acc)) hw_drop();
+  if (hw_owner_ && hw_owner_ != acc) {
+    // (same device, another transport context's view: use this context's view for submission)
+    hw_owner_ = acc;
+  }
   if (hw_target_) return true;
   if (!dcolor_->defined()) return false;
+  if (hw_surface_target_ && hw_surface_owner_ && hw_surface_owner_->same_device(acc)) {
+    hw_target_ = hw_surface_target_;
+    hw_owner_ = acc;
+    hw_w_ = dcolor_->w;
+    hw_h_ = dcolor_->h;
+    hw_valid_ = false;
+    hw_ahead_ = false;
+    hw_depth_ahead_ = false;
+    return true;
+  }
   hw_target_ = acc->create_target(dcolor_->w, dcolor_->h);
   if (!hw_target_) return false;
   hw_w_ = dcolor_->w;
@@ -1238,11 +1294,11 @@ bool GlContext::hw_fast_clear(uint32_t mask) {
   const bool every = desktop.active && desktop.per_buffer_masks ? (desktop.color_mask[0] & 15) == 15 : cmask_[0] && cmask_[1] && cmask_[2] && cmask_[3];
   if (hw_clearing_cpu_ || ((mask & 0x4000) && !every)) return false;
   if (draw_fb_ != 0 || !default_draw_back_ || desktop.front_also || desktop.draw_front_and_back || !dcolor_->defined()) return false;
-  IAccelerator* acc = accelerator();
+  IAccelerator* acc = hw_accelerator();
   if (!(mask & 0x4000)) {
     // The depth or the stencil alone, of a picture the device has: its depth is cleared there and the colour stays - on the CPU the picture would come back,
     // and go up again, colour and depth, with the next draw. (The device's target has no stencil: that clear is the CPU's alone, owed like the depth's.)
-    if (!acc || !hw_valid_ || hw_depth_stale_ || hw_owner_ != acc || !hw_target_) return false;
+    if (!acc || !hw_valid_ || hw_depth_stale_ || !hw_owner_ || !hw_owner_->same_device(acc) || !hw_target_) return false;
     const bool depth_asked = (mask & 0x100) != 0 && dmask_ && ddepth_->defined();
     const float d = clear_depth_ < 0 ? 0 : (clear_depth_ > 1 ? 1 : clear_depth_);
     const float none[4] = {0, 0, 0, 0};
@@ -1319,7 +1375,7 @@ void GlContext::hw_apply_pending_clears() {
 
 // Called after a clear of the default framebuffer ran on the CPU: if it covered the drawing buffer, the device is cleared the same way and the two agree.
 void GlContext::hw_after_clear(uint32_t mask, bool whole) {
-  IAccelerator* acc = accelerator();
+  IAccelerator* acc = hw_accelerator();
   const bool color = (mask & 0x4000) != 0 && cmask_[0] && cmask_[1] && cmask_[2] && cmask_[3];
   const bool depth = ddepth_->defined();
   if (!acc || !whole || !color || !hw_target(acc)) {
@@ -1616,7 +1672,7 @@ void GlContext::hw_vertex_keep(uint64_t state, const uint64_t data[2], const uin
 bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode, int32_t first, int32_t count, uint32_t index_type, const uint8_t* idx, bool indexed,
                               int32_t instances, const char** why) {
   const auto no = [why](const char* reason) { *why = reason; return false; };
-  IAccelerator* acc = accelerator();
+  IAccelerator* acc = hw_accelerator();
   if (!acc) return no("no accelerator");
   // The default framebuffer's picture (hw_target_), or a framebuffer object's images (their device copies, Image::hw).
   const bool fbo = !target.is_default;
@@ -2039,7 +2095,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     ++hw_stats_.vertex_reuses;
     // Vertices drawn again: the device keeps them from here on, and the draws of them send nothing.
     if (limits.kept_vertices) {
-      if (hw_vertex_owner_ != acc) {
+      if (!hw_vertex_owner_ || !hw_vertex_owner_->same_device(acc)) {
         hw_vertex_release();
         hw_vertex_owner_ = acc;
       }

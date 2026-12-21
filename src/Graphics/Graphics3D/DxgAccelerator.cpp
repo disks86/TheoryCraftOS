@@ -96,8 +96,97 @@ graphics::TextureKind dxg_kind(webgl::AccelKind kind) {
 
 }  // namespace
 
+// One GL context's view of a DxgAccelerator, bound to the transport's dxgk process, device and context. Every call runs under the core's recursive lock with
+// that binding active, so concurrent processes keep their own kernel handles and submission contexts.
+class DxgAccelerator::Bound final : public webgl::IAccelerator {
+ public:
+  Bound(DxgAccelerator& core, const Binding& binding) : core_(core), binding_(binding) {}
+  const char* name() const override { return core_.name(); }
+  webgl::AccelLimits limits() const override { return core_.limits(); }
+  bool same_device(const webgl::IAccelerator* other) const override {
+    return other && (other == this || core_.bound_same_device(binding_, other));
+  }
+  uint32_t create_program(const char* vs, const char* fs, uint32_t a, uint32_t v, uint32_t t) override {
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.create_program(vs, fs, a, v, t); });
+  }
+  uint32_t create_program_stages(const char* vs, const char* fs, uint32_t a, uint32_t v, uint32_t t, const webgl::AccelStages& s) override {
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.create_program_stages(vs, fs, a, v, t, s); });
+  }
+  void destroy_program(uint32_t p) override { core_.with_binding(binding_, [&](DxgAccelerator& c) { c.destroy_program(p); }); }
+  uint32_t create_texture(uint32_t w, uint32_t h) override { return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.create_texture(w, h); }); }
+  uint32_t create_texture_float(uint32_t w, uint32_t h) override { return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.create_texture_float(w, h); }); }
+  void destroy_texture(uint32_t t) override { core_.with_binding(binding_, [&](DxgAccelerator& c) { c.destroy_texture(t); }); }
+  bool write_texture(uint32_t t, ConstByteView rgba) override { return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.write_texture(t, rgba); }); }
+  bool write_texture_float(uint32_t t, ConstByteView rgba) override { return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.write_texture_float(t, rgba); }); }
+  uint32_t create_target(uint32_t w, uint32_t h) override { return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.create_target(w, h); }); }
+  void destroy_target(uint32_t t) override { core_.with_binding(binding_, [&](DxgAccelerator& c) { c.destroy_target(t); }); }
+  uint32_t create_surface(const webgl::AccelSurfaceDesc& d) override { return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.create_surface(d); }); }
+  void destroy_surface(uint32_t s) override { core_.with_binding(binding_, [&](DxgAccelerator& c) { c.destroy_surface(s); }); }
+  void swap_surface(uint32_t s) override { core_.with_binding(binding_, [&](DxgAccelerator& c) { c.swap_surface(s); }); }
+  uint32_t create_fence() override { return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.create_fence(); }); }
+  void destroy_fence(uint32_t f) override { core_.with_binding(binding_, [&](DxgAccelerator& c) { c.destroy_fence(f); }); }
+  bool signal_fence(uint32_t f) override { return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.signal_fence(f); }); }
+  bool query_fence(uint32_t f, uint64_t* v) const override {
+    return const_cast<DxgAccelerator&>(core_).with_binding(binding_, [&](DxgAccelerator& c) { return c.query_fence(f, v); });
+  }
+  bool wait_fence(uint32_t f, uint64_t timeout_ns) override {
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.wait_fence(f, timeout_ns); });
+  }
+  bool wait_fence_gpu(uint32_t f) override { return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.wait_fence_gpu(f); }); }
+  bool clear(uint32_t t, bool color, const float rgba[4], bool depth, float d) override {
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.clear(t, color, rgba, depth, d); });
+  }
+  bool draw(uint32_t t, uint32_t p, const webgl::AccelState& s, ConstByteView v, uint32_t n, ConstByteView k) override {
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.draw(t, p, s, v, n, k); });
+  }
+  bool read_color(uint32_t t, ByteView rgba) override { return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.read_color(t, rgba); }); }
+  bool write_color(uint32_t t, ConstByteView rgba) override { return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.write_color(t, rgba); }); }
+  bool write_depth(uint32_t t, ConstByteView d) override { return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.write_depth(t, d); }); }
+  bool read_depth(uint32_t t, ByteView d) override { return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.read_depth(t, d); }); }
+  uint32_t create_image(uint32_t w, uint32_t h, webgl::AccelFormat f, uint32_t l) override {
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.create_image(w, h, f, l); });
+  }
+  bool write_image(uint32_t i, uint32_t l, ConstByteView p) override {
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.write_image(i, l, p); });
+  }
+  bool read_image(uint32_t i, ByteView p) override { return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.read_image(i, p); }); }
+  uint32_t create_layered(uint32_t w, uint32_t h, uint32_t l, webgl::AccelKind k) override {
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.create_layered(w, h, l, k); });
+  }
+  bool write_layer(uint32_t t, uint32_t l, ConstByteView rgba) override {
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.write_layer(t, l, rgba); });
+  }
+  uint32_t create_texture_levels(const webgl::AccelTextureDesc& d) override {
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.create_texture_levels(d); });
+  }
+  bool write_level(uint32_t t, uint32_t l, uint32_t layer, ConstByteView d) override {
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.write_level(t, l, layer, d); });
+  }
+  bool clear_images(const webgl::AccelAttachments& a, bool color, const float rgba[4], bool depth, float d) override {
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.clear_images(a, color, rgba, depth, d); });
+  }
+  bool draw_images(const webgl::AccelAttachments& a, uint32_t p, const webgl::AccelState& s, ConstByteView v, uint32_t n, ConstByteView k) override {
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.draw_images(a, p, s, v, n, k); });
+  }
+  const char* last_failure() const override { return core_.last_failure(); }
+  void flush() override { core_.with_binding(binding_, [&](DxgAccelerator& c) { c.flush(); }); }
+  uint32_t create_buffer(uint64_t size, uint32_t flags) override {
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.create_buffer(size, flags); });
+  }
+  bool write_buffer(uint32_t b, uint64_t o, ConstByteView d) override {
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.write_buffer(b, o, d); });
+  }
+  void destroy_buffer(uint32_t b) override { core_.with_binding(binding_, [&](DxgAccelerator& c) { c.destroy_buffer(b); }); }
+
+ private:
+  friend class DxgAccelerator;
+  DxgAccelerator& core_;
+  Binding binding_;
+};
+
 DxgAccelerator::DxgAccelerator(dxgk::Kernel& kernel, uint32_t adapter_index, allocators::IAllocator& allocator)
-    : kernel_(kernel), allocator_(allocator), programs_(allocator), targets_(allocator), textures_(allocator), blanks_(allocator), buffers_(allocator), stream_(allocator) {
+    : kernel_(kernel), allocator_(allocator), bound_(allocator), programs_(allocator), targets_(allocator), textures_(allocator), blanks_(allocator), buffers_(allocator),
+      fences_(allocator), stream_(allocator) {
   if (kernel_.open_webgl_client(&pid_) != dxgk::status::kSuccess) {
     pid_ = 0;
     return;
@@ -109,6 +198,7 @@ DxgAccelerator::DxgAccelerator(dxgk::Kernel& kernel, uint32_t adapter_index, all
     pid_ = 0;
     return;
   }
+  active_ = Binding{pid_, device_, context_};
   limits_ = limits_of(caps_);
   ok_ = true;
 }
@@ -120,32 +210,81 @@ DxgAccelerator::~DxgAccelerator() {
   }
 }
 
+bool DxgAccelerator::same_device(const webgl::IAccelerator* other) const {
+  kernel::ScopedRecursiveMutex guard(const_cast<DxgAccelerator&>(*this).lock_);
+  return other && (other == this || bound_same_device(Binding{pid_, device_, 0}, other));
+}
+
+bool DxgAccelerator::bound_same_device(const Binding& b, const webgl::IAccelerator* other) const {
+  kernel::ScopedRecursiveMutex guard(const_cast<DxgAccelerator&>(*this).lock_);
+  if (!other) return false;
+  if (other == this) return b.pid == pid_ && b.device == device_;
+  for (const UniquePointer<Bound>& bound : bound_)
+    if (bound.get() == other) return b.pid == bound->binding_.pid && b.device == bound->binding_.device;
+  return false;
+}
+
+webgl::IAccelerator* DxgAccelerator::bind_transport_context(uint64_t pid, uint64_t device, uint64_t context) {
+  kernel::ScopedRecursiveMutex guard(lock_);
+  if (!ok_ || !pid || !device || !context || pid > 0xFFFFFFFFu || device > 0xFFFFFFFFu || context > 0xFFFFFFFFu) return nullptr;
+  Binding b{static_cast<dxgk::ProcessId>(pid), static_cast<dxgk::Handle>(device), static_cast<dxgk::Handle>(context)};
+  for (const UniquePointer<Bound>& bound : bound_)
+    if (bound->binding_.pid == b.pid && bound->binding_.device == b.device && bound->binding_.context == b.context) return bound.get();
+  UniquePointer<Bound> made = UniquePointer<Bound>::make(allocator_, *this, b);
+  if (!made) return nullptr;
+  Bound* result = made.get();
+  if (!bound_.push_back(static_cast<UniquePointer<Bound>&&>(made))) return nullptr;
+  return result;
+}
+
+void DxgAccelerator::release_process(uint64_t pid) {
+  kernel::ScopedRecursiveMutex guard(lock_);
+  if (!pid || pid == pid_) return;
+  // (the transport's process already owns this dxgk process id; closing it here closes the devices and contexts made for it, as the design says; doing it
+  // twice is harmless, and queued work's allocations stay alive through the kernel's own references until it has run)
+  kernel_.close_process(static_cast<dxgk::ProcessId>(pid));
+  for (uint64_t i = bound_.count(); i-- > 0;)
+    if (bound_[i] && bound_[i]->binding_.pid == pid) bound_.remove_at(i);
+}
+
 bool DxgAccelerator::flush_stream() {
   if (!ok_) return false;
+  const Binding saved = active_;
   if (!stream_.ok()) {
-    for (uint32_t i = 0; i < stream_owned_count_; ++i) kernel_.destroy_allocation(pid_, stream_owned_[i]);
+    active_ = stream_binding_;
+    for (uint32_t i = 0; i < stream_owned_count_; ++i) kernel_.destroy_allocation(active_.pid, stream_owned_[i]);
     stream_owned_count_ = 0;
     stream_.clear();
     stream_allocs_.count = 0;
+    active_ = saved;
     return failed("out of memory for the command stream");
   }
   if (stream_.view().size() == 0) return true;
-  const dxgk::NtStatus st = kernel_.render(pid_, context_, stream_.view(), ArrayView<const dxgk::Handle>(stream_allocs_.handles, stream_allocs_.count));
-  for (uint32_t i = 0; i < stream_owned_count_; ++i) kernel_.destroy_allocation(pid_, stream_owned_[i]);
+  // (the stream was recorded under stream_binding_: it must be submitted on that process's context with that process's allocation handles)
+  active_ = stream_binding_;
+  const dxgk::NtStatus st = kernel_.render(active_.pid, active_.context, stream_.view(), ArrayView<const dxgk::Handle>(stream_allocs_.handles, stream_allocs_.count));
+  for (uint32_t i = 0; i < stream_owned_count_; ++i) kernel_.destroy_allocation(active_.pid, stream_owned_[i]);
   stream_owned_count_ = 0;
   stream_.clear();
   stream_allocs_.count = 0;
+  active_ = saved;
   if (st != dxgk::status::kSuccess) return failed("the kernel refused the recorded stream");
   return true;
 }
 
 bool DxgAccelerator::ensure_stream_room(uint32_t allocations, uint64_t bytes) {
-  if (!stream_.ok() || stream_allocs_.count + allocations > 40 || stream_owned_count_ + 1 >= 40 || stream_.view().size() + bytes > (512u << 10)) return flush_stream();
+  if (stream_.view().size() > 0 && (stream_binding_.pid != active_.pid || stream_binding_.device != active_.device || stream_binding_.context != active_.context)) {
+    if (!flush_stream()) return false;
+  }
+  if (!stream_.ok() || stream_allocs_.count + allocations > 40 || stream_owned_count_ + 1 >= 40 || stream_.view().size() + bytes > (512u << 10)) {
+    if (!flush_stream()) return false;
+  }
+  if (stream_.view().size() == 0) stream_binding_ = active_;
   return true;
 }
 
 void DxgAccelerator::flush() {
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   flush_stream();
 }
 
@@ -200,6 +339,9 @@ DxgAccelerator::Program* DxgAccelerator::program_at(uint32_t handle) {
 DxgAccelerator::Texture* DxgAccelerator::texture_at(uint32_t handle) {
   return handle && handle <= textures_.count() ? textures_[handle - 1].get() : nullptr;
 }
+DxgAccelerator::Fence* DxgAccelerator::fence_at(uint32_t handle) {
+  return handle && handle <= fences_.count() ? fences_[handle - 1].get() : nullptr;
+}
 DxgAccelerator::Target* DxgAccelerator::target_at(uint32_t handle) {
   return handle && handle <= targets_.count() ? targets_[handle - 1].get() : nullptr;
 }
@@ -220,7 +362,7 @@ uint32_t DxgAccelerator::add_buffer(UniquePointer<Buffer>&& b) {
 
 uint32_t DxgAccelerator::create_buffer(uint64_t size, uint32_t flags) {
   if (!ok_ || !size || !(flags & 3)) return 0;
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   dxgk::AllocationDesc desc;
   desc.flags = ((flags & 1) ? dxgk::kAllocVertexBuffer : 0) | ((flags & 2) ? dxgk::kAllocIndexBuffer : 0);
   desc.size = (size + 15) & ~uint64_t{15};
@@ -228,44 +370,48 @@ uint32_t DxgAccelerator::create_buffer(uint64_t size, uint32_t flags) {
   if (!alloc) return 0;
   UniquePointer<Buffer> b = UniquePointer<Buffer>::make(allocator_);
   if (!b) {
-    kernel_.destroy_allocation(pid_, alloc);
+    kernel_.destroy_allocation(active_.pid, alloc);
     return 0;
   }
   b->alloc = alloc;
+  b->pid = active_.pid;
+  b->device = active_.device;
   b->size = desc.size;
   b->flags = flags;
   const uint32_t handle = add_buffer(static_cast<UniquePointer<Buffer>&&>(b));
-  if (!handle) kernel_.destroy_allocation(pid_, alloc);
+  if (!handle) kernel_.destroy_allocation(active_.pid, alloc);
   return handle;
 }
 
 bool DxgAccelerator::write_buffer(uint32_t handle, uint64_t offset, ConstByteView data) {
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   Buffer* b = buffer_at(handle);
   if (!b || offset > b->size || data.size() > b->size - offset) return false;
   if (!data.size()) return true;
   // (a recorded stream may still read the buffer: the write is ordered after it)
   if (!flush_stream()) return false;
+  if (!owned(b->pid, b->device)) return false;
   dxgk::LockResult lr;
-  if (kernel_.lock(pid_, b->alloc, 0, 0, &lr) != dxgk::status::kSuccess) return false;
+  if (kernel_.lock(b->pid, b->alloc, 0, 0, &lr) != dxgk::status::kSuccess) return false;
   bool ok = lr.data.size() >= offset + data.size();
   if (ok) lr.data.subview(offset, data.size()).copy_from(data);
-  const bool unlocked = kernel_.unlock(pid_, b->alloc) == dxgk::status::kSuccess;
+  const bool unlocked = kernel_.unlock(b->pid, b->alloc) == dxgk::status::kSuccess;
   return ok && unlocked;
 }
 
 void DxgAccelerator::destroy_buffer(uint32_t handle) {
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   flush_stream();
   Buffer* b = buffer_at(handle);
   if (!b) return;
-  if (b->alloc) kernel_.destroy_allocation(pid_, b->alloc);
+  // (dxgk keeps the allocation alive until queued submissions that name it have run)
+  if (b->alloc) kernel_.destroy_allocation(b->pid, b->alloc);
   buffers_[handle - 1].reset();
 }
 
 dxgk::Handle DxgAccelerator::create_allocation(const dxgk::AllocationDesc& desc) {
   dxgk::Handle h = 0;
-  if (kernel_.create_allocation(pid_, device_, desc, &h) != dxgk::status::kSuccess) return 0;
+  if (kernel_.create_allocation(active_.pid, active_.device, desc, &h) != dxgk::status::kSuccess) return 0;
   return h;
 }
 
@@ -291,7 +437,7 @@ uint32_t DxgAccelerator::add_program(UniquePointer<Program>&& p) {
 uint32_t DxgAccelerator::create_program(const char* vs_tgsi, const char* fs_tgsi, uint32_t attributes, uint32_t varyings, uint32_t textures) {
   if (!ok_ || !vs_tgsi || !fs_tgsi) return 0;
   if (attributes > limits_.attributes || varyings > limits_.varyings || textures > limits_.textures) return 0;
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   UniquePointer<Program> p = UniquePointer<Program>::make(allocator_, allocator_);
   if (!p) return 0;
   webgl::DxbcLimits dl;
@@ -312,19 +458,21 @@ uint32_t DxgAccelerator::create_program(const char* vs_tgsi, const char* fs_tgsi
   sd.stage = graphics::ShaderStage::Vertex;
   sd.code = vs.view();
   sd.constant_base = 0;
-  if (kernel_.create_shader(pid_, device_, sd, &p->vs) != dxgk::status::kSuccess || !p->vs) return 0;
+  if (kernel_.create_shader(active_.pid, active_.device, sd, &p->vs) != dxgk::status::kSuccess || !p->vs) return 0;
   sd.stage = graphics::ShaderStage::Fragment;
   sd.code = fs.view();
-  if (kernel_.create_shader(pid_, device_, sd, &p->fs) != dxgk::status::kSuccess || !p->fs) {
-    kernel_.destroy_shader(pid_, p->vs);
+  if (kernel_.create_shader(active_.pid, active_.device, sd, &p->fs) != dxgk::status::kSuccess || !p->fs) {
+    kernel_.destroy_shader(active_.pid, p->vs);
     return 0;
   }
+  p->pid = active_.pid;
+  p->device = active_.device;
   p->attributes = attributes;
   p->varyings = varyings;
   p->textures = textures;
   if (textures && !pipeline_for(*p, webgl::AccelState(), 1)) {
-    kernel_.destroy_shader(pid_, p->fs);
-    kernel_.destroy_shader(pid_, p->vs);
+    kernel_.destroy_shader(p->pid, p->fs);
+    kernel_.destroy_shader(p->pid, p->vs);
     return 0;
   }
   return add_program(static_cast<UniquePointer<Program>&&>(p));
@@ -338,16 +486,16 @@ uint32_t DxgAccelerator::create_program_stages(const char* vs_tgsi, const char* 
 
 void DxgAccelerator::release_program(Program& p) {
   for (Variant& v : p.variants)
-    if (v.pipeline) kernel_.destroy_pipeline(pid_, v.pipeline);
+    if (v.pipeline) kernel_.destroy_pipeline(p.pid, v.pipeline);
   p.variants.clear();
-  if (p.vs) kernel_.destroy_shader(pid_, p.vs);
-  if (p.fs) kernel_.destroy_shader(pid_, p.fs);
+  if (p.vs) kernel_.destroy_shader(p.pid, p.vs);
+  if (p.fs) kernel_.destroy_shader(p.pid, p.fs);
   p.vs = p.fs = 0;
   p.attributes = p.varyings = p.textures = 0;
 }
 
 void DxgAccelerator::destroy_program(uint32_t handle) {
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   flush_stream();
   Program* p = program_at(handle);
   if (!p) return;
@@ -370,15 +518,17 @@ dxgk::Handle DxgAccelerator::make_image(webgl::AccelFormat format, uint32_t w, u
 
 uint32_t DxgAccelerator::create_texture(uint32_t w, uint32_t h) {
   if (!ok_) return 0;
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   const dxgk::Handle alloc = make_image(webgl::AccelFormat::Rgba8, w, h, 1, webgl::AccelKind::Plain, 1, dxgk::kAllocTexture);
   if (!alloc) return 0;
   UniquePointer<Texture> t = UniquePointer<Texture>::make(allocator_);
   if (!t) {
-    kernel_.destroy_allocation(pid_, alloc);
+    kernel_.destroy_allocation(active_.pid, alloc);
     return 0;
   }
   t->alloc = alloc;
+  t->pid = active_.pid;
+  t->device = active_.device;
   t->width = w;
   t->height = h;
   t->format = webgl::AccelFormat::Rgba8;
@@ -389,15 +539,17 @@ uint32_t DxgAccelerator::create_texture(uint32_t w, uint32_t h) {
 
 uint32_t DxgAccelerator::create_texture_float(uint32_t w, uint32_t h) {
   if (!ok_ || !limits_.float_textures) return 0;
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   const dxgk::Handle alloc = make_image(webgl::AccelFormat::Rgba32F, w, h, 1, webgl::AccelKind::Plain, 1, dxgk::kAllocTexture);
   if (!alloc) return 0;
   UniquePointer<Texture> t = UniquePointer<Texture>::make(allocator_);
   if (!t) {
-    kernel_.destroy_allocation(pid_, alloc);
+    kernel_.destroy_allocation(active_.pid, alloc);
     return 0;
   }
   t->alloc = alloc;
+  t->pid = active_.pid;
+  t->device = active_.device;
   t->width = w;
   t->height = h;
   t->format = webgl::AccelFormat::Rgba32F;
@@ -407,11 +559,11 @@ uint32_t DxgAccelerator::create_texture_float(uint32_t w, uint32_t h) {
 }
 
 void DxgAccelerator::destroy_texture(uint32_t handle) {
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   flush_stream();
   Texture* t = texture_at(handle);
   if (!t) return;
-  if (t->alloc) kernel_.destroy_allocation(pid_, t->alloc);
+  if (t->alloc) kernel_.destroy_allocation(t->pid, t->alloc);
   textures_[handle - 1].reset();
 }
 
@@ -433,15 +585,17 @@ uint32_t DxgAccelerator::create_image(uint32_t w, uint32_t h, webgl::AccelFormat
   if (levels > 1 && !limits_.mip_images) return 0;
   const bool renderable = levels == 1;
   uint64_t flags = is_depth_format(format) ? (uint64_t{dxgk::kAllocDepthStencil} | (limits_.sampled_depth ? uint64_t{dxgk::kAllocTexture} : 0)) : (uint64_t{dxgk::kAllocTexture} | (renderable ? uint64_t{dxgk::kAllocRenderTarget} : 0));
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   const dxgk::Handle alloc = make_image(format, w, h, 1, webgl::AccelKind::Plain, levels, flags);
   if (!alloc) return 0;
   UniquePointer<Texture> t = UniquePointer<Texture>::make(allocator_);
   if (!t) {
-    kernel_.destroy_allocation(pid_, alloc);
+    kernel_.destroy_allocation(active_.pid, alloc);
     return 0;
   }
   t->alloc = alloc;
+  t->pid = active_.pid;
+  t->device = active_.device;
   t->width = w;
   t->height = h;
   t->levels = levels;
@@ -457,15 +611,17 @@ uint32_t DxgAccelerator::create_layered(uint32_t w, uint32_t h, uint32_t layers,
   if (!ok_ || !limits_.layered_textures || w == 0 || h == 0 || layers == 0 || layers > graphics::kMaxTextureLayers) return 0;
   if (kind == webgl::AccelKind::Plain) return 0;
   if (kind == webgl::AccelKind::Cube && (layers != 6 || w != h)) return 0;
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   const dxgk::Handle alloc = make_image(webgl::AccelFormat::Rgba8, w, h, layers, kind, 1, dxgk::kAllocTexture);
   if (!alloc) return 0;
   UniquePointer<Texture> t = UniquePointer<Texture>::make(allocator_);
   if (!t) {
-    kernel_.destroy_allocation(pid_, alloc);
+    kernel_.destroy_allocation(active_.pid, alloc);
     return 0;
   }
   t->alloc = alloc;
+  t->pid = active_.pid;
+  t->device = active_.device;
   t->width = w;
   t->height = h;
   t->layers = layers;
@@ -488,15 +644,17 @@ uint32_t DxgAccelerator::create_texture_levels(const webgl::AccelTextureDesc& de
   if ((desc.format == AccelFormat::Rgba16F || desc.format == AccelFormat::Rgba32F) && !limits_.float_textures) return 0;
   if (desc.format == AccelFormat::Rgba8Srgb && !limits_.srgb_images) return 0;
   if (desc.format != AccelFormat::Rgba8 && desc.format != AccelFormat::Rgba8Srgb && desc.format != AccelFormat::Rgba16F && desc.format != AccelFormat::Rgba32F) return 0;
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   const dxgk::Handle alloc = make_image(desc.format, desc.w, desc.h, desc.layers, desc.kind, desc.levels, dxgk::kAllocTexture);
   if (!alloc) return 0;
   UniquePointer<Texture> t = UniquePointer<Texture>::make(allocator_);
   if (!t) {
-    kernel_.destroy_allocation(pid_, alloc);
+    kernel_.destroy_allocation(active_.pid, alloc);
     return 0;
   }
   t->alloc = alloc;
+  t->pid = active_.pid;
+  t->device = active_.device;
   t->width = desc.w;
   t->height = desc.h;
   t->layers = desc.layers;
@@ -510,7 +668,7 @@ uint32_t DxgAccelerator::create_texture_levels(const webgl::AccelTextureDesc& de
 
 uint32_t DxgAccelerator::create_target(uint32_t w, uint32_t h) {
   if (!ok_ || w == 0 || h == 0 || w > caps_.max_texture_dimension || h > caps_.max_texture_dimension) return 0;
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   UniquePointer<Target> t = UniquePointer<Target>::make(allocator_);
   if (!t) return 0;
   dxgk::AllocationDesc cd;
@@ -523,38 +681,192 @@ uint32_t DxgAccelerator::create_target(uint32_t w, uint32_t h) {
   cd.format = dxgk::Format::D32Float;
   t->depth = t->color ? create_allocation(cd) : 0;
   if (!t->color || !t->depth) {
-    if (t->color) kernel_.destroy_allocation(pid_, t->color);
-    if (t->depth) kernel_.destroy_allocation(pid_, t->depth);
+    if (t->color) kernel_.destroy_allocation(active_.pid, t->color);
+    if (t->depth) kernel_.destroy_allocation(active_.pid, t->depth);
     return 0;
   }
   t->width = w;
   t->height = h;
+  t->pid = active_.pid;
+  t->device = active_.device;
   for (uint64_t i = 0; i < targets_.count(); ++i)
     if (!targets_[i]) {
       targets_[i] = static_cast<UniquePointer<Target>&&>(t);
       return static_cast<uint32_t>(i + 1);
     }
+  const dxgk::Handle target_color = t->color, target_depth = t->depth;
   if (!targets_.push_back(static_cast<UniquePointer<Target>&&>(t))) {
-    kernel_.destroy_allocation(pid_, t->color);
-    kernel_.destroy_allocation(pid_, t->depth);
+    if (t) t->color = t->depth = 0;
+    kernel_.destroy_allocation(active_.pid, target_color);
+    kernel_.destroy_allocation(active_.pid, target_depth);
+    return 0;
+  }
+  return static_cast<uint32_t>(targets_.count());
+}
+
+uint32_t DxgAccelerator::create_surface(const webgl::AccelSurfaceDesc& d) {
+  const uint32_t w = d.width ? d.width : 1, h = d.height ? d.height : 1;
+  if (!ok_ || w > caps_.max_texture_dimension || h > caps_.max_texture_dimension) return 0;
+  kernel::ScopedRecursiveMutex guard(lock_);
+  UniquePointer<Target> t = UniquePointer<Target>::make(allocator_);
+  if (!t) return 0;
+  dxgk::AllocationDesc cd;
+  cd.flags = dxgk::kAllocRenderTarget | dxgk::kAllocTexture | dxgk::kAllocPresent;
+  cd.format = dxgk::Format::A8R8G8B8;
+  cd.width = w;
+  cd.height = h;
+  t->front = create_allocation(cd);
+  t->back = d.double_buffered && t->front ? create_allocation(cd) : t->front;
+  if (d.depth || d.stencil) {
+    dxgk::AllocationDesc dd;
+    dd.flags = dxgk::kAllocDepthStencil;
+    dd.format = d.stencil ? dxgk::Format::D24S8 : dxgk::Format::D32Float;
+    dd.width = w;
+    dd.height = h;
+    t->depth = create_allocation(dd);
+  }
+  if (d.accum) {
+    dxgk::AllocationDesc ad;
+    ad.flags = dxgk::kAllocTexture;
+    ad.format = dxgk::Format::A32B32G32R32F;
+    ad.width = w;
+    ad.height = h;
+    t->accum = create_allocation(ad);
+  }
+  const bool ok = t->front && t->back && (!(d.depth || d.stencil) || t->depth) && (!d.accum || t->accum);
+  if (!ok) {
+    if (t->front) kernel_.destroy_allocation(active_.pid, t->front);
+    if (d.double_buffered && t->back && t->back != t->front) kernel_.destroy_allocation(active_.pid, t->back);
+    if (t->depth) kernel_.destroy_allocation(active_.pid, t->depth);
+    if (t->accum) kernel_.destroy_allocation(active_.pid, t->accum);
+    return 0;
+  }
+  t->surface = true;
+  t->double_buffered = d.double_buffered;
+  t->color = d.double_buffered ? t->back : t->front;
+  t->width = w;
+  t->height = h;
+  t->pid = active_.pid;
+  t->device = active_.device;
+  for (uint64_t i = 0; i < targets_.count(); ++i)
+    if (!targets_[i]) {
+      targets_[i] = static_cast<UniquePointer<Target>&&>(t);
+      return static_cast<uint32_t>(i + 1);
+    }
+  const dxgk::Handle front = t->front, back = t->back, dep = t->depth, accum = t->accum;
+  if (!targets_.push_back(static_cast<UniquePointer<Target>&&>(t))) {
+    if (t) t->front = t->back = t->depth = t->accum = 0;
+    if (front) kernel_.destroy_allocation(active_.pid, front);
+    if (back && back != front) kernel_.destroy_allocation(active_.pid, back);
+    if (dep) kernel_.destroy_allocation(active_.pid, dep);
+    if (accum) kernel_.destroy_allocation(active_.pid, accum);
     return 0;
   }
   return static_cast<uint32_t>(targets_.count());
 }
 
 void DxgAccelerator::destroy_target(uint32_t handle) {
-  kernel::ScopedMutex guard(lock_);
-  flush_stream();
+  kernel::ScopedRecursiveMutex guard(lock_);
   Target* t = target_at(handle);
   if (!t) return;
-  if (t->color) kernel_.destroy_allocation(pid_, t->color);
-  if (t->depth) kernel_.destroy_allocation(pid_, t->depth);
+  flush_stream();
+  const dxgk::ProcessId pid = t->pid;
+  if (t->surface) {
+    if (t->front) kernel_.destroy_allocation(pid, t->front);
+    if (t->double_buffered && t->back && t->back != t->front) kernel_.destroy_allocation(pid, t->back);
+    if (t->depth) kernel_.destroy_allocation(pid, t->depth);
+    if (t->accum) kernel_.destroy_allocation(pid, t->accum);
+  } else {
+    if (t->color) kernel_.destroy_allocation(pid, t->color);
+    if (t->depth) kernel_.destroy_allocation(pid, t->depth);
+  }
   targets_[handle - 1].reset();
+}
+
+void DxgAccelerator::destroy_surface(uint32_t handle) { destroy_target(handle); }
+
+void DxgAccelerator::swap_surface(uint32_t handle) {
+  kernel::ScopedRecursiveMutex guard(lock_);
+  Target* t = target_at(handle);
+  if (!t || !t->surface) return;
+  flush_stream();
+  if (t->double_buffered) {
+    const dxgk::Handle old_front = t->front;
+    t->front = t->back;
+    t->back = old_front;
+  }
+  t->color = t->double_buffered ? t->back : t->front;
+}
+
+uint32_t DxgAccelerator::create_fence() {
+  kernel::ScopedRecursiveMutex guard(lock_);
+  if (!ok_) return 0;
+  UniquePointer<Fence> f = UniquePointer<Fence>::make(allocator_);
+  if (!f) return 0;
+  if (kernel_.create_sync(active_.pid, active_.device, dxgk::SyncType::Fence, 0, 0, &f->sync) != dxgk::status::kSuccess || !f->sync) return 0;
+  f->pid = active_.pid;
+  f->device = active_.device;
+  const dxgk::Handle sync = f->sync;
+  const uint32_t handle = add_fence(static_cast<UniquePointer<Fence>&&>(f));
+  if (!handle) kernel_.destroy_sync(active_.pid, sync);
+  return handle;
+}
+
+uint32_t DxgAccelerator::add_fence(UniquePointer<Fence>&& f) {
+  for (uint64_t i = 0; i < fences_.count(); ++i)
+    if (!fences_[i]) {
+      fences_[i] = static_cast<UniquePointer<Fence>&&>(f);
+      return static_cast<uint32_t>(i + 1);
+    }
+  if (!fences_.push_back(static_cast<UniquePointer<Fence>&&>(f))) return 0;
+  return static_cast<uint32_t>(fences_.count());
+}
+
+void DxgAccelerator::destroy_fence(uint32_t handle) {
+  kernel::ScopedRecursiveMutex guard(lock_);
+  Fence* f = fence_at(handle);
+  if (!f) return;
+  // (a queued GPU signal holds its own reference through dxgk, so releasing the handle here lets the work finish)
+  if (f->sync) kernel_.destroy_sync(f->pid, f->sync);
+  fences_[handle - 1].reset();
+}
+
+bool DxgAccelerator::signal_fence(uint32_t handle) {
+  kernel::ScopedRecursiveMutex guard(lock_);
+  Fence* f = fence_at(handle);
+  if (!f || !owned(f->pid, f->device)) return false;
+  if (!flush_stream()) return false;
+  return kernel_.signal_sync_gpu(f->pid, active_.context, f->sync, 1) == dxgk::status::kSuccess;
+}
+
+bool DxgAccelerator::query_fence(uint32_t handle, uint64_t* value) const {
+  DxgAccelerator& self = const_cast<DxgAccelerator&>(*this);
+  kernel::ScopedRecursiveMutex guard(self.lock_);
+  Fence* f = self.fence_at(handle);
+  if (!f || !value || !owned(f->pid, f->device)) return false;
+  return kernel_.query_sync(f->pid, f->sync, value) == dxgk::status::kSuccess;
+}
+
+bool DxgAccelerator::wait_fence(uint32_t handle, uint64_t timeout_ns) {
+  kernel::ScopedRecursiveMutex guard(lock_);
+  Fence* f = fence_at(handle);
+  if (!f) return false;
+  const dxgk::Handle sync = f->sync;
+  const uint64_t value = 1;
+  const dxgk::NtStatus st = kernel_.wait_sync_cpu(f->pid, ArrayView<const dxgk::Handle>(&sync, 1), ArrayView<const uint64_t>(&value, 1), true, timeout_ns);
+  return st == dxgk::status::kSuccess;
+}
+
+bool DxgAccelerator::wait_fence_gpu(uint32_t handle) {
+  kernel::ScopedRecursiveMutex guard(lock_);
+  Fence* f = fence_at(handle);
+  if (!f || !owned(f->pid, f->device)) return false;
+  return kernel_.wait_sync_gpu(f->pid, active_.context, f->sync, 1) == dxgk::status::kSuccess;
 }
 
 dxgk::Handle DxgAccelerator::blank_for(uint32_t w, uint32_t h) {
   for (const Blank& b : blanks_)
-    if (b.width == w && b.height == h) return b.alloc;
+    if (b.width == w && b.height == h && owned(b.pid, b.device)) return b.alloc;
   dxgk::AllocationDesc desc;
   desc.flags = dxgk::kAllocRenderTarget;
   desc.format = dxgk::Format::A8R8G8B8;
@@ -563,11 +875,11 @@ dxgk::Handle DxgAccelerator::blank_for(uint32_t w, uint32_t h) {
   const dxgk::Handle alloc = create_allocation(desc);
   if (!alloc) return 0;
   if (blanks_.count() >= 8) {
-    kernel_.destroy_allocation(pid_, blanks_[0].alloc);
+    kernel_.destroy_allocation(blanks_[0].pid, blanks_[0].alloc);
     blanks_.remove_at(0);
   }
-  if (!blanks_.push_back(Blank{alloc, w, h})) {
-    kernel_.destroy_allocation(pid_, alloc);
+  if (!blanks_.push_back(Blank{alloc, active_.pid, active_.device, w, h})) {
+    kernel_.destroy_allocation(active_.pid, alloc);
     return 0;
   }
   return alloc;
@@ -585,7 +897,7 @@ bool DxgAccelerator::upload_level(Texture& t, uint32_t level, uint32_t layer, Co
   const uint64_t in_texel = floats ? 16 : 4;
   if (data.size() != texels * in_texel) return false;
   dxgk::LockResult lr;
-  if (kernel_.lock(pid_, t.alloc, discard ? dxgk::kLockDiscard : 0, level, &lr) != dxgk::status::kSuccess) return false;
+  if (!owned(t.pid, t.device) || kernel_.lock(t.pid, t.alloc, discard ? dxgk::kLockDiscard : 0, level, &lr) != dxgk::status::kSuccess) return false;
   const uint32_t out_texel = t.format == webgl::AccelFormat::Rgba16F ? 8 : t.format == webgl::AccelFormat::Rgba32F ? 16 : 4;
   const uint64_t row_bytes = uint64_t{w} * out_texel;
   const uint64_t pitch = lr.pitch ? lr.pitch : row_bytes;
@@ -606,7 +918,7 @@ bool DxgAccelerator::upload_level(Texture& t, uint32_t level, uint32_t layer, Co
       }
     }
   }
-  const bool unlocked = kernel_.unlock(pid_, t.alloc) == dxgk::status::kSuccess;
+  const bool unlocked = kernel_.unlock(t.pid, t.alloc) == dxgk::status::kSuccess;
   return ok && unlocked;
 }
 
@@ -620,7 +932,7 @@ bool DxgAccelerator::download_level(Texture& t, uint32_t level, uint32_t layer, 
   const uint64_t out_texel = floats ? 16 : 4;
   if (out.size() != texels * out_texel) return false;
   dxgk::LockResult lr;
-  if (kernel_.lock(pid_, t.alloc, dxgk::kLockReadOnly, level, &lr) != dxgk::status::kSuccess) return false;
+  if (!owned(t.pid, t.device) || kernel_.lock(t.pid, t.alloc, dxgk::kLockReadOnly, level, &lr) != dxgk::status::kSuccess) return false;
   const uint32_t in_texel = t.format == webgl::AccelFormat::Rgba16F ? 8 : t.format == webgl::AccelFormat::Rgba32F ? 16 : 4;
   const uint64_t row_bytes = uint64_t{w} * in_texel;
   const uint64_t pitch = lr.pitch ? lr.pitch : row_bytes;
@@ -641,12 +953,12 @@ bool DxgAccelerator::download_level(Texture& t, uint32_t level, uint32_t layer, 
       }
     }
   }
-  const bool unlocked = kernel_.unlock(pid_, t.alloc) == dxgk::status::kSuccess;
+  const bool unlocked = kernel_.unlock(t.pid, t.alloc) == dxgk::status::kSuccess;
   return ok && unlocked;
 }
 
 bool DxgAccelerator::write_texture(uint32_t handle, ConstByteView rgba) {
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   if (!flush_stream()) return false;
   Texture* t = texture_at(handle);
   if (!t || (t->format != webgl::AccelFormat::Rgba8 && t->format != webgl::AccelFormat::Rgba8Srgb) || t->layers != 1 || t->levels != 1) return false;
@@ -655,7 +967,7 @@ bool DxgAccelerator::write_texture(uint32_t handle, ConstByteView rgba) {
 }
 
 bool DxgAccelerator::write_texture_float(uint32_t handle, ConstByteView rgba32f) {
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   if (!flush_stream()) return false;
   Texture* t = texture_at(handle);
   if (!t || !is_float_format(t->format) || t->layers != 1 || t->levels != 1) return false;
@@ -664,7 +976,7 @@ bool DxgAccelerator::write_texture_float(uint32_t handle, ConstByteView rgba32f)
 }
 
 bool DxgAccelerator::write_image(uint32_t handle, uint32_t level, ConstByteView pixels) {
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   if (!flush_stream()) return false;
   Texture* t = texture_at(handle);
   if (!t || is_depth_format(t->format) || t->layers != 1 || t->kind != graphics::TextureKind::Texture2D) return false;
@@ -673,7 +985,7 @@ bool DxgAccelerator::write_image(uint32_t handle, uint32_t level, ConstByteView 
 }
 
 bool DxgAccelerator::read_image(uint32_t handle, ByteView pixels) {
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   if (!flush_stream()) return false;
   Texture* t = texture_at(handle);
   if (!t || is_depth_format(t->format) || t->layers != 1 || t->kind != graphics::TextureKind::Texture2D) return false;
@@ -681,7 +993,7 @@ bool DxgAccelerator::read_image(uint32_t handle, ByteView pixels) {
 }
 
 bool DxgAccelerator::write_layer(uint32_t handle, uint32_t layer, ConstByteView rgba) {
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   if (!flush_stream()) return false;
   Texture* t = texture_at(handle);
   if (!t || t->format != webgl::AccelFormat::Rgba8 || t->levels != 1) return false;
@@ -690,7 +1002,7 @@ bool DxgAccelerator::write_layer(uint32_t handle, uint32_t layer, ConstByteView 
 }
 
 bool DxgAccelerator::write_level(uint32_t handle, uint32_t level, uint32_t layer, ConstByteView data) {
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   if (!flush_stream()) return false;
   Texture* t = texture_at(handle);
   if (!t) return false;
@@ -702,7 +1014,7 @@ bool DxgAccelerator::read_depth(uint32_t, ByteView) { return false; }
 
 bool DxgAccelerator::upload_color(dxgk::Handle alloc, uint32_t w, uint32_t h, ConstByteView rgba, bool discard) {
   dxgk::LockResult lr;
-  if (kernel_.lock(pid_, alloc, discard ? dxgk::kLockDiscard : 0, 0, &lr) != dxgk::status::kSuccess) return false;
+  if (kernel_.lock(active_.pid, alloc, discard ? dxgk::kLockDiscard : 0, 0, &lr) != dxgk::status::kSuccess) return false;
   const uint64_t row_bytes = uint64_t{w} * 4;
   const uint64_t pitch = lr.pitch ? lr.pitch : row_bytes;
   bool ok = pitch >= row_bytes && lr.data.size() >= pitch * h;
@@ -711,13 +1023,13 @@ bool DxgAccelerator::upload_color(dxgk::Handle alloc, uint32_t w, uint32_t h, Co
     uint8_t* const base = lr.data.data();
     for (uint32_t y = 0; y < h; ++y) copy_rgba_to_bgra(base + uint64_t{y} * pitch, src + uint64_t{y} * row_bytes, w);
   }
-  const bool unlocked = kernel_.unlock(pid_, alloc) == dxgk::status::kSuccess;
+  const bool unlocked = kernel_.unlock(active_.pid, alloc) == dxgk::status::kSuccess;
   return ok && unlocked;
 }
 
 bool DxgAccelerator::download_color(dxgk::Handle alloc, uint32_t w, uint32_t h, ByteView rgba) {
   dxgk::LockResult lr;
-  if (kernel_.lock(pid_, alloc, dxgk::kLockReadOnly, 0, &lr) != dxgk::status::kSuccess) return false;
+  if (kernel_.lock(active_.pid, alloc, dxgk::kLockReadOnly, 0, &lr) != dxgk::status::kSuccess) return false;
   const uint64_t row_bytes = uint64_t{w} * 4;
   const uint64_t pitch = lr.pitch ? lr.pitch : row_bytes;
   bool ok = pitch >= row_bytes && lr.data.size() >= pitch * h;
@@ -726,24 +1038,24 @@ bool DxgAccelerator::download_color(dxgk::Handle alloc, uint32_t w, uint32_t h, 
     uint8_t* const dst = rgba.data();
     for (uint32_t y = 0; y < h; ++y) copy_bgra_to_rgba(dst + uint64_t{y} * row_bytes, base + uint64_t{y} * pitch, w);
   }
-  const bool unlocked = kernel_.unlock(pid_, alloc) == dxgk::status::kSuccess;
+  const bool unlocked = kernel_.unlock(active_.pid, alloc) == dxgk::status::kSuccess;
   return ok && unlocked;
 }
 
 bool DxgAccelerator::write_color(uint32_t handle, ConstByteView rgba) {
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   if (!flush_stream()) return false;
   Target* t = target_at(handle);
-  if (!t || rgba.size() != uint64_t{t->width} * t->height * 4) return failed("no such target, or colour data of the wrong size");
+  if (!t || !owned(t->pid, t->device) || rgba.size() != uint64_t{t->width} * t->height * 4) return failed("no such target, or colour data of the wrong size");
   if (!upload_color(t->color, t->width, t->height, rgba, true)) return failed("the target's colour image would not take the pixels");
   return true;
 }
 
 bool DxgAccelerator::read_color(uint32_t handle, ByteView rgba) {
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   if (!flush_stream()) return false;
   Target* t = target_at(handle);
-  if (!t || rgba.size() != uint64_t{t->width} * t->height * 4) return false;
+  if (!t || !owned(t->pid, t->device) || rgba.size() != uint64_t{t->width} * t->height * 4) return false;
   return download_color(t->color, t->width, t->height, rgba);
 }
 
@@ -875,7 +1187,7 @@ dxgk::Handle DxgAccelerator::pipeline_for(Program& p, const webgl::AccelState& s
     if (!limits_.depth_bias || !finite_within(bias_slope, 1e6f) || !finite_within(bias_units, 1e6f)) return 0;
   }
   dxgk::Handle made = 0;
-  if (kernel_.create_pipeline(pid_, device_, d, &made) != dxgk::status::kSuccess || !made) return 0;
+  if (kernel_.create_pipeline(p.pid, p.device, d, &made) != dxgk::status::kSuccess || !made) return 0;
   Variant variant;
   variant.key = key;
   variant.key2 = key2;
@@ -886,7 +1198,7 @@ dxgk::Handle DxgAccelerator::pipeline_for(Program& p, const webgl::AccelState& s
   for (uint32_t i = 0; i < webgl::kAccelMaxColors; ++i) variant.targets[i] = s.targets[i];
   variant.pipeline = made;
   if (!p.variants.push_back(variant)) {
-    kernel_.destroy_pipeline(pid_, made);
+    kernel_.destroy_pipeline(p.pid, made);
     return 0;
   }
   return made;
@@ -916,9 +1228,9 @@ bool DxgAccelerator::draw_checks(const Program& p, const webgl::AccelState& s, C
 }
 
 bool DxgAccelerator::clear(uint32_t handle, bool color, const float rgba[4], bool depth, float depth_value) {
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   Target* t = target_at(handle);
-  if (!t) return failed("no such target");
+  if (!t || !owned(t->pid, t->device)) return failed("no such target");
   if (!color && !depth) return true;
   if (color && (!finite_within(rgba[0], 1e6f) || !finite_within(rgba[1], 1e6f) || !finite_within(rgba[2], 1e6f) || !finite_within(rgba[3], 1e6f)))
     return failed("a clear colour the device takes not");
@@ -939,13 +1251,13 @@ bool DxgAccelerator::clear(uint32_t handle, bool color, const float rgba[4], boo
 bool DxgAccelerator::draw_pass(dxgk::Handle color0, const dxgk::Handle* extra_colors, uint32_t color_count, dxgk::Handle depth, uint32_t width, uint32_t height, uint32_t program_handle,
                                const webgl::AccelState& state, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants) {
   Program* p = program_at(program_handle);
-  if (!p) return failed("no such program");
+  if (!p || !owned(p->pid, p->device)) return failed("no such program");
   if (!draw_checks(*p, state, vertices, vertex_count, constants)) return failed("a draw the device has not");
   if (state.texture_count != p->textures) return failed("a texture count the program has not");
   Texture* textures[webgl::kAccelMaxTextures] = {};
   for (uint32_t i = 0; i < p->textures; ++i) {
     Texture* tx = texture_at(state.textures[i]);
-    if (!tx || (is_depth_format(tx->format) && !limits_.sampled_depth)) return failed("a texture that is not there");
+    if (!tx || !owned(tx->pid, tx->device) || (is_depth_format(tx->format) && !limits_.sampled_depth)) return failed("a texture that is not there");
     if (tx->alloc == color0 || tx->alloc == depth) return failed("a texture the draw also renders into");
     for (uint32_t k = 0; k + 1 < color_count; ++k)
       if (tx->alloc == extra_colors[k]) return failed("a texture the draw also renders into");
@@ -968,13 +1280,13 @@ bool DxgAccelerator::draw_pass(dxgk::Handle color0, const dxgk::Handle* extra_co
   if (state.use_streams) {
     for (uint32_t i = 0; i < state.streams.buffer_count; ++i) {
       Buffer* b = buffer_at(state.streams.buffer[i]);
-      if (!b || !(b->flags & 1)) return failed("a stream vertex buffer that is not there");
+      if (!b || !owned(b->pid, b->device) || !(b->flags & 1)) return failed("a stream vertex buffer that is not there");
       if (state.streams.offset[i] > b->size) return failed("a vertex buffer offset past its buffer");
       if (i < webgl::kAccelMaxStreamBuffers) stream_vb[i] = b->alloc;
     }
     if (state.streams.index_buffer) {
       Buffer* b = buffer_at(state.streams.index_buffer);
-      if (!b || !(b->flags & 2)) return failed("a stream index buffer that is not there");
+      if (!b || !owned(b->pid, b->device) || !(b->flags & 2)) return failed("a stream index buffer that is not there");
       if (state.streams.index_offset > b->size) return failed("an index buffer offset past its buffer");
       stream_ib = b->alloc;
     }
@@ -1019,15 +1331,15 @@ bool DxgAccelerator::draw_pass(dxgk::Handle color0, const dxgk::Handle* extra_co
     dxgk::Handle vh = create_allocation(vd);
     if (!vh) return failed("the device refused a vertex buffer");
     if (stream_owned_count_ >= 40) {
-      kernel_.destroy_allocation(pid_, vh);
+      kernel_.destroy_allocation(active_.pid, vh);
       return failed("out of memory for the allocation list");
     }
     stream_owned_[stream_owned_count_++] = vh;
     dxgk::LockResult lr;
-    if (kernel_.lock(pid_, vh, dxgk::kLockDiscard, 0, &lr) != dxgk::status::kSuccess) return failed("a vertex buffer the device would not lock");
+    if (kernel_.lock(active_.pid, vh, dxgk::kLockDiscard, 0, &lr) != dxgk::status::kSuccess) return failed("a vertex buffer the device would not lock");
     bool copied = lr.data.size() >= vertices.size();
     if (copied) lr.data.first(vertices.size()).copy_from(vertices);
-    const bool unlocked = kernel_.unlock(pid_, vh) == dxgk::status::kSuccess;
+    const bool unlocked = kernel_.unlock(active_.pid, vh) == dxgk::status::kSuccess;
     if (!copied || !unlocked) return failed("a vertex buffer the device would not take");
     vbi[0] = stream_allocs_.add(vh);
     if (vbi[0] == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
@@ -1109,15 +1421,15 @@ bool DxgAccelerator::draw_pass(dxgk::Handle color0, const dxgk::Handle* extra_co
 }
 
 bool DxgAccelerator::draw(uint32_t handle, uint32_t program, const webgl::AccelState& state, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants) {
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   Target* t = target_at(handle);
-  if (!t) return failed("no such target");
+  if (!t || !owned(t->pid, t->device)) return failed("no such target");
   if (!ok_) return failed("no adapter");
   return draw_pass(t->color, nullptr, 1, t->depth, t->width, t->height, program, state, vertices, vertex_count, constants);
 }
 
 bool DxgAccelerator::clear_images(const webgl::AccelAttachments& a, bool color, const float rgba[4], bool depth, float depth_value) {
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   if (!ok_) return failed("no adapter");
   if (a.color_count > 4 || a.color_count > webgl::kAccelMaxColors || a.color_count > limits_.image_colors)
     return failed("more colour images than the device draws into");
@@ -1127,7 +1439,7 @@ bool DxgAccelerator::clear_images(const webgl::AccelAttachments& a, bool color, 
   dxgk::Handle colors[4] = {};
   for (uint32_t i = 0; i < a.color_count; ++i) {
     Texture* t = texture_at(a.colors[i]);
-    if (!t || !t->renderable || is_depth_format(t->format)) return failed("a colour image the device cannot draw into");
+    if (!t || !owned(t->pid, t->device) || !t->renderable || is_depth_format(t->format)) return failed("a colour image the device cannot draw into");
     if (i == 0) {
       w = t->width;
       h = t->height;
@@ -1139,7 +1451,7 @@ bool DxgAccelerator::clear_images(const webgl::AccelAttachments& a, bool color, 
   dxgk::Handle dep = 0;
   if (a.depth) {
     Texture* t = texture_at(a.depth);
-    if (!t || !is_depth_format(t->format) || !t->renderable) return failed("a depth image of another size, or not a depth image");
+    if (!t || !owned(t->pid, t->device) || !is_depth_format(t->format) || !t->renderable) return failed("a depth image of another size, or not a depth image");
     if (w == 0) {
       w = t->width;
       h = t->height;
@@ -1189,7 +1501,7 @@ bool DxgAccelerator::clear_images(const webgl::AccelAttachments& a, bool color, 
 
 bool DxgAccelerator::draw_images(const webgl::AccelAttachments& a, uint32_t program, const webgl::AccelState& state, ConstByteView vertices, uint32_t vertex_count,
                                  ConstByteView constants) {
-  kernel::ScopedMutex guard(lock_);
+  kernel::ScopedRecursiveMutex guard(lock_);
   if (!ok_) return failed("no adapter");
   if (a.color_count > 4 || a.color_count > webgl::kAccelMaxColors || a.color_count > limits_.image_colors)
     return failed("more colour images than the device draws into");
@@ -1199,7 +1511,7 @@ bool DxgAccelerator::draw_images(const webgl::AccelAttachments& a, uint32_t prog
   dxgk::Handle colors[4] = {};
   for (uint32_t i = 0; i < a.color_count; ++i) {
     Texture* t = texture_at(a.colors[i]);
-    if (!t || !t->renderable || is_depth_format(t->format)) return failed("a colour image the device cannot draw into");
+    if (!t || !owned(t->pid, t->device) || !t->renderable || is_depth_format(t->format)) return failed("a colour image the device cannot draw into");
     if (i == 0) {
       w = t->width;
       h = t->height;
@@ -1211,7 +1523,7 @@ bool DxgAccelerator::draw_images(const webgl::AccelAttachments& a, uint32_t prog
   dxgk::Handle dep = 0;
   if (a.depth) {
     Texture* t = texture_at(a.depth);
-    if (!t || !is_depth_format(t->format) || !t->renderable) return failed("a depth image of another size, or not a depth image");
+    if (!t || !owned(t->pid, t->device) || !is_depth_format(t->format) || !t->renderable) return failed("a depth image of another size, or not a depth image");
     if (w == 0) {
       w = t->width;
       h = t->height;

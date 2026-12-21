@@ -215,10 +215,27 @@ struct AccelState {
   AccelStreams streams;
 };
 
+// The images of a window's default framebuffer (GlSurface): colour front and back, depth-stencil and accumulation allocations (DxgAccelerator only).
+struct AccelSurfaceDesc {
+  uint32_t width = 1, height = 1;
+  bool double_buffered = true;
+  bool depth = false, stencil = false, accum = false;
+};
+
 class IAccelerator {
  public:
   virtual const char* name() const = 0;
   virtual AccelLimits limits() const { return AccelLimits(); }
+  // True when both accelerators make allocations on the same device (two bound views of one DxgAccelerator on one process's device).
+  virtual bool same_device(const IAccelerator* other) const { return other == this; }
+  // Moves this accelerator's GL work onto a Dxgkrnl client's existing device and context (the transport's context). Null: not supported; the caller then uses
+  // this accelerator as it is. The view belongs to the accelerator and stays until the process exits.
+  virtual IAccelerator* bind_transport_context(uint64_t pid, uint64_t device, uint64_t context) {
+    (void)pid, (void)device, (void)context;
+    return nullptr;
+  }
+  // Closes the dxgk devices of a process that exits (the transport's Dxg layer also does; closing twice does nothing).
+  virtual void release_process(uint64_t pid) { (void)pid; }
 
   // Compiles a TGSI vertex/fragment pair: `attributes` float4 inputs (IN[0..]), `varyings` float4 outputs, and `textures` 2D samplers (SAMP[0..] of the fragment
   // shader, at most limits().textures). 0: the device cannot run it.
@@ -259,6 +276,34 @@ class IAccelerator {
   // A render target of w x h pixels (RGBA8 color, float depth). 0 on failure.
   virtual uint32_t create_target(uint32_t w, uint32_t h) = 0;
   virtual void destroy_target(uint32_t target) = 0;
+  // A window's default framebuffer: named front/back colour allocations, depth-stencil and accumulation, one handle used with the target calls (draw, clear,
+  // read_color, write_color). 0: the device cannot keep them (the GL context then uses a plain target).
+  virtual uint32_t create_surface(const AccelSurfaceDesc& desc) {
+    (void)desc;
+    return 0;
+  }
+  virtual void destroy_surface(uint32_t surface) { (void)surface; }
+  virtual void swap_surface(uint32_t surface) { (void)surface; }
+  // AccelState::resident_buffers / sync objects: a dxgk fence, signalled after the recorded stream, queried and waited through dxgk. 0: not supported (GL then
+  // treats a sync, or a query, as already finished, as it did before).
+  virtual uint32_t create_fence() { return 0; }
+  virtual void destroy_fence(uint32_t fence) { (void)fence; }
+  virtual bool signal_fence(uint32_t fence) {
+    (void)fence;
+    return false;
+  }
+  virtual bool query_fence(uint32_t fence, uint64_t* value) const {
+    (void)fence, (void)value;
+    return false;
+  }
+  virtual bool wait_fence(uint32_t fence, uint64_t timeout_ns) {
+    (void)fence, (void)timeout_ns;
+    return false;
+  }
+  virtual bool wait_fence_gpu(uint32_t fence) {
+    (void)fence;
+    return false;
+  }
   // Clears color (to rgba) and/or depth (to `depth`).
   virtual bool clear(uint32_t target, bool color, const float rgba[4], bool depth, float depth_value) = 0;
   // AccelLimits::kept_vertices: the device's own copy of a draw's vertex data (the bytes draw() takes as `vertices`), for the draws of the same vertices that

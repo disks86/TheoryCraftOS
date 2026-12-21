@@ -598,6 +598,8 @@ struct QueryObj {
   uint64_t result = 0;
   uint64_t start = 0;      // timestamp of GL_TIME_ELAPSED's begin, in nanoseconds
   bool active = false, ended = false;
+  uint32_t fence = 0;      // the dxgk sync object (IAccelerator::create_fence) the query's context signals when the query ends
+  IAccelerator* fence_owner = nullptr;
 };
 
 struct TransformFeedbackObj {
@@ -737,6 +739,12 @@ class GlContext final : public shader::ITextureHost {
   // bindings and fixed state): hw_texture's answers are then kept between such commands. Without it (a caller that calls the context's functions as they
   // come) every draw works them out.
   void set_texture_changes_followed(bool followed) { hw_textures_followed_ = followed; }
+  // The accelerator of the transport's dxgk context this GL context was bound to (null until bound; then webgl::accelerator() is used).
+  void set_accelerator(IAccelerator* acc);
+  IAccelerator* hw_accelerator() const { return bound_accel_ ? bound_accel_ : accelerator(); }
+  IAccelerator* bound_accelerator() const { return bound_accel_; }
+  // A GlSurface's named default-framebuffer allocations (IAccelerator::create_surface): the context draws into its target instead of one of its own.
+  void set_default_surface_target(IAccelerator* owner, uint32_t target);
   const HardwareStats& hardware_stats() const { return hw_stats_; }
   void reset_hardware_stats() { hw_stats_ = HardwareStats(); }
   // The 3D hardware's copies of images that are newer than the CPU's pixels come back (GlAccel.cpp): one texture's, or all of the share group's. Whatever reads or
@@ -1188,8 +1196,10 @@ class GlContext final : public shader::ITextureHost {
   // --- 3D hardware (GlAccel.cpp). Only the default framebuffer is drawn by the accelerator; hw_target_ holds its picture on the device.
   // hw_valid_: the device picture is right, so the next accelerated draw may build on it. hw_ahead_: it is also newer than def_color_, which hw_sync() then updates.
   // Anything on the CPU that writes def_color_ goes through hw_cpu_write() first (read the device picture back, then the device picture is out of date).
+  IAccelerator* bound_accel_ = nullptr;      // (the transport's bound view of the accelerator, when there is one)
   IAccelerator* hw_owner_ = nullptr;
-  uint32_t hw_target_ = 0;
+  IAccelerator* hw_surface_owner_ = nullptr;   // (the surface's target, borrowed: hw_drop does not destroy it)
+  uint32_t hw_target_ = 0, hw_surface_target_ = 0;
   bool hw_valid_ = false;
   bool hw_ahead_ = false;
   // hw_depth_stale_: the device has the colour (written up from def_color_ by hw_upload()) but not the depth, which only a clear of the depth on the device brings back;

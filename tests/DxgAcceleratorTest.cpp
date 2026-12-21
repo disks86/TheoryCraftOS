@@ -3,6 +3,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <atomic>
+#include <thread>
 #include <vector>
 #include "Graphics/Graphics3D/DxgAccelerator.hpp"
 #include "Graphics/Graphics3D/Software/SoftwareDevice.hpp"
@@ -315,11 +317,201 @@ void test_resident_streams() {
   CHECK(a.live == 0);
 }
 
+// Phase 5: default framebuffer images are named allocations (front/back colour, depth-stencil, accumulation) on their surface target; sync objects are dxgk fences;
+// a GL context bound to the transport's dxgk process/device/context records into that device and context, and deleted objects are released through dxgk so queued work finishes.
+void test_surface_fence_and_binding() {
+  HostAllocator a;
+  {
+    FakeScreen screen(8, 6);
+    graphics::SoftwareDevice device(a, &screen);
+    dxgk::Kernel kernel(a);
+    AdapterConfig cfg;
+    cfg.local_memory_budget = 64ull << 20;
+    cfg.display = &screen;
+    const uint32_t index = kernel.add_adapter(device, cfg);
+    CHECK(index != dxgk::kInvalidIndex);
+    if (index == dxgk::kInvalidIndex) return;
+    {
+      graphics::DxgAccelerator acc(kernel, index, a);
+      CHECK(acc.ok());
+      if (!acc.ok()) return;
+      webgl::AccelSurfaceDesc desc;
+      desc.width = 8;
+      desc.height = 6;
+      desc.double_buffered = true;
+      desc.depth = desc.stencil = desc.accum = true;
+      const uint32_t surface = acc.create_surface(desc);
+      CHECK(surface != 0);
+      const float red[4] = {1, 0, 0, 1}, green[4] = {0, 1, 0, 1};
+      uint8_t px[8 * 6 * 4] = {};
+      CHECK(acc.clear(surface, true, red, true, 1));
+      const bool read1 = acc.read_color(surface, ByteView(px, sizeof px));
+      CHECK(read1);
+      if (!read1) printf("surface read_color failed: %s\n", acc.last_failure() ? acc.last_failure() : "no failure recorded");
+      CHECK(px[0] == 255 && px[1] == 0 && px[2] == 0);
+      acc.swap_surface(surface);
+      CHECK(acc.clear(surface, true, green, true, 1));
+      CHECK(acc.read_color(surface, ByteView(px, sizeof px)));
+      CHECK(px[0] == 0 && px[1] == 255);
+      // dxgk sync object: signalled after the recorded stream, queried and waited through dxgk.
+      const uint32_t fence = acc.create_fence();
+      CHECK(fence != 0);
+      uint64_t value = 1;
+      CHECK(acc.query_fence(fence, &value) && value == 0);
+      CHECK(acc.signal_fence(fence));
+      CHECK(acc.wait_fence(fence, 1000000000ull));
+      value = 0;
+      CHECK(acc.query_fence(fence, &value) && value >= 1);
+      const uint32_t fence2 = acc.create_fence();
+      CHECK(fence2 != 0);
+      CHECK(acc.signal_fence(fence2));
+      CHECK(acc.wait_fence_gpu(fence2));
+      acc.destroy_fence(fence2);
+      acc.destroy_fence(fence);
+      // Transport context: the bound view records into that process's dxgk device and context; targets stay on their owner.
+      const dxgk::ProcessId pid = 100;
+      CHECK(kernel.open_process(pid) == dxgk::status::kSuccess);
+      dxgk::Handle adapter = 0, transport_device = 0, transport_context = 0;
+      CHECK(kernel.open_adapter_from_index(pid, index, &adapter) == dxgk::status::kSuccess);
+      CHECK(kernel.create_device(pid, adapter, &transport_device) == dxgk::status::kSuccess);
+      CHECK(kernel.create_context(pid, transport_device, dxgk::ContextPriority::Normal, &transport_context) == dxgk::status::kSuccess);
+      webgl::IAccelerator* bound = acc.bind_transport_context(pid, transport_device, transport_context);
+      CHECK(bound != nullptr);
+      if (bound) {
+        CHECK(bound->same_device(bound));
+        CHECK(!bound->same_device(&acc));
+        CHECK(!acc.same_device(bound));
+        const uint32_t bound_surface = bound->create_surface(desc);
+        CHECK(bound_surface != 0);
+        CHECK(!acc.clear(bound_surface, true, red, false, 0));
+        CHECK(bound->clear(bound_surface, true, green, false, 0));
+        CHECK(bound->read_color(bound_surface, ByteView(px, sizeof px)));
+        CHECK(px[0] == 0 && px[1] == 255);
+        bound->destroy_surface(bound_surface);
+      }
+      acc.destroy_surface(surface);
+      acc.release_process(pid);
+      kernel.close_process(pid);      // (a second close is harmless)
+      webgl::set_accelerator(&acc);
+      {
+        webgl::GlContext::Attributes attrs;
+        attrs.antialias = false;
+        webgl::GlContext gl(a, false, 64, 64, attrs);
+        CHECK(gl.valid());
+        const char* vs = "attribute vec2 pos; void main() { gl_Position = vec4(pos, 0.0, 1.0); }";
+        const char* fs = "precision mediump float; void main() { gl_FragColor = vec4(1.0, 0.0, 0.0, 1.0); }";
+        const uint32_t prog = make_program(gl, vs, fs);
+        double linked = 0;
+        gl.program_status(prog, 0x8B82, &linked);
+        CHECK(linked != 0);
+        gl.use_program(prog);
+        const float verts[] = {-1, -1, 1, -1, -1, 1};
+        const uint32_t vb = gl.create_buffer();
+        gl.bind_buffer(0x8892, vb);
+        gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(verts), sizeof verts), 0, 0x88E4);
+        const int32_t pl = gl.get_attrib_location(prog, "pos");
+        CHECK(pl >= 0);
+        gl.enable_vertex_attrib(static_cast<uint32_t>(pl), true);
+        gl.vertex_attrib_pointer(static_cast<uint32_t>(pl), 2, 0x1406, false, 8, 0, false);
+        // A query's end signals its dxgk fence: its result is available once the fence is signalled and waited on.
+        const uint32_t q = gl.create_query();
+        CHECK(q != 0);
+        gl.begin_query(0x8914, q);
+        gl.clear_color(0, 0, 0, 1);
+        gl.clear(0x4000);
+        gl.end_query(0x8914);
+        uint64_t available = 0, result = 0;
+        CHECK(gl.query_result(q, 0x8867, &available));
+        CHECK(gl.query_result(q, 0x8866, &result));
+        CHECK(gl.query_result(q, 0x8867, &available) && available == 1);
+        gl.delete_object('q', q);
+        gl.draw_arrays(4, 0, 3, 1);
+        // A deleted object's device handles are released through dxgk; the queued draw still finishes.
+        gl.delete_object('b', vb);
+        CHECK(gl.get_error() == 0);
+        CHECK(gl.hardware_stats().gpu_draws > 0);
+        CHECK(pixel(gl, 10, 10) == 0xFFFF0000u);
+      }
+      webgl::set_accelerator(nullptr);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
+// Phase 5 concurrency: two GL contexts bound to two transport dxgk devices use one DxgAccelerator from two threads; their resources and submissions stay apart.
+void test_bound_contexts_multithreaded() {
+  HostAllocator a;
+  {
+    FakeScreen screen(8, 6);
+    graphics::SoftwareDevice device(a, &screen);
+    dxgk::Kernel kernel(a);
+    AdapterConfig cfg;
+    cfg.local_memory_budget = 64ull << 20;
+    cfg.display = &screen;
+    const uint32_t index = kernel.add_adapter(device, cfg);
+    CHECK(index != dxgk::kInvalidIndex);
+    if (index == dxgk::kInvalidIndex) return;
+    {
+      graphics::DxgAccelerator acc(kernel, index, a);
+      CHECK(acc.ok());
+      if (!acc.ok()) return;
+      webgl::IAccelerator* bound[2] = {};
+      for (uint32_t t = 0; t < 2; ++t) {
+        const dxgk::ProcessId pid = 200 + t;
+        CHECK(kernel.open_process(pid) == dxgk::status::kSuccess);
+        dxgk::Handle adapter = 0, transport_device = 0, transport_context = 0;
+        CHECK(kernel.open_adapter_from_index(pid, index, &adapter) == dxgk::status::kSuccess);
+        CHECK(kernel.create_device(pid, adapter, &transport_device) == dxgk::status::kSuccess);
+        CHECK(kernel.create_context(pid, transport_device, dxgk::ContextPriority::Normal, &transport_context) == dxgk::status::kSuccess);
+        bound[t] = acc.bind_transport_context(pid, transport_device, transport_context);
+        CHECK(bound[t] != nullptr);
+      }
+      if (bound[0] && bound[1]) {
+        std::atomic<int> failures{0};
+        auto work = [&](uint32_t t) {
+          webgl::IAccelerator* b = bound[t];
+          const float color[4] = {t == 0 ? 1.0f : 0.0f, t == 0 ? 0.0f : 1.0f, 0.0f, 1.0f};
+          for (int i = 0; i < 20; ++i) {
+            webgl::AccelSurfaceDesc desc;
+            desc.width = 8;
+            desc.height = 6;
+            desc.double_buffered = true;
+            desc.depth = true;
+            const uint32_t surface = b->create_surface(desc);
+            if (!surface) { printf("thread %u iteration %d step create_surface failed: %s\n", t, i, b->last_failure() ? b->last_failure() : "-"); ++failures; break; }
+            if (!b->clear(surface, true, color, true, 1.0f)) { printf("thread %u iteration %d surface %u step clear failed: %s\n", t, i, surface, b->last_failure() ? b->last_failure() : "-"); ++failures; break; }
+            uint8_t px[8 * 6 * 4] = {};
+            if (!b->read_color(surface, ByteView(px, sizeof px))) { printf("thread %u step read_color failed: %s\n", t, b->last_failure() ? b->last_failure() : "-"); ++failures; break; }
+            if (px[0] != (t == 0 ? 255 : 0) || px[1] != (t == 0 ? 0 : 255)) { printf("thread %u step pixels failed: %u %u %u %u\n", t, px[0], px[1], px[2], px[3]); ++failures; break; }
+            const uint32_t fence = b->create_fence();
+            if (!fence) { printf("thread %u step create_fence failed\n", t); ++failures; break; }
+            if (!b->signal_fence(fence)) { printf("thread %u step signal_fence failed: %s\n", t, b->last_failure() ? b->last_failure() : "-"); ++failures; break; }
+            if (!b->wait_fence(fence, 1000000000ull)) { printf("thread %u step wait_fence failed\n", t); ++failures; break; }
+            uint64_t value = 0;
+            if (!b->query_fence(fence, &value) || value < 1) { printf("thread %u step query_fence failed: %llu\n", t, static_cast<unsigned long long>(value)); ++failures; break; }
+            b->destroy_fence(fence);
+            b->destroy_surface(surface);
+          }
+        };
+        std::thread first(work, 0), second(work, 1);
+        first.join();
+        second.join();
+        CHECK(failures.load() == 0);
+      }
+      acc.release_process(200);
+      acc.release_process(201);
+    }
+  }
+  CHECK(a.live == 0);
+}
+
 }  // namespace
 
 int main() {
   test_transfers();
   test_resident_streams();
+  test_surface_fence_and_binding();
+  test_bound_contexts_multithreaded();
   if (g_failed) {
     printf("%d check(s) failed\n", g_failed);
     return 1;

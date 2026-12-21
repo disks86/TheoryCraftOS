@@ -94,6 +94,24 @@ GlStatus GlService::create_context(uint64_t pid, const ContextRequest& request, 
   return GlStatus::Ok;
 }
 
+GlStatus GlService::bind_context(uint64_t pid, uint32_t handle, uint64_t device, uint64_t context) {
+  SharedPointer<Process> p = process(pid, false);
+  if (!p) [[unlikely]] return GlStatus::InvalidHandle;
+  kernel::ScopedMutex g(p->lock);
+  Context* c = p->find(handle);
+  if (!c || !c->api) [[unlikely]] return GlStatus::InvalidHandle;
+  c->dxg_device = device;
+  c->dxg_context = context;
+  if (webgl::IAccelerator* acc = webgl::accelerator()) {
+    if (webgl::IAccelerator* bound = acc->bind_transport_context(pid, device, context)) {
+      c->transport_accelerator = bound;
+      c->api->set_accelerator(bound);
+      c->api->surface_changed();      // (a surface already current on the context takes its target from the bound accelerator)
+    }
+  }
+  return GlStatus::Ok;
+}
+
 GlStatus GlService::delete_context(uint64_t pid, uint32_t handle) {
   SharedPointer<Process> p = process(pid, false);
   if (!p) [[unlikely]] return GlStatus::InvalidHandle;
@@ -269,7 +287,15 @@ GlStatus GlService::swap(uint64_t pid, uint64_t window, uint32_t width, uint32_t
       report(pid, *c);
       c->api->reset_hardware_stats();
     }
-    if (do_swap) s->surface->swap();
+    if (do_swap) {
+      webgl::IAccelerator* acc = nullptr;
+      for (const UniquePointer<Context>& c : p->contexts)
+        if (c && c->api && c->api->surface() == s->surface.get()) {
+          acc = c->api->hardware_accelerator();
+          if (acc) break;
+        }
+      s->surface->swap(acc);
+    }
     if (picture) {
       s->surface->set_front_shown(picture);
     } else {
@@ -360,6 +386,8 @@ void GlService::process_exited(uint64_t pid) {
     if (c) report(pid, *c);
   gone->contexts.clear();
   gone->surfaces.clear();
+  // (the transport's dxgk devices and contexts of the process are closed through the accelerator: queued work's references keep its allocations alive until it has run)
+  if (webgl::IAccelerator* acc = webgl::accelerator()) acc->release_process(pid);
 }
 
 bool GlService::hardware_stats(uint64_t pid, uint32_t context, webgl::GlContext::HardwareStats* out, const char** accelerator) {

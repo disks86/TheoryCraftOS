@@ -654,11 +654,11 @@ void GlApi::glClampColor(GLenum target, GLenum clamp) {
   if (target == GL_CLAMP_VERTEX_COLOR) gl_.desktop.clamp_vertex_color = clamp != GL_FALSE;
 }
 void GlApi::glFlush() {
-  if (webgl::IAccelerator* acc = webgl::accelerator()) acc->flush();
+  if (webgl::IAccelerator* acc = gl_.hw_accelerator()) acc->flush();
   flush_to_surface();
 }
 void GlApi::glFinish() {
-  if (webgl::IAccelerator* acc = webgl::accelerator()) acc->flush();
+  if (webgl::IAccelerator* acc = gl_.hw_accelerator()) acc->flush();
   gl_.finish();
   flush_to_surface();
 }

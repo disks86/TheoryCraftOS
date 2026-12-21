@@ -25,7 +25,49 @@ GlSurface::GlSurface(allocators::IAllocator& a, const SurfaceConfig& config) : a
   valid_ = allocate(config.width ? config.width : 1, config.height ? config.height : 1);
 }
 
+GlSurface::~GlSurface() { hw_release(); }
+
+void GlSurface::hw_release() {
+  if (hw_surface_ && hw_owner_) hw_owner_->destroy_surface(hw_surface_);
+  hw_surface_ = 0;
+  hw_owner_ = nullptr;
+}
+
+uint32_t GlSurface::hw_target(webgl::IAccelerator* acc) {
+  if (!acc) return 0;
+  if (hw_surface_ && hw_owner_ && hw_owner_->same_device(acc) && hw_w_ == width() && hw_h_ == height() && hw_double_ == config_.double_buffered) {
+    hw_owner_ = acc;
+    return hw_surface_;
+  }
+  if (hw_surface_ && hw_owner_) hw_owner_->destroy_surface(hw_surface_);
+  hw_surface_ = 0;
+  hw_owner_ = nullptr;
+  webgl::AccelSurfaceDesc desc;
+  desc.width = width();
+  desc.height = height();
+  desc.double_buffered = config_.double_buffered;
+  desc.depth = config_.depth_bits != 0 || config_.stencil_bits != 0;
+  desc.stencil = config_.stencil_bits != 0;
+  desc.accum = config_.accum_bits != 0;
+  const uint32_t surface = acc->create_surface(desc);
+  if (!surface) return 0;
+  hw_owner_ = acc;
+  hw_surface_ = surface;
+  hw_w_ = width();
+  hw_h_ = height();
+  hw_double_ = config_.double_buffered;
+  return surface;
+}
+
+void GlSurface::hw_swap(webgl::IAccelerator* acc) {
+  if (!hw_surface_ || !hw_owner_) return;
+  if (acc && !hw_owner_->same_device(acc)) return;
+  if (acc) hw_owner_ = acc;
+  hw_owner_->swap_surface(hw_surface_);
+}
+
 bool GlSurface::allocate(uint32_t width, uint32_t height) {
+  hw_release();
   const webgl::FormatInfo* rgba = webgl::find_format(0x8058);
   const webgl::FormatInfo* ds = webgl::find_format(0x88F0);
   if (!color_[0].allocate(rgba, width, height, 1)) [[unlikely]] return false;
@@ -79,8 +121,9 @@ void GlSurface::sync_front() {
   release_view(a_, scratch);
 }
 
-void GlSurface::swap() {
+void GlSurface::swap(webgl::IAccelerator* acc) {
   if (config_.double_buffered) {
+    if (hw_surface_) hw_swap(acc);
     front_ = 1 - front_;
     ++generation_;
     ++swaps_;

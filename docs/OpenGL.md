@@ -193,6 +193,9 @@ framebuffer there, the same way WebGL canvases do (`src/WebGl/GlAccel.cpp`, `Dxb
 objects are device allocations bound in place by the draw (`AccelLimits::resident_buffers`, `AccelStreams`), textures and renderbuffers get their device allocation
 when their storage is defined, and draws are recorded in `dxgk::CommandWriter` streams, submitted on flush, a result needed, swap, or when full. Each
 draw is offered to the device and runs on the CPU rasterizer when the device cannot do it; the choice is per draw and never changes the result, only where the work runs.
+GL contexts are bound to the transport's `dxgk` device and context (`GlService::bind_context`), the default framebuffer's front/back colour, depth-stencil and
+accumulation images are named allocations of the surface's accelerator target (`IAccelerator::create_surface`), GL sync objects and queries are `dxgk` sync objects
+(fences), and deleted object handles are released through `dxgk` so queued work finishes; `process_exited` closes the process's `dxgk` devices.
 
 - The program's shaders become TGSI once (`translate_to_tgsi`, with the device's `AccelLimits`: virgl takes 256 constant rows, 16 attributes, 14 varyings and 16
   textures), including the generated fixed-function ones. The vertices are assembled on the CPU (the draw's modes, restart index and base vertex) and sent as one list.

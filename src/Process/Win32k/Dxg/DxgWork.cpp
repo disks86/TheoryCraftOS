@@ -104,6 +104,7 @@ uint32_t create_context_common(Session& s, Call& call, uint64_t arg, bool with_b
       if (hooks->destroy_context) (void)hooks->destroy_context(s.pid(), gl_token);
       return wrote ? status::kNoMemory : kStatusAccessViolation;
     }
+    if (hooks->bind_context) hooks->bind_context(s.pid(), device, context, gl_token);
     return status::kSuccess;
   }
   Locked g(s);
@@ -148,12 +149,13 @@ uint32_t destroy_context(Session& s, Call& call, uint64_t arg) {
     gl = rec->gl;
     gl_token = rec->gl_token;
   }
-  const uint32_t st = s.kernel().destroy_context(s.pid(), context);
-  if (st != status::kSuccess) [[unlikely]] return st;
+  // The GL context goes first: its recorded stream is flushed and its objects are given back before the transport context goes away.
   if (gl) {
     const GlDxgHooks* hooks = gl_hooks();
     if (hooks && hooks->destroy_context) (void)hooks->destroy_context(s.pid(), gl_token);
   }
+  const uint32_t st = s.kernel().destroy_context(s.pid(), context);
+  if (st != status::kSuccess) [[unlikely]] return st;
   for (uint64_t i = 0; i < ps.contexts.count(); ++i)
     if (ps.contexts[i].context == context) {
       unmap_user_region(call, ps.contexts[i].region_base, ps.contexts[i].region_size);

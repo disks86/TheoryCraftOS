@@ -119,9 +119,12 @@ class GlApi {
   GlSurface* surface() const { return surface_; }
   // What the 3D hardware drew is brought into the surface's images (GlService, before a swap or a read of the front buffer).
   void sync_hardware() {
-    if (webgl::IAccelerator* acc = webgl::accelerator()) acc->flush();
+    if (webgl::IAccelerator* acc = gl_.hw_accelerator()) acc->flush();
     gl_.hw_sync();
   }
+  // The transport's dxgk context this GL context was bound to (GlService::bind_context): its view of the installed accelerator.
+  void set_accelerator(webgl::IAccelerator* acc) { gl_.set_accelerator(acc); }
+  webgl::IAccelerator* hardware_accelerator() const { return gl_.hw_accelerator(); }
   // The frame the context drew into the window's back buffer, as a picture on the device (GlContext::hw_show); empty when it draws elsewhere or the device
   // has not the frame.
   SharedPointer<graphics::ShownPicture> show_hardware(const SharedPointer<graphics::ShownPicture>& into) {
@@ -440,8 +443,15 @@ class GlApi {
   uint32_t feedback_capacity() const;
   uint32_t feedback_type() const;
   uint64_t feedback_address() const;
-  List<uint64_t> live_syncs_;
+  struct SyncEntry {
+    uint64_t name = 0;
+    uint32_t fence = 0;
+    webgl::IAccelerator* owner = nullptr;
+  };
+  List<SyncEntry> live_syncs_;
   uint64_t sync_serial_ = 0;
+  SyncEntry* sync_entry(uint64_t sync);
+  void release_sync(SyncEntry& e);
 };
 
 }  // namespace opengl

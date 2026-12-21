@@ -90,6 +90,8 @@ GlApi::GlApi(allocators::IAllocator& allocator, ShareGroup& group, const Context
 }
 
 void GlApi::release_internal_objects() {
+  for (SyncEntry& e : live_syncs_) release_sync(e);
+  live_syncs_.clear();
   gl_.use_program(0);
   for (uint64_t i = 0; i < fixed_programs_.count(); ++i) gl_.delete_object('p', fixed_programs_[i]->program);
   fixed_programs_.clear();
@@ -154,6 +156,9 @@ void GlApi::bind_surface(GlSurface* surface) {
 }
 
 void GlApi::surface_changed() {
+  webgl::IAccelerator* hw = gl_.hw_accelerator();
+  const uint32_t hw_target = surface_ && hw ? surface_->hw_target(hw) : 0;
+  gl_.set_default_surface_target(hw_target ? hw : nullptr, hw_target);
   if (!surface_) {
     gl_.set_default_images(nullptr, nullptr, nullptr, 0, 0);
     return;

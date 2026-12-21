@@ -231,7 +231,18 @@ Each phase is one change that builds, passes the existing GL tests, and leaves G
 5. **GPU-resident objects and recorded streams.** Sections 2 and 4. Implemented on `DxgAccelerator`: GL buffers are allocations (`create_buffer` /
    `write_buffer` / `destroy_buffer`) bound in place (`AccelStreams`), textures and renderbuffers allocate when their storage is defined, draws and clears record
    into a `dxgk::CommandWriter` stream submitted on flush / result needed / swap / when full, and the `GlService` process list is an `RcuReader` table.
-   - Remaining for later phases: every framebuffer/default-framebuffer image as a share-group allocation, client-array ring allocation, and removing all CPU
+   - GL contexts are tied to the transport's dxgk device and context: `DxgWork` calls the `bind_context` hook after `create_context`, `GlService::bind_context`
+     binds a `DxgAccelerator::Bound` view for that process/device/context through `IAccelerator::bind_transport_context`, and the context's draws and streams
+     are recorded and submitted there. The GL context is deleted before its transport context is destroyed, so its stream flushes first.
+   - Default framebuffer images are named allocations of the surface's accelerator target (`IAccelerator::create_surface` / `swap_surface` / `destroy_surface`):
+     `GlSurface::hw_target` creates the front/back colour, depth-stencil and accumulation allocations and `GlContext` draws into that target instead of one of
+     its own (`set_default_surface_target`).
+   - GL sync objects and queries use dxgk fences (`IAccelerator::create_fence` / `signal_fence` / `query_fence` / `wait_fence` / `wait_fence_gpu`): the end of a
+     query signals its fence on the context, and `glFenceSync` signals one after the recorded stream. A fence that cannot be made falls back to the previous
+     always-signalled behavior.
+   - Deleted object handles are released through dxgk; queued submissions hold their allocations, so the queued work still finishes. `process_exited` calls
+     `IAccelerator::release_process`, which closes the process's dxgk devices and contexts.
+   - Remaining for later phases: share-group default-framebuffer images as exports/present pictures, client-array ring allocation, and removing all CPU
      fallback paths (image copies and texture hashing for layouts the accelerator refuses remain until phase 7).
 6. **Presentation** (section 6): the window-picture present on Windows, dmabuf export on Linux.
 7. **Retire GL's rasterizer** (section 8).

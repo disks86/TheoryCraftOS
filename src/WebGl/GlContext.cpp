@@ -48,6 +48,8 @@ GlContext::GlContext(allocators::IAllocator& a, bool es3, uint32_t width, uint32
 }
 
 GlContext::~GlContext() {
+  for (const UniquePointer<QueryObj>& q : queries_)
+    if (q && q->fence && q->fence_owner) q->fence_owner->destroy_fence(q->fence);
   hw_drop();
   if (hw_incomplete_owner_)
     for (uint32_t h : hw_incomplete_)
@@ -262,7 +264,15 @@ void GlContext::delete_object(uint32_t kind, uint32_t id) {
       }
       break;
     case 'a': if (id <= objects_->samplers.count()) objects_->samplers[id - 1].reset(); for (auto& u : units_) if (u.sampler == id) u.sampler = 0; break;
-    case 'q': if (id <= queries_.count()) queries_[id - 1].reset(); break;
+    case 'q':
+      if (id <= queries_.count() && queries_[id - 1]) {
+        QueryObj& q = *queries_[id - 1];
+        if (q.fence && q.fence_owner) q.fence_owner->destroy_fence(q.fence);
+        q.fence = 0;
+        q.fence_owner = nullptr;
+        queries_[id - 1].reset();
+      }
+      break;
     case 'x': if (id <= tfs_.count()) tfs_[id - 1].reset(); if (tf_bound_ == id) tf_bound_ = 0; break;
     default: break;
   }
@@ -1266,6 +1276,13 @@ void GlContext::begin_query(uint32_t target, uint32_t id, uint32_t index) {
   if (!q || q->active) { set_error(INVALID_OPERATION); return; }
   uint32_t& active = primitive_query(target) ? prim_queries_[target == 0x8C88][index] : query_active_[query_slot(target)];
   if (active) { set_error(INVALID_OPERATION); return; }
+  if (q->fence && q->fence_owner) q->fence_owner->destroy_fence(q->fence);
+  q->fence = 0;
+  q->fence_owner = nullptr;
+  if (IAccelerator* acc = hw_accelerator()) {
+    q->fence = acc->create_fence();
+    if (q->fence) q->fence_owner = acc;
+  }
   q->target = target;
   q->active = true;
   q->ended = false;
@@ -1286,6 +1303,12 @@ void GlContext::end_query(uint32_t target, uint32_t index) {
     const uint64_t now = now_ns();
     q->result = now >= q->start ? now - q->start : 0;
   }
+  // (the query's dxgk fence is signalled on the context after the work recorded so far; its result is available when that work has run)
+  if (q->fence && q->fence_owner && !q->fence_owner->signal_fence(q->fence)) {
+    q->fence_owner->destroy_fence(q->fence);
+    q->fence = 0;
+    q->fence_owner = nullptr;
+  }
   active = 0;
 }
 
@@ -1294,6 +1317,20 @@ void GlContext::query_counter(uint32_t id, uint32_t target) {
   QueryObj* q = query_at(id);
   if (!q) { set_error(INVALID_VALUE); return; }
   if (q->active) { set_error(INVALID_OPERATION); return; }
+  if (q->fence && q->fence_owner) q->fence_owner->destroy_fence(q->fence);
+  q->fence = 0;
+  q->fence_owner = nullptr;
+  if (IAccelerator* acc = hw_accelerator()) {
+    q->fence = acc->create_fence();
+    if (q->fence) {
+      q->fence_owner = acc;
+      if (!acc->signal_fence(q->fence)) {
+        acc->destroy_fence(q->fence);
+        q->fence = 0;
+        q->fence_owner = nullptr;
+      }
+    }
+  }
   q->target = target;
   q->result = now_ns();
   q->ended = true;
@@ -1302,9 +1339,20 @@ void GlContext::query_counter(uint32_t id, uint32_t target) {
 bool GlContext::query_result(uint32_t id, uint32_t pname, uint64_t* out) {
   QueryObj* q = query_at(id);
   if (!q) { set_error(INVALID_OPERATION); return false; }
-  if (pname == 0x8867) *out = q->ended ? 1 : 0;      // GL_QUERY_RESULT_AVAILABLE
-  else if (pname == 0x8866) *out = q->result;        // GL_QUERY_RESULT
-  else { set_error(INVALID_ENUM); return false; }
+  if (pname == 0x8867) {      // GL_QUERY_RESULT_AVAILABLE
+    uint64_t value = 0;
+    if (q->fence && q->fence_owner && q->fence_owner->query_fence(q->fence, &value)) *out = q->ended && value >= 1 ? 1 : 0;
+    else *out = q->ended ? 1 : 0;
+  } else if (pname == 0x8866) {      // GL_QUERY_RESULT
+    if (q->fence && q->fence_owner) {
+      uint64_t value = 0;
+      if (q->fence_owner->query_fence(q->fence, &value) && value < 1 && q->ended) (void)q->fence_owner->wait_fence(q->fence, ~uint64_t{0});
+    }
+    *out = q->result;
+  } else {
+    set_error(INVALID_ENUM);
+    return false;
+  }
   return true;
 }
 

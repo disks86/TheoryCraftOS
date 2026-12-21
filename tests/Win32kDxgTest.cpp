@@ -1560,7 +1560,7 @@ void test_gl_transport() {
   GlProbe probe;
   g_gl_probe = &probe;
   ProbeSubmitter submitter;
-  const dx::GlDxgHooks hooks = {&probe_create, &probe_destroy, &probe_escape, &probe_present, nullptr};
+  const dx::GlDxgHooks hooks = {&probe_create, nullptr, &probe_destroy, &probe_escape, &probe_present, nullptr};
   dx::set_gl_hooks(&hooks);
   dxgk::set_gl_submitter(&submitter);
   {

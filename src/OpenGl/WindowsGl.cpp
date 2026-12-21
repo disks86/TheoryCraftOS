@@ -169,6 +169,11 @@ uint32_t gl_create_context(uint64_t pid, uint32_t major, uint32_t minor, uint32_
   return 0;
 }
 
+void gl_bind_context(uint64_t pid, dxgk::Handle device, dxgk::Handle context, uint32_t gl_token) {
+  GlService* service = system_gl();
+  if (service) service->bind_context(pid, gl_token, device, context);
+}
+
 uint32_t gl_destroy_context(uint64_t pid, uint32_t gl_token) {
   GlService* service = system_gl();
   if (!service) return kNotSupported;
@@ -314,7 +319,7 @@ class GlSubmitter final : public dxgk::IGlSubmitter {
 void gl_submit_refused() { __atomic_add_fetch(&g_streams_full, 1, __ATOMIC_RELAXED); }
 
 GlSubmitter g_submitter;
-const process::win32k::dxg::GlDxgHooks g_hooks = {&gl_create_context, &gl_destroy_context, &gl_escape, &gl_present, &gl_submit_refused};
+const process::win32k::dxg::GlDxgHooks g_hooks = {&gl_create_context, &gl_bind_context, &gl_destroy_context, &gl_escape, &gl_present, &gl_submit_refused};
 
 }  // namespace
 

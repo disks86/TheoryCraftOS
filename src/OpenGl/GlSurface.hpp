@@ -37,6 +37,9 @@ struct SurfaceConfig {
 class GlSurface {
  public:
   GlSurface(allocators::IAllocator& a, const SurfaceConfig& config);
+  ~GlSurface();
+  GlSurface(const GlSurface&) = delete;
+  GlSurface& operator=(const GlSurface&) = delete;
   bool valid() const { return valid_; }
   uint32_t width() const { return config_.width; }
   uint32_t height() const { return config_.height; }
@@ -53,7 +56,12 @@ class GlSurface {
   uint64_t swaps() const { return swaps_; }
   // After a resize the contents are undefined. False if the memory is not there (the old size stays).
   bool resize(uint32_t width, uint32_t height);
-  void swap();
+  void swap(webgl::IAccelerator* acc = nullptr);
+  // The default framebuffer images as named allocations of the accelerator (IAccelerator::create_surface): its target handle, 0 when the accelerator has no such
+  // surfaces. They belong to the surface; a context draws into this target and swaps it through the accelerator.
+  uint32_t hw_target(webgl::IAccelerator* acc);
+  void hw_swap(webgl::IAccelerator* acc);
+  void hw_release();
   // The front buffer's frame is on the device (a picture the window shows from there: GlService::swap) and its image here has yet to get it; sync_front()
   // brings it, before anything on the CPU reads the front image or draws into it. swap() and resize() end that: the image is another's then, or undefined.
   void set_front_shown(const SharedPointer<graphics::ShownPicture>& picture) {
@@ -84,6 +92,10 @@ class GlSurface {
   bool front_stale_ = false;
   bool valid_ = false;
   bool flushed_ = false;
+  webgl::IAccelerator* hw_owner_ = nullptr;
+  uint32_t hw_surface_ = 0;
+  uint32_t hw_w_ = 0, hw_h_ = 0;
+  bool hw_double_ = false;
 };
 
 }  // namespace opengl

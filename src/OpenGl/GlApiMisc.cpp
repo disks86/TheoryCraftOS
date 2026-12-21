@@ -840,39 +840,87 @@ void GlApi::glGetQueryObjecti64v(GLuint id, GLenum pname, UserPtr params) {
 }
 void GlApi::glGetQueryObjectui64v(GLuint id, GLenum pname, UserPtr params) { glGetQueryObjecti64v(id, pname, params); }
 
-// --- Sync objects: everything finishes before the call that started it returns, so a fence is always signalled. ---------------------------------------------------
+// --- Sync objects: a dxgk fence (IAccelerator::create_fence) signalled on the context after its recorded stream; without an accelerator fence (or one that
+// cannot be made) everything finishes before the call that started it returns, so the sync is always signalled. ------------------------------------------
 
+GlApi::SyncEntry* GlApi::sync_entry(uint64_t sync) {
+  for (uint64_t i = 0; i < live_syncs_.count(); ++i)
+    if (live_syncs_[i].name == sync) return &live_syncs_[i];
+  return nullptr;
+}
+void GlApi::release_sync(SyncEntry& e) {
+  if (e.fence && e.owner) e.owner->destroy_fence(e.fence);
+  e.fence = 0;
+  e.owner = nullptr;
+}
 uint64_t GlApi::glFenceSync(GLenum condition, GLbitfield flags) {
   if (condition != GL_SYNC_GPU_COMMANDS_COMPLETE) { error(GL_INVALID_ENUM); return 0; }
   if (flags != 0) { error(GL_INVALID_VALUE); return 0; }
+  webgl::IAccelerator* acc = gl_.hw_accelerator();
+  uint32_t fence = 0;
+  if (acc) {
+    fence = acc->create_fence();
+    if (fence && !acc->signal_fence(fence)) {
+      acc->destroy_fence(fence);
+      fence = 0;
+    }
+  }
   ++sync_serial_;
-  if (!live_syncs_.push_back(sync_serial_)) { error(GL_OUT_OF_MEMORY); return 0; }
+  if (!live_syncs_.push_back(SyncEntry{sync_serial_, fence, fence ? acc : nullptr})) {
+    if (fence) acc->destroy_fence(fence);
+    error(GL_OUT_OF_MEMORY);
+    return 0;
+  }
   return sync_serial_;
 }
 uint64_t GlApi::glIsSync(GLsync sync) {
-  for (uint64_t i = 0; i < live_syncs_.count(); ++i) if (live_syncs_[i] == sync) return 1;
-  return 0;
+  return sync_entry(sync) ? 1 : 0;
 }
 void GlApi::glDeleteSync(GLsync sync) {
   if (sync == 0) return;
-  for (uint64_t i = 0; i < live_syncs_.count(); ++i) if (live_syncs_[i] == sync) { live_syncs_.remove_at(i); return; }
+  for (uint64_t i = 0; i < live_syncs_.count(); ++i)
+    if (live_syncs_[i].name == sync) {
+      release_sync(live_syncs_[i]);
+      live_syncs_.remove_at(i);
+      return;
+    }
   error(GL_INVALID_VALUE);
 }
-uint64_t GlApi::glClientWaitSync(GLsync sync, GLbitfield flags, GLuint64) {
+uint64_t GlApi::glClientWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout) {
   if (flags & ~GL_SYNC_FLUSH_COMMANDS_BIT) { error(GL_INVALID_VALUE); return GL_WAIT_FAILED; }
-  if (!glIsSync(sync)) { error(GL_INVALID_VALUE); return GL_WAIT_FAILED; }
+  SyncEntry* e = sync_entry(sync);
+  if (!e) { error(GL_INVALID_VALUE); return GL_WAIT_FAILED; }
+  if (e->fence && e->owner) {
+    if (flags & GL_SYNC_FLUSH_COMMANDS_BIT) e->owner->flush();
+    uint64_t value = 0;
+    if (e->owner->query_fence(e->fence, &value) && value >= 1) return GL_ALREADY_SIGNALED;
+    return e->owner->wait_fence(e->fence, timeout) ? 0x911Cu : 0x911Bu;      // GL_CONDITION_SATISFIED : GL_TIMEOUT_EXPIRED
+  }
   return GL_ALREADY_SIGNALED;
 }
 void GlApi::glWaitSync(GLsync sync, GLbitfield flags, GLuint64 timeout) {
   if (flags != 0 || timeout != GL_TIMEOUT_IGNORED) { error(GL_INVALID_VALUE); return; }
-  if (!glIsSync(sync)) error(GL_INVALID_VALUE);
+  SyncEntry* e = sync_entry(sync);
+  if (!e) { error(GL_INVALID_VALUE); return; }
+  if (e->fence && e->owner) {
+    e->owner->flush();      // (the work before the wait is queued first; the wait is queued after it)
+    e->owner->wait_fence_gpu(e->fence);
+  }
 }
 void GlApi::glGetSynciv(GLsync sync, GLenum pname, GLsizei count, UserPtr length, UserPtr values) {
-  if (!glIsSync(sync)) { error(GL_INVALID_VALUE); return; }
+  SyncEntry* e = sync_entry(sync);
+  if (!e) { error(GL_INVALID_VALUE); return; }
   int32_t v = 0;
   switch (pname) {
     case GL_OBJECT_TYPE: v = GL_SYNC_FENCE; break;
-    case GL_SYNC_STATUS: v = GL_SIGNALED; break;
+    case GL_SYNC_STATUS: {
+      v = GL_SIGNALED;
+      if (e->fence && e->owner) {
+        uint64_t value = 0;
+        if (e->owner->query_fence(e->fence, &value)) v = value >= 1 ? GL_SIGNALED : 0x9118;      // GL_UNSIGNALED
+      }
+      break;
+    }
     case GL_SYNC_CONDITION: v = GL_SYNC_GPU_COMMANDS_COMPLETE; break;
     case GL_SYNC_FLAGS: v = 0; break;
     default: error(GL_INVALID_ENUM); return;

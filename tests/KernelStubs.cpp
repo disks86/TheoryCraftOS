@@ -25,7 +25,10 @@
 #include <stdlib.h>
 namespace kernel {
 bool running() { return false; }
-Thread* current_thread() { return nullptr; }
+Thread* current_thread() {
+  static thread_local Thread self{};      // (a distinct identity for every host thread: RecursiveMutex tells its owner by this)
+  return &self;
+}
 uint32_t current_core() { return 0; }
 uint32_t core_count() { return 1; }
 void yield() {}

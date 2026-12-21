@@ -54,6 +54,8 @@ class GlService {
   GlService& operator=(const GlService&) = delete;
 
   GlStatus create_context(uint64_t pid, const ContextRequest& request, uint32_t* handle);
+  // The transport made the dxgk device and context of GL context `handle`: its draws and streams go there (IAccelerator::bind_transport_context).
+  GlStatus bind_context(uint64_t pid, uint32_t handle, uint64_t device, uint64_t context);
   GlStatus delete_context(uint64_t pid, uint32_t handle);
   // wglShareLists: `context` (which has no objects yet) takes the objects of `source`.
   GlStatus share_objects(uint64_t pid, uint32_t source, uint32_t context);
@@ -101,6 +103,8 @@ class GlService {
     uint64_t window = 0;
     ContextRequest request;
     uint32_t frames_since_report = 0;   // (swaps of its surface since its draw statistics were last reported)
+    webgl::IAccelerator* transport_accelerator = nullptr;   // (the bound view of the installed accelerator for the transport's dxgk device and context)
+    uint64_t dxg_device = 0, dxg_context = 0;
   };
   // (seldom: a line of the log is a port write a character, each one an exit to the hypervisor - at 30 frames and 5000 draws a program of 2000 draws a frame
   // wrote five lines a second, 6% of its CPU time)

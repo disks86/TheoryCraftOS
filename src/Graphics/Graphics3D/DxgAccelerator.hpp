@@ -8,6 +8,7 @@
 #include "ObjectContainer/List.hpp"
 #include "Utility/UniquePointer.hpp"
 #include "WebGl/Accelerator.hpp"
+#include <type_traits>
 
 namespace graphics {
 
@@ -23,6 +24,9 @@ class DxgAccelerator final : public webgl::IAccelerator {
 
   const char* name() const override { return caps_.name; }
   webgl::AccelLimits limits() const override { return limits_; }
+  bool same_device(const webgl::IAccelerator* other) const override;
+  webgl::IAccelerator* bind_transport_context(uint64_t pid, uint64_t device, uint64_t context) override;
+  void release_process(uint64_t pid) override;
   uint32_t create_program(const char* vs_tgsi, const char* fs_tgsi, uint32_t attributes, uint32_t varyings, uint32_t textures) override;
   uint32_t create_program_stages(const char* vs_tgsi, const char* fs_tgsi, uint32_t attributes, uint32_t varyings, uint32_t textures, const webgl::AccelStages& stages) override;
   void destroy_program(uint32_t program) override;
@@ -33,6 +37,15 @@ class DxgAccelerator final : public webgl::IAccelerator {
   bool write_texture_float(uint32_t texture, ConstByteView rgba32f) override;
   uint32_t create_target(uint32_t w, uint32_t h) override;
   void destroy_target(uint32_t target) override;
+  uint32_t create_surface(const webgl::AccelSurfaceDesc& desc) override;
+  void destroy_surface(uint32_t surface) override;
+  void swap_surface(uint32_t surface) override;
+  uint32_t create_fence() override;
+  void destroy_fence(uint32_t fence) override;
+  bool signal_fence(uint32_t fence) override;
+  bool query_fence(uint32_t fence, uint64_t* value) const override;
+  bool wait_fence(uint32_t fence, uint64_t timeout_ns) override;
+  bool wait_fence_gpu(uint32_t fence) override;
   bool clear(uint32_t target, bool color, const float rgba[4], bool depth, float depth_value) override;
   bool draw(uint32_t target, uint32_t program, const webgl::AccelState& state, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants) override;
   bool read_color(uint32_t target, ByteView rgba) override;
@@ -55,8 +68,18 @@ class DxgAccelerator final : public webgl::IAccelerator {
   void destroy_buffer(uint32_t buffer) override;
 
  private:
+  struct Binding {
+    dxgk::ProcessId pid = 0;
+    dxgk::Handle device = 0, context = 0;
+  };
+  struct Owner {
+    dxgk::ProcessId pid = 0;
+    dxgk::Handle device = 0;
+  };
   struct Texture {
     dxgk::Handle alloc = 0;
+    dxgk::ProcessId pid = 0;
+    dxgk::Handle device = 0;
     uint32_t width = 0, height = 0;
     uint32_t layers = 1, levels = 1;
     graphics::TextureKind kind = graphics::TextureKind::Texture2D;
@@ -67,7 +90,11 @@ class DxgAccelerator final : public webgl::IAccelerator {
   };
   struct Target {
     dxgk::Handle color = 0, depth = 0;
+    dxgk::Handle front = 0, back = 0, accum = 0;   // a surface's named images (color is its current draw buffer: back, or front when single-buffered)
+    dxgk::ProcessId pid = 0;
+    dxgk::Handle device = 0;
     uint32_t width = 0, height = 0;
+    bool surface = false, double_buffered = false;
   };
   struct Variant {
     uint64_t key = 0, key2 = 0, layout = 0;
@@ -78,18 +105,29 @@ class DxgAccelerator final : public webgl::IAccelerator {
   };
   struct Program {
     dxgk::Handle vs = 0, fs = 0;
+    dxgk::ProcessId pid = 0;
+    dxgk::Handle device = 0;
     uint32_t attributes = 0, varyings = 0, textures = 0;
     List<Variant> variants;
     explicit Program(allocators::IAllocator& a) : variants(a) {}
   };
   struct Blank {
     dxgk::Handle alloc = 0;
+    dxgk::ProcessId pid = 0;
+    dxgk::Handle device = 0;
     uint32_t width = 0, height = 0;
   };
   struct Buffer {
     dxgk::Handle alloc = 0;
+    dxgk::ProcessId pid = 0;
+    dxgk::Handle device = 0;
     uint64_t size = 0;
     uint32_t flags = 0;
+  };
+  struct Fence {
+    dxgk::Handle sync = 0;
+    dxgk::ProcessId pid = 0;
+    dxgk::Handle device = 0;
   };
   struct AllocList {
     dxgk::Handle handles[40] = {};
@@ -103,13 +141,18 @@ class DxgAccelerator final : public webgl::IAccelerator {
     }
   };
 
+  class Bound;
+  friend class Bound;
+
   static webgl::AccelLimits limits_of(const dxgk::AdapterCaps& caps);
   bool failed(const char* why);
   Program* program_at(uint32_t handle);
   Texture* texture_at(uint32_t handle);
   Target* target_at(uint32_t handle);
   Buffer* buffer_at(uint32_t handle);
+  Fence* fence_at(uint32_t handle);
   uint32_t add_buffer(UniquePointer<Buffer>&& b);
+  uint32_t add_fence(UniquePointer<Fence>&& f);
   dxgk::Handle create_allocation(const dxgk::AllocationDesc& desc);
   dxgk::Handle blank_for(uint32_t w, uint32_t h);
   void release_program(Program& p);
@@ -126,19 +169,41 @@ class DxgAccelerator final : public webgl::IAccelerator {
   bool ensure_stream_room(uint32_t allocations, uint64_t bytes);
   uint32_t add_texture(UniquePointer<Texture>&& t);
   uint32_t add_program(UniquePointer<Program>&& p);
+  bool owned(const dxgk::ProcessId pid, const dxgk::Handle device) const { return active_.pid == pid && active_.device == device; }
+  bool bound_same_device(const Binding& b, const webgl::IAccelerator* other) const;
+
+  template <class F>
+  auto with_binding(const Binding& b, F&& f) -> decltype(f(*this)) {
+    kernel::ScopedRecursiveMutex guard(lock_);
+    const Binding saved = active_;
+    active_ = b;
+    using R = decltype(f(*this));
+    if constexpr (std::is_void_v<R>) {
+      f(*this);
+      active_ = saved;
+    } else {
+      R result = f(*this);
+      active_ = saved;
+      return result;
+    }
+  }
 
   dxgk::Kernel& kernel_;
   allocators::IAllocator& allocator_;
   dxgk::ProcessId pid_ = 0;
   dxgk::Handle adapter_ = 0, device_ = 0, context_ = 0;
+  Binding active_;
+  Binding stream_binding_;      // (the binding whose context and process the recorded stream_ belongs to)
   dxgk::AdapterCaps caps_{};
   webgl::AccelLimits limits_{};
-  kernel::Mutex lock_;
+  kernel::RecursiveMutex lock_;
+  List<UniquePointer<Bound>> bound_;
   List<UniquePointer<Program>> programs_;
   List<UniquePointer<Target>> targets_;
   List<UniquePointer<Texture>> textures_;
   List<Blank> blanks_;
   List<UniquePointer<Buffer>> buffers_;
+  List<UniquePointer<Fence>> fences_;
   dxgk::Handle vertex_handle_ = 0;
   uint64_t vertex_capacity_ = 0;
   dxgk::CommandWriter stream_;

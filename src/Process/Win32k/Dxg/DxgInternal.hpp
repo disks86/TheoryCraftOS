@@ -256,6 +256,8 @@ class Session {
 // presents and destroys. Set when the system's OpenGL is installed; without them a GL context or escape is STATUS_NOT_SUPPORTED.
 struct GlDxgHooks {
   uint32_t (*create_context)(uint64_t pid, uint32_t major, uint32_t minor, uint32_t flags, uint32_t share_token, uint32_t* gl_token);
+  // The kernel made the transport's dxgk context for GL context `gl_token`: the GL context now draws and records into that device and context.
+  void (*bind_context)(uint64_t pid, dxgk::Handle device, dxgk::Handle context, uint32_t gl_token);
   uint32_t (*destroy_context)(uint64_t pid, uint32_t gl_token);
   uint32_t (*escape)(Session& s, Call& call, uint64_t data, uint32_t size, ConstByteView request);
   uint32_t (*present)(Session& s, Call& call, dxgk::Handle gl_context, uint32_t gl_token, uint64_t window, uint32_t width, uint32_t height, uint32_t* result);
