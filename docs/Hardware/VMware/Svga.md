@@ -1,0 +1,1178 @@
+# VMware SVGA II and SVGA3 virtual GPU
+
+## 1. Scope and identification
+
+This document covers the virtual display and 3D device that VMware hypervisors (Workstation, Fusion, ESXi) give a guest. It has
+two PCI personalities that share one register set, one command language and one object model:
+
+| Device | PCI vendor:device | Register access | Command transport | Architectures |
+|---|---|---|---|---|
+| SVGA II | 15AD:0405 | I/O ports (index/value pair) | FIFO in a memory BAR, or command buffers | x86 |
+| SVGA3 | 15AD:0406 | MMIO, one 32-bit word per register | command buffers only (no FIFO) | x86 and arm64 |
+
+Identification beyond the PCI ID:
+
+- The device revision is negotiated through `SVGA_REG_ID` (index 0). The value is `0x900000 << 8 | version`
+  (`SVGA_MAGIC` = 0x900000): `SVGA_ID_0` = 0x90000000, `SVGA_ID_1` = 0x90000001, `SVGA_ID_2` = 0x90000002,
+  `SVGA_ID_3` = 0x90000003. A driver writes the highest ID it supports and reads the register back; the device answers with the
+  ID it accepts. The Linux driver writes `SVGA_ID_3` on 15AD:0406 and `SVGA_ID_2` on 15AD:0405 and refuses any answer other than
+  ID 2 or 3 (on 15AD:0406 only ID 3 is accepted).
+- What the device can do is described by capability words, not by the ID: `SVGA_REG_CAPABILITIES` (index 17), `SVGA_REG_CAP2`
+  (index 59, present when capability bit 31 `SVGA_CAP_CAP2_REGISTER` is set), the FIFO capability word (SVGA II), and the 3D
+  device capabilities read one by one through `SVGA_REG_DEV_CAP` (index 52). See section 5 and
+  [Svga.Registers.md](Svga.Registers.md).
+- 3D generations: without `SVGA_CAP_GBOBJECTS` the 3D device is the "legacy" Direct3D 9-style device whose objects live in host
+  memory. With `SVGA_CAP_GBOBJECTS` objects are guest-backed (MOBs, OTables). With `SVGA_CAP_DX` plus devcap
+  `SVGA3D_DEVCAP_DXCONTEXT` (index 95) the device accepts DX10 (shader model 4.0) contexts; `SVGA_CAP2_DX2` plus devcap
+  `SVGA3D_DEVCAP_SM41` (244) adds SM 4.1; `SVGA_CAP2_DX3` plus devcap `SVGA3D_DEVCAP_SM5` (258) adds SM 5.0; devcap
+  `SVGA3D_DEVCAP_GL43` (261) marks the OpenGL 4.3 feature level (compute, UAVs, indirect draws) (`vmwgfx_drv.c`).
+- The legacy 3D hardware version is a `major << 16 | minor` word (`SVGA3D_HWVERSION_WS8_B1` = 0x20001 is the lowest the Linux
+  driver accepts; see section 11).
+
+The device is a paravirtual interface: there is no silicon, no firmware, no clocks and no power management. The host renders the
+commands with the host GPU (Direct3D, OpenGL, Vulkan or Metal on the host side) (unverified: the host implementation is not in the
+sources).
+
+Related documents: [../Virtual/VirtioGpu.md](../Virtual/VirtioGpu.md) describes the other paravirtual GPU the OS supports.
+
+Companion files generated from the device headers:
+
+| File | Content |
+|---|---|
+| [Svga.Registers.md](Svga.Registers.md) | Index registers, FIFO registers, every capability and flag bit, overlay registers, devcap indices, limits |
+| [Svga.Commands.md](Svga.Commands.md) | Every 2D and 3D command id with its body layout, trailing data and the Linux user/kernel policy |
+| [Svga.Structures.md](Svga.Structures.md) | Command buffer header, OTable and COTable entries, context backing formats, query results, cursor MOB, signatures |
+| [Svga.Enums.md](Svga.Enums.md) | Every enumeration and `#define` constant of the 3D headers (render states, formats, blend modes, view types, ...) |
+| [Svga.SurfaceFormats.md](Svga.SurfaceFormats.md) | Per surface format: block size, bytes per block, channel layout, capability index |
+| [Svga.ShaderTokens.md](Svga.ShaderTokens.md) | SM 2/3 token stream and VGPU10 token stream encodings |
+| [Svga.Uapi.md](Svga.Uapi.md) | The Linux vmwgfx ioctls and their argument layouts |
+
+## 2. Sources
+
+Mesa (commit 3a97c266, 27.0.0-devel), `src/gallium/drivers/svga/`:
+
+- `include/svga_reg.h`: register indices, capability bits, FIFO registers, 2D commands, command buffer header, cursor MOB, screen
+  objects, GMRs, overlay registers.
+- `include/svga3d_reg.h`, `include/svga3d_cmd.h`: 3D command ids and bodies.
+- `include/svga3d_types.h`: surface formats, surface flags, OTable/COTable/MOB formats, query types, render and texture states.
+- `include/svga3d_dx.h`: DX context MOB format, COTable entries, view descriptors, shader signatures.
+- `include/svga3d_devcaps.h`, `include/svga3d_limits.h`: capability indices, hardware versions, limits.
+- `include/svga3d_surfacedefs.h`: the surface format description table (block size, bytes per block, channels).
+- `include/svga3d_shaderdefs.h`, `include/VGPU10ShaderTokens.h`: shader token formats.
+- `include/svga_escape.h`, `include/svga_overlay.h`: escapes and video overlay.
+- `svga_cmd.c`, `svga_cmd_vgpu10.c`: how each command is encoded (variable payloads, relocation counts).
+- `svga_shader.c`, `svga_tgsi.c`, `svga_tgsi_vgpu10.c`, `svga_dxbc_emit.c`: shader header tokens, signature blob layout, shader
+  definition and binding.
+- `svga_pipe_query.c`, `svga_screen.c`, `svga_format.c`, `svgadump/svga_dump.c`.
+- `src/gallium/winsys/svga/drm/vmw_screen_ioctl.c`, `vmw_query.c`, `vmw_shader.c`: user-side use of the kernel interface.
+
+Linux (commit 21eda3ea, 7.4-rc7):
+
+- `drivers/gpu/drm/vmwgfx/vmwgfx_drv.c`, `vmwgfx_drv.h`, `vmwgfx_reg.h`: PCI resources, version negotiation, capability reading,
+  bring-up and teardown order, register access helpers, object counts.
+- `vmwgfx_cmd.c`: FIFO setup, reservation and commit, sync/ping, fences on the FIFO, 3D support test.
+- `vmwgfx_cmdbuf.c`: command buffer submission, device-context commands, error recovery, preemption.
+- `vmwgfx_irq.c`, `vmwgfx_fence.c`: interrupt handling, fence wrap rules, IRQ mask management.
+- `vmwgfx_gmr.c`, `vmwgfx_gmrid_manager.c`, `vmwgfx_mob.c`: GMR2, MOB page tables, OTables.
+- `vmwgfx_context.c`, `vmwgfx_cotable.c`, `vmwgfx_shader.c`, `vmwgfx_streamoutput.c`, `vmwgfx_so.c`, `vmwgfx_surface.c`,
+  `vmw_surface_cache.h`: object lifetimes, backing sizes, surface layout rules.
+- `vmwgfx_kms.c`, `vmwgfx_ldu.c`, `vmwgfx_scrn.c`, `vmwgfx_stdu.c`, `vmwgfx_cursor_plane.c`, `vmwgfx_overlay.c`: the three
+  display back ends, cursor, video overlay.
+- `vmwgfx_devcaps.c`, `vmwgfx_ioctl.c`, `vmwgfx_execbuf.c`, `vmwgfx_bo.c`: capability export, getparam, command validation table.
+- `vmwgfx_msg.c`, `vmwgfx_msg_x86.h`, `vmwgfx_msg_arm64.h`, `arch/x86/include/asm/vmware.h`, `arch/x86/kernel/cpu/vmware.c`: the
+  hypervisor backdoor and RPC channel.
+- `drivers/gpu/drm/vmwgfx/device_include/*.h`: the Linux copy of the device headers (compared with Mesa's; see section 16).
+- `include/uapi/drm/vmwgfx_drm.h`: the kernel-to-user interface.
+
+## 3. Hardware overview
+
+The guest sees these parts:
+
+- **Register file**: up to 85 index registers (0..84), a 256-entry palette (index 1024..1791) and scratch registers after it. On
+  SVGA II they sit behind an I/O index/value port pair; on SVGA3 they are an MMIO array.
+- **VRAM**: a memory BAR the guest can read and write. Used as the legacy framebuffer, as screen-object backing store, and as
+  "GMR framebuffer" memory. Its usable size is `SVGA_REG_VRAM_SIZE` (the BAR may be larger).
+- **FIFO memory** (SVGA II only): a second memory BAR whose first words are FIFO registers and the rest a ring of commands the
+  guest writes and the device consumes.
+- **Command buffer engine** (`SVGA_CAP_COMMAND_BUFFERS`): the guest builds commands in its own memory, prefixes them with a 64-byte
+  `SVGACBHeader`, and writes the header's physical address to `SVGA_REG_COMMAND_HIGH/LOW`. The device completes buffers in order
+  per context and writes their status back into the header. Two submission contexts (0 and, with `SVGA_CAP_HP_CMD_QUEUE`, a
+  high-priority context 1) plus a synchronous device context (0x3F).
+- **Guest memory regions**: the device reads and writes guest RAM only through objects the guest registers:
+  - GMRs (Guest Memory Regions, `SVGA_CAP_GMR` or `SVGA_CAP_GMR2`): numbered page lists used by legacy 2D/3D DMA.
+  - MOBs (Memory OBjects, `SVGA_CAP_GBOBJECTS`): numbered page lists described by page tables of depth 0 to 2; every guest-backed
+    object (surface, context, shader, screen target, cursor, query buffer, OTable, COTable) lives in a MOB.
+- **Object tables (OTables)**: guest memory areas the device uses to hold its own per-object state for MOBs, surfaces, contexts,
+  shaders, screen targets and DX contexts. The guest allocates them, the device owns their content.
+- **3D engine**: contexts that consume Direct3D 9-style (legacy and guest-backed) or Direct3D 10/11-style (DX) commands; surfaces
+  (textures, buffers, render targets) in formats listed in [Svga.SurfaceFormats.md](Svga.SurfaceFormats.md); shaders in two
+  bytecode formats ([Svga.ShaderTokens.md](Svga.ShaderTokens.md)).
+- **Display**: three generations of scan-out model:
+  - Legacy framebuffer in VRAM (`SVGA_REG_WIDTH/HEIGHT/BITS_PER_PIXEL`) with optional multi-display topology registers.
+  - Screen objects (`SVGA_CAP_SCREEN_OBJECT_2`): up to 8 screens placed in a global desktop, each backed by VRAM, updated with blits.
+  - Screen targets (with guest-backed objects): each screen scans out a 3D surface.
+- **Cursor**: a hardware cursor defined by a 2D command or by a MOB, positioned through registers or FIFO registers.
+- **Video overlay** (SVGA II): up to 32 overlay streams configured through FIFO escape commands (YV12, YUY2, UYVY).
+- **Interrupts**: one status word with flags for fence, FIFO progress, command-buffer completion and errors; on PCI as INTx, MSI
+  or MSI-X (Linux requests 1 to 6 vectors and handles them all the same way).
+- **Hypervisor backdoor**: not part of the PCI device, but the Linux driver uses the VMware backdoor (I/O port 0x5658,
+  `vmcall`/`vmmcall`, or an arm64 trapping instruction) to log messages and query host settings (section 13).
+
+## 4. Bus resources
+
+### PCI BARs
+
+| Device | BAR | Type | Use |
+|---|---|---|---|
+| SVGA II (0405) | BAR0 | I/O ports | Register index port (+0), value port (+1), BIOS port (+2), IRQ status port (+8) |
+| SVGA II (0405) | BAR1 | Memory | VRAM |
+| SVGA II (0405) | BAR2 | Memory | FIFO memory (registers then command ring) |
+| SVGA3 (0406) | BAR0 | Memory | Register MMIO: register *n* at byte offset 4 *n* |
+| SVGA3 (0406) | BAR2 | Memory | VRAM |
+
+Notes (`vmwgfx_drv.c`):
+
+- Enable bus mastering before use: the device reads command buffers, GMR/MOB pages and page tables from guest memory by DMA.
+- The PCI size of the VRAM BAR is at least the real VRAM size; take the exact size from `SVGA_REG_VRAM_SIZE`.
+- The FIFO size is `SVGA_REG_MEM_SIZE`. Linux maps the whole FIFO BAR cacheable (write-back), not uncached, and maps the SVGA3
+  register BAR as ordinary uncached MMIO. That write-back FIFO mapping works implies the hypervisor sees guest memory coherently,
+  so no cache flushes are needed for the FIFO, command buffers or MOB pages (an inference, unverified for arm64, where the Linux
+  driver allocates command buffers DMA-coherent).
+- DMA addressing: Linux sets a 64-bit DMA mask, and 44 bits on 32-bit kernels or when its `restrict_dma_mask` module option is set.
+  MOB page tables hold 64-bit page numbers (`PT64` formats) on 64-bit guests and 32-bit ones (`PT` formats) on 32-bit guests; GMR2
+  remaps likewise use `PPN64` or `PPN32`. Linux computes page numbers as DMA address >> kernel page shift, which is 12 (4 KiB) on
+  x86; what the device expects with larger guest pages is an open gap (section 19).
+
+### Interrupts
+
+- One PCI function interrupt. Linux allocates between 1 and `VMWGFX_MAX_NUM_IRQS` = 6 vectors (MSI-X, MSI or INTx) and installs the
+  same handler, as a shared interrupt, on each. The device only raises interrupts when `SVGA_CAP_IRQMASK` is set and the flag is
+  enabled in `SVGA_REG_IRQMASK`. Linux ties the vector count to the flag count: it asserts at build time that
+  `SVGA_IRQFLAG_MAX` (1 << 6 in its header) equals 1 << `VMWGFX_MAX_NUM_IRQS`, which suggests one vector per flag bit, but it reads
+  and acknowledges the full status word in every vector's handler, so the mapping does not matter to it. Which flag raises which
+  MSI-X vector is not described (unverified). A driver that installs the same handler on every vector, as Linux does, is correct
+  whatever the mapping.
+
+### Clocks, resets, regulators, power domains
+
+None. The device has no reset register; returning it to VGA mode is done by writing `SVGA_REG_ENABLE` (section 15).
+
+## 5. Register reference
+
+The full table with all 85 index registers, the 24 FIFO registers and every bit value is in [Svga.Registers.md](Svga.Registers.md).
+This section groups them by function and gives the fields that need more than one line.
+
+### 5.1 Index registers by function
+
+| Function | Registers (index) |
+|---|---|
+| Identification and capabilities | ID (0), CAPABILITIES (17), CAP2 (59), DEVEL_CAP (60), DEV_CAP (52), FIFO_CAPS (68, SVGA3) |
+| Enable and FIFO control | ENABLE (1), CONFIG_DONE (20), SYNC (21), BUSY (22), MEM_START (18), MEM_SIZE (19), MEM_REGS (30), TRACES (45) |
+| Legacy framebuffer | WIDTH (2), HEIGHT (3), MAX_WIDTH (4), MAX_HEIGHT (5), DEPTH (6), BITS_PER_PIXEL (7), PSEUDOCOLOR (8), RED/GREEN/BLUE_MASK (9..11), BYTES_PER_LINE (12), FB_START (13), FB_OFFSET (14), VRAM_SIZE (15), FB_SIZE (16), PITCHLOCK (32), HOST_BITS_PER_PIXEL (28) |
+| Multi-display topology | NUM_DISPLAYS (31), NUM_GUEST_DISPLAYS (34), DISPLAY_ID (35), DISPLAY_IS_PRIMARY (36), DISPLAY_POSITION_X/Y (37, 38), DISPLAY_WIDTH/HEIGHT (39, 40) |
+| Memory limits | GMR_ID (41), GMR_DESCRIPTOR (42), GMR_MAX_IDS (43), GMR_MAX_DESCRIPTOR_LENGTH (44), GMRS_MAX_PAGES (46), MEMORY_SIZE (47), MAX_PRIMARY_MEM (50), SUGGESTED_GBOBJECT_MEM_SIZE_KB (51), MOB_MAX_SIZE (57), GBOBJECT_MEM_SIZE_KB (76) |
+| Command buffers | COMMAND_LOW (48), COMMAND_HIGH (49), CMD_PREPEND_LOW/HIGH (53, 54) |
+| Screen targets | SCREENTARGET_MAX_WIDTH (55), SCREENTARGET_MAX_HEIGHT (56), BLANK_SCREEN_TARGETS (58) |
+| Interrupts and fences | IRQMASK (33), IRQ_STATUS (82, SVGA3), FENCE (69, SVGA3), FENCE_GOAL (84) |
+| Cursor | DEAD (24, formerly the cursor id), CURSOR_X/Y/ON (25..27), CURSOR_MOBID (65), CURSOR_MAX_BYTE_SIZE (66), CURSOR_MAX_DIMENSION (67), CURSOR4_ON/X/Y/SCREEN_ID/SUBMIT (70..74) |
+| Driver identification | GUEST_ID (23), GUEST_DRIVER_ID (61), GUEST_DRIVER_VERSION1..3 (62..64) |
+| Miscellaneous | SCRATCH_SIZE (29), SCREENDMA (75), REGS_START_HIGH32/LOW32 (77, 78), FB_START_HIGH32/LOW32 (79, 80), MSHINT (81), DIRTY_TRACKING (83) |
+
+The palette: register `1024 + 3 i + c` holds colour component *c* (0 red, 1 green, 2 blue) of palette entry *i* (0..255),
+8 bits in the low byte. The scratch area starts at 1024 + 768 = 1792 and has `SVGA_REG_SCRATCH_SIZE` registers.
+
+### 5.2 Fields
+
+`SVGA_REG_ENABLE` (1):
+
+| Bit | Name | Meaning |
+|---|---|---|
+| 0 | ENABLE | 1: the SVGA device owns the display; 0: VGA compatibility mode |
+| 1 | HIDE | 1: SVGA stays enabled (FIFO and 3D keep working) but the host shows the VGA/legacy console. Linux writes ENABLE\|HIDE (3) at load and whenever it stops using VRAM for scan-out, and ENABLE (1) when it starts using it |
+
+`SVGA_REG_COMMAND_LOW` (48): bits 31..6 are bits 31..6 of the physical address of a 64-byte-aligned `SVGACBHeader`; bits 5..0 are
+the submission context (`SVGA_CB_CONTEXT_0` = 0, `SVGA_CB_CONTEXT_1` = 1, `SVGA_CB_CONTEXT_DEVICE` = 0x3F). The write of this
+register submits; `SVGA_REG_COMMAND_HIGH` (49) must hold address bits 63..32 before it.
+
+`SVGA_REG_DEV_CAP` (52): write a capability index (0..`SVGA3D_DEVCAP_MAX`-1 = 0..261), then read the 32-bit value from the same
+register. Linux reads this register only on devices with `SVGA_CAP_GBOBJECTS`; older 3D devices report their capabilities in the
+FIFO instead (section 7.4). Index list in [Svga.Registers.md](Svga.Registers.md) section 6. Three entries are IEEE floats:
+`MAX_POINT_SIZE` (17), `MAX_LINE_WIDTH` and `MAX_AA_LINE_WIDTH` (Mesa `svga_screen.c`).
+
+`SVGA_REG_GUEST_DRIVER_ID` (61): `SVGA_REG_GUEST_DRIVER_ID_LINUX` = 2 (other values in Svga.Registers.md),
+`SVGA_REG_GUEST_DRIVER_ID_SUBMIT` = 0xFFFFFFFF.
+
+Cursor ON values (`SVGA_REG_CURSOR_ON`, `SVGA_REG_CURSOR4_ON`, `SVGA_FIFO_CURSOR_ON`): 0 hide, 1 show, 2 remove from the
+framebuffer (for a guest that reads the framebuffer), 3 restore to the framebuffer.
+
+### 5.3 Capability bits used by a driver
+
+`SVGA_REG_CAPABILITIES`:
+
+| Bit | Value | Name | What it enables |
+|---|---|---|---|
+| 1 | 0x2 | RECT_COPY | 2D `SVGA_CMD_RECT_COPY` |
+| 5..7 | 0x20..0x80 | CURSOR, CURSOR_BYPASS, CURSOR_BYPASS_2 | legacy cursor commands and position registers |
+| 8 | 0x100 | 8BIT_EMULATION | `SVGA_REG_BITS_PER_PIXEL` is writable |
+| 9 | 0x200 | ALPHA_CURSOR | `SVGA_CMD_DEFINE_ALPHA_CURSOR` |
+| 14 | 0x4000 | 3D | legacy 3D commands |
+| 15 | 0x8000 | EXTENDED_FIFO | FIFO registers beyond the first 4 (`SVGA_REG_MEM_REGS` of them) |
+| 16 | 0x10000 | MULTIMON | legacy multi-monitor (8 legacy display units in Linux) |
+| 17 | 0x20000 | PITCHLOCK | `SVGA_REG_PITCHLOCK` |
+| 18 | 0x40000 | IRQMASK | interrupts and `SVGA_REG_IRQMASK` |
+| 19 | 0x80000 | DISPLAY_TOPOLOGY | the topology registers 34..40 |
+| 20 | 0x100000 | GMR | version-1 GMRs |
+| 21 | 0x200000 | TRACES | `SVGA_REG_TRACES` |
+| 22 | 0x400000 | GMR2 | `SVGA_CMD_DEFINE_GMR2`/`REMAP_GMR2`, `GMRS_MAX_PAGES`, `MEMORY_SIZE` |
+| 23 | 0x800000 | SCREEN_OBJECT_2 | screen objects with VRAM backing store |
+| 24 | 0x1000000 | COMMAND_BUFFERS | command buffer submission |
+| 25 | 0x2000000 | DEAD1 | - |
+| 26 | 0x4000000 | CMD_BUFFERS_2 | second command-buffer revision (difference from bit 24 unverified); Linux treats either bit as "commands and fences available" |
+| 27 | 0x8000000 | GBOBJECTS | MOBs, OTables, guest-backed surfaces, contexts, shaders, screen targets |
+| 28 | 0x10000000 | DX | DX contexts (if devcap DXCONTEXT is also non-zero) |
+| 29 | 0x20000000 | HP_CMD_QUEUE | command buffer context 1 |
+| 30 | 0x40000000 | NO_BB_RESTRICTION | screen targets need not fit the bounding box into `MAX_PRIMARY_MEM` |
+| 31 | 0x80000000 | CAP2_REGISTER | `SVGA_REG_CAP2` exists |
+
+`SVGA_REG_CAP2`: GROW_OTABLE 0x1, INTRA_SURFACE_COPY 0x2, DX2 0x4, GB_MEMSIZE_2 0x8, SCREENDMA_REG 0x10, OTABLE_PTDEPTH_2 0x20,
+NON_MS_TO_MS_STRETCHBLT 0x40, CURSOR_MOB 0x80, MSHINT 0x100, CB_MAX_SIZE_4MB 0x200, DX3 0x400, FRAME_TYPE 0x800, COTABLE_COPY
+0x1000, TRACE_FULL_FB 0x2000, EXTRA_REGS 0x4000, LO_STAGING 0x8000, VIDEO_BLT 0x10000, and in Mesa's newer header only:
+MOBFMT_16K_PT64 0x20000, MOB_FENCE_WITH_FLAGS 0x40000, DIRTY_TRACKING_REG 0x80000, CURSOR_MOB_ALPHA3D 0x100000. The bits a
+driver acts on:
+
+- DX2: SM 4.1 contexts, the driver identification registers, `DEFINE_GB_SURFACE_V3`.
+- GB_MEMSIZE_2: read `SVGA_REG_GBOBJECT_MEM_SIZE_KB` instead of `SUGGESTED_GBOBJECT_MEM_SIZE_KB`.
+- CURSOR_MOB: cursors are defined through `SVGA_REG_CURSOR_MOBID`.
+- CB_MAX_SIZE_4MB: a command buffer may be 4 MiB; otherwise the limit is `SVGA_CB_MAX_SIZE_DEFAULT` = 512 KiB (Linux sizes its
+  user command buffers up to 4 MiB without checking this bit (unverified whether older hosts reject larger buffers)).
+- DX3: SM 5.0 contexts, `DEFINE_GB_SURFACE_V4`, multisample patterns, UAVs, compute.
+- EXTRA_REGS: `SVGA_REG_CURSOR4_*`, and the fence-goal interrupt is `SVGA_IRQFLAG_REG_FENCE_GOAL` instead of
+  `SVGA_IRQFLAG_FENCE_GOAL` (Linux picks the flag this way; the goal register itself is unverified, see 10.4).
+- CURSOR_MOB without a MOB-capable device: Linux uses cursor MOBs only when guest-backed objects are working.
+
+FIFO capabilities (`SVGA_FIFO_CAPABILITIES`, SVGA II only): FENCE 0x1, ACCELFRONT 0x2, PITCHLOCK 0x4, VIDEO 0x8,
+CURSOR_BYPASS_3 0x10, ESCAPE 0x20, RESERVE 0x40, SCREEN_OBJECT 0x80, GMR2 / 3D_HWVERSION_REVISED 0x100 (one bit, two names),
+SCREEN_OBJECT_2 0x200, DEAD 0x400.
+
+### 5.4 FIFO registers (SVGA II)
+
+32-bit words at the start of FIFO memory, index *n* at byte 4 *n*: MIN (0), MAX (1), NEXT_CMD (2), STOP (3), CAPABILITIES (4),
+FLAGS (5), FENCE (6), 3D_HWVERSION (7), PITCHLOCK (8), CURSOR_ON (9), CURSOR_X (10), CURSOR_Y (11), CURSOR_COUNT (12),
+CURSOR_LAST_UPDATED (13), RESERVED (14), CURSOR_SCREEN_ID (15), DEAD (16), 3D_HWVERSION_REVISED (17), 3D_CAPS (32..287),
+GUEST_3D_HWVERSION (288), FENCE_GOAL (289), BUSY (290). `SVGA_FIFO_EXTENDED_MANDATORY_REGS` = 288 (0x120): with
+`SVGA_CAP_EXTENDED_FIFO` the device guarantees at least that many register words. Meanings are in
+[Svga.Registers.md](Svga.Registers.md) section 2.
+
+## 6. Access patterns
+
+### 6.1 Register access
+
+SVGA II: every register access is two port operations and must not be interleaved with another CPU's access. Take one lock
+around the pair.
+
+1. `out32(BAR0 + 0, index)`
+2. `in32(BAR0 + 1)` or `out32(BAR0 + 1, value)`
+
+SVGA3: a plain 32-bit MMIO load or store at `BAR0 + 4 * index`. No lock is needed for single registers, but sequences that select
+then access (DEV_CAP, DISPLAY_ID then DISPLAY_*, CURSOR4_* then SUBMIT) still need mutual exclusion.
+
+IRQ status: SVGA II reads and writes the 32-bit I/O port `BAR0 + 8`; SVGA3 uses register `SVGA_REG_IRQ_STATUS` (82).
+
+Fence value: SVGA II reads FIFO register `SVGA_FIFO_FENCE` (6); SVGA3 reads `SVGA_REG_FENCE` (69).
+
+### 6.2 FIFO memory access (SVGA II)
+
+The FIFO registers are ordinary memory shared with the host. Order matters: put a full barrier between writing command bytes and
+publishing `NEXT_CMD`, and between writing `MIN`/`MAX` and `CONFIG_DONE`. `SVGA_FIFO_BUSY` is updated with an atomic
+compare-and-exchange (section 10.2).
+
+### 6.3 Device capability reads
+
+`SVGA_REG_DEV_CAP` is a select-then-read register: write the index, read the value, under one lock.
+
+## 7. Initialization
+
+The steps follow the order of the Linux driver (`vmwgfx_drv.c` `vmw_driver_load`, `vmw_request_device`; `vmwgfx_cmd.c`,
+`vmwgfx_cmdbuf.c`, `vmwgfx_mob.c`). Steps 1 to 13 only read the device and build guest-side state; the device is switched on in
+step 14.
+
+### 7.1 Probe
+
+1. Enable PCI memory/I/O decoding and bus mastering. Map the BARs of section 4 (SVGA II: I/O BAR0, VRAM BAR1, FIFO BAR2 mapped
+   write-back; SVGA3: register BAR0 uncached, VRAM BAR2).
+2. Write `SVGA_REG_ID` = `SVGA_ID_3` (SVGA3) or `SVGA_ID_2` (SVGA II); read `SVGA_REG_ID` back. Fail unless it is `SVGA_ID_2` or
+   `SVGA_ID_3` (on SVGA3, unless it is `SVGA_ID_3`).
+3. Read `SVGA_REG_CAPABILITIES`. If bit 31 is set, read `SVGA_REG_CAP2`, else treat CAP2 as 0.
+4. Read `SVGA_REG_VRAM_SIZE`, `SVGA_REG_MEM_SIZE` (FIFO size; meaningful on SVGA II), `SVGA_REG_MAX_WIDTH` and
+   `SVGA_REG_MAX_HEIGHT`. Initial mode: width = max(`SVGA_REG_WIDTH`, 1280), height = max(`SVGA_REG_HEIGHT`, 800); if either then
+   exceeds the maximum, use 1280x800.
+5. If `SVGA_CAP_GMR2`: read `SVGA_REG_GMR_MAX_IDS`, `SVGA_REG_GMRS_MAX_PAGES` and `SVGA_REG_MEMORY_SIZE`; the memory available for
+   GMRs is `MEMORY_SIZE - VRAM_SIZE`. Without GMR2 Linux assumes 512 MiB.
+6. If `SVGA_CAP_GBOBJECTS`:
+   - memory for MOBs: `SVGA_REG_GBOBJECT_MEM_SIZE_KB` if `SVGA_CAP2_GB_MEMSIZE_2`, else `SVGA_REG_SUGGESTED_GBOBJECT_MEM_SIZE_KB`;
+     in KiB, so the page budget is value * 1024 / page size;
+   - `SVGA_REG_MAX_PRIMARY_MEM` (scan-out budget), `SVGA_REG_MOB_MAX_SIZE`, `SVGA_REG_SCREENTARGET_MAX_WIDTH/HEIGHT`;
+   - devcaps `SVGA3D_DEVCAP_MAX_TEXTURE_WIDTH` (19) and `MAX_TEXTURE_HEIGHT` (20) through `SVGA_REG_DEV_CAP`.
+   Without GBOBJECTS: `MAX_PRIMARY_MEM` = VRAM size, texture limit 8192x8192.
+7. Set the DMA mask (section 4).
+8. Pitchlock is mandatory for Linux: the device is refused unless `SVGA_CAP_DISPLAY_TOPOLOGY`, `SVGA_CAP_PITCHLOCK`, or
+   (`SVGA_CAP_EXTENDED_FIFO` and `SVGA_FIFO_CAP_PITCHLOCK` in FIFO word 4) is present. Linux reads FIFO word 4 here, before the
+   FIFO is configured in step 14, relying on the device to publish its FIFO capabilities before `CONFIG_DONE`. On SVGA3, which
+   has no FIFO, the device must offer one of the two register capabilities.
+9. If `SVGA_CAP_IRQMASK`: allocate 1 to 6 interrupt vectors, read the IRQ status and write the same value back (clears stale bits),
+   then install the handler on every vector. `SVGA_REG_IRQMASK` stays 0; flags are enabled only as they are needed (section 14).
+10. If `SVGA_CAP_GBOBJECTS`: read all devcaps (for *i* in 0..261 write `SVGA_REG_DEV_CAP` = *i* and read the value). Without it
+    the 3D capabilities are in the FIFO (7.4).
+11. Decide which guest memory objects are usable: GMRs if `SVGA_CAP_GMR` or `SVGA_CAP_GMR2`; MOBs if `SVGA_CAP_GBOBJECTS` (and
+    DMA works).
+12. Compute the shader model (only when MOBs are usable): SM 4.0 if `SVGA_CAP_DX` and devcap `DXCONTEXT` (95) != 0; SM 4.1 if also
+    `SVGA_CAP2_DX2` and devcap `SM41` (244) != 0; SM 5.0 if also `SVGA_CAP2_DX3` and devcap `SM5` (258) != 0; GL 4.3 level if
+    also devcap `GL43` (261) != 0.
+13. Pick the display back end (section 12): screen targets if MOBs are usable, else screen objects if GMRs are usable and
+    `SVGA_CAP_SCREEN_OBJECT_2` is set, else the legacy display unit.
+14. Device enable:
+    1. Save `SVGA_REG_ENABLE`, `SVGA_REG_CONFIG_DONE` and `SVGA_REG_TRACES` (restored at shutdown).
+    2. Write `SVGA_REG_ENABLE` = 3 (ENABLE | HIDE).
+    3. Write `SVGA_REG_TRACES` = 1 if the driver will have no command path at all and `SVGA_CAP_TRACES` is set, else 0. "No
+       command path" means: SVGA II without FIFO memory and without `SVGA_CAP_COMMAND_BUFFERS`/`CMD_BUFFERS_2`; SVGA3 without
+       (`COMMAND_BUFFERS` or `CMD_BUFFERS_2`) and `GBOBJECTS`.
+    4. SVGA II FIFO set-up: `min` = 4 * `SVGA_REG_MEM_REGS` if `SVGA_CAP_EXTENDED_FIFO`, else 16; raise it to at least one page
+       (4096). Write FIFO `MIN` = min, FIFO `MAX` = `SVGA_REG_MEM_SIZE`; write barrier; FIFO `NEXT_CMD` = min, `STOP` = min,
+       `BUSY` = 0; full barrier; `SVGA_REG_CONFIG_DONE` = 1. Read FIFO `MAX`, `MIN` and `CAPABILITIES` back; fail if MIN >= MAX.
+       On SVGA3 (no FIFO memory) this step is only `SVGA_REG_CONFIG_DONE` = 1. On SVGA II Linux always sets the FIFO up, even when
+       it then submits everything through command buffers.
+    5. Read the current fence (`SVGA_FIFO_FENCE` or `SVGA_REG_FENCE`) and start the software fence counter at that value.
+15. Command buffers, if `SVGA_CAP_COMMAND_BUFFERS` (Linux does not use them with only `CMD_BUFFERS_2`):
+    1. Use context 0, and context 1 as well if `SVGA_CAP_HP_CMD_QUEUE`.
+    2. Enable `SVGA_IRQFLAG_ERROR` in `SVGA_REG_IRQMASK`.
+    3. Send the device command `SVGA_DC_CMD_START_STOP_CONTEXT` {enable = 1, context = 0} on the device context (section 10.3),
+       using a small buffer whose commands follow the header in the same allocation. Linux starts and stops only context 0 this
+       way (whether context 1 needs its own start is unverified). If this fails, Linux runs without command buffers and without DX.
+    Until step 17 only such small buffers (up to 960 bytes of commands) are used.
+16. Guest-backed objects (if MOBs are usable): set up the OTables (section 9.4) with `SET_OTABLE_BASE64`.
+17. Allocate the large command-buffer pool: Linux uses 256 pages (1 MiB) of DMA-coherent memory; if that fails and the device has
+    `SVGA_CAP_DX` and MOBs, it uses a pinned MOB instead and sets `SVGA_CB_FLAG_MOB` in the headers. If neither works, Linux
+    stops using command buffers altogether and falls back to the FIFO.
+18. Allocate a one-page "dummy query" buffer holding an `SVGA3dQueryResult` {totalSize = 12, state = PENDING (0), result32 = 0xFF};
+    it gives the device somewhere to write when a context with an outstanding query is destroyed (Linux emits a
+    `WAIT_FOR_GB_QUERY`/`WAIT_FOR_QUERY` of type occlusion against it).
+19. If `SVGA_CAP2_DX2`, identify the driver: `GUEST_DRIVER_ID` = 2 (Linux), `GUEST_DRIVER_VERSION1` = kernel version
+    (major << 24 | minor << 16 | sublevel), `VERSION2` = driver version (2 << 24 | 21 << 16 | 0 for vmwgfx 2.21.0), `VERSION3` = 0,
+    then `GUEST_DRIVER_ID` = 0xFFFFFFFF (submit).
+20. Write `SVGA_REG_ENABLE` = 1 (drop HIDE). Linux does this at the end of load and again when a display unit starts scanning out
+    of VRAM.
+
+### 7.2 Shutdown
+
+Linux unload order (`vmw_driver_unload`, `vmw_release_device_early/late`, `vmw_device_fini`, `vmw_irq_uninstall`):
+
+1. Write `SVGA_REG_ENABLE` = ENABLE | HIDE (stop using VRAM for scan-out).
+2. Release the large command-buffer pool, evict and destroy every MOB, and take down the OTables (section 9.4).
+3. Stop fence processing. Wait until all command buffers have completed (Linux: up to 10 s), then stop the command buffer context
+   (`START_STOP_CONTEXT` {enable = 0, context = 0}) and remove `SVGA_IRQFLAG_ERROR` from the mask.
+4. Write `SVGA_REG_SYNC` = 1 and poll until `SVGA_REG_BUSY` reads 0 (Linux polls without a timeout).
+5. Read the fence once more, then restore the saved `SVGA_REG_CONFIG_DONE`, `SVGA_REG_ENABLE` and `SVGA_REG_TRACES` (in that
+   order). Writing `SVGA_REG_ENABLE` = 0 returns the display to VGA.
+6. Write `SVGA_REG_IRQMASK` = 0, read the IRQ status and write it back, and free the vectors.
+
+### 7.3 3D availability test
+
+- Every 3D device needs `SVGA_CAP_3D`.
+- Guest-backed device (`SVGA_CAP_GBOBJECTS`): 3D works if MOBs are usable and devcap `SVGA3D_DEVCAP_3D` (0) is non-zero.
+- Legacy device: needs `SVGA_CAP_EXTENDED_FIFO`, FIFO `MIN` > 4 * `SVGA_FIFO_3D_HWVERSION` (the register must be inside the
+  register area), and the hardware version at `SVGA_FIFO_3D_HWVERSION_REVISED` (if `SVGA_FIFO_CAP_3D_HWVERSION_REVISED`) or
+  `SVGA_FIFO_3D_HWVERSION` to be non-zero and at least `SVGA3D_HWVERSION_WS8_B1` (0x20001).
+- Linux never offers 3D on the legacy display unit.
+
+### 7.4 3D capabilities of a FIFO-only device
+
+Without `SVGA_CAP_GBOBJECTS`, the devcaps are not read through `SVGA_REG_DEV_CAP`; the device publishes them in FIFO words
+`SVGA_FIFO_3D_CAPS` .. `SVGA_FIFO_3D_CAPS_LAST` (32..287, 256 words) as a chain of records (Mesa `vmw_screen_ioctl.c`):
+
+1. A record starts with `SVGA3dFifoCapsRecordHeader` {uint32 length (in 32-bit words, header included); uint32 type}. The chain
+   ends at a record whose `length` word is 0; the next record starts `length` words after the current one.
+2. Records of type `SVGA3D_FIFO_CAPS_RECORD_DEVCAPS` (0x100) hold (length - 2) / 2 pairs {uint32 devcap index; uint32 value}.
+3. Mesa takes the record with the highest type that is between 0 and `SVGA3D_DEVCAP_MAX`, and stores each pair's value at its
+   index; indices it does not know are ignored. Devcaps not listed are absent (not zero).
+
+## 8. Firmware
+
+Not applicable: the device is implemented by the hypervisor and loads no firmware.
+
+## 9. Memory management
+
+### 9.1 Guest pointers into VRAM and GMRs
+
+`SVGAGuestPtr` is 8 bytes {gmrId, offset}. `gmrId` = `SVGA_GMR_FRAMEBUFFER` (0xFFFFFFFE) means "VRAM", `offset` a byte offset
+in VRAM; `SVGA_GMR_NULL` (0xFFFFFFFF) is no memory. Any other id selects a GMR and `offset` is a byte offset inside it.
+`SVGAGuestImage` = {SVGAGuestPtr ptr; uint32 pitch}.
+
+### 9.2 GMR2
+
+GMR ids run from 0 to `SVGA_REG_GMR_MAX_IDS` - 1. The total number of pages in all GMRs may not exceed `SVGA_REG_GMRS_MAX_PAGES`.
+
+Define and populate a GMR (`vmwgfx_gmr.c`):
+
+1. `SVGA_CMD_DEFINE_GMR2` (41) {gmrId, numPages}: create the GMR with `numPages` page slots.
+2. One or more `SVGA_CMD_REMAP_GMR2` (42) {gmrId, flags, offsetPages, numPages} followed by the page list:
+   - `flags` = `SVGA_REMAP_GMR2_PPN64` (2): `numPages` 64-bit page numbers follow (4 KiB pages: physical address >> 12);
+   - `SVGA_REMAP_GMR2_PPN32` (0): 32-bit page numbers;
+   - `SVGA_REMAP_GMR2_VIA_GMR` (1): an `SVGAGuestPtr` follows, pointing at the page list inside another GMR;
+   - `SVGA_REMAP_GMR2_SINGLE_PPN` (4): one page number follows and is used for all `numPages` slots.
+   Linux sends at most (31 * 1024) / entry size page numbers per remap command so the command stays below 32 KiB.
+3. Destroy with `SVGA_CMD_DEFINE_GMR2` {gmrId, numPages = 0}.
+
+Version-1 GMRs (`SVGA_REG_GMR_ID` + `SVGA_REG_GMR_DESCRIPTOR` with a chain of `SVGAGuestMemDescriptor` {ppn, numPages} pages, a
+zero `numPages` entry meaning "continue at page `ppn`") are not used by current drivers (unverified).
+
+### 9.3 MOBs
+
+A MOB is a byte range of guest memory, made of 4 KiB pages, named by a 32-bit id (Linux ids: below `VMWGFX_NUM_MOB` = 256 + 20000 +
+32768 + 8 = 53032, the sum of its context, shader, surface and screen target counts). The pages are described by a page table:
+
+| `ptDepth` value | Name | Meaning |
+|---|---|---|
+| 0 | `SVGA3D_MOBFMT_PT_0` | 32-bit PPNs: `base` is the only data page |
+| 1 | `SVGA3D_MOBFMT_PT_1` | 32-bit PPNs: `base` is a page of 1024 data-page numbers |
+| 2 | `SVGA3D_MOBFMT_PT_2` | 32-bit PPNs: `base` is a page of 1024 page-table page numbers |
+| 3 | `SVGA3D_MOBFMT_RANGE` | `base` is the first page of a physically contiguous range |
+| 4 | `SVGA3D_MOBFMT_PT64_0` | 64-bit PPNs: `base` is the only data page |
+| 5 | `SVGA3D_MOBFMT_PT64_1` | 64-bit PPNs: `base` is a page of 512 data-page numbers |
+| 6 | `SVGA3D_MOBFMT_PT64_2` | 64-bit PPNs: `base` is a page of 512 page-table page numbers |
+| 7 | `SVGA3D_MOBFMT_EMPTY` | no pages (unverified usage) |
+| 0xFFFFFFFF | `SVGA3D_MOBFMT_INVALID` | used to unbind OTables |
+
+Building the page table (`vmwgfx_mob.c`). Linux on 64-bit guests always uses the `PT64` formats below; 32-bit guests use the same
+algorithm with `PT_0`/`PT_1`/`PT_2`, 4-byte entries and 1024 entries per page. `RANGE` and `EMPTY` are never used by Linux.
+
+1. If the object is one page, use depth `PT64_0` and `base` = its PPN.
+2. Otherwise, level 1: write the PPN of every data page, in order, as 8-byte little-endian entries into page-table pages (512 per
+   page). If that produced one page, its PPN is `base`, depth `PT64_1`.
+3. Otherwise build level 2 the same way over the level-1 pages; the single level-2 page is `base`, depth `PT64_2`. With 4 KiB pages
+   a `PT64_2` MOB covers at most 512 * 512 pages = 1 GiB; deeper tables do not exist.
+4. Page-table pages needed: start with `size` = pages * 4096; while `size` > 4096: `size` = ceil(`size` / 4096) * 8, add
+   ceil(`size` / 4096) pages.
+
+Commands:
+
+- `SVGA_3D_CMD_DEFINE_GB_MOB64` (1135) {mobid, ptDepth, base (PPN of the root, 64-bit), sizeInBytes}. Linux sends this form on
+  32-bit guests too, with a `PT_*` depth. `sizeInBytes` is the number of data pages * 4096. Before defining the MOB, Linux waits
+  for the page-table pages to be written (it fences their buffer).
+- `SVGA_3D_CMD_DESTROY_GB_MOB` (1094) {mobid}.
+- `DEFINE_GB_MOB` (1093, 32-bit base), `REDEFINE_GB_MOB64` (1136) and `UPDATE_GB_MOB_MAPPING` (1096) exist but are not used by
+  Linux (unverified semantics).
+
+The guest must not free or reuse a MOB's pages, or its page-table pages, until the destroy command has executed (wait for a fence
+after it). One MOB is bounded by `SVGA_REG_MOB_MAX_SIZE`. Linux treats the guest-backed memory size read in 7.1 step 6 as a soft
+budget: when it is exceeded, Linux doubles its own limit (up to half of guest RAM) and goes on, logging a warning to the host, so
+the device evidently accepts more MOB memory than it suggests (unverified as a device guarantee).
+
+### 9.4 Object tables
+
+Each OTable is a MOB-like region set with `SVGA_3D_CMD_SET_OTABLE_BASE64` (1115) {type, baseAddress (root PPN), sizeInBytes,
+validSizeInBytes, ptDepth}. Linux sizes them for its object counts:
+
+| Type | Value | Entry (bytes) | Linux entries | Present |
+|---|---|---|---|---|
+| `SVGA_OTABLE_MOB` | 0 | 16 | 53032 | always |
+| `SVGA_OTABLE_SURFACE` | 1 | 64 | 32768 | always |
+| `SVGA_OTABLE_CONTEXT` | 2 | 8 | 256 | always |
+| `SVGA_OTABLE_SHADER` | 3 | 16 | 20000 | always |
+| `SVGA_OTABLE_SCREENTARGET` | 4 | 64 | 8 | always |
+| `SVGA_OTABLE_DXCONTEXT` | 5 | 8 | 256 | only with SM 4.0 or later (7.1 step 12) |
+
+Set-up sequence:
+
+1. Round each table's size up to a page; place them back to back in one zeroed, pinned buffer.
+2. For each table: if it fits in one page, depth `PT64_0` and `base` = that page's PPN; otherwise build a page table as in 9.3 and
+   use the resulting `PT64_1` depth. A table that would need depth 2 is a fatal error in Linux, whose comment says the device does
+   not support it; `SVGA_CAP2_OTABLE_PTDEPTH_2` presumably lifts that restriction (unverified). With Linux's sizes the largest
+   table (MOB, 53032 * 16 bytes = 208 pages) needs one page-table page.
+3. Send `SET_OTABLE_BASE64` {type, root PPN, size in bytes, validSizeInBytes = 0, depth}.
+
+Take-down (before unload or hibernation), for each table: send `SET_OTABLE_BASE` (1091) {type, baseAddress = 0,
+sizeInBytes = 0, validSizeInBytes = 0, ptDepth = `SVGA3D_MOBFMT_INVALID`}, then fence the table's buffer and free its page table
+only after that fence. Linux never sends `READBACK_OTABLE` (1092); its command checker rejects it, and objects that must survive are
+read back one by one (contexts, surfaces) before the tables are dropped. Entry layouts are in
+[Svga.Structures.md](Svga.Structures.md) section 2; the guest never interprets them.
+
+`GROW_OTABLE` (1236) with `SVGA_CAP2_GROW_OTABLE` lets a table be enlarged in place (unverified; not used by Linux).
+
+### 9.5 Surface backing layout
+
+A guest-backed surface's MOB holds its image data in a fixed serialized layout (`vmw_surface_cache.h`, Mesa `svga_surfacedefs.h`):
+
+1. For each format, take the block size (bw x bh x bd pixels), `bytesPerBlock` and `pitchBytesPerBlock` from
+   [Svga.SurfaceFormats.md](Svga.SurfaceFormats.md).
+2. Mip level *m* of a W x H x D surface has size max(W >> m, 1) x max(H >> m, 1) x max(D >> m, 1).
+3. In blocks: bw' = ceil(w / bw), bh' = ceil(h / bh), bd' = ceil(d / bd).
+4. Row pitch = bw' * `pitchBytesPerBlock`; image (one mip) size = bh' * pitch * bd'. The two planar formats (`NV12` = 44 and
+   `YV12` = 121, block descriptor with `SVGA3DBLOCKDESC_PLANAR_YUV`) use 2x2 blocks of 6 bytes (four luma bytes and two chroma
+   bytes) with `pitchBytesPerBlock` = 2, the luma row: their image size is bw' * bh' * bd' * `bytesPerBlock` instead.
+5. A mip chain is the sum of the mip images for levels 0..numMipLevels-1.
+6. Layers = `arraySize` if it is non-zero, else 6 if `SVGA3D_SURFACE_CUBEMAP` is set, else 1. For a cube-map array the guest
+   already passes `arraySize` = 6 * number of cubes (Mesa and Linux both do), so no extra factor of 6 is applied.
+7. Total = mip-chain size * layers, multiplied by `multisampleCount` only when `SVGA3D_SURFACE_MULTISAMPLE` is set and the count
+   is above 1.
+8. Offset of (layer *l*, mip *m*) = mip-chain size * *l* + sum of mip images 0..*m*-1.
+9. Surfaces with `SVGA3D_SURFACE_BIND_STREAM_OUTPUT` reserve an extra `SVGA3dDXSOState` (16 bytes) at the end of the backing.
+
+Cube faces are in the order +X, -X, +Y, -Y, +Z, -Z (`SVGA3D_CUBEFACE_POSX` = 0 .. `NEGZ` = 5).
+
+## 10. Command submission
+
+### 10.1 Command encoding
+
+A command stream is a sequence of 32-bit little-endian words, no padding between commands:
+
+- **2D commands** (ids below `SVGA_CMD_MAX` = 47): the id word, then a fixed body (no length), then any variable data defined by
+  the command. Full list in [Svga.Commands.md](Svga.Commands.md) section 1.
+- **3D commands** (ids 1040..1291; the last defined id is `SVGA_3D_CMD_DX_STAGING_BUFFER_COPY` = 1291 in both header sets, while
+  `SVGA_3D_CMD_MAX` is 1304 in Mesa and 1303 in Linux): `SVGA3dCmdHeader` {id, size}, then `size` bytes (body plus trailing
+  arrays). Size is a multiple of 4. Full list with body layouts in [Svga.Commands.md](Svga.Commands.md) section 2.
+- How to tell them apart: a first word below `SVGA_CMD_MAX` (47) is a 2D command, anything else is the id of a 3D header.
+- Limits: a 3D body may not exceed `SVGA_CMD_MAX_DATASIZE` = 256 KiB (Linux rejects larger ones), and a single command in a
+  command buffer may not exceed `SVGA_CB_MAX_COMMAND_SIZE` = 32 KiB.
+
+The kernel needs the size of each command to walk a stream: 3D = 8 + header.size; 2D = 4 + fixed body + variable part (the
+variable part of `DEFINE_ALPHA_CURSOR` is width * height * 4, of `REMAP_GMR2` the page list, of `ESCAPE` `size` bytes, of
+`DEFINE_CURSOR` the two masks).
+
+### 10.2 The FIFO (SVGA II)
+
+The ring is FIFO memory bytes [MIN, MAX). The guest owns `NEXT_CMD`; the device owns `STOP`. Empty when `NEXT_CMD` == `STOP`. The
+guest may write the bytes from `NEXT_CMD` up to, but not including, `STOP` (wrapping at MAX to MIN), and must always leave at least
+one free dword so that full and empty differ.
+
+All offsets below are byte offsets into FIFO memory; `max`, `min`, `next` (= `NEXT_CMD`) and `stop` (= `STOP`) are read from the
+FIFO registers. Space check (`vmwgfx_cmd.c`), meaningful when next >= stop: the ring is too full for `bytes` when
+(max - next) + (stop - min) <= bytes.
+
+Reserving a command of `bytes` bytes (Linux `vmw_local_fifo_reserve`, one writer at a time):
+
+1. Refuse it if bytes >= max - min (it can never fit).
+2. Loop, re-reading `stop` each time:
+   - next >= stop: if next + bytes < max, or next + bytes == max and stop > min, it fits in place; else if the space check says full,
+     wait (below) and retry; else it fits only in two pieces, so use a bounce buffer.
+   - next < stop: if next + bytes < stop it fits in place, else wait and retry.
+3. "Fits in place" may be used directly only with `SVGA_FIFO_CAP_RESERVE` (then write FIFO `RESERVED` = bytes and let the caller
+   write at `next`) or for a single dword; otherwise the command is built in a bounce buffer anyway.
+4. Waiting: ping the device with reason `SVGA_SYNC_FIFOFULL` (2) (ping below); with `SVGA_CAP_IRQMASK`, enable
+   `SVGA_IRQFLAG_FIFO_PROGRESS` and sleep until the space check passes; without it, re-check once per scheduler tick. Linux gives
+   up after 3 seconds and reports a device lock-up.
+
+Committing (Linux `vmw_local_fifo_commit`; `bytes` must be a multiple of 4 and not more than reserved):
+
+1. If a bounce buffer was used:
+   - with `SVGA_FIFO_CAP_RESERVE`: write `RESERVED` = bytes, full barrier, copy the bytes to `next`, splitting at `max` and
+     continuing at `min`;
+   - without it: copy one dword at a time; after each dword advance a running offset by 4 (from `max` back to `min`), full
+     barrier, write `NEXT_CMD` = offset, full barrier. The device never sees a partly written command.
+2. If a bounce buffer was used or `SVGA_FIFO_CAP_RESERVE` is set: new = next + bytes; if new >= max, new -= max - min; full
+   barrier; write `NEXT_CMD` = new. (A device without RESERVE gets each dword published as it is written, and the final store
+   writes the same value again.)
+3. With `SVGA_FIFO_CAP_RESERVE`, write `RESERVED` = 0. Full barrier.
+4. Ping with reason `SVGA_SYNC_GENERIC` (1).
+
+Ping: atomically compare-and-exchange FIFO `BUSY` from 0 to 1; only if it was 0, write `SVGA_REG_SYNC` = reason. If `BUSY` was
+already 1 the device is awake and will see the new commands.
+
+Linux never takes the remaining path (in place, single dword, no RESERVE) in a way that advances `NEXT_CMD`; a driver should
+treat it like the bounce-buffer case and publish `NEXT_CMD` after the write.
+
+Waiting for idle without fences: write `SVGA_REG_SYNC` = 1, then poll `SVGA_REG_BUSY` until it reads 0.
+
+### 10.3 Command buffers
+
+Buffer layout: an `SVGACBHeader` (64 bytes, 64-byte aligned, physically contiguous) and a command area.
+
+| Offset | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 4 | status | written by the device: `SVGA_CB_STATUS_*` |
+| 4 | 4 | errorOffset | written by the device: byte offset of the failing command |
+| 8 | 8 | id | guest cookie, opaque to the device (Linux writes a running counter on each submission) |
+| 16 | 4 | flags | `SVGA_CB_FLAG_NO_IRQ` 1, `SVGA_CB_FLAG_DX_CONTEXT` 2, `SVGA_CB_FLAG_MOB` 4 |
+| 20 | 4 | length | bytes of commands |
+| 24 | 8 | ptr.pa | physical address of the commands, or with `FLAG_MOB`: ptr.mob.mobid (24) and ptr.mob.mobOffset (28) |
+| 32 | 4 | offset | bytes already executed (the device resumes from here; 0 for a new buffer) |
+| 36 | 4 | dxContext | DX context id the commands run in, valid with `SVGA_CB_FLAG_DX_CONTEXT` |
+| 40 | 24 | mustBeZero[6] | 0 |
+
+Status values: NONE 0 (in flight), COMPLETED 1, QUEUE_FULL 2, COMMAND_ERROR 3, CB_HEADER_ERROR 4, PREEMPTED 5, SUBMISSION_ERROR 6,
+PARTIAL_COMPLETE 7.
+
+Submission (`vmwgfx_cmdbuf.c`):
+
+1. Fill the header: status = NONE, length, ptr, offset = 0, flags (`DX_CONTEXT` + dxContext when the stream is DX-context-relative;
+   Linux keeps `NO_IRQ` clear so completion interrupts arrive).
+2. Write `SVGA_REG_COMMAND_HIGH` = upper 32 bits of the header's physical address.
+3. Write `SVGA_REG_COMMAND_LOW` = lower 32 bits | context number.
+4. Read `status`. If it is `QUEUE_FULL`, the buffer was not accepted: set it back to NONE, keep it and resubmit after a completion.
+   The device accepts at most `SVGA_CB_MAX_QUEUED_PER_CONTEXT` = 32 buffers per context; Linux keeps at most 31 in flight per
+   context and so never expects `QUEUE_FULL`.
+5. Completion: when a buffer finishes, the device writes `status` and raises `SVGA_IRQFLAG_COMMAND_BUFFER` (unless `NO_IRQ`).
+   Buffers of one context complete in submission order, so the guest scans its in-flight list from the oldest and stops at the
+   first with status NONE. Per status: `COMPLETED` frees the buffer; `COMMAND_ERROR` starts the recovery below; `PREEMPTED` moves
+   it to a preempted list (status reset to NONE) for resubmission; `CB_HEADER_ERROR` and unknown values free it (its commands are
+   lost).
+
+Small buffers: Linux carries up to 960 bytes of commands directly after the header (1024 - 64), in the same allocation; larger ones
+point to a separate pool area. The 2D and 3D command sets may be mixed in one buffer.
+
+Device context (context 0x3F): commands in a buffer submitted to context 0x3F are device-control commands, executed synchronously
+during the `COMMAND_LOW` write; the status is valid as soon as the write returns. Each is a 32-bit id followed by its body:
+
+| Id | Name | Body |
+|---|---|---|
+| 0 | `SVGA_DC_CMD_NOP` | none |
+| 1 | `SVGA_DC_CMD_START_STOP_CONTEXT` | {uint32 enable; SVGACBContext context} |
+| 2 | `SVGA_DC_CMD_PREEMPT` | {SVGACBContext context; uint32 ignoreIDZero} |
+| 3 | `SVGA_DC_CMD_START_QUEUE` | {SVGACBContext context} (unverified semantics) |
+| 4 | `SVGA_DC_CMD_ASYNC_STOP_QUEUE` | {SVGACBContext context} (unverified semantics) |
+| 5 | `SVGA_DC_CMD_EMPTY_CONTEXT_QUEUE` | {SVGACBContext context} (unverified semantics) |
+
+A context must be started (`START_STOP_CONTEXT` enable = 1) before buffers submitted to it run, and is stopped with enable = 0.
+`PREEMPT` makes the device stop the context and mark every not-yet-finished buffer `PREEMPTED` (the running one with its `offset`
+updated) so the guest can resubmit them.
+
+Error recovery (status `COMMAND_ERROR`; the device stops the context):
+
+1. Set the buffer's status back to NONE. Read `errorOffset`; the failing command starts there. Compute its size (10.1; Linux
+   knows only the 3D header and the four 2D commands `UPDATE`, `DEFINE_GMRFB`, `BLIT_GMRFB_TO_SCREEN` and
+   `BLIT_SCREEN_TO_GMRFB`).
+2. Make the buffer resume after it: with *n* = errorOffset + command size, add *n* to `ptr.pa` (or to `ptr.mob.mobOffset` for MOB
+   buffers), subtract *n* from `length`, set errorOffset = 0 and offset = 0. If *n* >= length, or the size is unknown, drop the
+   buffer instead and remember that a fence may have been lost.
+3. Block new submissions on all contexts and send `PREEMPT` {context = 0, ignoreIDZero = 0} on the device context, so the buffers
+   queued behind the failed one come back as `PREEMPTED`.
+4. Per context, put the trimmed buffer first, then the preempted ones in their original order, ahead of anything not yet sent, and
+   submit again.
+5. Send `START_STOP_CONTEXT` {enable = 1, context = 0} to restart. (Linux preempts and restarts only context 0, also when it uses
+   context 1; whether context 1 stops on an error is unverified.)
+6. If a buffer was dropped, emit a new fence, since a fence in the dropped commands may have been lost.
+
+Interrupt use: Linux enables `SVGA_IRQFLAG_COMMAND_BUFFER` only while buffers are outstanding, and after enabling it scans the
+status words again to close the race with a completion that happened before the mask write.
+
+### 10.4 Fences
+
+- Emit `SVGA_CMD_FENCE` (30) {fence} with a non-zero 32-bit sequence number. When the device has executed everything before it, it
+  stores `fence` in `SVGA_FIFO_FENCE` (SVGA II) or `SVGA_REG_FENCE` (SVGA3) and raises `SVGA_IRQFLAG_ANY_FENCE`.
+- Fences are available when the device has command buffers, `CMD_BUFFERS_2`, or `SVGA_FIFO_CAP_FENCE`. Without them, emit nothing and
+  use "FIFO idle" (`SVGA_FIFO_BUSY` == 0 after a sync) as the only completion point.
+- Sequence numbers wrap; skip 0. Linux's interrupt path treats fence *s* as passed when (last_read - *s*) < 2^24 in unsigned
+  32-bit arithmetic, and its fence manager uses 2^31 for the same test; keeping fewer than 2^24 fences outstanding satisfies both.
+- Without fence support Linux emits no `SVGA_CMD_FENCE`; it keeps its own counter, waits with `SYNC`/`BUSY`, and writes the counter
+  into FIFO `SVGA_FIFO_FENCE` itself once the FIFO is idle.
+- Fence goal (`SVGA_IRQFLAG_FENCE_GOAL` with FIFO register `SVGA_FIFO_FENCE_GOAL`, or `SVGA_IRQFLAG_REG_FENCE_GOAL` with
+  `SVGA_REG_FENCE_GOAL` when `SVGA_CAP2_EXTRA_REGS`) interrupts only when a chosen fence is reached, instead of on every fence.
+  Linux enables the flag but never writes the goal register (unverified semantics; section 19).
+- `SVGA_3D_CMD_GB_MOB_FENCE` (1133) {uint32 value; mobid; mobOffset} and `SVGA_3D_CMD_DX_MOB_FENCE_64` (1216) {uint64 value; mobId;
+  mobOffset} write a value into a MOB instead of the fence register (not used by Linux or Mesa; semantics unverified).
+- Mesa's headers alone also define `SVGA3dCmdDXMobFenceWithFlags` (20 bytes: uint64 value at 0, mobId at 8, mobOffset at 12,
+  flags at 16), `SVGA_MOB_FENCE_FLAG_IRQ` (1 << 0) and `SVGA_IRQFLAG_MOB_FENCE` (1 << 6), but no command id for it, so it cannot be
+  sent (unverified; section 19).
+
+### 10.5 Contexts
+
+Legacy (host-backed) contexts: `SVGA_3D_CMD_CONTEXT_DEFINE` (1045) {cid}, `CONTEXT_DESTROY` (1046). Ids are chosen by the guest
+(below `SVGA3D_HB_MAX_CONTEXT_IDS` = 256 for host-backed).
+
+Guest-backed contexts (`vmwgfx_context.c`):
+
+1. `SVGA_3D_CMD_DEFINE_GB_CONTEXT` (1107) {cid}.
+2. Allocate a backing MOB of `sizeof(SVGAGBContextData)` = 16384 bytes.
+3. `BIND_GB_CONTEXT` (1109) {cid, mobid, validContents = 0 the first time, 1 when the MOB holds previously read-back state}.
+4. Before evicting the backing: `READBACK_GB_CONTEXT` (1110) {cid}, then `BIND_GB_CONTEXT` {cid, `SVGA3D_INVALID_ID`, 0}.
+5. `DESTROY_GB_CONTEXT` (1108) {cid}.
+
+DX contexts: the same with `DX_DEFINE_CONTEXT` (1143), `DX_BIND_CONTEXT` (1145), `DX_READBACK_CONTEXT` (1146), `DX_DESTROY_CONTEXT`
+(1144); backing `sizeof(SVGADXContextMobFormat)` = 8192 bytes. Commands for a DX context are sent in command buffers with
+`SVGA_CB_FLAG_DX_CONTEXT` and `dxContext` = cid in the header: DX command bodies do not name the context (the pre-DX command
+bodies carry `cid` themselves).
+
+Each DX context owns 12 context object tables (COTables): RTVIEW 0, DSVIEW 1, SRVIEW 2, ELEMENTLAYOUT 3, BLENDSTATE 4,
+DEPTHSTENCIL 5, RASTERIZERSTATE 6, SAMPLER 7, STREAMOUTPUT 8, DXQUERY 9, DXSHADER 10, UAVIEW 11 (UAVIEW requires SM 5). Entry sizes
+are in [Svga.Structures.md](Svga.Structures.md) section 3 (32 bytes for views, 1024 for element layouts, 2048 for stream output).
+Ids in one COTable are below `SVGA_COTABLE_MAX_IDS` = 65533.
+
+COTable management (`vmwgfx_cotable.c`):
+
+1. Initial size: one page, but at least enough for the first few entries (Linux: element layouts and blend states start with
+   PAGE_SIZE / entry size + 1 entries, so two pages for the 1024-byte layouts).
+2. Bind: `DX_SET_COTABLE` (1207) {cid, type, mobid, validSizeInBytes}.
+3. When a define command uses an id beyond the current size, grow: `DX_READBACK_COTABLE` (1208) {cid, type}, fence, copy the old
+   contents into a larger MOB (Linux doubles), then `DX_SET_COTABLE` with the new MOB and the old valid size.
+4. When the context is unbound, read back and unbind (`DX_SET_COTABLE` with mobid `SVGA3D_INVALID_ID`) in this order: RTVIEW,
+   DSVIEW, SRVIEW, DXSHADER, ELEMENTLAYOUT, BLENDSTATE, DEPTHSTENCIL, RASTERIZERSTATE, SAMPLER, STREAMOUTPUT, DXQUERY, UAVIEW.
+   Views go first because other tables do not refer to them (unverified rationale).
+
+`DX_GROW_COTABLE` (1237) and `DX_COPY_COTABLE_INTO_MOB` (1265, with `SVGA_CAP2_COTABLE_COPY`) do the grow on the device side (unverified;
+not used by Linux).
+
+## 11. Rendering and compute state
+
+### 11.1 Surfaces
+
+Host-backed (legacy): `SURFACE_DEFINE` (1040) or `SURFACE_DEFINE_V2` (1070) {sid, surfaceFlags, format, face[6].numMipLevels,
+[multisampleCount, autogenFilter]}, followed by one `SVGA3dSize` per mip level of each face; data moves with `SURFACE_DMA` (1044)
+{guest image (GMR pointer + pitch), host image (sid, face, mipmap), transfer (1 write host VRAM, 2 read host VRAM)} + copy boxes +
+`SVGA3dCmdSurfaceDMASuffix` {suffixSize = 12, maximumOffset (bytes the guest buffer may be read/written), flags (discard,
+unsynchronized)}.
+
+Guest-backed: the define command picks the newest variant the features require (`vmwgfx_surface.c`):
+
+| Command | Id | Adds | Used when |
+|---|---|---|---|
+| `DEFINE_GB_SURFACE` | 1097 | sid, 32-bit flags, format, numMipLevels, multisampleCount, autogenFilter, size | arraySize = 0 |
+| `DEFINE_GB_SURFACE_V2` | 1134 | arraySize | arraySize > 0, SM 4.0 |
+| `DEFINE_GB_SURFACE_V3` | 1239 | 64-bit flags, multisamplePattern, qualityLevel | arraySize > 0, SM 4.1 |
+| `DEFINE_GB_SURFACE_V4` | 1267 | bufferByteStride | arraySize > 0, SM 5 |
+
+Linux sends V1 whenever arraySize is 0, whatever the shader model, so a plain 2D surface never carries 64-bit flags, a sample
+pattern or a buffer stride. It refuses arraySize > 0 without SM 4 and arrays above `SVGA3D_SM4_MAX_SURFACE_ARRAYSIZE` (512) or, with
+SM 5, `SVGA3D_SM5_MAX_SURFACE_ARRAYSIZE` (2048); it refuses upper flag bits, multisampling, a sample pattern or a quality level
+without SM 4.1, and a buffer stride without SM 5.
+
+Then:
+
+1. Allocate a MOB of the backing size (9.5) and `BIND_GB_SURFACE` (1099) {sid, mobid}.
+2. If the guest wrote data into the MOB, `UPDATE_GB_SURFACE` (1102) {sid} (whole surface) or `UPDATE_GB_IMAGE` (1101) {image, box}
+   tells the device to load it. Linux does this when its dirty tracking says the backing changed.
+3. Before the guest reads the MOB, `READBACK_GB_SURFACE` (1104) or `READBACK_GB_IMAGE` (1103)/`_PARTIAL`, then wait for a fence.
+4. To evict the backing: `READBACK_GB_SURFACE` (if the content matters) or `INVALIDATE_GB_SURFACE` (1106), then `BIND_GB_SURFACE`
+   {sid, `SVGA3D_INVALID_ID`}.
+5. `DESTROY_GB_SURFACE` (1098) {sid}.
+
+Surface flags (64-bit, [Svga.Enums.md](Svga.Enums.md)) include `CUBEMAP` 0x1, `HINT_*` usage hints, `SCREENTARGET` 0x10000 (the
+surface may be bound to a screen target; Linux sets it only on scan-out surfaces when the screen-target back end is active and the
+size is within `SCREENTARGET_MAX_WIDTH/HEIGHT`), and DX bind flags
+`BIND_VERTEX_BUFFER` 0x100000 .. `BIND_UAVIEW` 0x200000000.
+
+Buffers are surfaces of format `SVGA3D_BUFFER` (height 1, depth 1, width in bytes).
+
+### 11.2 Legacy and guest-backed (pre-DX) 3D state
+
+Direct3D 9 style, all commands carrying the context id:
+
+- Render state: `SETRENDERSTATE` (1049) {cid} + `SVGA3dRenderState` {stateName, uint32 or float value}[].
+- Texture stage state: `SETTEXTURESTATE` (1051) {cid} + `SVGA3dTextureState` {stage, name, value}[]; `SVGA3D_TS_BIND_TEXTURE` binds
+  a surface id.
+- Render targets: `SETRENDERTARGET` (1050) {cid, type (color0..7, depth, stencil), target (sid, face, mipmap)}.
+- Transform (1047), Z range (1048), material (1052), light data and enable (1053, 1054), viewport (1055), clip plane (1056),
+  scissor (1064): fixed-function state of the D3D9 model.
+- Shaders: SM 2.0/3.0 token streams starting with a version token `0xFFFE0300` (VS 3.0) or `0xFFFF0300` (PS 3.0) and ending with the
+  END token `0x0000FFFF` ([Svga.ShaderTokens.md](Svga.ShaderTokens.md) section 1).
+  - Host-backed: `SHADER_DEFINE` (1059) {cid, shid, type, bytecode...}, `SET_SHADER` (1061) {cid, type, shid}.
+  - Guest-backed: `DEFINE_GB_SHADER` (1112) {shid, type (1 VS, 2 PS), sizeInBytes}, then put the bytecode in a MOB and
+    `BIND_GB_SHADER` (1114) {shid, mobid, offsetInBytes}; `SET_SHADER` selects it per context.
+  - Constants: `SET_SHADER_CONST` (1062) {cid, reg, type, values[4]} (more registers may follow, 16 bytes each), or for guest-backed
+    contexts `SET_GB_SHADERCONSTS_INLINE` (1130) {cid, regStart, shaderType, constType} + 16 bytes per register.
+- Vertex input: `DRAW_PRIMITIVES` (1063) {cid, numVertexDecls, numRanges} + `SVGA3dVertexDecl`[numVertexDecls] (identity, array =
+  GMR pointer + stride) + `SVGA3dPrimitiveRange`[numRanges] (primitive type, count, index array, bias) + optional
+  `SVGA3dVertexDivisor`[numVertexDecls] for instancing. In guest-backed mode the vertex/index arrays are surfaces: their `surfaceId`
+  is put where the GMR id would be (unverified; Mesa's vgpu9 path does this through relocations). Newer path:
+  `SET_VERTEX_STREAMS` (1138), `SET_VERTEX_DECLS` (1139), `SET_VERTEX_DIVISORS` (1140), `DRAW` (1141) and `DRAW_INDEXED` (1142)
+  (unverified; not emitted by Mesa).
+- Clears: `CLEAR` (1057) {cid, flags (color 1, depth 2, stencil 4), color, depth, stencil} + rectangles.
+- Queries: guest-backed `BEGIN_GB_QUERY` (1116) {cid, type}, `END_GB_QUERY` (1117) {cid, type, mobid, offset},
+  `WAIT_FOR_GB_QUERY` (1118) {cid, type, mobid, offset}: the device writes an `SVGA3dQueryResult` {totalSize, state, result32} at
+  `offset` in the MOB; `state` goes from PENDING (0) to SUCCEEDED (1) or FAILED (2). Host-backed versions use a guest pointer.
+
+### 11.3 DX (VGPU10) state
+
+DX state follows the Direct3D 10/11 object model; objects are COTable entries identified by small integers chosen by the guest.
+Commands are listed with their bodies in [Svga.Commands.md](Svga.Commands.md) (ids from 1143 up; the DX block 1143..1227 is
+followed by later additions interleaved with non-DX commands). The main groups:
+
+- **Views**: `DX_DEFINE_SHADERRESOURCE_VIEW`, `DX_DEFINE_RENDERTARGET_VIEW`, `DX_DEFINE_DEPTHSTENCIL_VIEW(_V2)`,
+  `DX_DEFINE_UA_VIEW` each {view id, sid, format, resource dimension, description union}; matching destroy commands.
+- **State objects**: element layout (`SVGA3dInputElementDesc`[]), blend (`SVGA3dDXBlendStatePerRT`[8] + alpha-to-coverage,
+  independent blend, logic op), depth-stencil, rasterizer (`_V2` adds forced sample count), sampler, stream output
+  (`DX_DEFINE_STREAMOUTPUT` with inline declarations, or `_WITH_MOB` + `DX_BIND_STREAMOUTPUT` {soid, mobid, offset, size} when the
+  declarations live in a MOB).
+- **Binding**: `DX_SET_SHADER_RESOURCES` {startView, type} + ids, `DX_SET_SAMPLERS`, `DX_SET_RENDERTARGETS` {depthStencilViewId} +
+  colour view ids, `DX_SET_VERTEX_BUFFERS` {startBuffer} + {sid, stride, offset}[], `DX_SET_INDEX_BUFFER` {sid, format, offset},
+  `DX_SET_SINGLE_CONSTANT_BUFFER` {slot, type, sid, offsetInBytes, sizeInBytes}, `DX_SET_VIEWPORTS`, `DX_SET_SCISSORRECTS`,
+  `DX_SET_BLEND_STATE`, `DX_SET_DEPTHSTENCIL_STATE`, `DX_SET_RASTERIZER_STATE`, `DX_SET_TOPOLOGY`, `DX_SET_INPUT_LAYOUT`,
+  `DX_SET_SOTARGETS`, `DX_SET_UA_VIEWS`, `DX_SET_CS_UA_VIEWS`, `DX_SET_PREDICATION`.
+  Variants `..._OFFSET_AND_SIZE`, `..._V2` and `DX_SET_*_CONSTANT_BUFFER_OFFSET` change only the offsets of already bound buffers.
+- **Draws and dispatch**: `DX_DRAW`, `DX_DRAW_INDEXED`, `DX_DRAW_INSTANCED`, `DX_DRAW_INDEXED_INSTANCED`, `DX_DRAW_AUTO`,
+  `DX_DRAW_INSTANCED_INDIRECT`, `DX_DRAW_INDEXED_INSTANCED_INDIRECT` {argsBufferSid, byteOffsetForArgs}, `DX_DISPATCH`
+  {threadGroupCountX/Y/Z}, `DX_DISPATCH_INDIRECT`.
+- **Clears and copies**: `DX_CLEAR_RENDERTARGET_VIEW`, `DX_CLEAR_DEPTHSTENCIL_VIEW`, `DX_CLEAR_UA_VIEW_UINT/FLOAT`,
+  `DX_PRED_COPY_REGION`, `DX_PRED_COPY`, `DX_BUFFER_COPY`, `DX_RESOLVE_COPY`, `DX_GENMIPS`, `INTRA_SURFACE_COPY` (1238, with
+  `SVGA_CAP2_INTRA_SURFACE_COPY`), `SURFACE_COPY`, `SURFACE_STRETCHBLT_NON_MS_TO_MS`.
+- **Data transfer**: `DX_UPDATE_SUBRESOURCE`, `DX_READBACK_SUBRESOURCE`, `DX_INVALIDATE_SUBRESOURCE` {sid, subResource} work on the
+  bound backing MOB; subresource = mip + array slice * numMipLevels.
+- **Queries**: `DX_DEFINE_QUERY` {queryId, type, flags}, `DX_BIND_QUERY` {queryId, mobid}, `DX_SET_QUERY_OFFSET` {queryId,
+  mobOffset}, `DX_BEGIN_QUERY`, `DX_END_QUERY`, `DX_READBACK_QUERY`, `DX_DESTROY_QUERY`. The result goes to the MOB at the offset:
+  a 4-byte `SVGA3dQueryState` followed by the type's result structure ([Svga.Structures.md](Svga.Structures.md) section 5). Mesa
+  packs all queries of a context into one 4 KiB-aligned MOB, each slot `align(resultLen + 4, 8)` bytes, and initialises each
+  state word to NEW (3) before use.
+
+### 11.4 DX shaders
+
+1. Compile to the VGPU10 token stream: the DXBC instruction stream without the DXBC container. Word 0 is the program token
+   (minor version bits 3..0, major 7..4, program type 31..16: 0 PS, 1 VS, 2 GS, 3 HS, 4 DS, 5 CS); word 1 is the total length in
+   words; then declarations and instructions ([Svga.ShaderTokens.md](Svga.ShaderTokens.md) section 2). VMware adds its own
+   opcodes (`VGPU10_OPCODE_VMWARE`) on top of the D3D opcode numbers.
+2. Build the signature blob that follows the code in the same MOB: `SVGA3dDXShaderSignatureHeader` {headerVersion = 0x08A92D12,
+   numInputSignatures, numOutputSignatures, numPatchConstantSignatures} (16 bytes), then the input, output and patch-constant
+   entries, each `SVGA3dDXShaderSignatureEntry` {registerIndex, semanticName (`SVGADX_SIGNATURE_SEMANTIC_NAME_*`, 0..22),
+   mask, componentType (0 unknown, 1 uint32, 2 int32, 3 float), minPrecision (0)} (20 bytes) (Mesa `svga_tgsi_vgpu10.c`).
+3. `DX_DEFINE_SHADER` (1201) {shaderId, type (`SVGA3D_SHADERTYPE_VS` 1, PS 2, GS 3, HS 4, DS 5, CS 6), sizeInBytes = code bytes +
+   signature bytes}.
+4. Write code, then the signature, into a MOB; `DX_BIND_SHADER` (1203) {cid, shid, mobid, offsetInBytes}. Mesa emits steps 3 and
+   4 back to back in one command reservation.
+5. `DX_SET_SHADER` (1150) {shaderId, type} selects it for the context; `DX_DESTROY_SHADER` (1202) frees it.
+
+### 11.5 Formats and capabilities
+
+[Svga.SurfaceFormats.md](Svga.SurfaceFormats.md) lists all 154 formats. Which formats a device supports, and for what, is
+reported by devcaps: `SVGA3D_DEVCAP_SURFACEFMT_*` (pre-DX, `SVGA3DFORMAT_OP_*` bits) and `SVGA3D_DEVCAP_DXFMT_*` (DX,
+`SVGA3D_DXFMT_*` bits: SUPPORTED 0x1, SHADER_SAMPLE 0x2, COLOR_RENDERTARGET 0x4, DEPTH_RENDERTARGET 0x8, BLENDABLE 0x10, MIPS 0x20,
+ARRAY 0x40, VOLUME 0x80, DX_VERTEX_BUFFER 0x100, MULTISAMPLE 0x200).
+
+## 12. Display
+
+### 12.1 Choosing a display model
+
+| Model | Requires | Units | Scan-out memory |
+|---|---|---|---|
+| Legacy display unit (LDU) | nothing | 8 with `SVGA_CAP_MULTIMON`, else 1 | VRAM framebuffer, one bounding box |
+| Screen objects (SOU) | `SVGA_CAP_SCREEN_OBJECT_2` and GMRs (`SVGA_CAP_GMR` or `GMR2`) | 8 | VRAM backing store per screen |
+| Screen targets (STDU) | guest-backed objects working (MOBs + OTables) | 8 | a 3D surface per screen |
+
+A connector is reported connected when its index is below `SVGA_REG_NUM_DISPLAYS`. The modes are virtual: Linux makes up timings
+with hsync start = hdisplay + 50, hsync end = + 50, htotal = + 50 (same for vertical), and pixel clock = htotal * vtotal / 100 * 6
+(kHz), giving roughly 60 Hz. Limits: total pixels of all screens * 4 bytes must fit `SVGA_REG_MAX_PRIMARY_MEM`; the bounding box
+of all screens * 4 must fit too, except for screen targets when `SVGA_CAP_NO_BB_RESTRICTION` is set. Screen targets are limited to
+`SVGA_REG_SCREENTARGET_MAX_WIDTH/HEIGHT`.
+
+### 12.2 Legacy display unit
+
+Mode set (`vmwgfx_ldu.c`, `vmwgfx_kms.c`):
+
+The framebuffer is a buffer pinned at offset 0 of VRAM (Linux places it there); its size must satisfy pitch * height < VRAM size,
+which Linux checks when it validates a mode.
+
+1. Take the pitch from the framebuffer (bytes per line of the guest's image, not necessarily width * 4).
+2. Write the framebuffer:
+   1. pitch to `SVGA_REG_PITCHLOCK` if `SVGA_CAP_PITCHLOCK`, else to FIFO `SVGA_FIFO_PITCHLOCK` if `SVGA_FIFO_CAP_PITCHLOCK`;
+   2. `SVGA_REG_WIDTH`, `SVGA_REG_HEIGHT`;
+   3. `SVGA_REG_BITS_PER_PIXEL` (only with `SVGA_CAP_8BIT_EMULATION`);
+   4. check that `SVGA_REG_DEPTH` matches the requested depth (24 for 32 bpp); refuse otherwise.
+3. Without `SVGA_CAP_DISPLAY_TOPOLOGY` the host assumes the guest uses its own layout: step 2 uses width and height of the bounding
+   box of all active displays (max of x + width, max of y + height) with the framebuffer's pitch, and nothing more is written (if no
+   display is active, nothing is written at all). With it, step 2 uses the size and pitch of the first active display's
+   framebuffer, then: write `SVGA_REG_NUM_GUEST_DISPLAYS` = number of active displays (1 if there are none, so something is shown);
+   for each active display *i*: `DISPLAY_ID` = *i*, `DISPLAY_IS_PRIMARY` = (*i* == 0), `DISPLAY_POSITION_X/Y` = its position,
+   `DISPLAY_WIDTH/HEIGHT` = its mode size.
+4. The device shows VRAM from offset 0 with the pitch written in step 2. `SVGA_REG_FB_OFFSET` and `SVGA_REG_BYTES_PER_LINE` report
+   where the device expects the image; Linux reads neither, so a driver that places the image elsewhere should check them
+   (unverified). Unless `SVGA_REG_TRACES` = 1, the guest reports changes with `SVGA_CMD_UPDATE` (1) {x, y, width, height}.
+
+### 12.3 Screen objects
+
+`SVGA_CMD_DEFINE_SCREEN` (34) carries an `SVGAScreenObject` (44 bytes):
+
+| Offset | Field | Value |
+|---|---|---|
+| 0 | structSize | 44 |
+| 4 | id | 0..7 |
+| 8 | flags | `SVGA_SCREEN_HAS_ROOT` 0x1 (always), `IS_PRIMARY` 0x2 (unit 0), `FULLSCREEN_HINT` 0x4, `DEACTIVATE` 0x8, `BLANKING` 0x10 |
+| 12 | size.width, size.height | screen size |
+| 20 | root.x, root.y | position in the virtual desktop (signed) |
+| 28 | backingStore.ptr | `SVGAGuestPtr` {`SVGA_GMR_FRAMEBUFFER`, VRAM offset} |
+| 36 | backingStore.pitch | width * 4 |
+| 40 | cloneCount | 0 |
+
+Presenting:
+
+- From a guest buffer: `SVGA_CMD_DEFINE_GMRFB` (36) {ptr (`SVGAGuestPtr` to the image, VRAM or GMR), bytesPerLine, format
+  {bitsPerPixel 32, colorDepth 24}}, then `SVGA_CMD_BLIT_GMRFB_TO_SCREEN` (37) {srcOrigin (in the GMRFB), destRect (screen
+  coordinates), destScreenId} for each damaged rectangle.
+- Readback: `SVGA_CMD_BLIT_SCREEN_TO_GMRFB` (38).
+- From a 3D surface: `SVGA_3D_CMD_BLIT_SURFACE_TO_SCREEN` (1069) {srcImage, srcRect, destScreenId, destRect} + clip rectangles
+  (`SVGASignedRect`, relative to destRect).
+- Remove: `SVGA_CMD_DESTROY_SCREEN` (35) {screenId}, then sync.
+
+### 12.4 Screen targets
+
+1. Create a surface with the `SVGA3D_SURFACE_SCREENTARGET` flag. Linux uses P8 (8 bpp), R5G6B5 (16 bpp), and B8G8R8X8_UNORM
+   (32 bpp, SM 4 devices) or X8R8G8B8 (32 bpp otherwise); neither source lists which other formats a screen target accepts, so a
+   driver should stay with these (other formats unverified).
+2. `SVGA_3D_CMD_DEFINE_GB_SCREENTARGET` (1124) {stid, width, height, xRoot, yRoot, flags (`SVGA_STFLAG_PRIMARY` 0x1 for stid 0),
+   dpi 0}.
+3. `BIND_GB_SCREENTARGET` (1126) {stid, image {sid, face 0, mipmap 0}}. Binding `SVGA3D_INVALID_ID` blanks it.
+4. For each damaged area: `UPDATE_GB_SCREENTARGET` (1127) {stid, rect {x, y, w, h}}.
+5. `DESTROY_GB_SCREENTARGET` (1125) {stid}, then sync.
+
+When the guest renders into a plain buffer object instead of a surface, Linux copies the pixels into the screen target surface's
+backing MOB on the CPU, sends `UPDATE_GB_IMAGE` for the damaged box, then `UPDATE_GB_SCREENTARGET`. When the framebuffer is a
+different surface, it sends `SURFACE_COPY` (1042) {src image, dst image} + copy boxes into the screen target surface first.
+
+### 12.5 Cursor
+
+Image:
+
+- Cursor MOB (MOBs usable and `SVGA_CAP2_CURSOR_MOB`): a MOB holding `SVGAGBCursorHeader` {type, header {hotspotX, hotspotY,
+  width, height}, sizeInBytes} followed by width * height 32-bit ARGB pixels. Linux zeroes the header, sets type =
+  `SVGA_ALPHA_CURSOR` (1) and sizeInBytes = width * height * 4, writes the pixels, then writes `SVGA_REG_CURSOR_MOBID` = mobid. The
+  MOB is created and its definition fenced before first use. Linux checks the MOB size against `SVGA_REG_MOB_MAX_SIZE` and width
+  and height against `SVGA_REG_CURSOR_MAX_DIMENSION`; `SVGA_REG_CURSOR_MAX_BYTE_SIZE` also exists but Linux does not read it. Linux
+  keeps up to 3 cursor MOBs per plane for re-use rather than allocating one per image.
+- MOBs usable but no `CURSOR_MOB`: `SVGA_CMD_DEFINE_ALPHA_CURSOR` (22) {id = 0, hotspotX, hotspotY, width, height} + width * height
+  ARGB pixels. Linux limits it to `SVGA_MAX_CURSOR_CMD_DIMENSION` (1024) per side and `SVGA_MAX_CURSOR_CMD_BYTES` (40 KiB) of
+  pixels, and, when submitting through command buffers, to `SVGA_CB_MAX_COMMAND_SIZE` minus the 24-byte command (id + body).
+- Without MOBs, Linux shows a cursor only through surface snooping (below); `DEFINE_ALPHA_CURSOR` works on such devices too when
+  `SVGA_CAP_ALPHA_CURSOR` is set (unverified for Linux's current code, which no longer takes that path).
+
+Position, in order of preference:
+
+1. `SVGA_CAP2_EXTRA_REGS`: write `CURSOR4_X`, `CURSOR4_Y`, `CURSOR4_SCREEN_ID` = `SVGA3D_INVALID_ID` (global coordinates),
+   `CURSOR4_ON`, then `CURSOR4_SUBMIT` = 1.
+2. `SVGA_FIFO_CAP_CURSOR_BYPASS_3`: FIFO `CURSOR_ON`, `CURSOR_X`, `CURSOR_Y`, then increment FIFO `CURSOR_COUNT`.
+3. Otherwise `SVGA_REG_CURSOR_X`, `SVGA_REG_CURSOR_Y`, `SVGA_REG_CURSOR_ON`.
+
+Position = CRTC position + screen root + hotspot (the registers take the hotspot location, not the image corner). Linux makes each
+of these register sequences under one lock, since the device reads them as a group.
+
+Linux also intercepts legacy `SURFACE_DMA` uploads to a 64x64 `A8R8G8B8` cursor surface ("snooping") to rebuild the image for
+user space that defines cursors as 3D surfaces; this is a driver technique, not a device feature.
+
+## 13. Video and other engines
+
+### 13.1 Video overlay
+
+Linux offers the overlay only when the FIFO capabilities have both `SVGA_FIFO_CAP_VIDEO` and `SVGA_FIFO_CAP_ESCAPE` (so never on
+SVGA3, which has no FIFO). The header allows up to `SVGA_NUM_OVERLAY_UNITS` = 32 streams; Linux uses only stream 0. Streams are
+programmed with `SVGA_CMD_ESCAPE` (33) {nsid = `SVGA_ESCAPE_NSID_VMWARE` (0), size} followed by `size` bytes:
+
+1. Set registers: `SVGA_ESCAPE_VMWARE_VIDEO_SET_REGS` (0x00020001) payload = {cmdType, streamId} + {registerId, value}[n];
+   `size` = 8 * (n + 1).
+2. Flush (apply): `SVGA_ESCAPE_VMWARE_VIDEO_FLUSH` (0x00020002) {cmdType, streamId}; `size` = 8.
+
+Linux sends both escapes in one reservation (SET_REGS, then FLUSH).
+
+Registers (ids 0..20): ENABLED, FLAGS (`SVGA_VIDEO_FLAG_COLORKEY` 0x1), DATA_OFFSET, FORMAT (FourCC: YV12 0x32315659, YUY2
+0x32595559, UYVY 0x59565955), COLORKEY (low 24 bits), SIZE, WIDTH, HEIGHT, SRC_X, SRC_Y, SRC_WIDTH, SRC_HEIGHT, DST_X, DST_Y,
+DST_WIDTH, DST_HEIGHT, PITCH_1, PITCH_2, PITCH_3, DATA_GMRID, DST_SCREEN_ID. The source buffer is at DATA_GMRID + DATA_OFFSET
+(Linux: the buffer is pinned in VRAM on the legacy unit, and in VRAM or a GMR otherwise; DATA_GMRID is `SVGA_GMR_FRAMEBUFFER` or
+the GMR id). With screen objects all 21 registers are sent, DST_SCREEN_ID = `SVGA_ID_INVALID` (0xFFFFFFFF, meaning the destination
+is in global coordinates); on the legacy unit only up to PITCH_3. To stop a stream send a SET_REGS escape with the one item
+ENABLED = 0, then FLUSH. Linux takes SIZE, the pitches and the plane offsets from user space as they are;
+the pitch alignment the host requires for each format is unverified.
+
+### 13.2 Hypervisor backdoor and RPC
+
+Not a PCI resource, but every VMware guest driver uses it (`vmwgfx_msg.c`, `vmwgfx_msg_arm64.h`, `arch/x86/include/asm/vmware.h`).
+
+Low-bandwidth (LB) call on x86:
+
+| Register | In | Out |
+|---|---|---|
+| EAX | magic 0x564D5868 | result 0 |
+| EBX | argument 1 | result 1 |
+| ECX | command (low 16 bits) \| sub-command << 16 | result 2 (status in the high 16 bits for the message channel) |
+| EDX | argument 3 \| port 0x5658 in the low 16 bits | result 3 |
+| ESI, EDI | arguments 4 and 5 | results 4 and 5 |
+
+- Trigger: `in eax, dx` with DX = 0x5658. When CPUID leaf 0x40000010 ECX bit 1 (VMCALL) or bit 0 (VMMCALL) is set, `vmcall` or
+  `vmmcall` may be used instead; then the low 16 bits of EDX carry flags instead of the port: bit 0 high-bandwidth, bit 1 output
+  direction (both 0 for an LB call). Linux picks the method once at boot. TDX guests use a TDX hypercall instead (not described
+  here, unverified).
+- High-bandwidth (HB) transfer, I/O port only (Linux never uses HB with memory encryption, since the host cannot read encrypted
+  memory): DX = 0x5659 (port | HB bit), EBX = (`SUCCESS` << 16) | 0, ECX = byte count, high 16 bits of EDX = channel id.
+  - Output: `rep outsb` with ESI = message address, EDI = cookie low, EBP = cookie high.
+  - Input: `rep insb` with ESI = cookie high, EDI = buffer address, EBP = cookie low.
+  - The status comes back in EBX (high 16 bits).
+- arm64: the guest executes `mrs xzr, mdccsr_el0`, which traps to the hypervisor. X0..X6 carry EAX, EBX, ECX, EDX, ESI, EDI, EBP,
+  and X7 describes the emulated x86 I/O: 0x86 << 32 | flags, where bits 1:0 are the access size (2 = 32-bit), bit 2 the direction
+  (set = in), bit 3 "with" (used together with the port in X3), bit 4 a string transfer, bit 5 the direction flag. LB calls use
+  X7 = 0x86_0000_000E; HB output uses STR | WITH (0x18) and HB input adds the direction bit (0x1C).
+
+Message channel (RPC), command 30 with the sub-command in the high 16 bits of ECX. Every call after OPEN passes EDX = channel id
+<< 16 (| port), ESI = cookie high and EDI = cookie low; success means bit `SUCCESS` in the high 16 bits of the status register
+(ECX unless stated):
+
+1. OPEN (0): EBX = 0x49435052 ("RPCI") | 0x80000000 (cookie flag). Returns the channel id in the high 16 bits of EDX and the
+   cookies in ESI (high) and EDI (low).
+2. SENDSIZE (1): EBX = message length. The status may include `HB` (0x80): the payload may then go in one HB transfer.
+3. Payload: one HB output transfer, or SENDPAYLOAD (2) repeated with EBX = the next 4 bytes (little-endian, zero-padded at the
+   end); stop when the status loses `SUCCESS`. An HB transfer returns its status in EBX.
+4. Reply: RECVSIZE (3) with EBX = 0. If the status lacks `DORECV` (0x2) there is no reply; otherwise EBX = reply length.
+5. Reply payload: one HB input transfer, or RECVPAYLOAD (4) repeated with EBX = `SUCCESS`, each returning 4 bytes in EBX.
+6. RECVSTATUS (5) with EBX = `SUCCESS` acknowledges the reply.
+7. CLOSE (6).
+
+Status bits: `SUCCESS` 0x1, `DORECV` 0x2, `CPT` 0x10 (a checkpoint interrupted the transfer: restart from SENDSIZE or RECVSIZE),
+`HB` 0x80. Linux retries up to 3 times on `CPT`.
+
+Linux uses the channel for "log ..." messages and "info-get ..." guest-info queries, and command 85 (LB, EBX = argument) for
+mksGuestStats performance counters (sub-commands RESET 0, ADD_PPN 1, REMOVE_PPN 2, argument = page frame number).
+
+No video decode, copy or compute engine exists apart from the 3D device's own commands (`DX_DISPATCH`, `DX_VIDEO_*` with
+`SVGA_CAP2_VIDEO_BLT` (unverified; no driver uses them)).
+
+## 14. Interrupts
+
+Status and mask share the `SVGA_IRQFLAG_*` bits:
+
+| Bit | Value | Flag | Raised when |
+|---|---|---|---|
+| 0 | 0x1 | ANY_FENCE | any `SVGA_CMD_FENCE` passed |
+| 1 | 0x2 | FIFO_PROGRESS | the device consumed FIFO commands (space freed) |
+| 2 | 0x4 | FENCE_GOAL | the fence reached `SVGA_FIFO_FENCE_GOAL` |
+| 3 | 0x8 | COMMAND_BUFFER | a command buffer completed (without `NO_IRQ`) |
+| 4 | 0x10 | ERROR | a command buffer completed with an error |
+| 5 | 0x20 | REG_FENCE_GOAL | the fence reached `SVGA_REG_FENCE_GOAL` (with `SVGA_CAP2_EXTRA_REGS`) |
+| 6 | 0x40 | MOB_FENCE | a MOB fence with the IRQ flag passed (Mesa header only; unverified) |
+
+Handler order (`vmwgfx_irq.c`):
+
+1. Read the status (SVGA II: 32-bit port `BAR0 + 8`; SVGA3: `SVGA_REG_IRQ_STATUS`). If it is 0 the interrupt was not ours.
+2. Write the same value back to acknowledge.
+3. Mask with the flags currently enabled in software.
+4. FIFO_PROGRESS: wake writers waiting for FIFO space.
+5. ANY_FENCE, or the fence-goal flag in use: read the fence value and signal completed fences.
+6. COMMAND_BUFFER or ERROR: process command buffer completions and errors (10.3).
+
+Enabling a flag: acknowledge that flag in the status register first (write it), then set it in `SVGA_REG_IRQMASK`. Disabling: clear
+it in `SVGA_REG_IRQMASK`. Linux keeps per-flag reference counts and only enables FIFO_PROGRESS, ANY_FENCE/FENCE_GOAL and
+COMMAND_BUFFER while someone waits; ERROR stays enabled while command buffers are in use.
+
+## 15. Power, clocks, thermal, reset
+
+There are no clocks, thermal sensors or power states. Suspend and resume (`vmwgfx_drv.c`):
+
+1. Suspend to disk (Linux `vmw_pm_freeze`): turn the display units off, evict every device object to guest memory (read back
+   contexts, COTables and surfaces, unbind and destroy their device ids), release the pool and take down the OTables (7.2 step 2),
+   stop fence processing, write `SVGA_REG_ENABLE` = ENABLE | HIDE, then do 7.2 steps 3 to 5. Linux refuses to hibernate while 3D
+   objects it cannot evict are still alive. Suspend to RAM (`vmw_pm_suspend`) only saves PCI state and enters D3hot, leaving the device
+   state alone; the host keeps it while the VM is suspended (an inference from that code, unverified).
+2. Resume (`vmw_pm_restore`): negotiate `SVGA_REG_ID` again (7.1 step 2), repeat 7.1 steps 14 to 18 (device enable, command
+   buffers, OTables, pool, dummy query buffer; Linux does not rewrite the driver id), write `SVGA_REG_ENABLE` = ENABLE, restart
+   fence processing, and restore the display configuration.
+   Objects are re-defined and re-bound from their guest copies when next used.
+
+Hang detection: the device does not hang in the hardware sense, but a guest waits with a timeout (Linux: 3 s for FIFO space and
+for display synchronisation, 5 s as the default fence wait, 10 s for command buffers to drain) and logs the failure. A command error is
+reported per buffer (10.3); `SVGA_FIFO_DEAD` (with `SVGA_FIFO_CAP_DEAD`) reports a FIFO the host gave up on (unverified).
+
+## 16. Quirks and workarounds
+
+- **Two header versions**: Linux's `device_include` copy is older than Mesa's: Mesa adds `SVGA_IRQFLAG_MOB_FENCE` (and moves
+  `SVGA_IRQFLAG_MAX` from 1 << 6 to 1 << 7), CAP2 bits 0x20000..0x100000, the ALPHA3D cursor structures,
+  `SVGA3dCmdDXMobFenceWithFlags`, `SVGA_MOB_FENCE_FLAG_IRQ`, signature component types and `SVGA3D_RESERVED_ID`, and its
+  `SVGA_3D_CMD_MAX` is 1304 against Linux's 1303, although the last defined command (1291) is the same in both. Linux alone has
+  the `SVGA3D_MIN/MAX_SBX_DATA_SIZE` limits. Both copies have their comments stripped. Values that exist in both agree.
+- **FIFO_CAP bit 8** has two names, `SVGA_FIFO_CAP_GMR2` and `SVGA_FIFO_CAP_3D_HWVERSION_REVISED`; test it for both meanings.
+- **SVGA_FIFO_CAP_RESERVE missing**: the guest must publish commands one dword at a time (10.2).
+- **FIFO registers beyond MIN**: a FIFO register at index *i* only exists when FIFO `MIN` > 4 *i*. Check before using
+  3D_HWVERSION, fences or cursor bypass 3.
+- **Pitchlock required**: Linux refuses devices with neither `SVGA_CAP_PITCHLOCK`, `SVGA_CAP_DISPLAY_TOPOLOGY` nor
+  `SVGA_FIFO_CAP_PITCHLOCK`, because the pitch cannot be fixed otherwise.
+- **SVGA3 has no FIFO**: 2D commands, fences and everything else go through command buffers; `SVGA_REG_FENCE` and
+  `SVGA_REG_IRQ_STATUS` replace the FIFO fence and the I/O status port. On arm64 only SVGA3 exists.
+- **Command error handling** must skip exactly one command; a wrong size for a 2D command desynchronises the stream. Linux knows
+  the sizes of only four 2D commands (UPDATE, DEFINE_GMRFB, BLIT_GMRFB_TO_SCREEN, BLIT_SCREEN_TO_GMRFB) and of every 3D command;
+  when any other command fails it drops the rest of that buffer, restarts the context and sends a fence
+  (`vmwgfx_execbuf.c`, `vmwgfx_cmdbuf.c`). A new driver should keep a size rule for every 2D command it emits.
+- **OTable page-table depth**: Linux builds OTables with depth at most 1 (the device did not accept 2 before
+  `SVGA_CAP2_OTABLE_PTDEPTH_2`, per that bit's name (unverified)).
+- **Legacy display unit has no 3D**: Linux disables 3D when it falls back to the legacy display unit.
+- **Dumb buffers on SM 4 devices** use `B8G8R8X8_UNORM` instead of `X8R8G8B8` for 32 bpp scan-out.
+- **Cursor hotspot**: registers take the hotspot location; screen objects add the screen root.
+- **QEMU**: QEMU's `-vga vmware` emulates an SVGA II subset (2D FIFO, no 3D, no command buffers, no GMR2) (unverified; not
+  from the listed sources). A driver must therefore run with only the FIFO and the legacy display unit.
+
+## 17. Kernel-to-user interface
+
+The full ioctl and structure list is generated in [Svga.Uapi.md](Svga.Uapi.md). Summary of the design:
+
+- `GET_PARAM` exposes the device: `HW_CAPS`, `HW_CAPS2`, `FIFO_CAPS`, `3D`, `MAX_FB_SIZE` (= `MAX_PRIMARY_MEM`),
+  `FIFO_HW_VERSION` (`SVGA3D_HWVERSION_WS8_B1` on guest-backed devices), `MAX_SURF_MEMORY`, `MAX_MOB_MEMORY`, `MAX_MOB_SIZE`,
+  `SCREEN_TARGET`, `DX`, `SM4_1`, `SM5`, `GL43`, `DEVICE_ID`, `NUM_STREAMS`, `NUM_FREE_STREAMS`, `3D_CAPS_SIZE`.
+- `GET_3D_CAP` copies the devcaps out. For a "gb aware" client (one that asked for `MAX_MOB_MEMORY`) on a guest-backed device it
+  is a plain array of `SVGA3D_DEVCAP_MAX` 32-bit values indexed by devcap number; otherwise it is the legacy FIFO caps record
+  format: a header {length in dwords, type `SVGA3D_FIFO_CAPS_RECORD_DEVCAPS` = 0x100} followed by {index, value} pairs (on a FIFO
+  device: a copy of FIFO words 32..287, where the record with the highest type wins).
+- Objects (contexts, surfaces, GB surfaces, shaders, stream outputs, buffers) are created by ioctls that return handles; the kernel
+  chooses device ids. User command streams (`EXECBUF`) refer to handles, and the kernel rewrites them into device ids, validates
+  every 3D command against a table (user-allowed, legacy-only, guest-backed-only; see the Kernel column of
+  [Svga.Commands.md](Svga.Commands.md)), and rejects all 2D commands from user space.
+- Fences: `EXECBUF` returns a fence handle; `FENCE_WAIT`, `FENCE_SIGNALED`, `FENCE_UNREF`, `FENCE_EVENT`.
+- Display helpers: `UPDATE_LAYOUT`, `PRESENT`, `PRESENT_READBACK`, overlay `CONTROL_STREAM`, `CLAIM_STREAM`, `UNREF_STREAM`,
+  `CURSOR_BYPASS`.
+- `MSG` passes "log"/"info" strings to the backdoor; `MKSSTAT_*` manage mksGuestStats pages.
+
+Mesa's user-side protocol: the vgpu9 driver creates shaders with the kernel `CREATE_SHADER` ioctl (the kernel sends
+`DEFINE_GB_SHADER` and `BIND_GB_SHADER`); the vgpu10 driver puts code and signature into a buffer and emits `DX_DEFINE_SHADER` and
+`DX_BIND_SHADER` itself in the command stream.
+
+## 18. Implementation checklist
+
+1. **PCI and registers**: map BARs for both IDs, implement the two register access paths, negotiate the ID, print CAPABILITIES,
+   CAP2, VRAM_SIZE, MEM_SIZE. Test in a VMware guest (both a Workstation VM with SVGA II on x86 and, if available, an SVGA3 VM;
+   QEMU covers SVGA II 2D only).
+2. **Legacy framebuffer**: ENABLE, WIDTH/HEIGHT/BITS_PER_PIXEL, PITCHLOCK, DEPTH check; draw into VRAM; with TRACES = 1 the image
+   must appear without update commands.
+3. **FIFO**: set-up sequence, reservation with and without `FIFO_CAP_RESERVE`, wrap-around, ping/SYNC. Test with a stream of
+   `SVGA_CMD_UPDATE` commands larger than the FIFO and with TRACES = 0.
+4. **Interrupts and fences**: IRQMASK, status ack, `SVGA_CMD_FENCE`, fence wrap at 2^24. Test that FIFO_PROGRESS wakes a full-FIFO
+   writer and ANY_FENCE completes a waiter.
+5. **Display topology and screen objects**: multi-monitor via topology registers, then `DEFINE_SCREEN`, `DEFINE_GMRFB`,
+   `BLIT_GMRFB_TO_SCREEN`, `DESTROY_SCREEN`. Test hot-plugging monitors in the host UI (NUM_DISPLAYS changes).
+6. **Cursor**: alpha cursor command, CURSOR4 registers or bypass 3, cursor MOB later.
+7. **Command buffers**: header pool, START_STOP_CONTEXT on the device context, submission, completion scanning, QUEUE_FULL retry,
+   error recovery (deliberately submit an invalid 3D command and check the following commands still run).
+8. **GMR2** (legacy 3D and screen-object blits from guest memory).
+9. **MOBs and OTables**: page-table builder for depths 0..2, OTable set-up and take-down. Test with a MOB > 2 MiB (depth 2).
+10. **Screen targets**: GB surface with SCREENTARGET flag, define/bind/update, CPU upload with `UPDATE_GB_IMAGE`.
+11. **Guest-backed 3D**: contexts, surfaces, shaders (SM 3 tokens), a clear and a triangle; queries.
+12. **DX**: DX contexts, COTables with growth, views, state objects, VGPU10 shaders with signatures, draws; then SM 4.1/5 features
+    (UAVs, compute, indirect draws) when DX2/DX3 are present.
+13. **Overlay** (optional) and **backdoor messages** (optional, for host-side logging).
+14. **Suspend/resume**: read back everything, take down OTables, restore registers; resume and redraw.
+
+## 19. Open gaps
+
+- No statement in this document was checked on a VMware host or in a VM; everything comes from the Linux and Mesa sources. The
+  device headers in both trees have their comments stripped, so register and command semantics are inferred from driver use.
+- Registers no driver in the sources uses, whose meaning is unverified: `GMR_ID`/`GMR_DESCRIPTOR` (GMR version 1), `CMD_PREPEND_*`,
+  `BLANK_SCREEN_TARGETS`, `DEVEL_CAP`, `FIFO_CAPS` (SVGA3), `SCREENDMA`, `REGS_START_*`, `FB_START_*32`, `MSHINT`,
+  `DIRTY_TRACKING`, `FENCE_GOAL` and FIFO `FENCE_GOAL`/`GUEST_3D_HWVERSION`/`DEAD`.
+- Fence goal: Linux chooses the IRQ flag but never programs the goal registers; how the goal compares (equal, passed) is
+  unverified.
+- MOB fences (`GB_MOB_FENCE`, `DX_MOB_FENCE_64`, `SVGA3dCmdDXMobFenceWithFlags` (no command id in either header),
+  `SVGA_IRQFLAG_MOB_FENCE`), `CAP2_MOBFMT_16K_PT64` (likely
+  16 KiB page tables for arm64 hosts), `CAP2_CURSOR_MOB_ALPHA3D`, `CAP2_DIRTY_TRACKING_REG`: not used by any driver; unverified.
+- `GROW_OTABLE`, `DX_GROW_COTABLE`, `DX_COPY_COTABLE_INTO_MOB`, `REDEFINE_GB_MOB64`, `UPDATE_GB_MOB_MAPPING`, `DEFINE_GB_MOB`
+  (32-bit), `SVGA3D_MOBFMT_RANGE` and `EMPTY`: unverified.
+- OTable page-table depth 2 with `SVGA_CAP2_OTABLE_PTDEPTH_2`: unverified.
+- Command buffer context 1 (`SVGA_CAP_HP_CMD_QUEUE`): Linux creates it but its scheduling relative to context 0 is unverified;
+  `START_QUEUE`, `ASYNC_STOP_QUEUE`, `EMPTY_CONTEXT_QUEUE` semantics unverified.
+- `SVGA_CAP2_CB_MAX_SIZE_4MB` absent: whether a host rejects buffers above 512 KiB is unverified.
+- Which interrupt flags map to which MSI-X vector is unverified (Linux's build-time check hints at one vector per flag bit).
+- Surface flag bits 41 and up: Mesa's surface masks name `RESTRICT_UPDATE`, `BIND_TENSOR` and `LO_STAGING`, which neither header
+  defines; their bit positions and meaning are unverified, so a driver should leave those bits clear.
+- Which surface formats a screen target accepts beyond the ones Linux uses (P8, R5G6B5, X8R8G8B8, B8G8R8X8_UNORM) is unverified.
+- Whether a legacy display unit framebuffer may start anywhere but VRAM offset 0 (`SVGA_REG_FB_OFFSET`) is unverified.
+- Whether command buffer context 1 stops on a command error and needs its own `PREEMPT`/restart is unverified.
+- The DX context's `shaderState[]` index (shader type minus `SVGA3D_SHADERTYPE_MIN`) is inferred, not documented.
+- The legacy FIFO path writes a single dword in place without `SVGA_FIFO_CAP_RESERVE` and, in Linux, never advances `NEXT_CMD`
+  for it; how a device treats that case is unknown, so section 10.2 recommends publishing `NEXT_CMD` as usual.
+- Suspend to RAM keeps device state only if the host preserves it; this is inferred from Linux doing nothing else.
+- Page size of MOB page numbers on arm64 guests with 16 KiB or 64 KiB kernel pages is unverified (the device format assumes 4 KiB
+  pages unless `MOBFMT_16K_PT64`).
+- The legacy (non-GB) 3D fixed-function commands, `SET_VERTEX_DECLS`/`STREAMS`/`DIVISORS`, `DRAW`, `DRAW_INDEXED`, `PRESENT`,
+  `SCREEN_DMA`, `LOGICOPS_*`, `DX_VIDEO_*`, `DX_HINT`, the shader interface commands and `DEAD*` ids are listed with their layouts
+  but their behaviour is not described.
+- Overlay plane pitch rounding and colour key semantics beyond the register list are unverified.
+- The arm64 backdoor register mapping is taken from `vmwgfx_msg_arm64.h` (13.2); the meaning of the X7 "with" and direction-flag
+  bits beyond how Linux sets them is unverified. The TDX hypercall path of the x86 backdoor is not described.
+- QEMU's SVGA II subset is described from general knowledge, not from the listed sources (unverified).
+- The host's actual limits (object counts, memory sizes) depend on the VM configuration; the values in this document are what the
+  Linux driver uses.

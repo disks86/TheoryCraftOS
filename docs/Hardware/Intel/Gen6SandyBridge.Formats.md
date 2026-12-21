@@ -1,0 +1,193 @@
+# Intel Gen6 Sandy Bridge: surface formats
+
+Companion to [Gen6SandyBridge.md](Gen6SandyBridge.md). This file is generated; do not edit it by hand.
+
+Source: Mesa `src/intel/isl/isl_format.c` (the per-generation support table), `src/intel/isl/isl.h` (the numeric values) and
+`src/intel/isl/isl_format_layout.csv` (block sizes), Mesa commit 3a97c266.
+
+"Value" is the number written into the Surface Format field of RENDER_SURFACE_STATE and the Source Element Format field of
+VERTEX_ELEMENT_STATE. Only formats that Sandy Bridge supports for at least one use are listed. Columns:
+
+- Sample: the sampler can read the format. Filter: linear filtering works (otherwise nearest only). Shadow compare: usable with a
+  comparison sampler.
+- Render target: can be bound as a colour render target. Alpha blend: blending may be enabled on it.
+- 4x MSAA: usable as a multisampled render target. On this generation that excludes formats wider than 64 bits per pixel,
+  compressed formats and YUV formats.
+- Vertex input: accepted as a vertex element source format. Stream output: accepted for the buffer surfaces the geometry shader
+  writes transformed vertices to.
+
+Depth and stencil buffers do not use these values: the depth buffer command has its own 3-bit format field (see the main document),
+and a depth texture is sampled through the matching colour format (R32_FLOAT, R24_UNORM_X8_TYPELESS, R16_UNORM). A W-tiled
+separate stencil buffer cannot be bound to the sampler on this generation.
+
+| Value | Format | Bits per block | Block (w x h) | Sample | Filter | Shadow compare | Render target | Alpha blend | 4x MSAA | Vertex input | Stream output |
+|-------|--------|----------------|---------------|--------|--------|----------------|---------------|-------------|---------|--------------|---------------|
+| 0x000 (0) | R32G32B32A32_FLOAT | 128 | 1x1 | yes | yes | - | yes | yes | - | yes | yes |
+| 0x001 (1) | R32G32B32A32_SINT | 128 | 1x1 | yes | - | - | yes | - | - | yes | yes |
+| 0x002 (2) | R32G32B32A32_UINT | 128 | 1x1 | yes | - | - | yes | - | - | yes | yes |
+| 0x003 (3) | R32G32B32A32_UNORM | 128 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x004 (4) | R32G32B32A32_SNORM | 128 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x005 (5) | R64G64_FLOAT | 128 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x006 (6) | R32G32B32X32_FLOAT | 128 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x007 (7) | R32G32B32A32_SSCALED | 128 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x008 (8) | R32G32B32A32_USCALED | 128 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x040 (64) | R32G32B32_FLOAT | 96 | 1x1 | yes | yes | - | - | - | - | yes | yes |
+| 0x041 (65) | R32G32B32_SINT | 96 | 1x1 | yes | - | - | - | - | - | yes | yes |
+| 0x042 (66) | R32G32B32_UINT | 96 | 1x1 | yes | - | - | - | - | - | yes | yes |
+| 0x043 (67) | R32G32B32_UNORM | 96 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x044 (68) | R32G32B32_SNORM | 96 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x045 (69) | R32G32B32_SSCALED | 96 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x046 (70) | R32G32B32_USCALED | 96 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x080 (128) | R16G16B16A16_UNORM | 64 | 1x1 | yes | yes | - | yes | yes | yes | yes | - |
+| 0x081 (129) | R16G16B16A16_SNORM | 64 | 1x1 | yes | yes | - | yes | yes | yes | yes | - |
+| 0x082 (130) | R16G16B16A16_SINT | 64 | 1x1 | yes | - | - | yes | - | yes | yes | - |
+| 0x083 (131) | R16G16B16A16_UINT | 64 | 1x1 | yes | - | - | yes | - | yes | yes | - |
+| 0x084 (132) | R16G16B16A16_FLOAT | 64 | 1x1 | yes | yes | - | yes | yes | yes | yes | - |
+| 0x085 (133) | R32G32_FLOAT | 64 | 1x1 | yes | yes | - | yes | yes | yes | yes | yes |
+| 0x086 (134) | R32G32_SINT | 64 | 1x1 | yes | - | - | yes | - | yes | yes | yes |
+| 0x087 (135) | R32G32_UINT | 64 | 1x1 | yes | - | - | yes | - | yes | yes | yes |
+| 0x088 (136) | R32_FLOAT_X8X24_TYPELESS | 64 | 1x1 | yes | yes | yes | - | - | - | - | - |
+| 0x089 (137) | X32_TYPELESS_G8X24_UINT | 64 | 1x1 | yes | - | - | - | - | - | - | - |
+| 0x08A (138) | L32A32_FLOAT | 64 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x08B (139) | R32G32_UNORM | 64 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x08C (140) | R32G32_SNORM | 64 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x08D (141) | R64_FLOAT | 64 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x08E (142) | R16G16B16X16_UNORM | 64 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x08F (143) | R16G16B16X16_FLOAT | 64 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x090 (144) | A32X32_FLOAT | 64 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x091 (145) | L32X32_FLOAT | 64 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x092 (146) | I32X32_FLOAT | 64 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x093 (147) | R16G16B16A16_SSCALED | 64 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x094 (148) | R16G16B16A16_USCALED | 64 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x095 (149) | R32G32_SSCALED | 64 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x096 (150) | R32G32_USCALED | 64 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x097 (151) | R32G32_FLOAT_LD | 64 | 1x1 | yes | - | - | yes | yes | yes | yes | yes |
+| 0x0C0 (192) | B8G8R8A8_UNORM | 32 | 1x1 | yes | yes | - | yes | yes | yes | yes | - |
+| 0x0C1 (193) | B8G8R8A8_UNORM_SRGB | 32 | 1x1 | yes | yes | - | yes | yes | yes | - | - |
+| 0x0C2 (194) | R10G10B10A2_UNORM | 32 | 1x1 | yes | yes | - | yes | yes | yes | yes | - |
+| 0x0C3 (195) | R10G10B10A2_UNORM_SRGB | 32 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x0C4 (196) | R10G10B10A2_UINT | 32 | 1x1 | yes | - | - | yes | - | yes | yes | - |
+| 0x0C5 (197) | R10G10B10_SNORM_A2_UNORM | 32 | 1x1 | yes | yes | - | - | - | - | yes | - |
+| 0x0C7 (199) | R8G8B8A8_UNORM | 32 | 1x1 | yes | yes | - | yes | yes | yes | yes | - |
+| 0x0C8 (200) | R8G8B8A8_UNORM_SRGB | 32 | 1x1 | yes | yes | - | yes | yes | yes | - | - |
+| 0x0C9 (201) | R8G8B8A8_SNORM | 32 | 1x1 | yes | yes | - | yes | yes | yes | yes | - |
+| 0x0CA (202) | R8G8B8A8_SINT | 32 | 1x1 | yes | - | - | yes | - | yes | yes | - |
+| 0x0CB (203) | R8G8B8A8_UINT | 32 | 1x1 | yes | - | - | yes | - | yes | yes | - |
+| 0x0CC (204) | R16G16_UNORM | 32 | 1x1 | yes | yes | - | yes | yes | yes | yes | - |
+| 0x0CD (205) | R16G16_SNORM | 32 | 1x1 | yes | yes | - | yes | yes | yes | yes | - |
+| 0x0CE (206) | R16G16_SINT | 32 | 1x1 | yes | - | - | yes | - | yes | yes | - |
+| 0x0CF (207) | R16G16_UINT | 32 | 1x1 | yes | - | - | yes | - | yes | yes | - |
+| 0x0D0 (208) | R16G16_FLOAT | 32 | 1x1 | yes | yes | - | yes | yes | yes | yes | - |
+| 0x0D1 (209) | B10G10R10A2_UNORM | 32 | 1x1 | yes | yes | - | yes | yes | yes | - | - |
+| 0x0D2 (210) | B10G10R10A2_UNORM_SRGB | 32 | 1x1 | yes | yes | - | yes | yes | yes | - | - |
+| 0x0D3 (211) | R11G11B10_FLOAT | 32 | 1x1 | yes | yes | - | yes | yes | yes | yes | - |
+| 0x0D6 (214) | R32_SINT | 32 | 1x1 | yes | - | - | yes | - | yes | yes | yes |
+| 0x0D7 (215) | R32_UINT | 32 | 1x1 | yes | - | - | yes | - | yes | yes | yes |
+| 0x0D8 (216) | R32_FLOAT | 32 | 1x1 | yes | yes | yes | yes | yes | yes | yes | yes |
+| 0x0D9 (217) | R24_UNORM_X8_TYPELESS | 32 | 1x1 | yes | yes | yes | - | - | - | - | - |
+| 0x0DA (218) | X24_TYPELESS_G8_UINT | 32 | 1x1 | yes | - | - | - | - | - | - | - |
+| 0x0DF (223) | L16A16_UNORM | 32 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x0E0 (224) | I24X8_UNORM | 32 | 1x1 | yes | yes | yes | - | - | - | - | - |
+| 0x0E1 (225) | L24X8_UNORM | 32 | 1x1 | yes | yes | yes | - | - | - | - | - |
+| 0x0E2 (226) | A24X8_UNORM | 32 | 1x1 | yes | yes | yes | - | - | - | - | - |
+| 0x0E3 (227) | I32_FLOAT | 32 | 1x1 | yes | yes | yes | - | - | - | - | - |
+| 0x0E4 (228) | L32_FLOAT | 32 | 1x1 | yes | yes | yes | - | - | - | - | - |
+| 0x0E5 (229) | A32_FLOAT | 32 | 1x1 | yes | yes | yes | - | - | - | - | - |
+| 0x0E9 (233) | B8G8R8X8_UNORM | 32 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x0EA (234) | B8G8R8X8_UNORM_SRGB | 32 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x0EB (235) | R8G8B8X8_UNORM | 32 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x0EC (236) | R8G8B8X8_UNORM_SRGB | 32 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x0ED (237) | R9G9B9E5_SHAREDEXP | 32 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x0EE (238) | B10G10R10X2_UNORM | 32 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x0F0 (240) | L16A16_FLOAT | 32 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x0F1 (241) | R32_UNORM | 32 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x0F2 (242) | R32_SNORM | 32 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x0F3 (243) | R10G10B10X2_USCALED | 32 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x0F4 (244) | R8G8B8A8_SSCALED | 32 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x0F5 (245) | R8G8B8A8_USCALED | 32 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x0F6 (246) | R16G16_SSCALED | 32 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x0F7 (247) | R16G16_USCALED | 32 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x0F8 (248) | R32_SSCALED | 32 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x0F9 (249) | R32_USCALED | 32 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x100 (256) | B5G6R5_UNORM | 16 | 1x1 | yes | yes | - | yes | yes | yes | - | - |
+| 0x101 (257) | B5G6R5_UNORM_SRGB | 16 | 1x1 | yes | yes | - | yes | yes | yes | - | - |
+| 0x102 (258) | B5G5R5A1_UNORM | 16 | 1x1 | yes | yes | - | yes | yes | yes | - | - |
+| 0x103 (259) | B5G5R5A1_UNORM_SRGB | 16 | 1x1 | yes | yes | - | yes | yes | yes | - | - |
+| 0x104 (260) | B4G4R4A4_UNORM | 16 | 1x1 | yes | yes | - | yes | yes | yes | - | - |
+| 0x105 (261) | B4G4R4A4_UNORM_SRGB | 16 | 1x1 | yes | yes | - | yes | yes | yes | - | - |
+| 0x106 (262) | R8G8_UNORM | 16 | 1x1 | yes | yes | - | yes | yes | yes | yes | - |
+| 0x107 (263) | R8G8_SNORM | 16 | 1x1 | yes | yes | - | yes | yes | yes | yes | - |
+| 0x108 (264) | R8G8_SINT | 16 | 1x1 | yes | - | - | yes | - | yes | yes | - |
+| 0x109 (265) | R8G8_UINT | 16 | 1x1 | yes | - | - | yes | - | yes | yes | - |
+| 0x10A (266) | R16_UNORM | 16 | 1x1 | yes | yes | yes | yes | yes | yes | yes | - |
+| 0x10B (267) | R16_SNORM | 16 | 1x1 | yes | yes | - | yes | yes | yes | yes | - |
+| 0x10C (268) | R16_SINT | 16 | 1x1 | yes | - | - | yes | - | yes | yes | - |
+| 0x10D (269) | R16_UINT | 16 | 1x1 | yes | - | - | yes | - | yes | yes | - |
+| 0x10E (270) | R16_FLOAT | 16 | 1x1 | yes | yes | - | yes | yes | yes | yes | - |
+| 0x10F (271) | A8P8_UNORM_PALETTE0 | 16 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x110 (272) | A8P8_UNORM_PALETTE1 | 16 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x111 (273) | I16_UNORM | 16 | 1x1 | yes | yes | yes | - | - | - | - | - |
+| 0x112 (274) | L16_UNORM | 16 | 1x1 | yes | yes | yes | - | - | - | - | - |
+| 0x113 (275) | A16_UNORM | 16 | 1x1 | yes | yes | yes | - | - | - | - | - |
+| 0x114 (276) | L8A8_UNORM | 16 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x115 (277) | I16_FLOAT | 16 | 1x1 | yes | yes | yes | - | - | - | - | - |
+| 0x116 (278) | L16_FLOAT | 16 | 1x1 | yes | yes | yes | - | - | - | - | - |
+| 0x117 (279) | A16_FLOAT | 16 | 1x1 | yes | yes | yes | - | - | - | - | - |
+| 0x118 (280) | L8A8_UNORM_SRGB | 16 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x119 (281) | R5G5_SNORM_B6_UNORM | 16 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x11A (282) | B5G5R5X1_UNORM | 16 | 1x1 | - | - | - | yes | yes | yes | - | - |
+| 0x11B (283) | B5G5R5X1_UNORM_SRGB | 16 | 1x1 | - | - | - | yes | yes | yes | - | - |
+| 0x11C (284) | R8G8_SSCALED | 16 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x11D (285) | R8G8_USCALED | 16 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x11E (286) | R16_SSCALED | 16 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x11F (287) | R16_USCALED | 16 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x122 (290) | P8A8_UNORM_PALETTE0 | 16 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x123 (291) | P8A8_UNORM_PALETTE1 | 16 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x140 (320) | R8_UNORM | 8 | 1x1 | yes | yes | - | yes | yes | yes | yes | - |
+| 0x141 (321) | R8_SNORM | 8 | 1x1 | yes | yes | - | yes | yes | yes | yes | - |
+| 0x142 (322) | R8_SINT | 8 | 1x1 | yes | - | - | yes | - | yes | yes | - |
+| 0x143 (323) | R8_UINT | 8 | 1x1 | yes | - | - | yes | - | yes | yes | - |
+| 0x144 (324) | A8_UNORM | 8 | 1x1 | yes | yes | - | yes | yes | yes | - | - |
+| 0x145 (325) | I8_UNORM | 8 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x146 (326) | L8_UNORM | 8 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x147 (327) | P4A4_UNORM_PALETTE0 | 8 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x148 (328) | A4P4_UNORM_PALETTE0 | 8 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x149 (329) | R8_SSCALED | 8 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x14A (330) | R8_USCALED | 8 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x14B (331) | P8_UNORM_PALETTE0 | 8 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x14C (332) | L8_UNORM_SRGB | 8 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x14D (333) | P8_UNORM_PALETTE1 | 8 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x14E (334) | P4A4_UNORM_PALETTE1 | 8 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x14F (335) | A4P4_UNORM_PALETTE1 | 8 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x180 (384) | DXT1_RGB_SRGB | 64 | 4x4 | yes | yes | - | - | - | - | - | - |
+| 0x181 (385) | R1_UNORM | 1 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x182 (386) | YCRCB_NORMAL | 16 | 1x1 | yes | yes | - | yes | - | - | - | - |
+| 0x183 (387) | YCRCB_SWAPUVY | 16 | 1x1 | yes | yes | - | yes | - | - | - | - |
+| 0x184 (388) | P2_UNORM_PALETTE0 | 2 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x185 (389) | P2_UNORM_PALETTE1 | 2 | 1x1 | yes | yes | - | - | - | - | - | - |
+| 0x186 (390) | BC1_UNORM | 64 | 4x4 | yes | yes | - | - | - | - | - | - |
+| 0x187 (391) | BC2_UNORM | 128 | 4x4 | yes | yes | - | - | - | - | - | - |
+| 0x188 (392) | BC3_UNORM | 128 | 4x4 | yes | yes | - | - | - | - | - | - |
+| 0x189 (393) | BC4_UNORM | 64 | 4x4 | yes | yes | - | - | - | - | - | - |
+| 0x18A (394) | BC5_UNORM | 128 | 4x4 | yes | yes | - | - | - | - | - | - |
+| 0x18B (395) | BC1_UNORM_SRGB | 64 | 4x4 | yes | yes | - | - | - | - | - | - |
+| 0x18C (396) | BC2_UNORM_SRGB | 128 | 4x4 | yes | yes | - | - | - | - | - | - |
+| 0x18D (397) | BC3_UNORM_SRGB | 128 | 4x4 | yes | yes | - | - | - | - | - | - |
+| 0x18E (398) | MONO8 | 1 | 1x1 | yes | - | - | - | - | - | - | - |
+| 0x18F (399) | YCRCB_SWAPUV | 16 | 1x1 | yes | yes | - | yes | - | - | - | - |
+| 0x190 (400) | YCRCB_SWAPY | 16 | 1x1 | yes | yes | - | yes | - | - | - | - |
+| 0x191 (401) | DXT1_RGB | 64 | 4x4 | yes | yes | - | - | - | - | - | - |
+| 0x192 (402) | FXT1 | 128 | 8x4 | yes | yes | - | - | - | - | - | - |
+| 0x193 (403) | R8G8B8_UNORM | 24 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x194 (404) | R8G8B8_SNORM | 24 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x195 (405) | R8G8B8_SSCALED | 24 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x196 (406) | R8G8B8_USCALED | 24 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x197 (407) | R64G64B64A64_FLOAT | 256 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x198 (408) | R64G64B64_FLOAT | 196 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x199 (409) | BC4_SNORM | 64 | 4x4 | yes | yes | - | - | - | - | - | - |
+| 0x19A (410) | BC5_SNORM | 128 | 4x4 | yes | yes | - | - | - | - | - | - |
+| 0x19B (411) | R16G16B16_FLOAT | 48 | 1x1 | yes | yes | - | - | - | - | yes | - |
+| 0x19C (412) | R16G16B16_UNORM | 48 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x19D (413) | R16G16B16_SNORM | 48 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x19E (414) | R16G16B16_SSCALED | 48 | 1x1 | - | - | - | - | - | - | yes | - |
+| 0x19F (415) | R16G16B16_USCALED | 48 | 1x1 | - | - | - | - | - | - | yes | - |

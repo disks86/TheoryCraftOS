@@ -1,0 +1,1160 @@
+# VMware SVGA: shader token formats
+
+Companion to [Svga.md](Svga.md). Generated from the SVGA device headers in Mesa `src/gallium/drivers/svga/include/` (commit 3a97c266) and
+Linux `drivers/gpu/drm/vmwgfx/` (commit 21eda3ea). Offsets and sizes were computed by compiling the headers (the command bodies and most
+table structures are declared byte-packed), constants by evaluating them.
+
+Two bytecode formats are accepted: the SM 2.0/3.0 token stream of pre-DX contexts (`svga3d_shaderdefs.h`, the Direct3D 9 shader binary
+format) and the VGPU10 token stream of DX contexts (`VGPU10ShaderTokens.h`, the Direct3D 10/11 DXBC instruction token format without the
+DXBC container, plus VMware opcodes).
+
+## 1. SM 2/3 token stream
+
+### SVGA3dShaderVersion (4 bytes)
+
+| Offset | Size | Type | Field | Bits |
+|---|---|---|---|---|
+| 0 | 4 | union | (anonymous) (union) |  |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | uint32 | minor | 7..0 |
+| 0 |  | uint32 | major | 15..8 |
+| 0 |  | uint32 | type | 31..16 |
+| 0 | 4 | uint32 | value |  |
+
+### SVGA3dShaderInstToken (4 bytes)
+
+| Offset | Size | Type | Field | Bits |
+|---|---|---|---|---|
+| 0 | 4 | union | (anonymous) (union) |  |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | uint32 | comment_op | 15..0 |
+| 0 |  | uint32 | comment_size | 31..16 |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | uint32 | op | 15..0 |
+| 0 |  | uint32 | control | 18..16 |
+| 0 |  | uint32 | reserved2 | 23..19 |
+| 0 |  | uint32 | size | 27..24 |
+| 0 |  | uint32 | predicated | 28 |
+| 0 |  | uint32 | reserved1 | 29 |
+| 0 |  | uint32 | coissue | 30 |
+| 0 |  | uint32 | reserved0 | 31 |
+| 0 | 4 | uint32 | value |  |
+
+### SVGA3dShaderDestToken (4 bytes)
+
+| Offset | Size | Type | Field | Bits |
+|---|---|---|---|---|
+| 0 | 4 | union | (anonymous) (union) |  |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | uint32 | num | 10..0 |
+| 0 |  | uint32 | type_upper | 12..11 |
+| 0 |  | uint32 | relAddr | 13 |
+| 0 |  | uint32 | reserved1 | 15..14 |
+| 0 |  | uint32 | mask | 19..16 |
+| 0 |  | uint32 | dstMod | 23..20 |
+| 0 |  | uint32 | shfScale | 27..24 |
+| 0 |  | uint32 | type_lower | 30..28 |
+| 0 |  | uint32 | reserved0 | 31 |
+| 0 | 4 | uint32 | value |  |
+
+### SVGA3dShaderSrcToken (4 bytes)
+
+| Offset | Size | Type | Field | Bits |
+|---|---|---|---|---|
+| 0 | 4 | union | (anonymous) (union) |  |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | uint32 | num | 10..0 |
+| 0 |  | uint32 | type_upper | 12..11 |
+| 0 |  | uint32 | relAddr | 13 |
+| 0 |  | uint32 | reserved1 | 15..14 |
+| 0 |  | uint32 | swizzle | 23..16 |
+| 0 |  | uint32 | srcMod | 27..24 |
+| 0 |  | uint32 | type_lower | 30..28 |
+| 0 |  | uint32 | reserved0 | 31 |
+| 0 | 4 | uint32 | value |  |
+
+### SVGA3DOpDclArgs (8 bytes)
+
+| Offset | Size | Type | Field | Bits |
+|---|---|---|---|---|
+| 0 | 8 | union | (anonymous) (union) |  |
+| 0 | 8 | struct | (anonymous) (struct) |  |
+| 0 | 4 | union | (anonymous) (union) |  |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | uint32 | usage | 4..0 |
+| 0 |  | uint32 | reserved1 | 15..5 |
+| 0 |  | uint32 | index | 19..16 |
+| 0 |  | uint32 | reserved0 | 31..20 |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | uint32 | reserved3 | 26..0 |
+| 0 |  | uint32 | type | 30..27 |
+| 0 |  | uint32 | reserved2 | 31 |
+| 4 | 4 | SVGA3dShaderDestToken | dst |  |
+| 0 | 8 | uint32 | values[2] |  |
+
+### SVGA3DOpDefArgs (20 bytes)
+
+| Offset | Size | Type | Field |
+|---|---|---|---|
+| 0 | 20 | union | (anonymous) (union) |
+| 0 | 20 | struct | (anonymous) (struct) |
+| 0 | 4 | SVGA3dShaderDestToken | dst |
+| 4 | 16 | union | (anonymous) (union) |
+| 4 | 16 | float | constValues[4] |
+| 4 | 16 | int | constIValues[4] |
+| 4 | 1 | Bool | constBValue |
+| 0 | 20 | uint32 | values[5] |
+
+### SVGA3dShaderToken (4 bytes)
+
+| Offset | Size | Type | Field |
+|---|---|---|---|
+| 0 | 4 | uint32 | value |
+| 0 | 4 | SVGA3dShaderInstToken | inst |
+| 0 | 4 | SVGA3dShaderDestToken | dest |
+| 0 | 4 | SVGA3dShaderSrcToken | src |
+
+### SVGA3dPixelShaderVersion
+
+| Name | Value |
+|---|---|
+| SVGA3DPSVERSION_NONE | 0 |
+| SVGA3DPSVERSION_ENABLED | 1 |
+| SVGA3DPSVERSION_11 | 3 |
+| SVGA3DPSVERSION_12 | 5 |
+| SVGA3DPSVERSION_13 | 7 |
+| SVGA3DPSVERSION_14 | 9 |
+| SVGA3DPSVERSION_20 | 11 (0xB) |
+| SVGA3DPSVERSION_30 | 13 (0xD) |
+| SVGA3DPSVERSION_40 | 15 (0xF) |
+| SVGA3DPSVERSION_MAX | 16 (0x10) |
+
+### SVGA3dVertexShaderVersion
+
+| Name | Value |
+|---|---|
+| SVGA3DVSVERSION_NONE | 0 |
+| SVGA3DVSVERSION_ENABLED | 1 |
+| SVGA3DVSVERSION_11 | 3 |
+| SVGA3DVSVERSION_20 | 5 |
+| SVGA3DVSVERSION_30 | 7 |
+| SVGA3DVSVERSION_40 | 9 |
+| SVGA3DVSVERSION_MAX | 10 (0xA) |
+
+### SVGA3dShaderOpCodeType
+
+| Name | Value |
+|---|---|
+| SVGA3DOP_NOP | 0 |
+| SVGA3DOP_MOV | 1 |
+| SVGA3DOP_ADD | 2 |
+| SVGA3DOP_SUB | 3 |
+| SVGA3DOP_MAD | 4 |
+| SVGA3DOP_MUL | 5 |
+| SVGA3DOP_RCP | 6 |
+| SVGA3DOP_RSQ | 7 |
+| SVGA3DOP_DP3 | 8 |
+| SVGA3DOP_DP4 | 9 |
+| SVGA3DOP_MIN | 10 (0xA) |
+| SVGA3DOP_MAX | 11 (0xB) |
+| SVGA3DOP_SLT | 12 (0xC) |
+| SVGA3DOP_SGE | 13 (0xD) |
+| SVGA3DOP_EXP | 14 (0xE) |
+| SVGA3DOP_LOG | 15 (0xF) |
+| SVGA3DOP_LIT | 16 (0x10) |
+| SVGA3DOP_DST | 17 (0x11) |
+| SVGA3DOP_LRP | 18 (0x12) |
+| SVGA3DOP_FRC | 19 (0x13) |
+| SVGA3DOP_M4x4 | 20 (0x14) |
+| SVGA3DOP_M4x3 | 21 (0x15) |
+| SVGA3DOP_M3x4 | 22 (0x16) |
+| SVGA3DOP_M3x3 | 23 (0x17) |
+| SVGA3DOP_M3x2 | 24 (0x18) |
+| SVGA3DOP_CALL | 25 (0x19) |
+| SVGA3DOP_CALLNZ | 26 (0x1A) |
+| SVGA3DOP_LOOP | 27 (0x1B) |
+| SVGA3DOP_RET | 28 (0x1C) |
+| SVGA3DOP_ENDLOOP | 29 (0x1D) |
+| SVGA3DOP_LABEL | 30 (0x1E) |
+| SVGA3DOP_DCL | 31 (0x1F) |
+| SVGA3DOP_POW | 32 (0x20) |
+| SVGA3DOP_CRS | 33 (0x21) |
+| SVGA3DOP_SGN | 34 (0x22) |
+| SVGA3DOP_ABS | 35 (0x23) |
+| SVGA3DOP_NRM | 36 (0x24) |
+| SVGA3DOP_SINCOS | 37 (0x25) |
+| SVGA3DOP_REP | 38 (0x26) |
+| SVGA3DOP_ENDREP | 39 (0x27) |
+| SVGA3DOP_IF | 40 (0x28) |
+| SVGA3DOP_IFC | 41 (0x29) |
+| SVGA3DOP_ELSE | 42 (0x2A) |
+| SVGA3DOP_ENDIF | 43 (0x2B) |
+| SVGA3DOP_BREAK | 44 (0x2C) |
+| SVGA3DOP_BREAKC | 45 (0x2D) |
+| SVGA3DOP_MOVA | 46 (0x2E) |
+| SVGA3DOP_DEFB | 47 (0x2F) |
+| SVGA3DOP_DEFI | 48 (0x30) |
+| SVGA3DOP_TEXCOORD | 64 (0x40) |
+| SVGA3DOP_TEXKILL | 65 (0x41) |
+| SVGA3DOP_TEX | 66 (0x42) |
+| SVGA3DOP_TEXBEM | 67 (0x43) |
+| SVGA3DOP_TEXBEML | 68 (0x44) |
+| SVGA3DOP_TEXREG2AR | 69 (0x45) |
+| SVGA3DOP_TEXREG2GB | 70 (0x46) |
+| SVGA3DOP_TEXM3x2PAD | 71 (0x47) |
+| SVGA3DOP_TEXM3x2TEX | 72 (0x48) |
+| SVGA3DOP_TEXM3x3PAD | 73 (0x49) |
+| SVGA3DOP_TEXM3x3TEX | 74 (0x4A) |
+| SVGA3DOP_RESERVED0 | 75 (0x4B) |
+| SVGA3DOP_TEXM3x3SPEC | 76 (0x4C) |
+| SVGA3DOP_TEXM3x3VSPEC | 77 (0x4D) |
+| SVGA3DOP_EXPP | 78 (0x4E) |
+| SVGA3DOP_LOGP | 79 (0x4F) |
+| SVGA3DOP_CND | 80 (0x50) |
+| SVGA3DOP_DEF | 81 (0x51) |
+| SVGA3DOP_TEXREG2RGB | 82 (0x52) |
+| SVGA3DOP_TEXDP3TEX | 83 (0x53) |
+| SVGA3DOP_TEXM3x2DEPTH | 84 (0x54) |
+| SVGA3DOP_TEXDP3 | 85 (0x55) |
+| SVGA3DOP_TEXM3x3 | 86 (0x56) |
+| SVGA3DOP_TEXDEPTH | 87 (0x57) |
+| SVGA3DOP_CMP | 88 (0x58) |
+| SVGA3DOP_BEM | 89 (0x59) |
+| SVGA3DOP_DP2ADD | 90 (0x5A) |
+| SVGA3DOP_DSX | 91 (0x5B) |
+| SVGA3DOP_DSY | 92 (0x5C) |
+| SVGA3DOP_TEXLDD | 93 (0x5D) |
+| SVGA3DOP_SETP | 94 (0x5E) |
+| SVGA3DOP_TEXLDL | 95 (0x5F) |
+| SVGA3DOP_BREAKP | 96 (0x60) |
+| SVGA3DOP_LAST_INST | 97 (0x61) |
+| SVGA3DOP_PHASE | 65533 (0xFFFD) |
+| SVGA3DOP_COMMENT | 65534 (0xFFFE) |
+| SVGA3DOP_END | 65535 (0xFFFF) |
+
+### SVGA3dShaderOpCodeControlFnType
+
+| Name | Value |
+|---|---|
+| SVGA3DOPCONT_NONE | 0 |
+| SVGA3DOPCONT_PROJECT | 1 |
+| SVGA3DOPCONT_BIAS | 2 |
+
+### SVGA3dShaderOpCodeCompFnType
+
+| Name | Value |
+|---|---|
+| SVGA3DOPCOMP_RESERVED0 | 0 |
+| SVGA3DOPCOMP_GT | 1 |
+| SVGA3DOPCOMP_EQ | 2 |
+| SVGA3DOPCOMP_GE | 3 |
+| SVGA3DOPCOMP_LT | 4 |
+| SVGA3DOPCOMP_NE | 5 |
+| SVGA3DOPCOMP_LE | 6 |
+| SVGA3DOPCOMP_RESERVED1 | 7 |
+
+### SVGA3dShaderRegType
+
+| Name | Value |
+|---|---|
+| SVGA3DREG_TEMP | 0 |
+| SVGA3DREG_INPUT | 1 |
+| SVGA3DREG_CONST | 2 |
+| SVGA3DREG_ADDR | 3 |
+| SVGA3DREG_TEXTURE | 3 |
+| SVGA3DREG_RASTOUT | 4 |
+| SVGA3DREG_ATTROUT | 5 |
+| SVGA3DREG_TEXCRDOUT | 6 |
+| SVGA3DREG_OUTPUT | 6 |
+| SVGA3DREG_CONSTINT | 7 |
+| SVGA3DREG_COLOROUT | 8 |
+| SVGA3DREG_DEPTHOUT | 9 |
+| SVGA3DREG_SAMPLER | 10 (0xA) |
+| SVGA3DREG_CONST2 | 11 (0xB) |
+| SVGA3DREG_CONST3 | 12 (0xC) |
+| SVGA3DREG_CONST4 | 13 (0xD) |
+| SVGA3DREG_CONSTBOOL | 14 (0xE) |
+| SVGA3DREG_LOOP | 15 (0xF) |
+| SVGA3DREG_TEMPFLOAT16 | 16 (0x10) |
+| SVGA3DREG_MISCTYPE | 17 (0x11) |
+| SVGA3DREG_LABEL | 18 (0x12) |
+| SVGA3DREG_PREDICATE | 19 (0x13) |
+
+### SVGA3dShaderRastOutRegType
+
+| Name | Value |
+|---|---|
+| SVGA3DRASTOUT_POSITION | 0 |
+| SVGA3DRASTOUT_FOG | 1 |
+| SVGA3DRASTOUT_PSIZE | 2 |
+
+### SVGA3DShaderMiscRegType
+
+| Name | Value |
+|---|---|
+| SVGA3DMISCREG_POSITION | 0 |
+| SVGA3DMISCREG_FACE | 1 |
+
+### SVGA3dShaderSamplerType
+
+| Name | Value |
+|---|---|
+| SVGA3DSAMP_UNKNOWN | 0 |
+| SVGA3DSAMP_2D | 2 |
+| SVGA3DSAMP_CUBE | 3 |
+| SVGA3DSAMP_VOLUME | 4 |
+| SVGA3DSAMP_2D_SHADOW | 5 |
+| SVGA3DSAMP_MAX | 6 |
+
+### SVGA3dShaderDstShfScaleType
+
+| Name | Value |
+|---|---|
+| SVGA3DDSTSHFSCALE_X1 | 0 |
+| SVGA3DDSTSHFSCALE_X2 | 1 |
+| SVGA3DDSTSHFSCALE_X4 | 2 |
+| SVGA3DDSTSHFSCALE_X8 | 3 |
+| SVGA3DDSTSHFSCALE_D8 | 13 (0xD) |
+| SVGA3DDSTSHFSCALE_D4 | 14 (0xE) |
+| SVGA3DDSTSHFSCALE_D2 | 15 (0xF) |
+
+### SVGA3dShaderSrcModType
+
+| Name | Value |
+|---|---|
+| SVGA3DSRCMOD_NONE | 0 |
+| SVGA3DSRCMOD_NEG | 1 |
+| SVGA3DSRCMOD_BIAS | 2 |
+| SVGA3DSRCMOD_BIASNEG | 3 |
+| SVGA3DSRCMOD_SIGN | 4 |
+| SVGA3DSRCMOD_SIGNNEG | 5 |
+| SVGA3DSRCMOD_COMP | 6 |
+| SVGA3DSRCMOD_X2 | 7 |
+| SVGA3DSRCMOD_X2NEG | 8 |
+| SVGA3DSRCMOD_DZ | 9 |
+| SVGA3DSRCMOD_DW | 10 (0xA) |
+| SVGA3DSRCMOD_ABS | 11 (0xB) |
+| SVGA3DSRCMOD_ABSNEG | 12 (0xC) |
+| SVGA3DSRCMOD_NOT | 13 (0xD) |
+
+### #define constants
+
+| Name | Value |
+|---|---|
+| SVGA3D_INPUTREG_MAX | 0x10 |
+| SVGA3D_OUTPUTREG_MAX | 0xC |
+| SVGA3D_VERTEX_SAMPLERREG_MAX | 0x4 |
+| SVGA3D_PIXEL_SAMPLERREG_MAX | 0x10 |
+| SVGA3D_SAMPLERREG_MAX | 0x14 |
+| SVGA3D_TEMPREG_MAX | 0x20 |
+| SVGA3D_ADDRREG_MAX | 0x1 |
+| SVGA3D_PREDREG_MAX | 0x1 |
+| SVGA3D_MAX_SRC_REGS | 0x4 |
+| SVGA3D_MAX_NESTING_LEVEL | 0x20 |
+| SVGA3D_VS_TYPE | 0xFFFE |
+| SVGA3D_PS_TYPE | 0xFFFF |
+| SVGA3D_VS_10 | 0xFFFE0100 |
+| SVGA3D_VS_11 | 0xFFFE0101 |
+| SVGA3D_VS_20 | 0xFFFE0200 |
+| SVGA3D_VS_21 | 0xFFFE0201 |
+| SVGA3D_VS_30 | 0xFFFE0300 |
+| SVGA3D_PS_10 | 0xFFFF0100 |
+| SVGA3D_PS_11 | 0xFFFF0101 |
+| SVGA3D_PS_12 | 0xFFFF0102 |
+| SVGA3D_PS_13 | 0xFFFF0103 |
+| SVGA3D_PS_14 | 0xFFFF0104 |
+| SVGA3D_PS_20 | 0xFFFF0200 |
+| SVGA3D_PS_21 | 0xFFFF0201 |
+| SVGA3D_PS_30 | 0xFFFF0300 |
+| SVGA3DWRITEMASK_0 | 0x1 |
+| SVGA3DWRITEMASK_1 | 0x2 |
+| SVGA3DWRITEMASK_2 | 0x4 |
+| SVGA3DWRITEMASK_3 | 0x8 |
+| SVGA3DWRITEMASK_ALL | 0xF |
+| SVGA3DDSTMOD_NONE | 0x0 |
+| SVGA3DDSTMOD_SATURATE | 0x1 |
+| SVGA3DDSTMOD_PARTIALPRECISION | 0x2 |
+| SVGA3DDSTMOD_MSAMPCENTROID | 0x4 |
+| SVGA3DSWIZZLE_REPLICATEX | 0x0 |
+| SVGA3DSWIZZLE_REPLICATEY | 0x55 |
+| SVGA3DSWIZZLE_REPLICATEZ | 0xAA |
+| SVGA3DSWIZZLE_REPLICATEW | 0xFF |
+| SVGA3DSWIZZLE_NONE | 0xE4 |
+| SVGA3DSWIZZLE_YZXW | 0xC9 |
+| SVGA3DSWIZZLE_ZXYW | 0xD2 |
+| SVGA3DSWIZZLE_WXYZ | 0x1B |
+
+## 2. VGPU10 token stream
+
+### VGPU10ProgramToken (4 bytes)
+
+| Offset | Size | Type | Field | Bits |
+|---|---|---|---|---|
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | minorVersion | 3..0 |
+| 0 |  | unsigned int | majorVersion | 7..4 |
+| 0 |  | unsigned int | programType | 31..16 |
+| 0 | 4 | uint32 | value |  |
+
+### VGPU10OpcodeToken0 (4 bytes)
+
+| Offset | Size | Type | Field | Bits |
+|---|---|---|---|---|
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | opcodeType | 10..0 |
+| 0 |  | unsigned int | interpolationMode | 14..11 |
+| 0 |  | unsigned int | testBoolean | 18 |
+| 0 |  | unsigned int | preciseValues | 22..19 |
+| 0 |  | unsigned int | instructionLength | 30..24 |
+| 0 |  | unsigned int | extended | 31 |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | vmwareOpcodeType | 14..11 |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | resourceDimension | 15..11 |
+| 0 |  | unsigned int | sampleCount | 22..16 |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | samplerMode | 14..11 |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | accessPattern | 11 |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | primitive | 16..11 |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | primitiveTopology | 17..11 |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | customDataClass | 31..11 |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | resinfoReturnType | 12..11 |
+| 0 |  | unsigned int | saturate | 13 |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | refactoringAllowed | 11 |
+| 0 |  | unsigned int | enableDoublePrecisionFloatOps | 12 |
+| 0 |  | unsigned int | forceEarlyDepthStencil | 13 |
+| 0 |  | unsigned int | enableRawAndStructuredBuffers | 14 |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | instReturnType | 12..11 |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | syncThreadsInGroup | 11 |
+| 0 |  | unsigned int | syncThreadGroupShared | 12 |
+| 0 |  | unsigned int | syncUAVMemoryGroup | 13 |
+| 0 |  | unsigned int | syncUAVMemoryGlobal | 14 |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | controlPointCount | 16..11 |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | tessDomain | 12..11 |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | tessPartitioning | 13..11 |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | tessOutputPrimitive | 13..11 |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | interfaceIndexedDynamically | 11 |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | uavResourceDimension | 15..11 |
+| 0 |  | unsigned int | globallyCoherent | 16 |
+| 0 |  | unsigned int | uavHasCounter | 23 |
+| 0 | 4 | uint32 | value |  |
+
+### VGPU10OpcodeToken1 (4 bytes)
+
+| Offset | Size | Type | Field | Bits |
+|---|---|---|---|---|
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | opcodeType | 5..0 |
+| 0 |  | unsigned int | offsetU | 12..9 |
+| 0 |  | unsigned int | offsetV | 16..13 |
+| 0 |  | unsigned int | offsetW | 20..17 |
+| 0 |  | unsigned int | extended | 31 |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | resourceDimension | 10..6 |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | resourceReturnTypeX | 9..6 |
+| 0 |  | unsigned int | resourceReturnTypeY | 13..10 |
+| 0 |  | unsigned int | resourceReturnTypeZ | 17..14 |
+| 0 |  | unsigned int | resourceReturnTypeW | 21..18 |
+| 0 | 4 | uint32 | value |  |
+
+### VGPU10OperandToken0 (4 bytes)
+
+| Offset | Size | Type | Field | Bits |
+|---|---|---|---|---|
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | numComponents | 1..0 |
+| 0 |  | unsigned int | selectionMode | 3..2 |
+| 0 |  | unsigned int | mask | 7..4 |
+| 0 |  | unsigned int | operandType | 19..12 |
+| 0 |  | unsigned int | indexDimension | 21..20 |
+| 0 |  | unsigned int | index0Representation | 24..22 |
+| 0 |  | unsigned int | index1Representation | 27..25 |
+| 0 |  | unsigned int | extended | 31 |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | swizzleX | 5..4 |
+| 0 |  | unsigned int | swizzleY | 7..6 |
+| 0 |  | unsigned int | swizzleZ | 9..8 |
+| 0 |  | unsigned int | swizzleW | 11..10 |
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | selectMask | 5..4 |
+| 0 | 4 | uint32 | value |  |
+
+### VGPU10OperandToken1 (4 bytes)
+
+| Offset | Size | Type | Field | Bits |
+|---|---|---|---|---|
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | extendedOperandType | 5..0 |
+| 0 |  | unsigned int | operandModifier | 13..6 |
+| 0 |  | unsigned int | extended | 31 |
+| 0 | 4 | uint32 | value |  |
+
+### VGPU10ResourceReturnTypeToken (4 bytes)
+
+| Offset | Size | Type | Field | Bits |
+|---|---|---|---|---|
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | component0 | 3..0 |
+| 0 |  | unsigned int | component1 | 7..4 |
+| 0 |  | unsigned int | component2 | 11..8 |
+| 0 |  | unsigned int | component3 | 15..12 |
+| 0 | 4 | uint32 | value |  |
+
+### VGPU10NameToken (4 bytes)
+
+| Offset | Size | Type | Field | Bits |
+|---|---|---|---|---|
+| 0 | 4 | struct | (anonymous) (struct) |  |
+| 0 |  | unsigned int | name | 15..0 |
+| 0 | 4 | uint32 | value |  |
+
+### VGPU10_PROGRAM_TYPE
+
+| Name | Value |
+|---|---|
+| VGPU10_PIXEL_SHADER | 0 |
+| VGPU10_VERTEX_SHADER | 1 |
+| VGPU10_GEOMETRY_SHADER | 2 |
+| VGPU10_HULL_SHADER | 3 |
+| VGPU10_DOMAIN_SHADER | 4 |
+| VGPU10_COMPUTE_SHADER | 5 |
+
+### VGPU10_OPCODE_TYPE
+
+| Name | Value |
+|---|---|
+| VGPU10_OPCODE_ADD | 0 |
+| VGPU10_OPCODE_AND | 1 |
+| VGPU10_OPCODE_BREAK | 2 |
+| VGPU10_OPCODE_BREAKC | 3 |
+| VGPU10_OPCODE_CALL | 4 |
+| VGPU10_OPCODE_CALLC | 5 |
+| VGPU10_OPCODE_CASE | 6 |
+| VGPU10_OPCODE_CONTINUE | 7 |
+| VGPU10_OPCODE_CONTINUEC | 8 |
+| VGPU10_OPCODE_CUT | 9 |
+| VGPU10_OPCODE_DEFAULT | 10 (0xA) |
+| VGPU10_OPCODE_DERIV_RTX | 11 (0xB) |
+| VGPU10_OPCODE_DERIV_RTY | 12 (0xC) |
+| VGPU10_OPCODE_DISCARD | 13 (0xD) |
+| VGPU10_OPCODE_DIV | 14 (0xE) |
+| VGPU10_OPCODE_DP2 | 15 (0xF) |
+| VGPU10_OPCODE_DP3 | 16 (0x10) |
+| VGPU10_OPCODE_DP4 | 17 (0x11) |
+| VGPU10_OPCODE_ELSE | 18 (0x12) |
+| VGPU10_OPCODE_EMIT | 19 (0x13) |
+| VGPU10_OPCODE_EMITTHENCUT | 20 (0x14) |
+| VGPU10_OPCODE_ENDIF | 21 (0x15) |
+| VGPU10_OPCODE_ENDLOOP | 22 (0x16) |
+| VGPU10_OPCODE_ENDSWITCH | 23 (0x17) |
+| VGPU10_OPCODE_EQ | 24 (0x18) |
+| VGPU10_OPCODE_EXP | 25 (0x19) |
+| VGPU10_OPCODE_FRC | 26 (0x1A) |
+| VGPU10_OPCODE_FTOI | 27 (0x1B) |
+| VGPU10_OPCODE_FTOU | 28 (0x1C) |
+| VGPU10_OPCODE_GE | 29 (0x1D) |
+| VGPU10_OPCODE_IADD | 30 (0x1E) |
+| VGPU10_OPCODE_IF | 31 (0x1F) |
+| VGPU10_OPCODE_IEQ | 32 (0x20) |
+| VGPU10_OPCODE_IGE | 33 (0x21) |
+| VGPU10_OPCODE_ILT | 34 (0x22) |
+| VGPU10_OPCODE_IMAD | 35 (0x23) |
+| VGPU10_OPCODE_IMAX | 36 (0x24) |
+| VGPU10_OPCODE_IMIN | 37 (0x25) |
+| VGPU10_OPCODE_IMUL | 38 (0x26) |
+| VGPU10_OPCODE_INE | 39 (0x27) |
+| VGPU10_OPCODE_INEG | 40 (0x28) |
+| VGPU10_OPCODE_ISHL | 41 (0x29) |
+| VGPU10_OPCODE_ISHR | 42 (0x2A) |
+| VGPU10_OPCODE_ITOF | 43 (0x2B) |
+| VGPU10_OPCODE_LABEL | 44 (0x2C) |
+| VGPU10_OPCODE_LD | 45 (0x2D) |
+| VGPU10_OPCODE_LD_MS | 46 (0x2E) |
+| VGPU10_OPCODE_LOG | 47 (0x2F) |
+| VGPU10_OPCODE_LOOP | 48 (0x30) |
+| VGPU10_OPCODE_LT | 49 (0x31) |
+| VGPU10_OPCODE_MAD | 50 (0x32) |
+| VGPU10_OPCODE_MIN | 51 (0x33) |
+| VGPU10_OPCODE_MAX | 52 (0x34) |
+| VGPU10_OPCODE_CUSTOMDATA | 53 (0x35) |
+| VGPU10_OPCODE_MOV | 54 (0x36) |
+| VGPU10_OPCODE_MOVC | 55 (0x37) |
+| VGPU10_OPCODE_MUL | 56 (0x38) |
+| VGPU10_OPCODE_NE | 57 (0x39) |
+| VGPU10_OPCODE_NOP | 58 (0x3A) |
+| VGPU10_OPCODE_NOT | 59 (0x3B) |
+| VGPU10_OPCODE_OR | 60 (0x3C) |
+| VGPU10_OPCODE_RESINFO | 61 (0x3D) |
+| VGPU10_OPCODE_RET | 62 (0x3E) |
+| VGPU10_OPCODE_RETC | 63 (0x3F) |
+| VGPU10_OPCODE_ROUND_NE | 64 (0x40) |
+| VGPU10_OPCODE_ROUND_NI | 65 (0x41) |
+| VGPU10_OPCODE_ROUND_PI | 66 (0x42) |
+| VGPU10_OPCODE_ROUND_Z | 67 (0x43) |
+| VGPU10_OPCODE_RSQ | 68 (0x44) |
+| VGPU10_OPCODE_SAMPLE | 69 (0x45) |
+| VGPU10_OPCODE_SAMPLE_C | 70 (0x46) |
+| VGPU10_OPCODE_SAMPLE_C_LZ | 71 (0x47) |
+| VGPU10_OPCODE_SAMPLE_L | 72 (0x48) |
+| VGPU10_OPCODE_SAMPLE_D | 73 (0x49) |
+| VGPU10_OPCODE_SAMPLE_B | 74 (0x4A) |
+| VGPU10_OPCODE_SQRT | 75 (0x4B) |
+| VGPU10_OPCODE_SWITCH | 76 (0x4C) |
+| VGPU10_OPCODE_SINCOS | 77 (0x4D) |
+| VGPU10_OPCODE_UDIV | 78 (0x4E) |
+| VGPU10_OPCODE_ULT | 79 (0x4F) |
+| VGPU10_OPCODE_UGE | 80 (0x50) |
+| VGPU10_OPCODE_UMUL | 81 (0x51) |
+| VGPU10_OPCODE_UMAD | 82 (0x52) |
+| VGPU10_OPCODE_UMAX | 83 (0x53) |
+| VGPU10_OPCODE_UMIN | 84 (0x54) |
+| VGPU10_OPCODE_USHR | 85 (0x55) |
+| VGPU10_OPCODE_UTOF | 86 (0x56) |
+| VGPU10_OPCODE_XOR | 87 (0x57) |
+| VGPU10_OPCODE_DCL_RESOURCE | 88 (0x58) |
+| VGPU10_OPCODE_DCL_CONSTANT_BUFFER | 89 (0x59) |
+| VGPU10_OPCODE_DCL_SAMPLER | 90 (0x5A) |
+| VGPU10_OPCODE_DCL_INDEX_RANGE | 91 (0x5B) |
+| VGPU10_OPCODE_DCL_GS_OUTPUT_PRIMITIVE_TOPOLOGY | 92 (0x5C) |
+| VGPU10_OPCODE_DCL_GS_INPUT_PRIMITIVE | 93 (0x5D) |
+| VGPU10_OPCODE_DCL_MAX_OUTPUT_VERTEX_COUNT | 94 (0x5E) |
+| VGPU10_OPCODE_DCL_INPUT | 95 (0x5F) |
+| VGPU10_OPCODE_DCL_INPUT_SGV | 96 (0x60) |
+| VGPU10_OPCODE_DCL_INPUT_SIV | 97 (0x61) |
+| VGPU10_OPCODE_DCL_INPUT_PS | 98 (0x62) |
+| VGPU10_OPCODE_DCL_INPUT_PS_SGV | 99 (0x63) |
+| VGPU10_OPCODE_DCL_INPUT_PS_SIV | 100 (0x64) |
+| VGPU10_OPCODE_DCL_OUTPUT | 101 (0x65) |
+| VGPU10_OPCODE_DCL_OUTPUT_SGV | 102 (0x66) |
+| VGPU10_OPCODE_DCL_OUTPUT_SIV | 103 (0x67) |
+| VGPU10_OPCODE_DCL_TEMPS | 104 (0x68) |
+| VGPU10_OPCODE_DCL_INDEXABLE_TEMP | 105 (0x69) |
+| VGPU10_OPCODE_DCL_GLOBAL_FLAGS | 106 (0x6A) |
+| VGPU10_OPCODE_VMWARE | 107 (0x6B) |
+| VGPU10_OPCODE_LOD | 108 (0x6C) |
+| VGPU10_OPCODE_GATHER4 | 109 (0x6D) |
+| VGPU10_OPCODE_SAMPLE_POS | 110 (0x6E) |
+| VGPU10_OPCODE_SAMPLE_INFO | 111 (0x6F) |
+| VGPU10_OPCODE_RESERVED1 | 112 (0x70) |
+| VGPU10_OPCODE_HS_DECLS | 113 (0x71) |
+| VGPU10_OPCODE_HS_CONTROL_POINT_PHASE | 114 (0x72) |
+| VGPU10_OPCODE_HS_FORK_PHASE | 115 (0x73) |
+| VGPU10_OPCODE_HS_JOIN_PHASE | 116 (0x74) |
+| VGPU10_OPCODE_EMIT_STREAM | 117 (0x75) |
+| VGPU10_OPCODE_CUT_STREAM | 118 (0x76) |
+| VGPU10_OPCODE_EMITTHENCUT_STREAM | 119 (0x77) |
+| VGPU10_OPCODE_INTERFACE_CALL | 120 (0x78) |
+| VGPU10_OPCODE_BUFINFO | 121 (0x79) |
+| VGPU10_OPCODE_DERIV_RTX_COARSE | 122 (0x7A) |
+| VGPU10_OPCODE_DERIV_RTX_FINE | 123 (0x7B) |
+| VGPU10_OPCODE_DERIV_RTY_COARSE | 124 (0x7C) |
+| VGPU10_OPCODE_DERIV_RTY_FINE | 125 (0x7D) |
+| VGPU10_OPCODE_GATHER4_C | 126 (0x7E) |
+| VGPU10_OPCODE_GATHER4_PO | 127 (0x7F) |
+| VGPU10_OPCODE_GATHER4_PO_C | 128 (0x80) |
+| VGPU10_OPCODE_RCP | 129 (0x81) |
+| VGPU10_OPCODE_F32TOF16 | 130 (0x82) |
+| VGPU10_OPCODE_F16TOF32 | 131 (0x83) |
+| VGPU10_OPCODE_UADDC | 132 (0x84) |
+| VGPU10_OPCODE_USUBB | 133 (0x85) |
+| VGPU10_OPCODE_COUNTBITS | 134 (0x86) |
+| VGPU10_OPCODE_FIRSTBIT_HI | 135 (0x87) |
+| VGPU10_OPCODE_FIRSTBIT_LO | 136 (0x88) |
+| VGPU10_OPCODE_FIRSTBIT_SHI | 137 (0x89) |
+| VGPU10_OPCODE_UBFE | 138 (0x8A) |
+| VGPU10_OPCODE_IBFE | 139 (0x8B) |
+| VGPU10_OPCODE_BFI | 140 (0x8C) |
+| VGPU10_OPCODE_BFREV | 141 (0x8D) |
+| VGPU10_OPCODE_SWAPC | 142 (0x8E) |
+| VGPU10_OPCODE_DCL_STREAM | 143 (0x8F) |
+| VGPU10_OPCODE_DCL_FUNCTION_BODY | 144 (0x90) |
+| VGPU10_OPCODE_DCL_FUNCTION_TABLE | 145 (0x91) |
+| VGPU10_OPCODE_DCL_INTERFACE | 146 (0x92) |
+| VGPU10_OPCODE_DCL_INPUT_CONTROL_POINT_COUNT | 147 (0x93) |
+| VGPU10_OPCODE_DCL_OUTPUT_CONTROL_POINT_COUNT | 148 (0x94) |
+| VGPU10_OPCODE_DCL_TESS_DOMAIN | 149 (0x95) |
+| VGPU10_OPCODE_DCL_TESS_PARTITIONING | 150 (0x96) |
+| VGPU10_OPCODE_DCL_TESS_OUTPUT_PRIMITIVE | 151 (0x97) |
+| VGPU10_OPCODE_DCL_HS_MAX_TESSFACTOR | 152 (0x98) |
+| VGPU10_OPCODE_DCL_HS_FORK_PHASE_INSTANCE_COUNT | 153 (0x99) |
+| VGPU10_OPCODE_DCL_HS_JOIN_PHASE_INSTANCE_COUNT | 154 (0x9A) |
+| VGPU10_OPCODE_DCL_THREAD_GROUP | 155 (0x9B) |
+| VGPU10_OPCODE_DCL_UAV_TYPED | 156 (0x9C) |
+| VGPU10_OPCODE_DCL_UAV_RAW | 157 (0x9D) |
+| VGPU10_OPCODE_DCL_UAV_STRUCTURED | 158 (0x9E) |
+| VGPU10_OPCODE_DCL_TGSM_RAW | 159 (0x9F) |
+| VGPU10_OPCODE_DCL_TGSM_STRUCTURED | 160 (0xA0) |
+| VGPU10_OPCODE_DCL_RESOURCE_RAW | 161 (0xA1) |
+| VGPU10_OPCODE_DCL_RESOURCE_STRUCTURED | 162 (0xA2) |
+| VGPU10_OPCODE_LD_UAV_TYPED | 163 (0xA3) |
+| VGPU10_OPCODE_STORE_UAV_TYPED | 164 (0xA4) |
+| VGPU10_OPCODE_LD_RAW | 165 (0xA5) |
+| VGPU10_OPCODE_STORE_RAW | 166 (0xA6) |
+| VGPU10_OPCODE_LD_STRUCTURED | 167 (0xA7) |
+| VGPU10_OPCODE_STORE_STRUCTURED | 168 (0xA8) |
+| VGPU10_OPCODE_ATOMIC_AND | 169 (0xA9) |
+| VGPU10_OPCODE_ATOMIC_OR | 170 (0xAA) |
+| VGPU10_OPCODE_ATOMIC_XOR | 171 (0xAB) |
+| VGPU10_OPCODE_ATOMIC_CMP_STORE | 172 (0xAC) |
+| VGPU10_OPCODE_ATOMIC_IADD | 173 (0xAD) |
+| VGPU10_OPCODE_ATOMIC_IMAX | 174 (0xAE) |
+| VGPU10_OPCODE_ATOMIC_IMIN | 175 (0xAF) |
+| VGPU10_OPCODE_ATOMIC_UMAX | 176 (0xB0) |
+| VGPU10_OPCODE_ATOMIC_UMIN | 177 (0xB1) |
+| VGPU10_OPCODE_IMM_ATOMIC_ALLOC | 178 (0xB2) |
+| VGPU10_OPCODE_IMM_ATOMIC_CONSUME | 179 (0xB3) |
+| VGPU10_OPCODE_IMM_ATOMIC_IADD | 180 (0xB4) |
+| VGPU10_OPCODE_IMM_ATOMIC_AND | 181 (0xB5) |
+| VGPU10_OPCODE_IMM_ATOMIC_OR | 182 (0xB6) |
+| VGPU10_OPCODE_IMM_ATOMIC_XOR | 183 (0xB7) |
+| VGPU10_OPCODE_IMM_ATOMIC_EXCH | 184 (0xB8) |
+| VGPU10_OPCODE_IMM_ATOMIC_CMP_EXCH | 185 (0xB9) |
+| VGPU10_OPCODE_IMM_ATOMIC_IMAX | 186 (0xBA) |
+| VGPU10_OPCODE_IMM_ATOMIC_IMIN | 187 (0xBB) |
+| VGPU10_OPCODE_IMM_ATOMIC_UMAX | 188 (0xBC) |
+| VGPU10_OPCODE_IMM_ATOMIC_UMIN | 189 (0xBD) |
+| VGPU10_OPCODE_SYNC | 190 (0xBE) |
+| VGPU10_OPCODE_DADD | 191 (0xBF) |
+| VGPU10_OPCODE_DMAX | 192 (0xC0) |
+| VGPU10_OPCODE_DMIN | 193 (0xC1) |
+| VGPU10_OPCODE_DMUL | 194 (0xC2) |
+| VGPU10_OPCODE_DEQ | 195 (0xC3) |
+| VGPU10_OPCODE_DGE | 196 (0xC4) |
+| VGPU10_OPCODE_DLT | 197 (0xC5) |
+| VGPU10_OPCODE_DNE | 198 (0xC6) |
+| VGPU10_OPCODE_DMOV | 199 (0xC7) |
+| VGPU10_OPCODE_DMOVC | 200 (0xC8) |
+| VGPU10_OPCODE_DTOF | 201 (0xC9) |
+| VGPU10_OPCODE_FTOD | 202 (0xCA) |
+| VGPU10_OPCODE_EVAL_SNAPPED | 203 (0xCB) |
+| VGPU10_OPCODE_EVAL_SAMPLE_INDEX | 204 (0xCC) |
+| VGPU10_OPCODE_EVAL_CENTROID | 205 (0xCD) |
+| VGPU10_OPCODE_DCL_GS_INSTANCE_COUNT | 206 (0xCE) |
+| VGPU10_OPCODE_ABORT | 207 (0xCF) |
+| VGPU10_OPCODE_DEBUG_BREAK | 208 (0xD0) |
+| VGPU10_OPCODE_RESERVED0 | 209 (0xD1) |
+| VGPU10_OPCODE_DDIV | 210 (0xD2) |
+| VGPU10_OPCODE_DFMA | 211 (0xD3) |
+| VGPU10_OPCODE_DRCP | 212 (0xD4) |
+| VGPU10_OPCODE_MSAD | 213 (0xD5) |
+| VGPU10_OPCODE_DTOI | 214 (0xD6) |
+| VGPU10_OPCODE_DTOU | 215 (0xD7) |
+| VGPU10_OPCODE_ITOD | 216 (0xD8) |
+| VGPU10_OPCODE_UTOD | 217 (0xD9) |
+| VGPU10_NUM_OPCODES | 218 (0xDA) |
+
+### VGPU10_VMWARE_OPCODE_TYPE
+
+| Name | Value |
+|---|---|
+| VGPU10_VMWARE_OPCODE_IDIV | 0 |
+| VGPU10_VMWARE_OPCODE_DFRC | 1 |
+| VGPU10_VMWARE_OPCODE_DRSQ | 2 |
+| VGPU10_VMWARE_NUM_OPCODES | 3 |
+
+### VGPU10_INTERPOLATION_MODE
+
+| Name | Value |
+|---|---|
+| VGPU10_INTERPOLATION_UNDEFINED | 0 |
+| VGPU10_INTERPOLATION_CONSTANT | 1 |
+| VGPU10_INTERPOLATION_LINEAR | 2 |
+| VGPU10_INTERPOLATION_LINEAR_CENTROID | 3 |
+| VGPU10_INTERPOLATION_LINEAR_NOPERSPECTIVE | 4 |
+| VGPU10_INTERPOLATION_LINEAR_NOPERSPECTIVE_CENTROID | 5 |
+| VGPU10_INTERPOLATION_LINEAR_SAMPLE | 6 |
+| VGPU10_INTERPOLATION_LINEAR_NOPERSPECTIVE_SAMPLE | 7 |
+
+### VGPU10_RESOURCE_DIMENSION
+
+| Name | Value |
+|---|---|
+| VGPU10_RESOURCE_DIMENSION_UNKNOWN | 0 |
+| VGPU10_RESOURCE_DIMENSION_BUFFER | 1 |
+| VGPU10_RESOURCE_DIMENSION_TEXTURE1D | 2 |
+| VGPU10_RESOURCE_DIMENSION_TEXTURE2D | 3 |
+| VGPU10_RESOURCE_DIMENSION_TEXTURE2DMS | 4 |
+| VGPU10_RESOURCE_DIMENSION_TEXTURE3D | 5 |
+| VGPU10_RESOURCE_DIMENSION_TEXTURECUBE | 6 |
+| VGPU10_RESOURCE_DIMENSION_TEXTURE1DARRAY | 7 |
+| VGPU10_RESOURCE_DIMENSION_TEXTURE2DARRAY | 8 |
+| VGPU10_RESOURCE_DIMENSION_TEXTURE2DMSARRAY | 9 |
+| VGPU10_RESOURCE_DIMENSION_TEXTURECUBEARRAY | 10 (0xA) |
+| VGPU10_RESOURCE_DIMENSION_RAW_BUFFER | 11 (0xB) |
+| VGPU10_RESOURCE_DIMENSION_STRUCTURED_BUFFER | 12 (0xC) |
+| VGPU10_RESOURCE_DIMENSION_MAX | 12 (0xC) |
+
+### VGPU10_SAMPLER_MODE
+
+| Name | Value |
+|---|---|
+| VGPU10_SAMPLER_MODE_DEFAULT | 0 |
+| VGPU10_SAMPLER_MODE_COMPARISON | 1 |
+| VGPU10_SAMPLER_MODE_MONO | 2 |
+
+### VGPU10_INSTRUCTION_TEST_BOOLEAN
+
+| Name | Value |
+|---|---|
+| VGPU10_INSTRUCTION_TEST_ZERO | 0 |
+| VGPU10_INSTRUCTION_TEST_NONZERO | 1 |
+
+### VGPU10_CB_ACCESS_PATTERN
+
+| Name | Value |
+|---|---|
+| VGPU10_CB_IMMEDIATE_INDEXED | 0 |
+| VGPU10_CB_DYNAMIC_INDEXED | 1 |
+
+### VGPU10_PRIMITIVE
+
+| Name | Value |
+|---|---|
+| VGPU10_PRIMITIVE_UNDEFINED | 0 |
+| VGPU10_PRIMITIVE_POINT | 1 |
+| VGPU10_PRIMITIVE_LINE | 2 |
+| VGPU10_PRIMITIVE_TRIANGLE | 3 |
+| VGPU10_PRIMITIVE_LINE_ADJ | 6 |
+| VGPU10_PRIMITIVE_TRIANGLE_ADJ | 7 |
+| VGPU10_PRIMITIVE_SM40_MAX | 7 |
+| VGPU10_PRIMITIVE_1_CONTROL_POINT_PATCH | 8 |
+| VGPU10_PRIMITIVE_2_CONTROL_POINT_PATCH | 9 |
+| VGPU10_PRIMITIVE_3_CONTROL_POINT_PATCH | 10 (0xA) |
+| VGPU10_PRIMITIVE_4_CONTROL_POINT_PATCH | 11 (0xB) |
+| VGPU10_PRIMITIVE_5_CONTROL_POINT_PATCH | 12 (0xC) |
+| VGPU10_PRIMITIVE_6_CONTROL_POINT_PATCH | 13 (0xD) |
+| VGPU10_PRIMITIVE_7_CONTROL_POINT_PATCH | 14 (0xE) |
+| VGPU10_PRIMITIVE_8_CONTROL_POINT_PATCH | 15 (0xF) |
+| VGPU10_PRIMITIVE_9_CONTROL_POINT_PATCH | 16 (0x10) |
+| VGPU10_PRIMITIVE_10_CONTROL_POINT_PATCH | 17 (0x11) |
+| VGPU10_PRIMITIVE_11_CONTROL_POINT_PATCH | 18 (0x12) |
+| VGPU10_PRIMITIVE_12_CONTROL_POINT_PATCH | 19 (0x13) |
+| VGPU10_PRIMITIVE_13_CONTROL_POINT_PATCH | 20 (0x14) |
+| VGPU10_PRIMITIVE_14_CONTROL_POINT_PATCH | 21 (0x15) |
+| VGPU10_PRIMITIVE_15_CONTROL_POINT_PATCH | 22 (0x16) |
+| VGPU10_PRIMITIVE_16_CONTROL_POINT_PATCH | 23 (0x17) |
+| VGPU10_PRIMITIVE_17_CONTROL_POINT_PATCH | 24 (0x18) |
+| VGPU10_PRIMITIVE_18_CONTROL_POINT_PATCH | 25 (0x19) |
+| VGPU10_PRIMITIVE_19_CONTROL_POINT_PATCH | 26 (0x1A) |
+| VGPU10_PRIMITIVE_20_CONTROL_POINT_PATCH | 27 (0x1B) |
+| VGPU10_PRIMITIVE_21_CONTROL_POINT_PATCH | 28 (0x1C) |
+| VGPU10_PRIMITIVE_22_CONTROL_POINT_PATCH | 29 (0x1D) |
+| VGPU10_PRIMITIVE_23_CONTROL_POINT_PATCH | 30 (0x1E) |
+| VGPU10_PRIMITIVE_24_CONTROL_POINT_PATCH | 31 (0x1F) |
+| VGPU10_PRIMITIVE_25_CONTROL_POINT_PATCH | 32 (0x20) |
+| VGPU10_PRIMITIVE_26_CONTROL_POINT_PATCH | 33 (0x21) |
+| VGPU10_PRIMITIVE_27_CONTROL_POINT_PATCH | 34 (0x22) |
+| VGPU10_PRIMITIVE_28_CONTROL_POINT_PATCH | 35 (0x23) |
+| VGPU10_PRIMITIVE_29_CONTROL_POINT_PATCH | 36 (0x24) |
+| VGPU10_PRIMITIVE_30_CONTROL_POINT_PATCH | 37 (0x25) |
+| VGPU10_PRIMITIVE_31_CONTROL_POINT_PATCH | 38 (0x26) |
+| VGPU10_PRIMITIVE_32_CONTROL_POINT_PATCH | 39 (0x27) |
+| VGPU10_PRIMITIVE_MAX | 39 (0x27) |
+
+### VGPU10_PRIMITIVE_TOPOLOGY
+
+| Name | Value |
+|---|---|
+| VGPU10_PRIMITIVE_TOPOLOGY_UNDEFINED | 0 |
+| VGPU10_PRIMITIVE_TOPOLOGY_POINTLIST | 1 |
+| VGPU10_PRIMITIVE_TOPOLOGY_LINELIST | 2 |
+| VGPU10_PRIMITIVE_TOPOLOGY_LINESTRIP | 3 |
+| VGPU10_PRIMITIVE_TOPOLOGY_TRIANGLELIST | 4 |
+| VGPU10_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP | 5 |
+| VGPU10_PRIMITIVE_TOPOLOGY_LINELIST_ADJ | 10 (0xA) |
+| VGPU10_PRIMITIVE_TOPOLOGY_LINESTRIP_ADJ | 11 (0xB) |
+| VGPU10_PRIMITIVE_TOPOLOGY_TRIANGLELIST_ADJ | 12 (0xC) |
+| VGPU10_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP_ADJ | 13 (0xD) |
+
+### VGPU10_CUSTOMDATA_CLASS
+
+| Name | Value |
+|---|---|
+| VGPU10_CUSTOMDATA_COMMENT | 0 |
+| VGPU10_CUSTOMDATA_DEBUGINFO | 1 |
+| VGPU10_CUSTOMDATA_OPAQUE | 2 |
+| VGPU10_CUSTOMDATA_DCL_IMMEDIATE_CONSTANT_BUFFER | 3 |
+
+### VGPU10_RESINFO_RETURN_TYPE
+
+| Name | Value |
+|---|---|
+| VGPU10_RESINFO_RETURN_FLOAT | 0 |
+| VGPU10_RESINFO_RETURN_RCPFLOAT | 1 |
+| VGPU10_RESINFO_RETURN_UINT | 2 |
+
+### VGPU10_INSTRUCTION_RETURN_TYPE
+
+| Name | Value |
+|---|---|
+| VGPU10_INSTRUCTION_RETURN_FLOAT | 0 |
+| VGPU10_INSTRUCTION_RETURN_UINT | 1 |
+
+### VGPU10_TESSELLATOR_DOMAIN
+
+| Name | Value |
+|---|---|
+| VGPU10_TESSELLATOR_DOMAIN_UNDEFINED | 0 |
+| VGPU10_TESSELLATOR_DOMAIN_ISOLINE | 1 |
+| VGPU10_TESSELLATOR_DOMAIN_TRI | 2 |
+| VGPU10_TESSELLATOR_DOMAIN_QUAD | 3 |
+| VGPU10_TESSELLATOR_DOMAIN_MAX | 3 |
+
+### VGPU10_TESSELLATOR_PARTITIONING
+
+| Name | Value |
+|---|---|
+| VGPU10_TESSELLATOR_PARTITIONING_UNDEFINED | 0 |
+| VGPU10_TESSELLATOR_PARTITIONING_INTEGER | 1 |
+| VGPU10_TESSELLATOR_PARTITIONING_POW2 | 2 |
+| VGPU10_TESSELLATOR_PARTITIONING_FRACTIONAL_ODD | 3 |
+| VGPU10_TESSELLATOR_PARTITIONING_FRACTIONAL_EVEN | 4 |
+| VGPU10_TESSELLATOR_PARTITIONING_MAX | 4 |
+
+### VGPU10_TESSELLATOR_OUTPUT_PRIMITIVE
+
+| Name | Value |
+|---|---|
+| VGPU10_TESSELLATOR_OUTPUT_UNDEFINED | 0 |
+| VGPU10_TESSELLATOR_OUTPUT_POINT | 1 |
+| VGPU10_TESSELLATOR_OUTPUT_LINE | 2 |
+| VGPU10_TESSELLATOR_OUTPUT_TRIANGLE_CW | 3 |
+| VGPU10_TESSELLATOR_OUTPUT_TRIANGLE_CCW | 4 |
+| VGPU10_TESSELLATOR_OUTPUT_MAX | 4 |
+
+### VGPU10_EXTENDED_OPCODE_TYPE
+
+| Name | Value |
+|---|---|
+| VGPU10_EXTENDED_OPCODE_EMPTY | 0 |
+| VGPU10_EXTENDED_OPCODE_SAMPLE_CONTROLS | 1 |
+| VGPU10_EXTENDED_OPCODE_RESOURCE_DIM | 2 |
+| VGPU10_EXTENDED_OPCODE_RESOURCE_RETURN_TYPE | 3 |
+
+### VGPU10_OPERAND_NUM_COMPONENTS
+
+| Name | Value |
+|---|---|
+| VGPU10_OPERAND_0_COMPONENT | 0 |
+| VGPU10_OPERAND_1_COMPONENT | 1 |
+| VGPU10_OPERAND_4_COMPONENT | 2 |
+| VGPU10_OPERAND_N_COMPONENT | 3 |
+
+### VGPU10_OPERAND_4_COMPONENT_SELECTION_MODE
+
+| Name | Value |
+|---|---|
+| VGPU10_OPERAND_4_COMPONENT_MASK_MODE | 0 |
+| VGPU10_OPERAND_4_COMPONENT_SWIZZLE_MODE | 1 |
+| VGPU10_OPERAND_4_COMPONENT_SELECT_1_MODE | 2 |
+
+### VGPU10_COMPONENT_NAME
+
+| Name | Value |
+|---|---|
+| VGPU10_COMPONENT_X | 0 |
+| VGPU10_COMPONENT_Y | 1 |
+| VGPU10_COMPONENT_Z | 2 |
+| VGPU10_COMPONENT_W | 3 |
+
+### VGPU10_OPERAND_TYPE
+
+| Name | Value |
+|---|---|
+| VGPU10_OPERAND_TYPE_TEMP | 0 |
+| VGPU10_OPERAND_TYPE_INPUT | 1 |
+| VGPU10_OPERAND_TYPE_OUTPUT | 2 |
+| VGPU10_OPERAND_TYPE_INDEXABLE_TEMP | 3 |
+| VGPU10_OPERAND_TYPE_IMMEDIATE32 | 4 |
+| VGPU10_OPERAND_TYPE_IMMEDIATE64 | 5 |
+| VGPU10_OPERAND_TYPE_SAMPLER | 6 |
+| VGPU10_OPERAND_TYPE_RESOURCE | 7 |
+| VGPU10_OPERAND_TYPE_CONSTANT_BUFFER | 8 |
+| VGPU10_OPERAND_TYPE_IMMEDIATE_CONSTANT_BUFFER | 9 |
+| VGPU10_OPERAND_TYPE_LABEL | 10 (0xA) |
+| VGPU10_OPERAND_TYPE_INPUT_PRIMITIVEID | 11 (0xB) |
+| VGPU10_OPERAND_TYPE_OUTPUT_DEPTH | 12 (0xC) |
+| VGPU10_OPERAND_TYPE_NULL | 13 (0xD) |
+| VGPU10_OPERAND_TYPE_SM40_MAX | 13 (0xD) |
+| VGPU10_OPERAND_TYPE_RASTERIZER | 14 (0xE) |
+| VGPU10_OPERAND_TYPE_OUTPUT_COVERAGE_MASK | 15 (0xF) |
+| VGPU10_OPERAND_TYPE_SM41_MAX | 15 (0xF) |
+| VGPU10_OPERAND_TYPE_STREAM | 16 (0x10) |
+| VGPU10_OPERAND_TYPE_FUNCTION_BODY | 17 (0x11) |
+| VGPU10_OPERAND_TYPE_FUNCTION_TABLE | 18 (0x12) |
+| VGPU10_OPERAND_TYPE_INTERFACE | 19 (0x13) |
+| VGPU10_OPERAND_TYPE_FUNCTION_INPUT | 20 (0x14) |
+| VGPU10_OPERAND_TYPE_FUNCTION_OUTPUT | 21 (0x15) |
+| VGPU10_OPERAND_TYPE_OUTPUT_CONTROL_POINT_ID | 22 (0x16) |
+| VGPU10_OPERAND_TYPE_INPUT_FORK_INSTANCE_ID | 23 (0x17) |
+| VGPU10_OPERAND_TYPE_INPUT_JOIN_INSTANCE_ID | 24 (0x18) |
+| VGPU10_OPERAND_TYPE_INPUT_CONTROL_POINT | 25 (0x19) |
+| VGPU10_OPERAND_TYPE_OUTPUT_CONTROL_POINT | 26 (0x1A) |
+| VGPU10_OPERAND_TYPE_INPUT_PATCH_CONSTANT | 27 (0x1B) |
+| VGPU10_OPERAND_TYPE_INPUT_DOMAIN_POINT | 28 (0x1C) |
+| VGPU10_OPERAND_TYPE_THIS_POINTER | 29 (0x1D) |
+| VGPU10_OPERAND_TYPE_UAV | 30 (0x1E) |
+| VGPU10_OPERAND_TYPE_THREAD_GROUP_SHARED_MEMORY | 31 (0x1F) |
+| VGPU10_OPERAND_TYPE_INPUT_THREAD_ID | 32 (0x20) |
+| VGPU10_OPERAND_TYPE_INPUT_THREAD_GROUP_ID | 33 (0x21) |
+| VGPU10_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP | 34 (0x22) |
+| VGPU10_OPERAND_TYPE_INPUT_COVERAGE_MASK | 35 (0x23) |
+| VGPU10_OPERAND_TYPE_INPUT_THREAD_ID_IN_GROUP_FLATTENED | 36 (0x24) |
+| VGPU10_OPERAND_TYPE_INPUT_GS_INSTANCE_ID | 37 (0x25) |
+| VGPU10_OPERAND_TYPE_OUTPUT_DEPTH_GREATER_EQUAL | 38 (0x26) |
+| VGPU10_OPERAND_TYPE_OUTPUT_DEPTH_LESS_EQUAL | 39 (0x27) |
+| VGPU10_OPERAND_TYPE_CYCLE_COUNTER | 40 (0x28) |
+| VGPU10_OPERAND_TYPE_SM50_MAX | 40 (0x28) |
+| VGPU10_NUM_OPERANDS | 41 (0x29) |
+
+### VGPU10_OPERAND_INDEX_DIMENSION
+
+| Name | Value |
+|---|---|
+| VGPU10_OPERAND_INDEX_0D | 0 |
+| VGPU10_OPERAND_INDEX_1D | 1 |
+| VGPU10_OPERAND_INDEX_2D | 2 |
+| VGPU10_OPERAND_INDEX_3D | 3 |
+
+### VGPU10_OPERAND_INDEX_REPRESENTATION
+
+| Name | Value |
+|---|---|
+| VGPU10_OPERAND_INDEX_IMMEDIATE32 | 0 |
+| VGPU10_OPERAND_INDEX_IMMEDIATE64 | 1 |
+| VGPU10_OPERAND_INDEX_RELATIVE | 2 |
+| VGPU10_OPERAND_INDEX_IMMEDIATE32_PLUS_RELATIVE | 3 |
+| VGPU10_OPERAND_INDEX_IMMEDIATE64_PLUS_RELATIVE | 4 |
+
+### VGPU10_EXTENDED_OPERAND_TYPE
+
+| Name | Value |
+|---|---|
+| VGPU10_EXTENDED_OPERAND_EMPTY | 0 |
+| VGPU10_EXTENDED_OPERAND_MODIFIER | 1 |
+
+### VGPU10_OPERAND_MODIFIER
+
+| Name | Value |
+|---|---|
+| VGPU10_OPERAND_MODIFIER_NONE | 0 |
+| VGPU10_OPERAND_MODIFIER_NEG | 1 |
+| VGPU10_OPERAND_MODIFIER_ABS | 2 |
+| VGPU10_OPERAND_MODIFIER_ABSNEG | 3 |
+
+### VGPU10_RESOURCE_RETURN_TYPE
+
+| Name | Value |
+|---|---|
+| VGPU10_RETURN_TYPE_MIN | 1 |
+| VGPU10_RETURN_TYPE_UNORM | 1 |
+| VGPU10_RETURN_TYPE_SNORM | 2 |
+| VGPU10_RETURN_TYPE_SINT | 3 |
+| VGPU10_RETURN_TYPE_UINT | 4 |
+| VGPU10_RETURN_TYPE_FLOAT | 5 |
+| VGPU10_RETURN_TYPE_MIXED | 6 |
+| VGPU10_RETURN_TYPE_SM40_MAX | 6 |
+| VGPU10_RETURN_TYPE_DOUBLE | 7 |
+| VGPU10_RETURN_TYPE_CONTINUED | 8 |
+| VGPU10_RETURN_TYPE_UNUSED | 9 |
+| VGPU10_RETURN_TYPE_MAX | 9 |
+
+### VGPU10_SYSTEM_NAME
+
+| Name | Value |
+|---|---|
+| VGPU10_NAME_MIN | 0 |
+| VGPU10_NAME_UNDEFINED | 0 |
+| VGPU10_NAME_POSITION | 1 |
+| VGPU10_NAME_CLIP_DISTANCE | 2 |
+| VGPU10_NAME_CULL_DISTANCE | 3 |
+| VGPU10_NAME_RENDER_TARGET_ARRAY_INDEX | 4 |
+| VGPU10_NAME_VIEWPORT_ARRAY_INDEX | 5 |
+| VGPU10_NAME_VERTEX_ID | 6 |
+| VGPU10_NAME_PRIMITIVE_ID | 7 |
+| VGPU10_NAME_INSTANCE_ID | 8 |
+| VGPU10_NAME_IS_FRONT_FACE | 9 |
+| VGPU10_NAME_SAMPLE_INDEX | 10 (0xA) |
+| VGPU10_NAME_SM40_MAX | 10 (0xA) |
+| VGPU10_NAME_FINAL_QUAD_U_EQ_0_EDGE_TESSFACTOR | 11 (0xB) |
+| VGPU10_NAME_FINAL_QUAD_V_EQ_0_EDGE_TESSFACTOR | 12 (0xC) |
+| VGPU10_NAME_FINAL_QUAD_U_EQ_1_EDGE_TESSFACTOR | 13 (0xD) |
+| VGPU10_NAME_FINAL_QUAD_V_EQ_1_EDGE_TESSFACTOR | 14 (0xE) |
+| VGPU10_NAME_FINAL_QUAD_U_INSIDE_TESSFACTOR | 15 (0xF) |
+| VGPU10_NAME_FINAL_QUAD_V_INSIDE_TESSFACTOR | 16 (0x10) |
+| VGPU10_NAME_FINAL_TRI_U_EQ_0_EDGE_TESSFACTOR | 17 (0x11) |
+| VGPU10_NAME_FINAL_TRI_V_EQ_0_EDGE_TESSFACTOR | 18 (0x12) |
+| VGPU10_NAME_FINAL_TRI_W_EQ_0_EDGE_TESSFACTOR | 19 (0x13) |
+| VGPU10_NAME_FINAL_TRI_INSIDE_TESSFACTOR | 20 (0x14) |
+| VGPU10_NAME_FINAL_LINE_DETAIL_TESSFACTOR | 21 (0x15) |
+| VGPU10_NAME_FINAL_LINE_DENSITY_TESSFACTOR | 22 (0x16) |
+| VGPU10_NAME_MAX | 22 (0x16) |
+
+### #define constants
+
+| Name | Value |
+|---|---|
+| VGPU10_MAX_VS_INPUTS | 16 (0x10) |
+| VGPU10_MAX_VS_OUTPUTS | 16 (0x10) |
+| VGPU10_MAX_GS_INPUTS | 16 (0x10) |
+| VGPU10_MAX_GS_OUTPUTS | 32 (0x20) |
+| VGPU10_MAX_PS_INPUTS | 32 (0x20) |
+| VGPU10_MAX_PS_OUTPUTS | 8 |
+| VGPU10_MAX_TEMPS | 4096 (0x1000) |
+| VGPU10_MAX_CONSTANT_BUFFERS | 15 (0xF) |
+| VGPU10_MAX_CONSTANT_BUFFER_ELEMENT_COUNT | 4096 (0x1000) |
+| VGPU10_MAX_IMMEDIATE_CONSTANT_BUFFER_ELEMENT_COUNT | 4096 (0x1000) |
+| VGPU10_MAX_SAMPLERS | 16 (0x10) |
+| VGPU10_MAX_RESOURCES | 128 (0x80) |
+| VGPU10_MIN_TEXEL_FETCH_OFFSET | -8 |
+| VGPU10_MAX_TEXEL_FETCH_OFFSET | 7 |
+| VGPU10_1_MAX_VS_INPUTS | 32 (0x20) |
+| VGPU10_1_MAX_VS_OUTPUTS | 32 (0x20) |
+| VGPU10_1_MAX_GS_INPUTS | 32 (0x20) |
+| VGPU11_MAX_HS_INPUT_CONTROL_POINTS | 32 (0x20) |
+| VGPU11_MAX_HS_INPUT_PATCH_CONSTANTS | 32 (0x20) |
+| VGPU11_MAX_HS_OUTPUT_CP_PHASE_ELEMENTS | 32 (0x20) |
+| VGPU11_MAX_HS_OUTPUT_CONTROL_POINTS | 32 (0x20) |
+| VGPU11_MAX_HS_OUTPUTS | 32 (0x20) |
+| VGPU11_MAX_DS_INPUT_CONTROL_POINTS | 32 (0x20) |
+| VGPU11_MAX_DS_INPUT_PATCH_CONSTANTS | 32 (0x20) |
+| VGPU11_MAX_DS_OUTPUTS | 32 (0x20) |
+| VGPU11_MAX_GS_STREAMS | 4 |
+| VGPU11_MAX_FUNCTION_BODIES | 256 (0x100) |
+| VGPU11_MAX_FUNCTION_TABLES | 256 (0x100) |
+| VGPU11_MAX_INTERFACES | 253 (0xFD) |
+| VGPU10_MAX_INPUTS | 32 (0x20) |
+| VGPU10_MAX_OUTPUTS | 32 (0x20) |
+| VGPU10_MAX_INPUT_PATCH_CONSTANTS | 32 (0x20) |
+| VGPU10_OPERAND_4_COMPONENT_MASK_X | 1 |
+| VGPU10_OPERAND_4_COMPONENT_MASK_Y | 2 |
+| VGPU10_OPERAND_4_COMPONENT_MASK_Z | 4 |
+| VGPU10_OPERAND_4_COMPONENT_MASK_W | 8 |
+| VGPU10_OPERAND_4_COMPONENT_MASK_XY | 3 |
+| VGPU10_OPERAND_4_COMPONENT_MASK_XZ | 5 |
+| VGPU10_OPERAND_4_COMPONENT_MASK_XW | 9 |
+| VGPU10_OPERAND_4_COMPONENT_MASK_YZ | 6 |
+| VGPU10_OPERAND_4_COMPONENT_MASK_YW | 10 (0xA) |
+| VGPU10_OPERAND_4_COMPONENT_MASK_ZW | 12 (0xC) |
+| VGPU10_OPERAND_4_COMPONENT_MASK_XYZ | 7 |
+| VGPU10_OPERAND_4_COMPONENT_MASK_XYW | 11 (0xB) |
+| VGPU10_OPERAND_4_COMPONENT_MASK_XZW | 13 (0xD) |
+| VGPU10_OPERAND_4_COMPONENT_MASK_YZW | 14 (0xE) |
+| VGPU10_OPERAND_4_COMPONENT_MASK_XYZW | 15 (0xF) |
+| VGPU10_OPERAND_4_COMPONENT_MASK_ALL | 15 (0xF) |
+| VGPU10_REGISTER_INDEX_FROM_SEMANTIC | 4294967295 (0xFFFFFFFF) |

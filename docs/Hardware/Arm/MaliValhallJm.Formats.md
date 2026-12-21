@@ -1,0 +1,411 @@
+# Mali Valhall (v9, job manager): pixel format tables
+
+Companion of [MaliValhallJm.md](MaliValhallJm.md). Generated from `mesa/src/panfrost/lib/pan_format.c` with the
+preprocessor conditions evaluated for architecture 9, and with enum values taken from `mesa/src/panfrost/genxml/v9.xml`
+(Mesa 3a97c266). The format names in the first column are Gallium `PIPE_FORMAT_*` names without the prefix: they say
+what the data means; the other columns say how the hardware is told.
+
+## Pixel Format word
+
+The 22-bit "Pixel Format" field of the Texture, Attribute and conversion descriptors is built as follows (non-YUV):
+
+| Bits | Meaning |
+|------|---------|
+| 11:0 | RGB Component Order (enum in [MaliValhallJm.Descriptors.md](MaliValhallJm.Descriptors.md#rgb-component-order)) |
+| 19:12 | Format (enum in [MaliValhallJm.Descriptors.md](MaliValhallJm.Descriptors.md#format)) |
+| 20 | sRGB: 1 = the colour channels are sRGB encoded |
+
+YUV formats use a different packing of the low bits:
+
+| Bits | Meaning |
+|------|---------|
+| 2:0 | YUV Swizzle (enum) |
+| 3 | Swap: 1 = the chroma and luma bytes of a 4:2:2 pair are swapped |
+| 11:9 | YUV Cr Siting (enum); a texture view may override it |
+| 19:12 | Format (enum) |
+
+Component orders R001 and RG01 are encoded as RGB1; GBAR as ARGB; GBA1 as 1RGB; ABG1 as 1BGR (the hardware has no
+separate encodings for them; missing channels read as 0 because the format itself has fewer channels).
+
+Binding letters: V vertex buffer (attribute), T texture (sampled), R render target, Z depth/stencil, I storage image,
+B texel buffer. A format without R in this list cannot be rendered to directly.
+
+## Uncompressed formats
+
+| Format | Mali format | Index | Component order | sRGB | Binding | Pixel Format word |
+|--------|-------------|------:|-----------------|:----:|---------|------------------:|
+| NONE | CONSTANT | 95 | 0000 (231) |  | VTRIB | 0x05F0E7 |
+| R5G6B5_UNORM | RGB565 | 64 | RGB1 (16) |  | VTRIB | 0x040010 |
+| B5G6R5_UNORM | RGB565 | 64 | BGR1 (20) |  | VTRIB | 0x040014 |
+| R5G5B5X1_UNORM | RGB5_A1_UNORM | 65 | RGB1 (16) |  | VTIB | 0x041010 |
+| B5G5R5X1_UNORM | RGB5_A1_UNORM | 65 | BGR1 (20) |  | VTIB | 0x041014 |
+| R5G5B5A1_UNORM | RGB5_A1_UNORM | 65 | RGBA (0) |  | VTRIB | 0x041000 |
+| B5G5R5A1_UNORM | RGB5_A1_UNORM | 65 | BGRA (4) |  | VTRIB | 0x041004 |
+| R10G10B10X2_UNORM | RGB10_A2_UNORM | 67 | RGB1 (16) |  | VTRIB | 0x043010 |
+| B10G10R10X2_UNORM | RGB10_A2_UNORM | 67 | BGR1 (20) |  | VTRIB | 0x043014 |
+| R10G10B10A2_UNORM | RGB10_A2_UNORM | 67 | RGBA (0) |  | VTRIB | 0x043000 |
+| B10G10R10A2_UNORM | RGB10_A2_UNORM | 67 | BGRA (4) |  | VTRIB | 0x043004 |
+| R10G10B10X2_SNORM | RGB10_A2_SNORM | 69 | RGB1 (16) |  | V | 0x045010 |
+| R10G10B10A2_SNORM | RGB10_A2_SNORM | 69 | RGBA (0) |  | V | 0x045000 |
+| B10G10R10A2_SNORM | RGB10_A2_SNORM | 69 | BGRA (4) |  | V | 0x045004 |
+| R10G10B10A2_UINT | RGB10_A2UI | 71 | RGBA (0) |  | VTRIB | 0x047000 |
+| B10G10R10A2_UINT | RGB10_A2UI | 71 | BGRA (4) |  | VTRIB | 0x047004 |
+| R10G10B10A2_USCALED | RGB10_A2UI | 71 | RGBA (0) |  | V | 0x047000 |
+| B10G10R10A2_USCALED | RGB10_A2UI | 71 | BGRA (4) |  | V | 0x047004 |
+| R10G10B10A2_SINT | RGB10_A2I | 73 | RGBA (0) |  | VTR | 0x049000 |
+| B10G10R10A2_SINT | RGB10_A2I | 73 | BGRA (4) |  | VTR | 0x049004 |
+| R10G10B10A2_SSCALED | RGB10_A2I | 73 | RGBA (0) |  | V | 0x049000 |
+| B10G10R10A2_SSCALED | RGB10_A2I | 73 | BGRA (4) |  | V | 0x049004 |
+| R8_SSCALED | R8I | 195 | RGB1 (16) |  | V | 0x0C3010 |
+| R8G8_SSCALED | RG8I | 203 | RGB1 (16) |  | V | 0x0CB010 |
+| R8G8B8_SSCALED | RGB8I | 211 | RGB1 (16) |  | V | 0x0D3010 |
+| B8G8R8_SSCALED | RGB8I | 211 | BGR1 (20) |  | V | 0x0D3014 |
+| R8G8B8A8_SSCALED | RGBA8I | 219 | RGBA (0) |  | V | 0x0DB000 |
+| B8G8R8A8_SSCALED | RGBA8I | 219 | BGRA (4) |  | V | 0x0DB004 |
+| A8B8G8R8_SSCALED | RGBA8I | 219 | ABGR (12) |  | V | 0x0DB00C |
+| R8_USCALED | R8UI | 131 | RGB1 (16) |  | V | 0x083010 |
+| R8G8_USCALED | RG8UI | 139 | RGB1 (16) |  | V | 0x08B010 |
+| R8G8B8_USCALED | RGB8UI | 147 | RGB1 (16) |  | V | 0x093010 |
+| B8G8R8_USCALED | RGB8UI | 147 | BGR1 (20) |  | V | 0x093014 |
+| R8G8B8A8_USCALED | RGBA8UI | 155 | RGBA (0) |  | V | 0x09B000 |
+| B8G8R8A8_USCALED | RGBA8UI | 155 | BGRA (4) |  | V | 0x09B004 |
+| A8B8G8R8_USCALED | RGBA8UI | 155 | ABGR (12) |  | V | 0x09B00C |
+| R16_USCALED | R16UI | 132 | RGB1 (16) |  | V | 0x084010 |
+| R16G16_USCALED | RG16UI | 140 | RGB1 (16) |  | V | 0x08C010 |
+| R16G16B16A16_USCALED | RGBA16UI | 156 | RGBA (0) |  | V | 0x09C000 |
+| R16_SSCALED | R16I | 196 | RGB1 (16) |  | V | 0x0C4010 |
+| R16G16_SSCALED | RG16I | 204 | RGB1 (16) |  | V | 0x0CC010 |
+| R16G16B16A16_SSCALED | RGBA16I | 220 | RGBA (0) |  | V | 0x0DC000 |
+| R32_USCALED | R32UI | 133 | RGB1 (16) |  | V | 0x085010 |
+| R32G32_USCALED | RG32UI | 141 | RGB1 (16) |  | V | 0x08D010 |
+| R32G32B32_USCALED | RGB32UI | 149 | RGB1 (16) |  | V | 0x095010 |
+| R32G32B32A32_USCALED | RGBA32UI | 157 | RGBA (0) |  | V | 0x09D000 |
+| R32_SSCALED | R32I | 197 | RGB1 (16) |  | V | 0x0C5010 |
+| R32G32_SSCALED | RG32I | 205 | RGB1 (16) |  | V | 0x0CD010 |
+| R32G32B32_SSCALED | RGB32I | 213 | RGB1 (16) |  | V | 0x0D5010 |
+| R32G32B32A32_SSCALED | RGBA32I | 221 | RGBA (0) |  | V | 0x0DD000 |
+| R32_FIXED | R32_FIXED | 81 | RGB1 (16) |  | V | 0x051010 |
+| R32G32_FIXED | RG32_FIXED | 82 | RGB1 (16) |  | V | 0x052010 |
+| R32G32B32_FIXED | RGB32_FIXED | 83 | RGB1 (16) |  | V | 0x053010 |
+| R32G32B32A32_FIXED | RGBA32_FIXED | 84 | RGBA (0) |  | V | 0x054000 |
+| R11G11B10_FLOAT | R11F_G11F_B10F | 89 | RGB1 (16) |  | VTRIB | 0x059010 |
+| R9G9B9E5_FLOAT | R9F_G9F_B9F_E5F | 91 | RGB1 (16) |  | VTRIB | 0x05B010 |
+| R8_SNORM | R8_SNORM | 99 | RGB1 (16) |  | VTRIB | 0x063010 |
+| R16_SNORM | R16_SNORM | 100 | RGB1 (16) |  | VTRIB | 0x064010 |
+| R8G8_SNORM | RG8_SNORM | 107 | RGB1 (16) |  | VTRIB | 0x06B010 |
+| R16G16_SNORM | RG16_SNORM | 108 | RGB1 (16) |  | VTRIB | 0x06C010 |
+| R8G8B8_SNORM | RGB8_SNORM | 115 | RGB1 (16) |  | VTRIB | 0x073010 |
+| R8G8B8A8_SNORM | RGBA8_SNORM | 123 | RGBA (0) |  | VTRIB | 0x07B000 |
+| B8G8R8A8_SNORM | RGBA8_SNORM | 123 | BGRA (4) |  | VTRIB | 0x07B004 |
+| R16G16B16A16_SNORM | RGBA16_SNORM | 124 | RGBA (0) |  | VTRIB | 0x07C000 |
+| I8_SINT | R8I | 195 | RRRR (226) |  | VTRIB | 0x0C30E2 |
+| L8_SINT | R8I | 195 | RRR1 (227) |  | VTRIB | 0x0C30E3 |
+| I8_UINT | R8UI | 131 | RRRR (226) |  | VTRIB | 0x0830E2 |
+| L8_UINT | R8UI | 131 | RRR1 (227) |  | VTRIB | 0x0830E3 |
+| I16_SINT | R16I | 196 | RRRR (226) |  | VTRIB | 0x0C40E2 |
+| L16_SINT | R16I | 196 | RRR1 (227) |  | VTRIB | 0x0C40E3 |
+| I16_UINT | R16UI | 132 | RRRR (226) |  | VTRIB | 0x0840E2 |
+| L16_UINT | R16UI | 132 | RRR1 (227) |  | VTRIB | 0x0840E3 |
+| I32_SINT | R32I | 197 | RRRR (226) |  | VTRIB | 0x0C50E2 |
+| L32_SINT | R32I | 197 | RRR1 (227) |  | VTRIB | 0x0C50E3 |
+| I32_UINT | R32UI | 133 | RRRR (226) |  | VTRIB | 0x0850E2 |
+| L32_UINT | R32UI | 133 | RRR1 (227) |  | VTRIB | 0x0850E3 |
+| B8G8R8_UINT | RGB8UI | 147 | BGR1 (20) |  | V | 0x093014 |
+| B8G8R8_SINT | RGB8I | 211 | BGR1 (20) |  | V | 0x0D3014 |
+| B8G8R8A8_UINT | RGBA8UI | 155 | BGRA (4) |  | VTRIB | 0x09B004 |
+| B8G8R8A8_SINT | RGBA8I | 219 | BGRA (4) |  | VTRIB | 0x0DB004 |
+| A8R8G8B8_UINT | RGBA8UI | 155 | ARGB (8) |  | VTRIB | 0x09B008 |
+| A8B8G8R8_UINT | RGBA8UI | 155 | ABGR (12) |  | VTRIB | 0x09B00C |
+| R8_UINT | R8UI | 131 | RGB1 (16) |  | VTRIB | 0x083010 |
+| R16_UINT | R16UI | 132 | RGB1 (16) |  | VTRIB | 0x084010 |
+| R32_UINT | R32UI | 133 | RGB1 (16) |  | VTRIB | 0x085010 |
+| R8G8_UINT | RG8UI | 139 | RGB1 (16) |  | VTRIB | 0x08B010 |
+| R16G16_UINT | RG16UI | 140 | RGB1 (16) |  | VTRIB | 0x08C010 |
+| R32G32_UINT | RG32UI | 141 | RGB1 (16) |  | VTRIB | 0x08D010 |
+| R8G8B8_UINT | RGB8UI | 147 | RGB1 (16) |  | V | 0x093010 |
+| R32G32B32_UINT | RGB32UI | 149 | RGB1 (16) |  | VTRIB | 0x095010 |
+| R8G8B8A8_UINT | RGBA8UI | 155 | RGBA (0) |  | VTRIB | 0x09B000 |
+| R16G16B16A16_UINT | RGBA16UI | 156 | RGBA (0) |  | VTRIB | 0x09C000 |
+| R32G32B32A32_UINT | RGBA32UI | 157 | RGBA (0) |  | VTRIB | 0x09D000 |
+| R64_UINT | RG32UI | 141 | RGB1 (16) |  | I | 0x08D010 |
+| R64_SINT | RG32UI | 141 | RGB1 (16) |  | I | 0x08D010 |
+| R32_FLOAT | R32F | 167 | RGB1 (16) |  | VTRIB | 0x0A7010 |
+| R32G32_FLOAT | RG32F | 175 | RGB1 (16) |  | VTRIB | 0x0AF010 |
+| R32G32B32_FLOAT | RGB32F | 183 | RGB1 (16) |  | VTRIB | 0x0B7010 |
+| R32G32B32A32_FLOAT | RGBA32F | 191 | RGBA (0) |  | VTRIB | 0x0BF000 |
+| R8_UNORM | R8_UNORM | 163 | RGB1 (16) |  | VTRIB | 0x0A3010 |
+| R16_UNORM | R16_UNORM | 164 | RGB1 (16) |  | VTRIB | 0x0A4010 |
+| X6R10_UNORM | R16_UNORM | 164 | RGB1 (16) |  | VTRIB | 0x0A4010 |
+| R8G8_UNORM | RG8_UNORM | 171 | RGB1 (16) |  | VTRIB | 0x0AB010 |
+| R16G16_UNORM | RG16_UNORM | 172 | RGB1 (16) |  | VTRIB | 0x0AC010 |
+| X6R10X6G10_UNORM | RG16_UNORM | 172 | RGB1 (16) |  | VTRIB | 0x0AC010 |
+| R8G8B8_UNORM | RGB8_UNORM | 179 | RGB1 (16) |  | VTRIB | 0x0B3010 |
+| B8G8R8_UNORM | RGB8_UNORM | 179 | BGR1 (20) |  | VTRIB | 0x0B3014 |
+| R32_UNORM | R32_UNORM | 165 | RGB1 (16) |  | V | 0x0A5010 |
+| R32G32_UNORM | RG32_UNORM | 173 | RGB1 (16) |  | V | 0x0AD010 |
+| R32G32B32_UNORM | RGB32_UNORM | 181 | RGB1 (16) |  | V | 0x0B5010 |
+| R32G32B32A32_UNORM | RGBA32_UNORM | 189 | RGBA (0) |  | V | 0x0BD000 |
+| R32_SNORM | R32_SNORM | 101 | RGB1 (16) |  | V | 0x065010 |
+| R32G32_SNORM | RG32_SNORM | 109 | RGB1 (16) |  | V | 0x06D010 |
+| R32G32B32_SNORM | RGB32_SNORM | 117 | RGB1 (16) |  | V | 0x075010 |
+| R32G32B32A32_SNORM | RGBA32_SNORM | 125 | RGBA (0) |  | V | 0x07D000 |
+| R16G16B16_UNORM | RGB16_UNORM | 180 | RGB1 (16) |  | V | 0x0B4010 |
+| R16G16B16_SINT | RGB16I | 212 | RGB1 (16) |  | V | 0x0D4010 |
+| R16G16B16_FLOAT | RGB16F | 215 | RGB1 (16) |  | V | 0x0D7010 |
+| R16G16B16_USCALED | RGB16UI | 148 | RGB1 (16) |  | V | 0x094010 |
+| R16G16B16_SSCALED | RGB16I | 212 | RGB1 (16) |  | V | 0x0D4010 |
+| R16G16B16_SNORM | RGB16_SNORM | 116 | RGB1 (16) |  | V | 0x074010 |
+| R16G16B16_UINT | RGB16UI | 148 | RGB1 (16) |  | V | 0x094010 |
+| R4G4B4A4_UNORM | RGBA4_UNORM | 186 | RGBA (0) |  | VTR | 0x0BA000 |
+| B4G4R4A4_UNORM | RGBA4_UNORM | 186 | BGRA (4) |  | VTR | 0x0BA004 |
+| A4R4G4B4_UNORM | RGBA4_UNORM | 186 | ARGB (8) |  | VTR | 0x0BA008 |
+| A4B4G4R4_UNORM | RGBA4_UNORM | 186 | ABGR (12) |  | VTR | 0x0BA00C |
+| R16G16B16A16_UNORM | RGBA16_UNORM | 188 | RGBA (0) |  | VTRIB | 0x0BC000 |
+| B8G8R8A8_UNORM | RGBA8_UNORM | 187 | BGRA (4) |  | VTRIB | 0x0BB004 |
+| B8G8R8X8_UNORM | RGBA8_UNORM | 187 | BGR1 (20) |  | VTRIB | 0x0BB014 |
+| A8R8G8B8_UNORM | RGBA8_UNORM | 187 | ARGB (8) |  | VTRIB | 0x0BB008 |
+| X8R8G8B8_UNORM | RGBA8_UNORM | 187 | 1RGB (24) |  | VTRIB | 0x0BB018 |
+| A8B8G8R8_UNORM | RGBA8_UNORM | 187 | ABGR (12) |  | VTRIB | 0x0BB00C |
+| X8B8G8R8_UNORM | RGBA8_UNORM | 187 | 1BGR (28) |  | VTRIB | 0x0BB01C |
+| R8G8B8X8_UNORM | RGBA8_UNORM | 187 | RGB1 (16) |  | VTRIB | 0x0BB010 |
+| R8G8B8A8_UNORM | RGBA8_UNORM | 187 | RGBA (0) |  | VTRIB | 0x0BB000 |
+| R8G8B8X8_SNORM | RGBA8_SNORM | 123 | RGB1 (16) |  | VTIB | 0x07B010 |
+| R8G8B8X8_SRGB | RGBA8_UNORM | 187 | RGB1 (16) | yes | VTRIB | 0x1BB010 |
+| R8G8B8X8_UINT | RGBA8UI | 155 | RGB1 (16) |  | VTRIB | 0x09B010 |
+| R8G8B8X8_SINT | RGBA8I | 219 | RGB1 (16) |  | VTRIB | 0x0DB010 |
+| L8_UNORM | R8_UNORM | 163 | RRR1 (227) |  | VTRIB | 0x0A30E3 |
+| I8_UNORM | R8_UNORM | 163 | RRRR (226) |  | VTRIB | 0x0A30E2 |
+| L16_UNORM | R16_UNORM | 164 | RRR1 (227) |  | VTIB | 0x0A40E3 |
+| I16_UNORM | R16_UNORM | 164 | RRRR (226) |  | VTIB | 0x0A40E2 |
+| L8_SNORM | R8_SNORM | 99 | RRR1 (227) |  | VTIB | 0x0630E3 |
+| I8_SNORM | R8_SNORM | 99 | RRRR (226) |  | VTIB | 0x0630E2 |
+| L16_SNORM | R16_SNORM | 100 | RRR1 (227) |  | VTIB | 0x0640E3 |
+| I16_SNORM | R16_SNORM | 100 | RRRR (226) |  | VTIB | 0x0640E2 |
+| L16_FLOAT | R16F | 199 | RRR1 (227) |  | VTRIB | 0x0C70E3 |
+| I16_FLOAT | R16F | 199 | RRRR (226) |  | VTRIB | 0x0C70E2 |
+| L8_SRGB | R8_UNORM | 163 | RRR1 (227) | yes | VTRIB | 0x1A30E3 |
+| R8_SRGB | R8_UNORM | 163 | RGB1 (16) | yes | VTRIB | 0x1A3010 |
+| R8G8_SRGB | RG8_UNORM | 171 | RGB1 (16) | yes | VTRIB | 0x1AB010 |
+| R8G8B8_SRGB | RGB8_UNORM | 179 | RGB1 (16) | yes | VTRIB | 0x1B3010 |
+| B8G8R8_SRGB | RGB8_UNORM | 179 | BGR1 (20) | yes | VTRIB | 0x1B3014 |
+| R8G8B8A8_SRGB | RGBA8_UNORM | 187 | RGBA (0) | yes | VTRIB | 0x1BB000 |
+| A8B8G8R8_SRGB | RGBA8_UNORM | 187 | ABGR (12) | yes | VTRIB | 0x1BB00C |
+| X8B8G8R8_SRGB | RGBA8_UNORM | 187 | 1BGR (28) | yes | VTRIB | 0x1BB01C |
+| B8G8R8A8_SRGB | RGBA8_UNORM | 187 | BGRA (4) | yes | VTRIB | 0x1BB004 |
+| B8G8R8X8_SRGB | RGBA8_UNORM | 187 | BGR1 (20) | yes | VTRIB | 0x1BB014 |
+| A8R8G8B8_SRGB | RGBA8_UNORM | 187 | ARGB (8) | yes | VTRIB | 0x1BB008 |
+| X8R8G8B8_SRGB | RGBA8_UNORM | 187 | 1RGB (24) | yes | VTRIB | 0x1BB018 |
+| R8_SINT | R8I | 195 | RGB1 (16) |  | VTRIB | 0x0C3010 |
+| R16_SINT | R16I | 196 | RGB1 (16) |  | VTRIB | 0x0C4010 |
+| R32_SINT | R32I | 197 | RGB1 (16) |  | VTRIB | 0x0C5010 |
+| R16_FLOAT | R16F | 199 | RGB1 (16) |  | VTRIB | 0x0C7010 |
+| R8G8_SINT | RG8I | 203 | RGB1 (16) |  | VTRIB | 0x0CB010 |
+| R16G16_SINT | RG16I | 204 | RGB1 (16) |  | VTRIB | 0x0CC010 |
+| R32G32_SINT | RG32I | 205 | RGB1 (16) |  | VTRIB | 0x0CD010 |
+| R16G16_FLOAT | RG16F | 207 | RGB1 (16) |  | VTRIB | 0x0CF010 |
+| R8G8B8_SINT | RGB8I | 211 | RGB1 (16) |  | V | 0x0D3010 |
+| R32G32B32_SINT | RGB32I | 213 | RGB1 (16) |  | VTRIB | 0x0D5010 |
+| R8G8B8A8_SINT | RGBA8I | 219 | RGBA (0) |  | VTRIB | 0x0DB000 |
+| R16G16B16A16_SINT | RGBA16I | 220 | RGBA (0) |  | VTRIB | 0x0DC000 |
+| R32G32B32A32_SINT | RGBA32I | 221 | RGBA (0) |  | VTRIB | 0x0DD000 |
+| R16G16B16A16_FLOAT | RGBA16F | 223 | RGBA (0) |  | VTRIB | 0x0DF000 |
+| R16G16B16X16_UNORM | RGBA16_UNORM | 188 | RGB1 (16) |  | VTRIB | 0x0BC010 |
+| R16G16B16X16_SNORM | RGBA16_SNORM | 124 | RGB1 (16) |  | VTIB | 0x07C010 |
+| R16G16B16X16_FLOAT | RGBA16F | 223 | RGB1 (16) |  | VTRIB | 0x0DF010 |
+| R16G16B16X16_UINT | RGBA16UI | 156 | RGB1 (16) |  | VTRIB | 0x09C010 |
+| R16G16B16X16_SINT | RGBA16I | 220 | RGB1 (16) |  | VTRIB | 0x0DC010 |
+| R32G32B32X32_FLOAT | RGBA32F | 191 | RGB1 (16) |  | VTRIB | 0x0BF010 |
+| R32G32B32X32_UINT | RGBA32UI | 157 | RGB1 (16) |  | VTRIB | 0x09D010 |
+| R32G32B32X32_SINT | RGBA32I | 221 | RGB1 (16) |  | VTRIB | 0x0DD010 |
+| Z16_UNORM | Z16_UNORM | 75 | RGBA (0) |  | TZ | 0x04B000 |
+| Z24_UNORM_S8_UINT | Z24X8_UNORM | 77 | RGBA (0) |  | TZ | 0x04D000 |
+| Z24X8_UNORM | Z24X8_UNORM | 77 | RGBA (0) |  | TZ | 0x04D000 |
+| Z32_FLOAT | Z32 | 76 | RGBA (0) |  | TZ | 0x04C000 |
+| Z32_FLOAT_S8X24_UINT | R32F | 167 | GRBA (2) |  | TZ | 0x0A7002 |
+| Z24_UNORM_PACKED | Z24X8_UNORM | 77 | RGBA (0) |  | TZ | 0x04D000 |
+| X32_S8X24_UINT | S8 | 93 | GRBA (2) |  | TZ | 0x05D002 |
+| X24S8_UINT | S8 | 93 | GRBA (2) |  | TZ | 0x05D002 |
+| S8_UINT | S8 | 93 | GRBA (2) |  | TZ | 0x05D002 |
+| A8_UNORM | RGBA8_UNORM | 187 | 000A (229) |  | VTR | 0x0BB0E5 |
+
+## YUV formats
+
+| Format | Mali format | Index | YUV swizzle | Swap | Cr siting | Binding | Pixel Format word |
+|--------|-------------|------:|-------------|-----:|-----------|---------|------------------:|
+| R8G8_R8B8_UNORM | YUYV8 | 34 | UVYA | 0 | CENTER_Y | TR | 0x022203 |
+| G8R8_B8R8_UNORM | VYUY8 | 35 | UYVA | 1 | CENTER_Y | TR | 0x02320A |
+| R8B8_R8G8_UNORM | YUYV8 | 34 | VYUA | 0 | CENTER_Y | TR | 0x022205 |
+| B8R8_G8R8_UNORM | VYUY8 | 35 | VUYA | 1 | CENTER_Y | TR | 0x02320C |
+| G8B8_G8R8_UNORM | YUYV8 | 34 | UVYA | 0 | CENTER_Y | TR | 0x022203 |
+| B8G8_R8G8_UNORM | VYUY8 | 35 | UYVA | 1 | CENTER_Y | TR | 0x02320A |
+| R8_G8B8_420_UNORM | Y8_UV8_420 | 38 | YUVA | 0 | CENTER | TR | 0x026600 |
+| R8_B8G8_420_UNORM | Y8_UV8_420 | 38 | YVUA | 0 | CENTER | TR | 0x026601 |
+| G8_B8R8_420_UNORM | Y8_UV8_420 | 38 | UVYA | 0 | CENTER | TR | 0x026603 |
+| R8_G8_B8_420_UNORM | Y8_U8_V8_420 | 39 | YUVA | 0 | CENTER | TR | 0x027600 |
+| R8_B8_G8_420_UNORM | Y8_U8_V8_420 | 39 | YVUA | 0 | CENTER | TR | 0x027601 |
+| G8_B8_R8_420_UNORM | Y8_U8_V8_420 | 39 | UVYA | 0 | CENTER | TR | 0x027603 |
+| R8_G8B8_422_UNORM | Y8_UV8_422 | 36 | YUVA | 0 | CENTER_Y | TR | 0x024200 |
+| R8_B8G8_422_UNORM | Y8_UV8_422 | 36 | YVUA | 0 | CENTER_Y | TR | 0x024201 |
+| Y8_U8V8_422_UNORM | Y8_UV8_422 | 36 | UVYA | 0 | CENTER_Y | TR | 0x024203 |
+| Y8_U8_V8_422_UNORM | Y8_U8_V8_422 | 37 | UVYA | 0 | CENTER_Y | TR | 0x025203 |
+| R10_G10B10_420_UNORM | Y10_UV10_420 | 47 | YUVA | 0 | CENTER | TR | 0x02F600 |
+| R10_G10B10_422_UNORM | Y10_UV10_422 | 46 | YUVA | 0 | CENTER_Y | TR | 0x02E200 |
+| X6G10_X6B10X6R10_420_UNORM | Y10_UV10_420 | 47 | UVYA | 0 | CENTER | TR | 0x02F603 |
+| R8G8B8_420_UNORM_PACKED | Y8_UV8_420 | 38 | YUVA | 0 | CENTER | T | 0x026600 |
+| R10G10B10_420_UNORM_PACKED | Y10_UV10_420 | 47 | YUVA | 0 | CENTER | T | 0x02F600 |
+| X6R10X6G10_X6R10X6B10_422_UNORM | YUYV10 | 44 | UVYA | 0 | CENTER_Y | T | 0x02C203 |
+
+## Compressed formats
+
+On Valhall the compression scheme is given by the plane descriptor (Generic Plane clump format, ASTC plane, AFBC plane),
+so the texture descriptor carries the *interchange* format that the texture unit decodes into. The "Feature bit" column
+is the bit of TEXTURE_FEATURES_0..3 (bit index = Format enum value, counted across the four 32-bit registers) that says
+whether the GPU supports the compressed format.
+
+| Format | Compressed family | Feature bit | Interchange format | Index | Component order | sRGB | Pixel Format word |
+|--------|-------------------|------------:|--------------------|------:|-----------------|:----:|------------------:|
+| ETC1_RGB8 | ETC2_RGB8 | 1 | RGBA8_UNORM | 187 | RGB1 |  | 0x0BB010 |
+| ETC2_RGB8 | ETC2_RGB8 | 1 | RGBA8_UNORM | 187 | RGB1 |  | 0x0BB010 |
+| ETC2_SRGB8 | ETC2_RGB8 | 1 | RGBA8_UNORM | 187 | RGB1 | yes | 0x1BB010 |
+| ETC2_R11_UNORM | ETC2_R11_UNORM | 2 | R16_UNORM | 164 | RGB1 |  | 0x0A4010 |
+| ETC2_RGBA8 | ETC2_RGBA8 | 3 | RGBA8_UNORM | 187 | RGBA |  | 0x0BB000 |
+| ETC2_SRGBA8 | ETC2_RGBA8 | 3 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ETC2_RG11_UNORM | ETC2_RG11_UNORM | 4 | RG16_UNORM | 172 | RGB1 |  | 0x0AC010 |
+| ETC2_R11_SNORM | ETC2_R11_SNORM | 17 | R16_SNORM | 100 | RGB1 |  | 0x064010 |
+| ETC2_RG11_SNORM | ETC2_RG11_SNORM | 18 | RG16_SNORM | 108 | RGB1 |  | 0x06C010 |
+| ETC2_RGB8A1 | ETC2_RGB8A1 | 19 | RGBA8_UNORM | 187 | RGBA |  | 0x0BB000 |
+| ETC2_SRGB8A1 | ETC2_RGB8A1 | 19 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| DXT1_RGB | BC1_UNORM | 7 | RGBA8_UNORM | 187 | RGB1 |  | 0x0BB010 |
+| DXT1_RGBA | BC1_UNORM | 7 | RGBA8_UNORM | 187 | RGBA |  | 0x0BB000 |
+| DXT1_SRGB | BC1_UNORM | 7 | RGBA8_UNORM | 187 | RGB1 | yes | 0x1BB010 |
+| DXT1_SRGBA | BC1_UNORM | 7 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| DXT3_RGBA | BC2_UNORM | 8 | RGBA8_UNORM | 187 | RGBA |  | 0x0BB000 |
+| DXT3_SRGBA | BC2_UNORM | 8 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| DXT5_RGBA | BC3_UNORM | 9 | RGBA8_UNORM | 187 | RGBA |  | 0x0BB000 |
+| DXT5_SRGBA | BC3_UNORM | 9 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| RGTC1_UNORM | BC4_UNORM | 10 | R16_UNORM | 164 | RGB1 |  | 0x0A4010 |
+| RGTC1_SNORM | BC4_SNORM | 11 | R16_SNORM | 100 | RGB1 |  | 0x064010 |
+| RGTC2_UNORM | BC5_UNORM | 12 | RG16_UNORM | 172 | RGB1 |  | 0x0AC010 |
+| RGTC2_SNORM | BC5_SNORM | 13 | RG16_SNORM | 108 | RGB1 |  | 0x06C010 |
+| BPTC_RGB_FLOAT | BC6H_SF16 | 15 | RGBA16F | 223 | RGB1 |  | 0x0DF010 |
+| BPTC_RGB_UFLOAT | BC6H_UF16 | 14 | RGBA16F | 223 | RGB1 |  | 0x0DF010 |
+| BPTC_RGBA_UNORM | BC7_UNORM | 16 | RGBA8_UNORM | 187 | RGBA |  | 0x0BB000 |
+| BPTC_SRGBA | BC7_UNORM | 16 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_4x4 | ASTC_2D_LDR | 22 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_5x4 | ASTC_2D_LDR | 22 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_5x5 | ASTC_2D_LDR | 22 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_6x5 | ASTC_2D_LDR | 22 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_6x6 | ASTC_2D_LDR | 22 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_8x5 | ASTC_2D_LDR | 22 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_8x6 | ASTC_2D_LDR | 22 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_8x8 | ASTC_2D_LDR | 22 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_10x5 | ASTC_2D_LDR | 22 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_10x6 | ASTC_2D_LDR | 22 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_10x8 | ASTC_2D_LDR | 22 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_10x10 | ASTC_2D_LDR | 22 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_12x10 | ASTC_2D_LDR | 22 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_12x12 | ASTC_2D_LDR | 22 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_3x3x3 | ASTC_3D_LDR | 20 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_4x3x3 | ASTC_3D_LDR | 20 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_4x4x3 | ASTC_3D_LDR | 20 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_4x4x4 | ASTC_3D_LDR | 20 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_5x4x4 | ASTC_3D_LDR | 20 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_5x5x4 | ASTC_3D_LDR | 20 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_5x5x5 | ASTC_3D_LDR | 20 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_6x5x5 | ASTC_3D_LDR | 20 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_6x6x5 | ASTC_3D_LDR | 20 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_6x6x6 | ASTC_3D_LDR | 20 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_4x4_SRGB | ASTC_2D_LDR | 22 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_5x4_SRGB | ASTC_2D_LDR | 22 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_5x5_SRGB | ASTC_2D_LDR | 22 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_6x5_SRGB | ASTC_2D_LDR | 22 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_6x6_SRGB | ASTC_2D_LDR | 22 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_8x5_SRGB | ASTC_2D_LDR | 22 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_8x6_SRGB | ASTC_2D_LDR | 22 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_8x8_SRGB | ASTC_2D_LDR | 22 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_10x5_SRGB | ASTC_2D_LDR | 22 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_10x6_SRGB | ASTC_2D_LDR | 22 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_10x8_SRGB | ASTC_2D_LDR | 22 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_10x10_SRGB | ASTC_2D_LDR | 22 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_12x10_SRGB | ASTC_2D_LDR | 22 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_12x12_SRGB | ASTC_2D_LDR | 22 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_3x3x3_SRGB | ASTC_3D_LDR | 20 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_4x3x3_SRGB | ASTC_3D_LDR | 20 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_4x4x3_SRGB | ASTC_3D_LDR | 20 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_4x4x4_SRGB | ASTC_3D_LDR | 20 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_5x4x4_SRGB | ASTC_3D_LDR | 20 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_5x5x4_SRGB | ASTC_3D_LDR | 20 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_5x5x5_SRGB | ASTC_3D_LDR | 20 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_6x5x5_SRGB | ASTC_3D_LDR | 20 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_6x6x5_SRGB | ASTC_3D_LDR | 20 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_6x6x6_SRGB | ASTC_3D_LDR | 20 | RGBA8_UNORM | 187 | RGBA | yes | 0x1BB000 |
+| ASTC_4x4_FLOAT | ASTC_2D_HDR | 23 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_5x4_FLOAT | ASTC_2D_HDR | 23 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_5x5_FLOAT | ASTC_2D_HDR | 23 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_6x5_FLOAT | ASTC_2D_HDR | 23 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_6x6_FLOAT | ASTC_2D_HDR | 23 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_8x5_FLOAT | ASTC_2D_HDR | 23 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_8x6_FLOAT | ASTC_2D_HDR | 23 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_8x8_FLOAT | ASTC_2D_HDR | 23 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_10x5_FLOAT | ASTC_2D_HDR | 23 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_10x6_FLOAT | ASTC_2D_HDR | 23 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_10x8_FLOAT | ASTC_2D_HDR | 23 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_10x10_FLOAT | ASTC_2D_HDR | 23 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_12x10_FLOAT | ASTC_2D_HDR | 23 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+| ASTC_12x12_FLOAT | ASTC_2D_HDR | 23 | RGBA16F | 223 | RGBA |  | 0x0DF000 |
+
+## Blendable (render target) formats
+
+For these formats the tile buffer holds the colour in the internal format and the hardware converts on writeback and
+in fixed-function blending. Any other renderable format is written as RAW: internal format RAWn with n the next power of
+two of the pixel size in bits (RAW8..RAW128), and writeback format RAWn with n the exact pixel size in bits.
+
+| Format | Internal format (Color Buffer Internal Format) | Value | Writeback format | Enum | Value | sRGB |
+|--------|-----------------------------------------------|------:|------------------|------|------:|:----:|
+| L8_UNORM | R8G8B8A8 | 1 | R8 | Color Format | 16 |  |
+| L8_SRGB | R8G8B8A8 | 1 | R8 | Color Format | 16 | yes |
+| L8A8_UNORM | R8G8B8A8 | 1 | R8G8 | Color Format | 17 |  |
+| L8A8_SRGB | R8G8B8A8 | 1 | R8G8 | Color Format | 17 | yes |
+| R8_UNORM | R8G8B8A8 | 1 | R8 | Color Format | 16 |  |
+| R8_SRGB | R8G8B8A8 | 1 | R8 | Color Format | 16 | yes |
+| R8G8_UNORM | R8G8B8A8 | 1 | R8G8 | Color Format | 17 |  |
+| R8G8_SRGB | R8G8B8A8 | 1 | R8G8 | Color Format | 17 | yes |
+| R8G8B8_UNORM | R8G8B8A8 | 1 | R8G8B8 | Color Format | 18 |  |
+| R8G8B8_SRGB | R8G8B8A8 | 1 | R8G8B8 | Color Format | 18 | yes |
+| B8G8R8_UNORM | R8G8B8A8 | 1 | R8G8B8 | Color Format | 18 |  |
+| B8G8R8_SRGB | R8G8B8A8 | 1 | R8G8B8 | Color Format | 18 | yes |
+| B8G8R8A8_UNORM | R8G8B8A8 | 1 | R8G8B8A8 | Color Format | 19 |  |
+| B8G8R8A8_SRGB | R8G8B8A8 | 1 | R8G8B8A8 | Color Format | 19 | yes |
+| B8G8R8X8_UNORM | R8G8B8A8 | 1 | R8G8B8A8 | Color Format | 19 |  |
+| B8G8R8X8_SRGB | R8G8B8A8 | 1 | R8G8B8A8 | Color Format | 19 | yes |
+| A8R8G8B8_UNORM | R8G8B8A8 | 1 | R8G8B8A8 | Color Format | 19 |  |
+| A8R8G8B8_SRGB | R8G8B8A8 | 1 | R8G8B8A8 | Color Format | 19 | yes |
+| X8R8G8B8_UNORM | R8G8B8A8 | 1 | R8G8B8A8 | Color Format | 19 |  |
+| X8R8G8B8_SRGB | R8G8B8A8 | 1 | R8G8B8A8 | Color Format | 19 | yes |
+| A8B8G8R8_UNORM | R8G8B8A8 | 1 | R8G8B8A8 | Color Format | 19 |  |
+| A8B8G8R8_SRGB | R8G8B8A8 | 1 | R8G8B8A8 | Color Format | 19 | yes |
+| X8B8G8R8_UNORM | R8G8B8A8 | 1 | R8G8B8A8 | Color Format | 19 |  |
+| X8B8G8R8_SRGB | R8G8B8A8 | 1 | R8G8B8A8 | Color Format | 19 | yes |
+| R8G8B8X8_UNORM | R8G8B8A8 | 1 | R8G8B8A8 | Color Format | 19 |  |
+| R8G8B8X8_SRGB | R8G8B8A8 | 1 | R8G8B8A8 | Color Format | 19 | yes |
+| R8G8B8A8_UNORM | R8G8B8A8 | 1 | R8G8B8A8 | Color Format | 19 |  |
+| R8G8B8A8_SRGB | R8G8B8A8 | 1 | R8G8B8A8 | Color Format | 19 | yes |
+| A8_UNORM | R8G8B8A8 | 1 | R8 | Color Format | 16 |  |
+| R5G6B5_UNORM | R5G6B5A0 | 5 | R5G6B5 | Color Format | 21 |  |
+| B5G6R5_UNORM | R5G6B5A0 | 5 | R5G6B5 | Color Format | 21 |  |
+| R4G4B4A4_UNORM | R4G4B4A4 | 4 | R4G4B4A4 | Color Format | 20 |  |
+| B4G4R4A4_UNORM | R4G4B4A4 | 4 | R4G4B4A4 | Color Format | 20 |  |
+| A4R4G4B4_UNORM | R4G4B4A4 | 4 | R4G4B4A4 | Color Format | 20 |  |
+| A4B4G4R4_UNORM | R4G4B4A4 | 4 | R4G4B4A4 | Color Format | 20 |  |
+| R10G10B10A2_UNORM | R10G10B10A2 | 2 | R10G10B10A2 | Color Format | 24 |  |
+| B10G10R10A2_UNORM | R10G10B10A2 | 2 | R10G10B10A2 | Color Format | 24 |  |
+| R10G10B10X2_UNORM | R10G10B10A2 | 2 | R10G10B10A2 | Color Format | 24 |  |
+| B10G10R10X2_UNORM | R10G10B10A2 | 2 | R10G10B10A2 | Color Format | 24 |  |
+| B5G5R5A1_UNORM | R5G5B5A1 | 6 | R5G5B5A1 | Color Format | 28 |  |
+| R5G5B5A1_UNORM | R5G5B5A1 | 6 | R5G5B5A1 | Color Format | 28 |  |
+| B5G5R5X1_UNORM | R5G5B5A1 | 6 | R5G5B5A1 | Color Format | 28 |  |
+| R16_FLOAT | R16F | 16 | R16F | Float Color Format | 16 |  |
+| R16G16_FLOAT | RG16F | 17 | RG16F | Float Color Format | 17 |  |
+| R16G16B16A16_FLOAT | RGBA16F | 18 | RGBA16F | Float Color Format | 19 |  |
+| R16G16B16X16_FLOAT | RGBA16F | 18 | RGBA16F | Float Color Format | 19 |  |
+| R11G11B10_FLOAT | RG11F_B10F | 20 | RG11F_B10F | Float Color Format | 20 |  |
