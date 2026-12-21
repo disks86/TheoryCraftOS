@@ -1,0 +1,1072 @@
+// OpenGL on Dxgkrnl, phase 3: an IAccelerator over a Dxgkrnl adapter (docs/OpenGLOnDxgkrnl.md).
+#include "Graphics/Graphics3D/DxgAccelerator.hpp"
+#include "Graphics/Graphics3D/Mipmaps.hpp"
+#include "Kernel/Dxgkrnl/CommandStream.hpp"
+#include "Utility/ByteBuffer.hpp"
+#include "WebGl/DxbcTranslator.hpp"
+
+namespace graphics {
+
+namespace {
+
+bool finite_within(float v, float limit) { return v == v && v >= -limit && v <= limit; }
+
+inline uint32_t read_le32(const uint8_t* p) { return uint32_t{p[0]} | uint32_t{p[1]} << 8 | uint32_t{p[2]} << 16 | uint32_t{p[3]} << 24; }
+inline void write_le16(uint8_t* p, uint16_t v) {
+  p[0] = static_cast<uint8_t>(v);
+  p[1] = static_cast<uint8_t>(v >> 8);
+}
+inline void write_le32(uint8_t* p, uint32_t v) {
+  p[0] = static_cast<uint8_t>(v);
+  p[1] = static_cast<uint8_t>(v >> 8);
+  p[2] = static_cast<uint8_t>(v >> 16);
+  p[3] = static_cast<uint8_t>(v >> 24);
+}
+
+// RGBA bytes to the B, G, R, A memory order of A8R8G8B8 (0xAARRGGBB).
+void copy_rgba_to_bgra(uint8_t* dst, const uint8_t* src, uint64_t texels) {
+  for (uint64_t i = 0; i < texels; ++i) {
+    dst[i * 4] = src[i * 4 + 2];
+    dst[i * 4 + 1] = src[i * 4 + 1];
+    dst[i * 4 + 2] = src[i * 4];
+    dst[i * 4 + 3] = src[i * 4 + 3];
+  }
+}
+void copy_bgra_to_rgba(uint8_t* dst, const uint8_t* src, uint64_t texels) {
+  for (uint64_t i = 0; i < texels; ++i) {
+    dst[i * 4] = src[i * 4 + 2];
+    dst[i * 4 + 1] = src[i * 4 + 1];
+    dst[i * 4 + 2] = src[i * 4];
+    dst[i * 4 + 3] = src[i * 4 + 3];
+  }
+}
+void copy_float_to_half(uint8_t* dst, const uint8_t* src, uint64_t texels) {
+  for (uint64_t i = 0; i < texels * 4; ++i) {
+    const float f = __builtin_bit_cast(float, read_le32(src + i * 4));
+    write_le16(dst + i * 2, graphics::float_to_half(f));
+  }
+}
+void copy_half_to_float(uint8_t* dst, const uint8_t* src, uint64_t texels) {
+  for (uint64_t i = 0; i < texels * 4; ++i) {
+    const uint16_t h = uint16_t{src[i * 2]} | uint16_t{src[i * 2 + 1]} << 8;
+    write_le32(dst + i * 4, __builtin_bit_cast(uint32_t, graphics::half_to_float(h)));
+  }
+}
+
+void begin_pass(dxgk::CommandWriter& w, uint32_t color, const uint32_t* extra, uint32_t color_count, uint32_t depth, uint32_t flags, graphics::Vec4 clear_color, float clear_depth,
+                uint32_t clear_stencil) {
+  if (color_count <= 1) {
+    w.begin_pass(color, depth, flags, clear_color, clear_depth, clear_stencil);
+    return;
+  }
+  if (color_count == 2) {
+    w.begin_pass_targets(color, {extra[0]}, depth, flags, clear_color, clear_depth, clear_stencil);
+  } else if (color_count == 3) {
+    w.begin_pass_targets(color, {extra[0], extra[1]}, depth, flags, clear_color, clear_depth, clear_stencil);
+  } else {
+    w.begin_pass_targets(color, {extra[0], extra[1], extra[2]}, depth, flags, clear_color, clear_depth, clear_stencil);
+  }
+}
+
+dxgk::Format dxg_format(webgl::AccelFormat f) {
+  using webgl::AccelFormat;
+  switch (f) {
+    case AccelFormat::Rgba8: return dxgk::Format::A8R8G8B8;
+    case AccelFormat::Rgba8Srgb: return dxgk::Format::A8R8G8B8Srgb;
+    case AccelFormat::Rgba16F: return dxgk::Format::A16B16G16R16F;
+    case AccelFormat::Rgba32F: return dxgk::Format::A32B32G32R32F;
+    case AccelFormat::Depth: return dxgk::Format::D32Float;
+    case AccelFormat::DepthStencil: return dxgk::Format::D24S8;
+  }
+  return dxgk::Format::Unknown;
+}
+bool is_float_format(webgl::AccelFormat f) { return f == webgl::AccelFormat::Rgba16F || f == webgl::AccelFormat::Rgba32F; }
+bool is_depth_format(webgl::AccelFormat f) { return f == webgl::AccelFormat::Depth || f == webgl::AccelFormat::DepthStencil; }
+
+graphics::TextureKind dxg_kind(webgl::AccelKind kind) {
+  using webgl::AccelKind;
+  switch (kind) {
+    case AccelKind::Volume: return graphics::TextureKind::Texture3D;
+    case AccelKind::Cube: return graphics::TextureKind::TextureCube;
+    case AccelKind::Array: return graphics::TextureKind::Texture2DArray;
+    case AccelKind::Plain: return graphics::TextureKind::Texture2D;
+  }
+  return graphics::TextureKind::Texture2D;
+}
+
+}  // namespace
+
+DxgAccelerator::DxgAccelerator(dxgk::Kernel& kernel, uint32_t adapter_index, allocators::IAllocator& allocator)
+    : kernel_(kernel), allocator_(allocator), programs_(allocator), targets_(allocator), textures_(allocator), blanks_(allocator) {
+  if (kernel_.open_webgl_client(&pid_) != dxgk::status::kSuccess) {
+    pid_ = 0;
+    return;
+  }
+  if (kernel_.open_adapter_from_index(pid_, adapter_index, &adapter_) != dxgk::status::kSuccess ||
+      kernel_.query_adapter_caps(pid_, adapter_, &caps_) != dxgk::status::kSuccess || kernel_.create_device(pid_, adapter_, &device_) != dxgk::status::kSuccess ||
+      kernel_.create_context(pid_, device_, dxgk::ContextPriority::Normal, &context_) != dxgk::status::kSuccess) {
+    kernel_.close_process(pid_);
+    pid_ = 0;
+    return;
+  }
+  limits_ = limits_of(caps_);
+  ok_ = true;
+}
+
+DxgAccelerator::~DxgAccelerator() {
+  if (pid_) kernel_.close_process(pid_);
+}
+
+webgl::AccelLimits DxgAccelerator::limits_of(const dxgk::AdapterCaps& caps) {
+  webgl::AccelLimits l;
+  uint32_t rows = caps.max_push_constant_bytes / 16;
+  if (rows > 960) rows = 960;
+  l.const_rows = rows < 8 ? 8 : rows;
+  l.attributes = caps.max_vertex_attributes < 16 ? caps.max_vertex_attributes : 16;
+  l.varyings = caps.max_varyings < 16 ? caps.max_varyings : 16;
+  l.textures = caps.max_texture_units < 16 ? caps.max_texture_units : 16;
+  const uint32_t f = caps.features, f2 = caps.features2;
+  l.blend_state = (f & graphics::kFeatureBlendState) != 0;
+  l.lines = (f & graphics::kFeatureLines) != 0;
+  l.geometry = false;
+  l.tessellation = false;
+  l.clip_distances = (f & graphics::kFeatureClipDistances) != 0;
+  l.float_textures = (f & graphics::kFeatureFloatFormats) != 0;
+  l.control_varyings = 0;
+  l.color_upload = true;
+  l.image_colors = (f & graphics::kFeatureMultipleTargets) ? (caps.max_color_targets < 4 ? caps.max_color_targets : 4) : 1;
+  if (l.image_colors == 0) l.image_colors = 1;
+  l.float_images = l.float_textures;
+  l.srgb_images = (f & graphics::kFeatureSrgbFormats) != 0;
+  l.sampled_depth = (f2 & graphics::kFeature2DepthTextures) != 0 && caps.textures;
+  l.layered_depth = false;
+  l.mip_images = caps.mipmaps;
+  l.instancing = (f & graphics::kFeatureInstancing) && caps.max_vertex_buffers >= 2;
+  l.independent_blend = (f & graphics::kFeatureIndependentBlend) && l.blend_state;
+  l.depth_bias = false;
+  l.layered_textures = (f & graphics::kFeatureTextureKinds) != 0;
+  l.stencil = caps.stencil;
+  l.depth_transfer = false;
+  l.sampler_state = (f & graphics::kFeatureAddressModes) && (f2 & graphics::kFeature2SamplerState) && (f2 & graphics::kFeature2SeparateFilters);
+  l.max_anisotropy = l.sampler_state ? 16 : 1;
+  l.texture_levels = (f & graphics::kFeatureTextureKinds) && (f2 & graphics::kFeature2MipmappedLayers) && caps.mipmaps;
+  l.kept_vertices = false;
+  return l;
+}
+
+bool DxgAccelerator::failed(const char* why) {
+  failure_ = why;
+  return false;
+}
+
+DxgAccelerator::Program* DxgAccelerator::program_at(uint32_t handle) {
+  return handle && handle <= programs_.count() ? programs_[handle - 1].get() : nullptr;
+}
+DxgAccelerator::Texture* DxgAccelerator::texture_at(uint32_t handle) {
+  return handle && handle <= textures_.count() ? textures_[handle - 1].get() : nullptr;
+}
+DxgAccelerator::Target* DxgAccelerator::target_at(uint32_t handle) {
+  return handle && handle <= targets_.count() ? targets_[handle - 1].get() : nullptr;
+}
+
+dxgk::Handle DxgAccelerator::create_allocation(const dxgk::AllocationDesc& desc) {
+  dxgk::Handle h = 0;
+  if (kernel_.create_allocation(pid_, device_, desc, &h) != dxgk::status::kSuccess) return 0;
+  return h;
+}
+
+uint32_t DxgAccelerator::add_texture(UniquePointer<Texture>&& t) {
+  for (uint64_t i = 0; i < textures_.count(); ++i)
+    if (!textures_[i]) {
+      textures_[i] = static_cast<UniquePointer<Texture>&&>(t);
+      return static_cast<uint32_t>(i + 1);
+    }
+  if (!textures_.push_back(static_cast<UniquePointer<Texture>&&>(t))) return 0;
+  return static_cast<uint32_t>(textures_.count());
+}
+uint32_t DxgAccelerator::add_program(UniquePointer<Program>&& p) {
+  for (uint64_t i = 0; i < programs_.count(); ++i)
+    if (!programs_[i]) {
+      programs_[i] = static_cast<UniquePointer<Program>&&>(p);
+      return static_cast<uint32_t>(i + 1);
+    }
+  if (!programs_.push_back(static_cast<UniquePointer<Program>&&>(p))) return 0;
+  return static_cast<uint32_t>(programs_.count());
+}
+
+uint32_t DxgAccelerator::create_program(const char* vs_tgsi, const char* fs_tgsi, uint32_t attributes, uint32_t varyings, uint32_t textures) {
+  if (!ok_ || !vs_tgsi || !fs_tgsi) return 0;
+  if (attributes > limits_.attributes || varyings > limits_.varyings || textures > limits_.textures) return 0;
+  kernel::ScopedMutex guard(lock_);
+  UniquePointer<Program> p = UniquePointer<Program>::make(allocator_, allocator_);
+  if (!p) return 0;
+  webgl::DxbcLimits dl;
+  dl.const_rows = limits_.const_rows;
+  dl.attributes = limits_.attributes;
+  dl.varyings = limits_.varyings;
+  dl.samplers = limits_.textures;
+  dl.colors = limits_.image_colors < 4 ? limits_.image_colors : 4;
+  if (dl.colors == 0) dl.colors = 1;
+  ByteBuffer vs(allocator_), fs(allocator_);
+  const char* why = nullptr;
+  if (!webgl::translate_tgsi_to_dxbc(allocator_, StringView(vs_tgsi), &vs, &why, dl, true) || !webgl::translate_tgsi_to_dxbc(allocator_, StringView(fs_tgsi), &fs, &why, dl, true)) {
+    failure_ = why ? why : "the shader translator refused a shader";
+    return 0;
+  }
+  dxgk::ShaderDesc sd;
+  sd.kind = dxgk::ShaderKind::Dxbc;
+  sd.stage = graphics::ShaderStage::Vertex;
+  sd.code = vs.view();
+  sd.constant_base = 0;
+  if (kernel_.create_shader(pid_, device_, sd, &p->vs) != dxgk::status::kSuccess || !p->vs) return 0;
+  sd.stage = graphics::ShaderStage::Fragment;
+  sd.code = fs.view();
+  if (kernel_.create_shader(pid_, device_, sd, &p->fs) != dxgk::status::kSuccess || !p->fs) {
+    kernel_.destroy_shader(pid_, p->vs);
+    return 0;
+  }
+  p->attributes = attributes;
+  p->varyings = varyings;
+  p->textures = textures;
+  if (textures && !pipeline_for(*p, webgl::AccelState(), 1)) {
+    kernel_.destroy_shader(pid_, p->fs);
+    kernel_.destroy_shader(pid_, p->vs);
+    return 0;
+  }
+  return add_program(static_cast<UniquePointer<Program>&&>(p));
+}
+
+uint32_t DxgAccelerator::create_program_stages(const char* vs_tgsi, const char* fs_tgsi, uint32_t attributes, uint32_t varyings, uint32_t textures,
+                                               const webgl::AccelStages& stages) {
+  if (stages.gs || stages.tcs || stages.tes) return 0;
+  return create_program(vs_tgsi, fs_tgsi, attributes, varyings, textures);
+}
+
+void DxgAccelerator::release_program(Program& p) {
+  for (Variant& v : p.variants)
+    if (v.pipeline) kernel_.destroy_pipeline(pid_, v.pipeline);
+  p.variants.clear();
+  if (p.vs) kernel_.destroy_shader(pid_, p.vs);
+  if (p.fs) kernel_.destroy_shader(pid_, p.fs);
+  p.vs = p.fs = 0;
+  p.attributes = p.varyings = p.textures = 0;
+}
+
+void DxgAccelerator::destroy_program(uint32_t handle) {
+  kernel::ScopedMutex guard(lock_);
+  Program* p = program_at(handle);
+  if (!p) return;
+  release_program(*p);
+  programs_[handle - 1].reset();
+}
+
+dxgk::Handle DxgAccelerator::make_image(webgl::AccelFormat format, uint32_t w, uint32_t h, uint32_t layers, webgl::AccelKind kind, uint32_t levels, uint64_t flags) {
+  if (w == 0 || h == 0 || w > caps_.max_texture_dimension || h > caps_.max_texture_dimension || levels == 0 || levels > mip_level_limit({w, h})) return 0;
+  dxgk::AllocationDesc desc;
+  desc.flags = static_cast<uint32_t>(flags);
+  desc.format = dxg_format(format);
+  desc.width = w;
+  desc.height = h;
+  desc.mip_levels = levels;
+  desc.kind = dxg_kind(kind);
+  desc.layers = layers;
+  return create_allocation(desc);
+}
+
+uint32_t DxgAccelerator::create_texture(uint32_t w, uint32_t h) {
+  if (!ok_) return 0;
+  kernel::ScopedMutex guard(lock_);
+  const dxgk::Handle alloc = make_image(webgl::AccelFormat::Rgba8, w, h, 1, webgl::AccelKind::Plain, 1, dxgk::kAllocTexture);
+  if (!alloc) return 0;
+  UniquePointer<Texture> t = UniquePointer<Texture>::make(allocator_);
+  if (!t) {
+    kernel_.destroy_allocation(pid_, alloc);
+    return 0;
+  }
+  t->alloc = alloc;
+  t->width = w;
+  t->height = h;
+  t->format = webgl::AccelFormat::Rgba8;
+  t->kind = graphics::TextureKind::Texture2D;
+  t->accel_kind = webgl::AccelKind::Plain;
+  return add_texture(static_cast<UniquePointer<Texture>&&>(t));
+}
+
+uint32_t DxgAccelerator::create_texture_float(uint32_t w, uint32_t h) {
+  if (!ok_ || !limits_.float_textures) return 0;
+  kernel::ScopedMutex guard(lock_);
+  const dxgk::Handle alloc = make_image(webgl::AccelFormat::Rgba32F, w, h, 1, webgl::AccelKind::Plain, 1, dxgk::kAllocTexture);
+  if (!alloc) return 0;
+  UniquePointer<Texture> t = UniquePointer<Texture>::make(allocator_);
+  if (!t) {
+    kernel_.destroy_allocation(pid_, alloc);
+    return 0;
+  }
+  t->alloc = alloc;
+  t->width = w;
+  t->height = h;
+  t->format = webgl::AccelFormat::Rgba32F;
+  t->kind = graphics::TextureKind::Texture2D;
+  t->accel_kind = webgl::AccelKind::Plain;
+  return add_texture(static_cast<UniquePointer<Texture>&&>(t));
+}
+
+void DxgAccelerator::destroy_texture(uint32_t handle) {
+  kernel::ScopedMutex guard(lock_);
+  Texture* t = texture_at(handle);
+  if (!t) return;
+  if (t->alloc) kernel_.destroy_allocation(pid_, t->alloc);
+  textures_[handle - 1].reset();
+}
+
+uint32_t DxgAccelerator::create_image(uint32_t w, uint32_t h, webgl::AccelFormat format, uint32_t levels) {
+  if (!ok_) return 0;
+  using webgl::AccelFormat;
+  if (format == AccelFormat::Rgba16F || format == AccelFormat::Rgba32F) {
+    if (!limits_.float_images) return 0;
+  } else if (format == AccelFormat::Rgba8Srgb) {
+    if (!limits_.srgb_images) return 0;
+  } else if (format == AccelFormat::Depth) {
+    if (levels != 1) return 0;
+  } else if (format == AccelFormat::DepthStencil) {
+    if (levels != 1 || !limits_.stencil) return 0;
+  } else if (format != AccelFormat::Rgba8) {
+    return 0;
+  }
+  if (levels != 1 && format != AccelFormat::Rgba8 && format != AccelFormat::Rgba8Srgb) return 0;
+  if (levels > 1 && !limits_.mip_images) return 0;
+  const bool renderable = levels == 1;
+  uint64_t flags = is_depth_format(format) ? (uint64_t{dxgk::kAllocDepthStencil} | (limits_.sampled_depth ? uint64_t{dxgk::kAllocTexture} : 0)) : (uint64_t{dxgk::kAllocTexture} | (renderable ? uint64_t{dxgk::kAllocRenderTarget} : 0));
+  kernel::ScopedMutex guard(lock_);
+  const dxgk::Handle alloc = make_image(format, w, h, 1, webgl::AccelKind::Plain, levels, flags);
+  if (!alloc) return 0;
+  UniquePointer<Texture> t = UniquePointer<Texture>::make(allocator_);
+  if (!t) {
+    kernel_.destroy_allocation(pid_, alloc);
+    return 0;
+  }
+  t->alloc = alloc;
+  t->width = w;
+  t->height = h;
+  t->levels = levels;
+  t->layers = 1;
+  t->format = format;
+  t->kind = graphics::TextureKind::Texture2D;
+  t->accel_kind = webgl::AccelKind::Plain;
+  t->renderable = renderable;
+  return add_texture(static_cast<UniquePointer<Texture>&&>(t));
+}
+
+uint32_t DxgAccelerator::create_layered(uint32_t w, uint32_t h, uint32_t layers, webgl::AccelKind kind) {
+  if (!ok_ || !limits_.layered_textures || w == 0 || h == 0 || layers == 0 || layers > graphics::kMaxTextureLayers) return 0;
+  if (kind == webgl::AccelKind::Plain) return 0;
+  if (kind == webgl::AccelKind::Cube && (layers != 6 || w != h)) return 0;
+  kernel::ScopedMutex guard(lock_);
+  const dxgk::Handle alloc = make_image(webgl::AccelFormat::Rgba8, w, h, layers, kind, 1, dxgk::kAllocTexture);
+  if (!alloc) return 0;
+  UniquePointer<Texture> t = UniquePointer<Texture>::make(allocator_);
+  if (!t) {
+    kernel_.destroy_allocation(pid_, alloc);
+    return 0;
+  }
+  t->alloc = alloc;
+  t->width = w;
+  t->height = h;
+  t->layers = layers;
+  t->levels = 1;
+  t->format = webgl::AccelFormat::Rgba8;
+  t->kind = dxg_kind(kind);
+  t->accel_kind = kind;
+  t->sampled_levels = true;
+  return add_texture(static_cast<UniquePointer<Texture>&&>(t));
+}
+
+uint32_t DxgAccelerator::create_texture_levels(const webgl::AccelTextureDesc& desc) {
+  if (!ok_ || !limits_.texture_levels || desc.w == 0 || desc.h == 0 || desc.levels == 0 || desc.levels > mip_level_limit({desc.w, desc.h}) || desc.layers == 0 ||
+      desc.layers > graphics::kMaxTextureLayers)
+    return 0;
+  if (desc.blocks != webgl::AccelBlocks::None) return 0;
+  if (desc.kind == webgl::AccelKind::Plain && desc.layers != 1) return 0;
+  if (desc.kind == webgl::AccelKind::Cube && (desc.layers != 6 || desc.w != desc.h)) return 0;
+  using webgl::AccelFormat;
+  if ((desc.format == AccelFormat::Rgba16F || desc.format == AccelFormat::Rgba32F) && !limits_.float_textures) return 0;
+  if (desc.format == AccelFormat::Rgba8Srgb && !limits_.srgb_images) return 0;
+  if (desc.format != AccelFormat::Rgba8 && desc.format != AccelFormat::Rgba8Srgb && desc.format != AccelFormat::Rgba16F && desc.format != AccelFormat::Rgba32F) return 0;
+  kernel::ScopedMutex guard(lock_);
+  const dxgk::Handle alloc = make_image(desc.format, desc.w, desc.h, desc.layers, desc.kind, desc.levels, dxgk::kAllocTexture);
+  if (!alloc) return 0;
+  UniquePointer<Texture> t = UniquePointer<Texture>::make(allocator_);
+  if (!t) {
+    kernel_.destroy_allocation(pid_, alloc);
+    return 0;
+  }
+  t->alloc = alloc;
+  t->width = desc.w;
+  t->height = desc.h;
+  t->layers = desc.layers;
+  t->levels = desc.levels;
+  t->format = desc.format;
+  t->kind = dxg_kind(desc.kind);
+  t->accel_kind = desc.kind;
+  t->sampled_levels = true;
+  return add_texture(static_cast<UniquePointer<Texture>&&>(t));
+}
+
+uint32_t DxgAccelerator::create_target(uint32_t w, uint32_t h) {
+  if (!ok_ || w == 0 || h == 0 || w > caps_.max_texture_dimension || h > caps_.max_texture_dimension) return 0;
+  kernel::ScopedMutex guard(lock_);
+  UniquePointer<Target> t = UniquePointer<Target>::make(allocator_);
+  if (!t) return 0;
+  dxgk::AllocationDesc cd;
+  cd.flags = dxgk::kAllocRenderTarget;
+  cd.format = dxgk::Format::A8R8G8B8;
+  cd.width = w;
+  cd.height = h;
+  t->color = create_allocation(cd);
+  cd.flags = dxgk::kAllocDepthStencil;
+  cd.format = dxgk::Format::D32Float;
+  t->depth = t->color ? create_allocation(cd) : 0;
+  if (!t->color || !t->depth) {
+    if (t->color) kernel_.destroy_allocation(pid_, t->color);
+    if (t->depth) kernel_.destroy_allocation(pid_, t->depth);
+    return 0;
+  }
+  t->width = w;
+  t->height = h;
+  for (uint64_t i = 0; i < targets_.count(); ++i)
+    if (!targets_[i]) {
+      targets_[i] = static_cast<UniquePointer<Target>&&>(t);
+      return static_cast<uint32_t>(i + 1);
+    }
+  if (!targets_.push_back(static_cast<UniquePointer<Target>&&>(t))) {
+    kernel_.destroy_allocation(pid_, t->color);
+    kernel_.destroy_allocation(pid_, t->depth);
+    return 0;
+  }
+  return static_cast<uint32_t>(targets_.count());
+}
+
+void DxgAccelerator::destroy_target(uint32_t handle) {
+  kernel::ScopedMutex guard(lock_);
+  Target* t = target_at(handle);
+  if (!t) return;
+  if (t->color) kernel_.destroy_allocation(pid_, t->color);
+  if (t->depth) kernel_.destroy_allocation(pid_, t->depth);
+  targets_[handle - 1].reset();
+}
+
+dxgk::Handle DxgAccelerator::blank_for(uint32_t w, uint32_t h) {
+  for (const Blank& b : blanks_)
+    if (b.width == w && b.height == h) return b.alloc;
+  dxgk::AllocationDesc desc;
+  desc.flags = dxgk::kAllocRenderTarget;
+  desc.format = dxgk::Format::A8R8G8B8;
+  desc.width = w;
+  desc.height = h;
+  const dxgk::Handle alloc = create_allocation(desc);
+  if (!alloc) return 0;
+  if (blanks_.count() >= 8) {
+    kernel_.destroy_allocation(pid_, blanks_[0].alloc);
+    blanks_.remove_at(0);
+  }
+  if (!blanks_.push_back(Blank{alloc, w, h})) {
+    kernel_.destroy_allocation(pid_, alloc);
+    return 0;
+  }
+  return alloc;
+}
+
+// --- Textures -----------------------------------------------------------------------------------------------------------------------------------------------
+
+bool DxgAccelerator::upload_level(Texture& t, uint32_t level, uint32_t layer, ConstByteView data, bool discard) {
+  if (is_depth_format(t.format)) return false;
+  if (level >= t.levels) return false;
+  const uint32_t w = mip_extent(t.width, level), h = mip_extent(t.height, level);
+  if (layer >= level_layer_count(t.kind, t.layers, level)) return false;
+  const uint64_t texels = uint64_t{w} * h;
+  const bool floats = is_float_format(t.format);
+  const uint64_t in_texel = floats ? 16 : 4;
+  if (data.size() != texels * in_texel) return false;
+  dxgk::LockResult lr;
+  if (kernel_.lock(pid_, t.alloc, discard ? dxgk::kLockDiscard : 0, level, &lr) != dxgk::status::kSuccess) return false;
+  const uint32_t out_texel = t.format == webgl::AccelFormat::Rgba16F ? 8 : t.format == webgl::AccelFormat::Rgba32F ? 16 : 4;
+  const uint64_t row_bytes = uint64_t{w} * out_texel;
+  const uint64_t pitch = lr.pitch ? lr.pitch : row_bytes;
+  const uint64_t offset = uint64_t{layer} * pitch * h;
+  bool ok = pitch >= row_bytes && lr.data.size() >= offset + pitch * h;
+  if (ok) {
+    uint8_t* const base = lr.data.data() + offset;
+    const uint8_t* const src = data.data();
+    for (uint32_t y = 0; y < h && ok; ++y) {
+      uint8_t* const dst_row = base + uint64_t{y} * pitch;
+      const uint8_t* const src_row = src + uint64_t{y} * w * in_texel;
+      if (t.format == webgl::AccelFormat::Rgba8 || t.format == webgl::AccelFormat::Rgba8Srgb) {
+        copy_rgba_to_bgra(dst_row, src_row, w);
+      } else if (t.format == webgl::AccelFormat::Rgba32F) {
+        for (uint64_t i = 0; i < row_bytes; ++i) dst_row[i] = src_row[i];
+      } else {
+        copy_float_to_half(dst_row, src_row, w);
+      }
+    }
+  }
+  const bool unlocked = kernel_.unlock(pid_, t.alloc) == dxgk::status::kSuccess;
+  return ok && unlocked;
+}
+
+bool DxgAccelerator::download_level(Texture& t, uint32_t level, uint32_t layer, ByteView out) {
+  if (is_depth_format(t.format)) return false;
+  if (level >= t.levels) return false;
+  const uint32_t w = mip_extent(t.width, level), h = mip_extent(t.height, level);
+  if (layer >= level_layer_count(t.kind, t.layers, level)) return false;
+  const uint64_t texels = uint64_t{w} * h;
+  const bool floats = is_float_format(t.format);
+  const uint64_t out_texel = floats ? 16 : 4;
+  if (out.size() != texels * out_texel) return false;
+  dxgk::LockResult lr;
+  if (kernel_.lock(pid_, t.alloc, dxgk::kLockReadOnly, level, &lr) != dxgk::status::kSuccess) return false;
+  const uint32_t in_texel = t.format == webgl::AccelFormat::Rgba16F ? 8 : t.format == webgl::AccelFormat::Rgba32F ? 16 : 4;
+  const uint64_t row_bytes = uint64_t{w} * in_texel;
+  const uint64_t pitch = lr.pitch ? lr.pitch : row_bytes;
+  const uint64_t offset = uint64_t{layer} * pitch * h;
+  bool ok = pitch >= row_bytes && lr.data.size() >= offset + pitch * h;
+  if (ok) {
+    const uint8_t* const base = lr.data.data() + offset;
+    uint8_t* const dst = out.data();
+    for (uint32_t y = 0; y < h && ok; ++y) {
+      const uint8_t* const src_row = base + uint64_t{y} * pitch;
+      uint8_t* const dst_row = dst + uint64_t{y} * w * out_texel;
+      if (t.format == webgl::AccelFormat::Rgba8 || t.format == webgl::AccelFormat::Rgba8Srgb) {
+        copy_bgra_to_rgba(dst_row, src_row, w);
+      } else if (t.format == webgl::AccelFormat::Rgba32F) {
+        for (uint64_t i = 0; i < row_bytes; ++i) dst_row[i] = src_row[i];
+      } else {
+        copy_half_to_float(dst_row, src_row, w);
+      }
+    }
+  }
+  const bool unlocked = kernel_.unlock(pid_, t.alloc) == dxgk::status::kSuccess;
+  return ok && unlocked;
+}
+
+bool DxgAccelerator::write_texture(uint32_t handle, ConstByteView rgba) {
+  kernel::ScopedMutex guard(lock_);
+  Texture* t = texture_at(handle);
+  if (!t || (t->format != webgl::AccelFormat::Rgba8 && t->format != webgl::AccelFormat::Rgba8Srgb) || t->layers != 1 || t->levels != 1) return false;
+  if (rgba.size() != uint64_t{t->width} * t->height * 4) return false;
+  return upload_level(*t, 0, 0, rgba, true);
+}
+
+bool DxgAccelerator::write_texture_float(uint32_t handle, ConstByteView rgba32f) {
+  kernel::ScopedMutex guard(lock_);
+  Texture* t = texture_at(handle);
+  if (!t || !is_float_format(t->format) || t->layers != 1 || t->levels != 1) return false;
+  if (rgba32f.size() != uint64_t{t->width} * t->height * 16) return false;
+  return upload_level(*t, 0, 0, rgba32f, true);
+}
+
+bool DxgAccelerator::write_image(uint32_t handle, uint32_t level, ConstByteView pixels) {
+  kernel::ScopedMutex guard(lock_);
+  Texture* t = texture_at(handle);
+  if (!t || is_depth_format(t->format) || t->layers != 1 || t->kind != graphics::TextureKind::Texture2D) return false;
+  if (level >= t->levels) return false;
+  return upload_level(*t, level, 0, pixels, true);
+}
+
+bool DxgAccelerator::read_image(uint32_t handle, ByteView pixels) {
+  kernel::ScopedMutex guard(lock_);
+  Texture* t = texture_at(handle);
+  if (!t || is_depth_format(t->format) || t->layers != 1 || t->kind != graphics::TextureKind::Texture2D) return false;
+  return download_level(*t, 0, 0, pixels);
+}
+
+bool DxgAccelerator::write_layer(uint32_t handle, uint32_t layer, ConstByteView rgba) {
+  kernel::ScopedMutex guard(lock_);
+  Texture* t = texture_at(handle);
+  if (!t || t->format != webgl::AccelFormat::Rgba8 || t->levels != 1) return false;
+  if (rgba.size() != uint64_t{t->width} * t->height * 4) return false;
+  return upload_level(*t, 0, layer, rgba, false);
+}
+
+bool DxgAccelerator::write_level(uint32_t handle, uint32_t level, uint32_t layer, ConstByteView data) {
+  kernel::ScopedMutex guard(lock_);
+  Texture* t = texture_at(handle);
+  if (!t) return false;
+  return upload_level(*t, level, layer, data, false);
+}
+
+bool DxgAccelerator::write_depth(uint32_t, ConstByteView) { return false; }
+bool DxgAccelerator::read_depth(uint32_t, ByteView) { return false; }
+
+bool DxgAccelerator::upload_color(dxgk::Handle alloc, uint32_t w, uint32_t h, ConstByteView rgba, bool discard) {
+  dxgk::LockResult lr;
+  if (kernel_.lock(pid_, alloc, discard ? dxgk::kLockDiscard : 0, 0, &lr) != dxgk::status::kSuccess) return false;
+  const uint64_t row_bytes = uint64_t{w} * 4;
+  const uint64_t pitch = lr.pitch ? lr.pitch : row_bytes;
+  bool ok = pitch >= row_bytes && lr.data.size() >= pitch * h;
+  if (ok) {
+    const uint8_t* const src = rgba.data();
+    uint8_t* const base = lr.data.data();
+    for (uint32_t y = 0; y < h; ++y) copy_rgba_to_bgra(base + uint64_t{y} * pitch, src + uint64_t{y} * row_bytes, w);
+  }
+  const bool unlocked = kernel_.unlock(pid_, alloc) == dxgk::status::kSuccess;
+  return ok && unlocked;
+}
+
+bool DxgAccelerator::download_color(dxgk::Handle alloc, uint32_t w, uint32_t h, ByteView rgba) {
+  dxgk::LockResult lr;
+  if (kernel_.lock(pid_, alloc, dxgk::kLockReadOnly, 0, &lr) != dxgk::status::kSuccess) return false;
+  const uint64_t row_bytes = uint64_t{w} * 4;
+  const uint64_t pitch = lr.pitch ? lr.pitch : row_bytes;
+  bool ok = pitch >= row_bytes && lr.data.size() >= pitch * h;
+  if (ok) {
+    const uint8_t* const base = lr.data.data();
+    uint8_t* const dst = rgba.data();
+    for (uint32_t y = 0; y < h; ++y) copy_bgra_to_rgba(dst + uint64_t{y} * row_bytes, base + uint64_t{y} * pitch, w);
+  }
+  const bool unlocked = kernel_.unlock(pid_, alloc) == dxgk::status::kSuccess;
+  return ok && unlocked;
+}
+
+bool DxgAccelerator::write_color(uint32_t handle, ConstByteView rgba) {
+  kernel::ScopedMutex guard(lock_);
+  Target* t = target_at(handle);
+  if (!t || rgba.size() != uint64_t{t->width} * t->height * 4) return failed("no such target, or colour data of the wrong size");
+  if (!upload_color(t->color, t->width, t->height, rgba, true)) return failed("the target's colour image would not take the pixels");
+  return true;
+}
+
+bool DxgAccelerator::read_color(uint32_t handle, ByteView rgba) {
+  kernel::ScopedMutex guard(lock_);
+  Target* t = target_at(handle);
+  if (!t || rgba.size() != uint64_t{t->width} * t->height * 4) return false;
+  return download_color(t->color, t->width, t->height, rgba);
+}
+
+// --- Pipelines and passes -----------------------------------------------------------------------------------------------------------------------------------
+
+namespace {
+bool blend_of(const webgl::AccelState::TargetBlend& t, graphics::BlendState* b) {
+  if (t.src_rgb > 10 || t.dst_rgb > 10 || t.src_alpha > 10 || t.dst_alpha > 10 || t.op_rgb > 4 || t.op_alpha > 4) return false;
+  b->custom = true;
+  b->enable = t.blend;
+  b->src_color = static_cast<graphics::BlendFactor>(t.src_rgb);
+  b->dst_color = static_cast<graphics::BlendFactor>(t.dst_rgb);
+  b->src_alpha = static_cast<graphics::BlendFactor>(t.src_alpha);
+  b->dst_alpha = static_cast<graphics::BlendFactor>(t.dst_alpha);
+  b->color_op = static_cast<graphics::BlendOp>(t.op_rgb);
+  b->alpha_op = static_cast<graphics::BlendOp>(t.op_alpha);
+  b->write_mask = t.color_mask & 15;
+  return true;
+}
+}  // namespace
+
+dxgk::Handle DxgAccelerator::pipeline_for(Program& p, const webgl::AccelState& s, uint32_t color_count) {
+  const uint32_t cull = s.cull > 2 ? 0 : s.cull;
+  if (color_count == 0 || color_count > 4 || color_count > limits_.image_colors) return 0;
+  uint64_t key = cull | (s.front_ccw ? 4u : 0u) | (s.depth_test ? 8u : 0u) | (s.depth_write ? 16u : 0u) | (s.blend ? 32u : 0u) | uint64_t{s.clip_mask} << 40;
+  key |= uint64_t{color_count - 1} << 48;
+  const uint64_t stencil_key = !s.stencil_test ? 0
+                               : 1ull | uint64_t{s.stencil_compare & 7} << 1 | uint64_t{s.stencil_fail & 7} << 4 | uint64_t{s.stencil_depth_fail & 7} << 7 |
+                                     uint64_t{s.stencil_pass & 7} << 10 | uint64_t{s.stencil_reference} << 13 | uint64_t{s.stencil_read_mask} << 21 | uint64_t{s.stencil_write_mask} << 29;
+  if (s.custom_blend) {
+    key |= uint64_t{1} << 6;
+    key |= uint64_t{s.src_rgb & 15} << 8 | uint64_t{s.dst_rgb & 15} << 12 | uint64_t{s.src_alpha & 15} << 16 | uint64_t{s.dst_alpha & 15} << 20;
+    key |= uint64_t{s.op_rgb & 7} << 24 | uint64_t{s.op_alpha & 7} << 27 | uint64_t{s.color_mask & 15} << 30 | uint64_t{s.depth_compare & 7} << 34;
+  }
+  const uint64_t key2 = uint64_t{s.instanced & 0xFFFF} | uint64_t{s.depth_bias_modes & 7u} << 16 | (s.per_target ? 1ull << 19 : 0) | stencil_key << 20;
+  const float bias_slope = s.depth_bias_modes ? s.depth_bias_factor : 0.0f, bias_units = s.depth_bias_modes ? s.depth_bias_units : 0.0f;
+  const auto same_targets = [&](const Variant& v) {
+    if (!s.per_target) return true;
+    for (uint32_t i = 0; i < color_count && i < webgl::kAccelMaxColors; ++i) {
+      const webgl::AccelState::TargetBlend &a = v.targets[i], &b = s.targets[i];
+      if (a.blend != b.blend || a.src_rgb != b.src_rgb || a.dst_rgb != b.dst_rgb || a.src_alpha != b.src_alpha || a.dst_alpha != b.dst_alpha || a.op_rgb != b.op_rgb ||
+          a.op_alpha != b.op_alpha || a.color_mask != b.color_mask)
+        return false;
+    }
+    return true;
+  };
+  for (const Variant& v : p.variants)
+    if (v.key == key && v.key2 == key2 && v.bias_slope == bias_slope && v.bias_units == bias_units && same_targets(v)) return v.pipeline;
+  dxgk::PipelineDesc d;
+  d.vertex_shader = p.vs;
+  d.fragment_shader = p.fs;
+  uint32_t per_vertex = 0, per_instance = 0;
+  d.attribute_count = p.attributes;
+  for (uint32_t i = 0; i < p.attributes; ++i) {
+    if (s.instanced & (1u << i)) {
+      d.attributes[i] = {i, graphics::VertexFormat::Float4, per_instance * 16, true, 1};
+      ++per_instance;
+    } else {
+      d.attributes[i] = {i, graphics::VertexFormat::Float4, per_vertex * 16};
+      ++per_vertex;
+    }
+  }
+  d.vertex_stride = (per_vertex ? per_vertex : 1) * 16;
+  d.slot_strides[1] = per_instance * 16;
+  d.color_target_count = color_count;
+  d.varying_count = p.varyings;
+  d.texture_count = p.textures;
+  d.cull_mode = cull == 0 ? graphics::CullMode::None : (cull == 1 ? graphics::CullMode::Front : graphics::CullMode::Back);
+  d.provoking_last = true;      // (GL flat varyings take the last vertex)
+  d.front_face = s.front_ccw ? graphics::FrontFace::Clockwise : graphics::FrontFace::CounterClockwise;
+  d.depth_test = s.depth_test;
+  d.depth_write = s.depth_write;
+  if (s.custom_blend) {
+    if (s.src_rgb > 10 || s.dst_rgb > 10 || s.src_alpha > 10 || s.dst_alpha > 10 || s.op_rgb > 4 || s.op_alpha > 4 || s.depth_compare > 7) return 0;
+    d.blend.custom = true;
+    d.blend.enable = s.blend;
+    d.blend.src_color = static_cast<graphics::BlendFactor>(s.src_rgb);
+    d.blend.dst_color = static_cast<graphics::BlendFactor>(s.dst_rgb);
+    d.blend.src_alpha = static_cast<graphics::BlendFactor>(s.src_alpha);
+    d.blend.dst_alpha = static_cast<graphics::BlendFactor>(s.dst_alpha);
+    d.blend.color_op = static_cast<graphics::BlendOp>(s.op_rgb);
+    d.blend.alpha_op = static_cast<graphics::BlendOp>(s.op_alpha);
+    d.blend.write_mask = s.color_mask & 15;
+    d.depth_compare = static_cast<graphics::CompareOp>(s.depth_compare);
+  } else {
+    d.alpha_blend = s.blend;
+  }
+  if (s.per_target) {
+    if (!s.custom_blend || !limits_.independent_blend) return 0;
+    d.independent_blend = true;
+    if (!blend_of(s.targets[0], &d.blend)) return 0;
+    for (uint32_t i = 1; i < color_count && i < graphics::kMaxColorTargets; ++i)
+      if (!blend_of(s.targets[i], &d.target_blend[i - 1])) return 0;
+  }
+  if (s.stencil_test) {
+    if (!limits_.stencil || s.stencil_compare > 7 || s.stencil_fail > 7 || s.stencil_depth_fail > 7 || s.stencil_pass > 7) return 0;
+    d.stencil.enable = true;
+    d.stencil.compare = static_cast<graphics::CompareOp>(s.stencil_compare);
+    d.stencil.fail_op = static_cast<graphics::StencilOp>(s.stencil_fail);
+    d.stencil.depth_fail_op = static_cast<graphics::StencilOp>(s.stencil_depth_fail);
+    d.stencil.pass_op = static_cast<graphics::StencilOp>(s.stencil_pass);
+    d.stencil.reference = s.stencil_reference;
+    d.stencil.compare_mask = s.stencil_read_mask;
+    d.stencil.write_mask = s.stencil_write_mask;
+  }
+  if (s.depth_bias_modes) {
+    if (!limits_.depth_bias || !finite_within(bias_slope, 1e6f) || !finite_within(bias_units, 1e6f)) return 0;
+  }
+  dxgk::Handle made = 0;
+  if (kernel_.create_pipeline(pid_, device_, d, &made) != dxgk::status::kSuccess || !made) return 0;
+  Variant variant;
+  variant.key = key;
+  variant.key2 = key2;
+  variant.bias_slope = bias_slope;
+  variant.bias_units = bias_units;
+  variant.per_target = s.per_target;
+  for (uint32_t i = 0; i < webgl::kAccelMaxColors; ++i) variant.targets[i] = s.targets[i];
+  variant.pipeline = made;
+  if (!p.variants.push_back(variant)) {
+    kernel_.destroy_pipeline(pid_, made);
+    return 0;
+  }
+  return made;
+}
+
+bool DxgAccelerator::draw_checks(const Program& p, const webgl::AccelState& s, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants) const {
+  if (vertex_count == 0 || constants.size() > caps_.max_push_constant_bytes || constants.size() % 16) return false;
+  if (p.attributes > 16 || p.attributes > limits_.attributes || (s.instanced >> p.attributes)) return false;
+  const uint32_t instanced = static_cast<uint32_t>(__builtin_popcount(s.instanced));
+  if ((s.instanced || s.instances != 1) && (!limits_.instancing || s.instances == 0)) return false;
+  if (instanced && instanced == p.attributes) return false;
+  const uint64_t expected = uint64_t{vertex_count} * (p.attributes - instanced) * 16 + uint64_t{s.instances} * instanced * 16;
+  if (vertices.size() != expected) return false;
+  if (s.topology > 2 || (s.topology && !limits_.lines)) return false;
+  if (s.custom_blend && !limits_.blend_state) return false;
+  if (s.per_target && !limits_.independent_blend) return false;
+  if (s.clip_mask && !limits_.clip_distances) return false;
+  if (s.depth_bias_modes && !limits_.depth_bias) return false;
+  if (s.stencil_test && !limits_.stencil) return false;
+  return true;
+}
+
+bool DxgAccelerator::clear(uint32_t handle, bool color, const float rgba[4], bool depth, float depth_value) {
+  kernel::ScopedMutex guard(lock_);
+  Target* t = target_at(handle);
+  if (!t) return failed("no such target");
+  if (!color && !depth) return true;
+  if (color && (!finite_within(rgba[0], 1e6f) || !finite_within(rgba[1], 1e6f) || !finite_within(rgba[2], 1e6f) || !finite_within(rgba[3], 1e6f)))
+    return failed("a clear colour the device takes not");
+  float cd = depth_value;
+  if (!(cd >= 0.0f)) cd = 0.0f;
+  if (cd > 1.0f) cd = 1.0f;
+  AllocList list;
+  const uint32_t ci = list.add(t->color);
+  const uint32_t di = list.add(t->depth);
+  if (ci == 0xFFFFFFFFu || di == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
+  const uint32_t flags = (color ? dxgk::kPassClearColor : 0) | (depth ? dxgk::kPassClearDepth : 0);
+  dxgk::CommandWriter w(allocator_);
+  w.begin_pass(ci, di, flags, graphics::Vec4{color ? rgba[0] : 0.0f, color ? rgba[1] : 0.0f, color ? rgba[2] : 0.0f, color ? rgba[3] : 0.0f}, cd, 0);
+  w.end_pass();
+  if (!w.ok()) return failed("out of memory for the command stream");
+  if (kernel_.render(pid_, context_, w.view(), ArrayView<const dxgk::Handle>(list.handles, list.count)) != dxgk::status::kSuccess)
+    return failed("the kernel refused the clear stream");
+  return true;
+}
+
+bool DxgAccelerator::draw_pass(dxgk::Handle color0, const dxgk::Handle* extra_colors, uint32_t color_count, dxgk::Handle depth, uint32_t width, uint32_t height, uint32_t program_handle,
+                               const webgl::AccelState& state, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants) {
+  Program* p = program_at(program_handle);
+  if (!p) return failed("no such program");
+  if (!draw_checks(*p, state, vertices, vertex_count, constants)) return failed("a draw the device has not");
+  if (state.texture_count != p->textures) return failed("a texture count the program has not");
+  Texture* textures[webgl::kAccelMaxTextures] = {};
+  for (uint32_t i = 0; i < p->textures; ++i) {
+    Texture* tx = texture_at(state.textures[i]);
+    if (!tx || (is_depth_format(tx->format) && !limits_.sampled_depth)) return failed("a texture that is not there");
+    if (tx->alloc == color0 || tx->alloc == depth) return failed("a texture the draw also renders into");
+    for (uint32_t k = 0; k + 1 < color_count; ++k)
+      if (tx->alloc == extra_colors[k]) return failed("a texture the draw also renders into");
+    const webgl::AccelSampler& as = state.samplers[i];
+    if ((as.mirror_s || as.mirror_t) && !(caps_.features & graphics::kFeatureAddressModes)) return failed("a sampler the device cannot");
+    if ((as.border_s || as.border_t || as.mirror_once_s || as.mirror_once_t || as.separate_mag || as.anisotropy > 1 || as.border[0] != 0 || as.border[1] != 0 ||
+         as.border[2] != 0 || as.border[3] != 0) &&
+        !limits_.sampler_state)
+      return failed("a sampler the device cannot");
+    if (!finite_within(as.lod_bias, 100.0f) || !finite_within(as.min_lod, 100.0f) || !finite_within(as.max_lod, 1000.0f) || !finite_within(as.border[0], 1e6f) ||
+        !finite_within(as.border[1], 1e6f) || !finite_within(as.border[2], 1e6f) || !finite_within(as.border[3], 1e6f))
+      return failed("a sampler the device cannot");
+    textures[i] = tx;
+  }
+  dxgk::Handle pipeline = pipeline_for(*p, state, color_count);
+  if (!pipeline) return failed("the device refused the pipeline");
+  uint64_t per_vertex_bytes = vertices.size();
+  if (state.instanced) {
+    const uint32_t instanced = static_cast<uint32_t>(__builtin_popcount(state.instanced));
+    const uint64_t instance_bytes = uint64_t{state.instances} * instanced * 16;
+    if (instance_bytes > vertices.size()) return failed("instances past the vertices");
+    per_vertex_bytes = vertices.size() - instance_bytes;
+  }
+  AllocList list;
+  const uint32_t ci = list.add(color0);
+  if (ci == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
+  uint32_t ei[3] = {};
+  for (uint32_t i = 0; i + 1 < color_count; ++i) {
+    ei[i] = list.add(extra_colors[i]);
+    if (ei[i] == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
+  }
+  uint32_t di = dxgk::kNoAllocation;
+  if (depth) {
+    di = list.add(depth);
+    if (di == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
+  }
+  uint32_t vbi = 0xFFFFFFFFu;
+  if (vertices.size()) {
+    if (!vertex_handle_ || vertices.size() > vertex_capacity_) {
+      if (vertex_handle_) {
+        kernel_.destroy_allocation(pid_, vertex_handle_);
+        vertex_handle_ = 0;
+        vertex_capacity_ = 0;
+      }
+      uint64_t want = 1024 * 1024;
+      while (want < vertices.size()) want *= 2;
+      dxgk::AllocationDesc vd;
+      vd.flags = dxgk::kAllocVertexBuffer;
+      vd.size = want;
+      vertex_handle_ = create_allocation(vd);
+      if (!vertex_handle_) return failed("the device refused a vertex buffer");
+      vertex_capacity_ = want;
+    }
+    dxgk::LockResult lr;
+    if (kernel_.lock(pid_, vertex_handle_, dxgk::kLockDiscard, 0, &lr) != dxgk::status::kSuccess) return failed("a vertex buffer the device would not lock");
+    bool copied = lr.data.size() >= vertices.size();
+    if (copied) lr.data.first(vertices.size()).copy_from(vertices);
+    const bool unlocked = kernel_.unlock(pid_, vertex_handle_) == dxgk::status::kSuccess;
+    if (!copied || !unlocked) return failed("a vertex buffer the device would not take");
+    vbi = list.add(vertex_handle_);
+    if (vbi == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
+  }
+  dxgk::CommandWriter w(allocator_);
+  begin_pass(w, ci, ei, color_count, di, 0, graphics::Vec4{0, 0, 0, 0}, 0, 0);
+  w.bind_pipeline(pipeline);
+  if (vbi != 0xFFFFFFFFu) {
+    w.bind_vertex_buffer(vbi, 0);
+    if (state.instanced) w.bind_vertex_buffer_slot(1, vbi, static_cast<uint32_t>(per_vertex_bytes));
+  }
+  if (constants.size()) w.push_constants(constants);
+  for (uint32_t i = 0; i < p->textures; ++i) {
+    const webgl::AccelSampler& as = state.samplers[i];
+    graphics::SamplerDesc sampler;
+    sampler.filter = as.linear ? graphics::Filter::Linear : graphics::Filter::Nearest;
+    const auto mode = [](bool repeat, bool mirror, bool border, bool mirror_once) {
+      return border ? graphics::AddressMode::ClampToBorder
+                    : mirror_once ? graphics::AddressMode::MirrorOnce : mirror ? graphics::AddressMode::MirrorRepeat
+                                                                                : (repeat ? graphics::AddressMode::Repeat : graphics::AddressMode::ClampToEdge);
+    };
+    sampler.address_u = mode(as.repeat_s, as.mirror_s, as.border_s, as.mirror_once_s);
+    sampler.address_v = mode(as.repeat_t, as.mirror_t, as.border_t, as.mirror_once_t);
+    if (as.border_s || as.border_t) {
+      sampler.custom_border = true;
+      for (uint32_t k = 0; k < 4; ++k) sampler.border_rgba[k] = as.border[k];
+    }
+    sampler.separate_mag = as.separate_mag;
+    sampler.mag_filter = as.mag_linear ? graphics::Filter::Linear : graphics::Filter::Nearest;
+    sampler.max_anisotropy = as.anisotropy < 1 ? 1 : (as.anisotropy > graphics::kMaxAnisotropy ? graphics::kMaxAnisotropy : as.anisotropy);
+    sampler.mip_filter = as.mip == 2 ? graphics::MipFilter::Linear : (as.mip == 1 ? graphics::MipFilter::Nearest : graphics::MipFilter::None);
+    sampler.min_lod = as.min_lod;
+    sampler.max_lod = as.max_lod;
+    sampler.lod_bias = as.lod_bias;
+    const uint32_t ti = list.add(textures[i]->alloc);
+    if (ti == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
+    w.bind_texture(i, ti, sampler);
+  }
+  graphics::Viewport vp;
+  vp.x = state.vp_x;
+  vp.y = state.vp_y;
+  vp.width = state.vp_w;
+  vp.height = state.vp_h;
+  vp.min_depth = state.depth_near;
+  vp.max_depth = state.depth_far;
+  w.set_viewport(vp);
+  graphics::Rect2D sc{0, 0, width, height};
+  if (state.scissor) sc = graphics::Rect2D{state.sc_x, state.sc_y, state.sc_w, state.sc_h};
+  w.set_scissor(sc);
+  w.set_topology(state.topology == 1 ? dxgk::Topology::LineList : state.topology == 2 ? dxgk::Topology::PointList : dxgk::Topology::TriangleList);
+  if (state.instanced || state.instances != 1)
+    w.draw_instanced(vertex_count, state.instances ? state.instances : 1);
+  else
+    w.draw(vertex_count);
+  w.end_pass();
+  if (!w.ok()) return failed("out of memory for the command stream");
+  if (kernel_.render(pid_, context_, w.view(), ArrayView<const dxgk::Handle>(list.handles, list.count)) != dxgk::status::kSuccess)
+    return failed("the kernel refused the draw stream");
+  return true;
+}
+
+bool DxgAccelerator::draw(uint32_t handle, uint32_t program, const webgl::AccelState& state, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants) {
+  kernel::ScopedMutex guard(lock_);
+  Target* t = target_at(handle);
+  if (!t) return failed("no such target");
+  if (!ok_) return failed("no adapter");
+  return draw_pass(t->color, nullptr, 1, t->depth, t->width, t->height, program, state, vertices, vertex_count, constants);
+}
+
+bool DxgAccelerator::clear_images(const webgl::AccelAttachments& a, bool color, const float rgba[4], bool depth, float depth_value) {
+  kernel::ScopedMutex guard(lock_);
+  if (!ok_) return failed("no adapter");
+  if (a.color_count > 4 || a.color_count > webgl::kAccelMaxColors || a.color_count > limits_.image_colors)
+    return failed("more colour images than the device draws into");
+  if (a.depth_layer != 0) return failed("a layer of a depth image");
+  uint32_t w = 0, h = 0;
+  dxgk::Format color_format = dxgk::Format::Unknown;
+  dxgk::Handle colors[4] = {};
+  for (uint32_t i = 0; i < a.color_count; ++i) {
+    Texture* t = texture_at(a.colors[i]);
+    if (!t || !t->renderable || is_depth_format(t->format)) return failed("a colour image the device cannot draw into");
+    if (i == 0) {
+      w = t->width;
+      h = t->height;
+      color_format = dxg_format(t->format);
+    } else if (t->width != w || t->height != h) return failed("colour images of different sizes");
+    else if (dxg_format(t->format) != color_format) return failed("colour images of different formats");
+    colors[i] = t->alloc;
+  }
+  dxgk::Handle dep = 0;
+  if (a.depth) {
+    Texture* t = texture_at(a.depth);
+    if (!t || !is_depth_format(t->format) || !t->renderable) return failed("a depth image of another size, or not a depth image");
+    if (w == 0) {
+      w = t->width;
+      h = t->height;
+    } else if (t->width != w || t->height != h)
+      return failed("images of different sizes");
+    dep = t->alloc;
+  }
+  if (w == 0) return failed("no image to clear");
+  const bool clear_color = color && a.color_count > 0;
+  const bool clear_depth = depth && dep != 0;
+  const bool clear_stencil = dep != 0 && a.stencil_clear >= 0 && a.stencil_clear <= 255 && limits_.stencil;
+  if (!clear_color && !clear_depth && !clear_stencil) return true;
+  if (clear_color && (!finite_within(rgba[0], 1e6f) || !finite_within(rgba[1], 1e6f) || !finite_within(rgba[2], 1e6f) || !finite_within(rgba[3], 1e6f)))
+    return failed("a clear colour the device takes not");
+  if (a.color_count == 0) {
+    const dxgk::Handle b = blank_for(w, h);
+    if (!b) return failed("the device refused a blank colour image");
+    colors[0] = b;
+  }
+  AllocList list;
+  const uint32_t ci = list.add(colors[0]);
+  if (ci == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
+  uint32_t ei[3] = {};
+  const uint32_t count = a.color_count ? a.color_count : 1;
+  for (uint32_t i = 1; i < count; ++i) {
+    ei[i - 1] = list.add(colors[i]);
+    if (ei[i - 1] == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
+  }
+  uint32_t di = dxgk::kNoAllocation;
+  if (dep) {
+    di = list.add(dep);
+    if (di == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
+  }
+  float cd = depth_value;
+  if (!(cd >= 0.0f)) cd = 0.0f;
+  if (cd > 1.0f) cd = 1.0f;
+  const uint32_t flags =
+      (clear_color ? dxgk::kPassClearColor : 0) | (clear_depth ? dxgk::kPassClearDepth : 0) | (clear_stencil ? dxgk::kPassClearStencil : 0);
+  dxgk::CommandWriter wcmd(allocator_);
+  begin_pass(wcmd, ci, ei, count, di, flags,
+             graphics::Vec4{clear_color ? rgba[0] : 0.0f, clear_color ? rgba[1] : 0.0f, clear_color ? rgba[2] : 0.0f, clear_color ? rgba[3] : 0.0f}, cd,
+             clear_stencil ? static_cast<uint32_t>(a.stencil_clear) : 0);
+  wcmd.end_pass();
+  if (!wcmd.ok()) return failed("out of memory for the command stream");
+  if (kernel_.render(pid_, context_, wcmd.view(), ArrayView<const dxgk::Handle>(list.handles, list.count)) != dxgk::status::kSuccess)
+    return failed("the kernel refused the clear stream");
+  return true;
+}
+
+bool DxgAccelerator::draw_images(const webgl::AccelAttachments& a, uint32_t program, const webgl::AccelState& state, ConstByteView vertices, uint32_t vertex_count,
+                                 ConstByteView constants) {
+  kernel::ScopedMutex guard(lock_);
+  if (!ok_) return failed("no adapter");
+  if (a.color_count > 4 || a.color_count > webgl::kAccelMaxColors || a.color_count > limits_.image_colors)
+    return failed("more colour images than the device draws into");
+  if (a.depth_layer != 0) return failed("a layer of a depth image");
+  uint32_t w = 0, h = 0;
+  dxgk::Format color_format = dxgk::Format::Unknown;
+  dxgk::Handle colors[4] = {};
+  for (uint32_t i = 0; i < a.color_count; ++i) {
+    Texture* t = texture_at(a.colors[i]);
+    if (!t || !t->renderable || is_depth_format(t->format)) return failed("a colour image the device cannot draw into");
+    if (i == 0) {
+      w = t->width;
+      h = t->height;
+      color_format = dxg_format(t->format);
+    } else if (t->width != w || t->height != h) return failed("colour images of different sizes");
+    else if (dxg_format(t->format) != color_format) return failed("colour images of different formats");
+    colors[i] = t->alloc;
+  }
+  dxgk::Handle dep = 0;
+  if (a.depth) {
+    Texture* t = texture_at(a.depth);
+    if (!t || !is_depth_format(t->format) || !t->renderable) return failed("a depth image of another size, or not a depth image");
+    if (w == 0) {
+      w = t->width;
+      h = t->height;
+    } else if (t->width != w || t->height != h)
+      return failed("images of different sizes");
+    dep = t->alloc;
+  }
+  if (w == 0) return failed("no image to draw into");
+  if (a.color_count == 0) {
+    if (!limits_.blend_state) return failed("a depth-only draw on a device without colour masks");
+    const dxgk::Handle b = blank_for(w, h);
+    if (!b) return failed("the device refused a blank colour image");
+    colors[0] = b;
+    webgl::AccelState masked = state;
+    if (!masked.custom_blend) {
+      masked.custom_blend = true;
+      masked.src_rgb = masked.src_alpha = 1;
+      masked.dst_rgb = masked.dst_alpha = 0;
+      masked.op_rgb = masked.op_alpha = 0;
+      masked.depth_compare = 3;
+      masked.blend = false;
+    }
+    masked.color_mask = 0;
+    masked.per_target = false;
+    return draw_pass(colors[0], nullptr, 1, dep, w, h, program, masked, vertices, vertex_count, constants);
+  }
+  return draw_pass(colors[0], colors + 1, a.color_count, dep, w, h, program, state, vertices, vertex_count, constants);
+}
+
+}  // namespace graphics

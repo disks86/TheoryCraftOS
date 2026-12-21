@@ -32,7 +32,7 @@ constexpr uint32_t kMaxTemps = 253;   // D3d9Dxbc reserves the top 3 of 256 temp
 constexpr uint32_t kOpTemp = 0, kOpInput = 1, kOpOutput = 2, kOpImmediate = 4, kOpSampler = 6, kOpResource = 7, kOpConstantBuffer = 8, kOpNull = 13;
 constexpr uint32_t kDclAdd = 0, kDclMul = 56, kDclMad = 50, kDclDiv = 14, kDclDp2 = 15, kDclDp3 = 16, kDclDp4 = 17, kDclMin = 51, kDclMax = 52;
 constexpr uint32_t kDclEq = 24, kDclNe = 57, kDclLt = 49, kDclGe = 29, kDclExp = 25, kDclLog = 47, kDclRsq = 68, kDclSqrt = 75, kDclFrc = 26;
-constexpr uint32_t kDclRoundNe = 64, kDclRoundNi = 65, kDclRoundPi = 66, kDclRoundZ = 67, kDclMovc = 55;
+constexpr uint32_t kDclRoundNe = 64, kDclRoundNi = 65, kDclRoundPi = 66, kDclRoundZ = 67, kDclMov = 54, kDclMovc = 55;
 constexpr uint32_t kDclAnd = 1, kDclOr = 60, kDclXor = 87, kDclNot = 59, kDclIAdd = 30, kDclINeg = 40, kDclIMad = 35, kDclIMax = 36, kDclIMin = 37;
 constexpr uint32_t kDclUMax = 83, kDclUMin = 84, kDclUMad = 82, kDclIShl = 41, kDclIShr = 42, kDclUShr = 85, kDclFtoI = 27, kDclFtoU = 28;
 constexpr uint32_t kDclItoF = 43, kDclUtoF = 86, kDclIEq = 32, kDclINe = 39, kDclILt = 34, kDclIGe = 33, kDclULt = 79, kDclUGe = 80;
@@ -80,9 +80,9 @@ struct ConvertCtx {
 
 class Converter {
  public:
-  Converter(allocators::IAllocator& a, Program& p, const DxbcLimits& limits)
-      : allocator_(a), p_(p), limits_(limits), vertex_(p.stage == Stage::Vertex), decls_(a), code_(a), arrays_(a), resources_(a), inSig_(a), outSig_(a),
-        svReg_(a) {
+  Converter(allocators::IAllocator& a, Program& p, const DxbcLimits& limits, bool flip_y)
+      : allocator_(a), p_(p), limits_(limits), vertex_(p.stage == Stage::Vertex), flipY_(flip_y), decls_(a), code_(a), arrays_(a), resources_(a), inSig_(a),
+        outSig_(a), svReg_(a) {
     for (int i = 0; i < 8; ++i) svReg_.push_back(0xFFFFFFFFu);
   }
 
@@ -263,9 +263,16 @@ class Converter {
       addrTemp_ = alloc_persistent();
     }
     if (!vertex_ && faceIn_ >= 0) faceTemp_ = alloc_persistent();
+    if (vertex_ && flipY_) posTemp_ = alloc_persistent();
     scratchBase_ = nextTemp_;
     nextScratch_ = scratchBase_;
     maxTempUsed_ = scratchBase_;
+    if (posTemp_ != 0xFFFFFFFFu) {
+      begin(kDclMov);
+      wdst_temp(posTemp_, 0xF);
+      wimm_scalar(0);
+      end();
+    }
     if (!vertex_ && faceIn_ >= 0) {
       // faceTemp = front ? 1.0 : -1.0 (DXBC's SV_IsFrontFace is 0xFFFFFFFF / 0)
       begin(kDclMovc);
@@ -705,7 +712,26 @@ class Converter {
     if (ins.op == Op::EndLoop) { begin(kDclEndloop); end(); return true; }
     if (ins.op == Op::Brk) { begin(kDclBreak); end(); return true; }
     if (ins.op == Op::Cont) { begin(kDclContinue); end(); return true; }
-    if (ins.op == Op::End || ins.op == Op::Ret) { begin(kDclRet); end(); *ended = true; return true; }
+    if (ins.op == Op::End || ins.op == Op::Ret) {
+      if (posTemp_ != 0xFFFFFFFFu) {
+        Source p;
+        p.type = kOpTemp;
+        p.index = posTemp_;
+        begin(kDclMov);
+        wdst_out(0, 0xD);
+        wsrc(p);
+        end();
+        p.mod = 1;
+        begin(kDclMov);
+        wdst_out(0, 0x2);
+        wsrc(p);
+        end();
+      }
+      begin(kDclRet);
+      end();
+      *ended = true;
+      return true;
+    }
     if (ins.op == Op::Nop) return true;
 
     // Destination set-up.
@@ -714,8 +740,13 @@ class Converter {
     bool dstOut = false, dstIndirect = false;
     uint32_t dstTemp = 0;
     if (d.file == File::Out) {
-      dstOut = true;
-      dstTemp = static_cast<uint32_t>(d.index.value);
+      if (vertex_ && posTemp_ != 0xFFFFFFFFu && d.index.value == 0) {
+        dstOut = false;
+        dstTemp = posTemp_;
+      } else {
+        dstOut = true;
+        dstTemp = static_cast<uint32_t>(d.index.value);
+      }
     } else if (d.file == File::Temp) {
       if (d.index.indirect) {
         if (d.index.file != File::Addr || addrTemp_ == 0xFFFFFFFFu) return fail("an indirect destination without ADDR[0]");
@@ -1006,7 +1037,21 @@ class Converter {
       case Op::DdxFine:
       case Op::DdyFine: {
         if (!prep(ins, abc, 1)) return false;
-        return emit_op_direct(ins.op == Op::Ddx || ins.op == Op::DdxFine ? kDclDdx : kDclDdy, ctx, 1, &a);
+        const bool ddy = ins.op == Op::Ddy || ins.op == Op::DdyFine;
+        if (ddy && flipY_) {
+          // (Direct3D's DDY is positive down the screen, GL's dFdy is positive up: the device flips Y, so negate it back.)
+          const uint32_t t = scr();
+          ConvertCtx tmp = ctx;
+          tmp.dstTemp = t;
+          tmp.dstOut = false;
+          if (!emit_op_direct(kDclDdy, tmp, 1, &a)) return false;
+          Source s;
+          s.type = kOpTemp;
+          s.index = t;
+          s.mod = 1;
+          return emit_op_direct(kDclMov, ctx, 1, &s);
+        }
+        return emit_op_direct(ddy ? kDclDdy : kDclDdx, ctx, 1, &a);
       }
       default:
         break;
@@ -1345,6 +1390,7 @@ class Converter {
   Program& p_;
   const DxbcLimits& limits_;
   bool vertex_;
+  bool flipY_ = false;
   const char* why_ = nullptr;
   bool oom_ = false;
   List<uint32_t> decls_, code_;
@@ -1355,7 +1401,7 @@ class Converter {
   uint32_t attributes_ = 0;
   int posIn_ = -1, faceIn_ = -1;
   uint32_t maxTempReg_ = 0, maxTempUsed_ = 0, nextTemp_ = 0, scratchBase_ = 0, nextScratch_ = 0;
-  uint32_t addrTemp_ = 0xFFFFFFFFu, faceTemp_ = 0xFFFFFFFFu;
+  uint32_t addrTemp_ = 0xFFFFFFFFu, faceTemp_ = 0xFFFFFFFFu, posTemp_ = 0xFFFFFFFFu;
   bool usesAddr_ = false, usesConst_ = false;
   uint32_t maxConstRow_ = 0;
   uint32_t start_ = 0, token_ = 0;
@@ -1363,7 +1409,7 @@ class Converter {
 
 }  // namespace
 
-bool translate_tgsi_to_dxbc(allocators::IAllocator& a, StringView tgsi, ByteBuffer* out, const char** why, const DxbcLimits& limits) {
+bool translate_tgsi_to_dxbc(allocators::IAllocator& a, StringView tgsi, ByteBuffer* out, const char** why, const DxbcLimits& limits, bool flip_y) {
   if (why) *why = nullptr;
   out->clear();
   Program program(a);
@@ -1372,7 +1418,7 @@ bool translate_tgsi_to_dxbc(allocators::IAllocator& a, StringView tgsi, ByteBuff
     if (why) *why = "the TGSI text cannot be parsed";
     return false;
   }
-  Converter conv(a, program, limits);
+  Converter conv(a, program, limits, flip_y);
   if (!conv.convert(out)) {
     out->clear();
     if (why) *why = conv.why() ? conv.why() : "the shader cannot be translated to DXBC";

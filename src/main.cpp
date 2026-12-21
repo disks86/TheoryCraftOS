@@ -123,6 +123,7 @@
 #include "Media/VideoFiles.hpp"
 #include "VideoEditor/Export.hpp"
 #endif
+#include "Graphics/Graphics3D/DxgAccelerator.hpp"
 #include "Graphics/Graphics3D/WebGlAccelerator.hpp"
 #include "Graphics/GraphicsPool.hpp"
 #include "Graphics/SystemDxg.hpp"
@@ -1611,11 +1612,25 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   if (dxg_fallbacks)
     Entry(Level::Warning, "Direct3D").text("self-test: ").text(dxg_why.picture_wrong ? "the picture is wrong" : dxg_why.step).text(" status ").hex(static_cast<uint32_t>(dxg_why.status));
   // WebGL and WebGPU draw on the 3D hardware when there is some (and on the CPU rasterizer in src/WebGl when there is not, or for a draw the hardware cannot do).
+  // The display GPU's GL work goes through its Dxgkrnl adapter (DxgAccelerator, docs/OpenGLOnDxgkrnl.md); without one, WebGlAccelerator drives the device directly.
   graphics::WebGlAccelerator web_accelerator(system_graphics.device(), shared_allocator);
-  if (system_graphics.accelerated()) webgl::set_accelerator(&web_accelerator);
+  UniquePointer<graphics::DxgAccelerator> dxg_accelerator;
+  webgl::IAccelerator* installed_accelerator = nullptr;
+  if (system_graphics.accelerated()) {
+    for (uint32_t i = 0; i < dxg_kernel.adapter_count(); ++i) {
+      dxgk::Adapter* a = dxg_kernel.adapter(i);
+      if (!a || &a->device() != &system_graphics.device()) continue;
+      dxg_accelerator = UniquePointer<graphics::DxgAccelerator>::make(shared_allocator, dxg_kernel, i, shared_allocator);
+      if (dxg_accelerator && dxg_accelerator->ok()) installed_accelerator = dxg_accelerator.get();
+      else dxg_accelerator.reset();
+      break;
+    }
+    if (!installed_accelerator) installed_accelerator = &web_accelerator;
+    webgl::set_accelerator(installed_accelerator);
+  }
   // What the GL contexts' hardware path (GLSL -> TGSI) draws on this GPU, against their CPU rasterizer (webgl::run_accel_conformance): the verdicts are in the log.
-  if (system_graphics.accelerated()) kernel::run_on_large_stack([&] {
-    const uint32_t wrong = webgl::run_accel_conformance(shared_allocator, web_accelerator, [](void*, const webgl::AccelSceneResult& r) {
+  if (installed_accelerator) kernel::run_on_large_stack([&] {
+    const uint32_t wrong = webgl::run_accel_conformance(shared_allocator, *installed_accelerator, [](void*, const webgl::AccelSceneResult& r) {
       const bool bad = r.verdict == webgl::AccelVerdict::Differs || r.verdict == webgl::AccelVerdict::Broken;
       Entry e(bad ? Level::Warning : r.verdict == webgl::AccelVerdict::NotTaken ? Level::Info : Level::Ok, "OpenGL");
       e.text(r.name).text(": ");

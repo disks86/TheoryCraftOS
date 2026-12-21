@@ -1012,6 +1012,7 @@ add_executable(BOOTX64
   src/Graphics/Graphics2D/Device/DeviceRenderer2D.cpp
   src/Graphics/Graphics3D/BuiltinShaders.cpp
   src/Graphics/Graphics3D/WebGlAccelerator.cpp
+  src/Graphics/Graphics3D/DxgAccelerator.cpp
   src/Graphics/Graphics3D/Virgl/VirglDevice.cpp
   src/Graphics/Graphics3D/Venus/KernelVulkan.c
   src/Graphics/Graphics3D/Venus/KernelVulkanOs.cpp

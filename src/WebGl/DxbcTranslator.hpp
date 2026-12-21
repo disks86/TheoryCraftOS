@@ -20,7 +20,7 @@
 // take DXBC (D3d9Program::compile_dxbc). The GLSL front end, linking and the TGSI text are shared with the TGSI path; this file maps TGSI registers and
 // instructions onto DXBC registers, signatures and opcodes.
 //
-// The vertex stage writes the GL clip position unchanged (the device flips Y as it does for the TGSI path); the pixel stage reads SV_Position, SV_IsFrontFace
+// The vertex stage writes the GL clip position unchanged (or with Y negated when `flip_y` is set, for a device stage that flips Y itself); the pixel stage reads SV_Position, SV_IsFrontFace
 // (converted to +1/-1) and the generic varyings. Clip distances are SV_ClipDistance. Constant uniforms are cb0. Samplers s0.. map to t0.. and s0... Only the
 // vertex and pixel stages are taken so far; geometry and tessellation stages, fragment depth output and the TGSI operations not listed in DxbcTranslator.cpp are
 // refused with `why`.
@@ -69,7 +69,11 @@ struct DxbcProgram {
 
 // Converts one TGSI stage text (VERT / FRAG) into a DXBC container in `out` (empty before). False with `why` set when the text is not a supported stage or uses
 // an operation or register the converter does not map.
-[[nodiscard]] bool translate_tgsi_to_dxbc(allocators::IAllocator& a, StringView tgsi, ByteBuffer* out, const char** why = nullptr, const DxbcLimits& limits = DxbcLimits());
+// With `flip_y`, a vertex shader's position output is negated in Y (D3d9Program::run_vertex_ex negates Y for the device, so a GL clip position
+// comes out as the GL clip position the device rasterizer needs), and a pixel shader's Ddy is negated (Direct3D's DDY is positive down, GL's dFdy is
+// positive up).
+[[nodiscard]] bool translate_tgsi_to_dxbc(allocators::IAllocator& a, StringView tgsi, ByteBuffer* out, const char** why = nullptr, const DxbcLimits& limits = DxbcLimits(),
+                                          bool flip_y = false);
 
 // The same pair as translate_program_to_tgsi: the GLSL modules through the TGSI translator, then each stage's TGSI text converted to DXBC. Refuses geometry and
 // tessellation stages and fragment depth output.
