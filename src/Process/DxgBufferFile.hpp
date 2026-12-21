@@ -90,7 +90,7 @@ class DxgBufferFile final : public filesystem::IFile {
   // The image's size and format (false without a describer).
   bool describe(DxgBufferImage* out) const;
   // Copies `bytes` to the image (`to_image`) or the image to `bytes`, past the CPU's copy: the kernel's own producers and readers (the OpenGL of a Linux
-  // process drawing its frames into a dmabuf, TCOS_DXG_IOCTL_GL). The CPU's copy is left as it is (a mapping sees the new pixels after DMA_BUF_IOCTL_SYNC, as
+  // process drawing its frames into a dmabuf, GL FRONT_TO_BUFFER escape). The CPU's copy is left as it is (a mapping sees the new pixels after DMA_BUF_IOCTL_SYNC, as
   // on Linux). False when the GPU still works on the image or there is no copier.
   bool copy_image(ByteView bytes, bool to_image);
   // Whether the GPU is done with the image (true without an idler: not known, taken as done).

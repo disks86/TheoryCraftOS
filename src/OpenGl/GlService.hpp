@@ -16,8 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// The system's OpenGL: contexts and window surfaces of every process, for every personality (the Windows service NtTcosOpenGl is one front end; a Linux one would call the same
-// methods). A process's contexts, share groups and surfaces are its own; the calls of one process are serialized by its own lock, so separate programs render at the same time.
+// The system's OpenGL: contexts and window surfaces of every process, for every personality (the D3DKMT transport is its front end; see WindowsGl.hpp). A process's contexts, share groups and surfaces are its own; the calls of one process are serialized by its own lock, so separate programs render at the same time.
 #pragma once
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
@@ -61,6 +60,8 @@ class GlService {
   GlStatus make_current(uint64_t pid, uint64_t thread, uint32_t context, const SurfaceRequest& surface);
   // Runs a command stream in the thread's current context; *result is the last result.
   GlStatus execute(uint64_t pid, uint64_t thread, ConstByteView stream, IClientMemory& memory, uint64_t* result);
+  // Runs a command stream in a context by its handle (a queued GL submission or a synchronous escape: the transport names the context directly).
+  GlStatus execute_handle(uint64_t pid, uint32_t context, ConstByteView stream, IClientMemory& memory, uint64_t* result);
   // Swaps the surface of a window (swap false: only shows the front buffer as it is). `present` gets the picture to show (rows top first, R, G, B, A bytes) and may be null;
   // it runs after the service's locks are let go, so it may take the window system's.
   using PresentFunction = void (*)(void* context, uint64_t window, ConstByteView rgba, uint32_t width, uint32_t height);
@@ -125,6 +126,7 @@ class GlService {
   static SharedPointer<graphics::ShownPicture> show_hardware(Process& p, GlSurface* surface);
 
   void report(uint64_t pid, const Context& c) const;
+  GlStatus execute_in(uint64_t pid, Process& p, Context& c, ConstByteView stream, IClientMemory& memory, uint64_t* result);
   allocators::IAllocator& a_;
   ReportFunction report_ = nullptr;
   uint64_t memory_budget_ = 0;

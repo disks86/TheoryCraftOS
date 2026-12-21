@@ -226,7 +226,7 @@ class VideoDecoderObject {
 };
 
 // What waits in a context's queue (WDDM's per-context DMA buffer queue).
-enum class SubmissionKind : uint8_t { Render, Signal, Wait, Present, Write, Descriptors };
+enum class SubmissionKind : uint8_t { Render, Signal, Wait, Present, Write, Descriptors, GlRender };
 
 // A descriptor on its way into a heap (SubmissionKind::Descriptors).
 struct QueuedDescriptor {
@@ -242,7 +242,7 @@ struct AllocationUse {
 
 struct Submission {
   explicit Submission(allocators::IAllocator& allocator)
-      : commands(allocator), allocations(allocator), pipelines(allocator), signatures(allocator), heaps(allocator), decoders(allocator), last_uses(allocator), descriptors(allocator) {}
+      : commands(allocator), gl_kept(allocator), allocations(allocator), pipelines(allocator), signatures(allocator), heaps(allocator), decoders(allocator), last_uses(allocator), descriptors(allocator) {}
   ~Submission() {
     if (kind == SubmissionKind::Write && allocations.count()) allocations[0]->write_done();
     if (kind == SubmissionKind::Descriptors && heaps.count()) heaps[0]->write_done();
@@ -252,7 +252,10 @@ struct Submission {
   bool queued = false;   // (in a context's queue: its allocations are counted as used by queued work - Allocation::use_queued)
   SubmissionKind kind = SubmissionKind::Render;
   // Render: a copy of the command stream (what the process wrote afterwards does not matter), the allocation list and the pipelines it binds, in the order it binds them.
-  ByteBuffer commands;
+  // GlRender: `commands` is the GL command stream and `gl_kept` the kept values (with their address in `value`), the context's gl_token runs them.
+  ByteBuffer commands, gl_kept;
+  uint64_t gl_pid = 0;
+  uint32_t gl_token = 0;
   List<SharedPointer<Allocation>> allocations;
   List<SharedPointer<PipelineObject>> pipelines;
   List<SharedPointer<RootSignatureObject>> signatures;   // (Direct3D 12: the root signatures and descriptor heaps it sets, in order)
@@ -274,10 +277,12 @@ struct Submission {
 
 class ContextObject {
  public:
-  ContextObject(allocators::IAllocator& allocator, SharedPointer<DeviceObject> device, ContextPriority priority)
-      : device(static_cast<SharedPointer<DeviceObject>&&>(device)), priority(priority), queue(allocator) {}
+  ContextObject(allocators::IAllocator& allocator, SharedPointer<DeviceObject> device, ContextPriority priority, ClientHint hint = ClientHint::None, uint32_t gl_token = 0)
+      : device(static_cast<SharedPointer<DeviceObject>&&>(device)), priority(priority), hint(hint), gl_token(gl_token), queue(allocator) {}
   SharedPointer<DeviceObject> device;
   ContextPriority priority;   // (what it was created with; the scheduler's entity has the priority in force)
+  ClientHint hint = ClientHint::None;
+  uint32_t gl_token = 0;      // (the OpenGL service's context, for hint OpenGL)
   ProcessId owner = 0;        // the GPU scheduler's client: the process whose work this is
   uint32_t entity = 0;        // the GPU scheduler's entity for this queue (GpuScheduler/GpuScheduler.hpp)
   bool ready = false;         // what the scheduler was last told: the head of the queue can run
@@ -286,6 +291,19 @@ class ContextObject {
   uint64_t queued_bytes = 0;
   List<UniquePointer<Submission>> queue;
 };
+
+// Runs a GL command stream on an OpenGL context (SubmissionKind::GlRender): the kernel's OpenGL (src/OpenGl) sets it. It reads only the stream's copy and
+// the kept values (src/OpenGl/GlStream.hpp KeptMemory), never the program's memory. The queue's worker (dxg-worker) calls it as one submission of the context.
+class IGlSubmitter {
+ public:
+  virtual NtStatus execute(ProcessId pid, uint32_t gl_token, ConstByteView words, uint64_t kept_base, ConstByteView kept, uint64_t* result) = 0;
+
+ protected:
+  IGlSubmitter() = default;
+  ~IGlSubmitter() = default;
+};
+void set_gl_submitter(IGlSubmitter* submitter);
+IGlSubmitter* gl_submitter();
 
 // How a command stream finds the pipelines it names (the calling process's handles).
 class IPipelineLookup {

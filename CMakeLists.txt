@@ -1441,7 +1441,7 @@ add_executable(BOOTX64
   src/Process/WindowsCrypto.cpp
   src/Process/WindowsDialogs.cpp
   src/Process/WindowsFonts.cpp
-  src/Process/WindowsOpenGl.cpp
+  src/Process/GlPresent.cpp
   src/Process/WindowsAudio.cpp
   src/Process/WindowsCabinet.cpp
   src/Process/WindowsGamepad.cpp
@@ -2123,7 +2123,7 @@ if(TCOS_ARCH STREQUAL "x86_64")
   set(WINDOWS_IMPORTS_oleaut32 advapi32)      # (type library registration in the registry)
   set(WINDOWS_IMPORTS_imm32 win32u)      # (the services of win32k: input contexts, hot keys)
   set(WINDOWS_IMPORTS_user32 win32u gdi32)      # (the window manager of win32k: classes, windows, messages)
-  set(WINDOWS_IMPORTS_opengl32 gdi32 user32)      # (pixel formats, SetDIBitsToDevice and glyphs of gdi32; WindowFromDC and the client size of user32)
+  set(WINDOWS_IMPORTS_opengl32 gdi32 user32 win32u)      # (pixel formats, SetDIBitsToDevice and glyphs of gdi32; WindowFromDC and the client size of user32; the D3DKMT services with the kernel's layout, src/Windows/dxcommon.h)
   set(WINDOWS_IMPORTS_glu32 opengl32 msvcrt)      # (GLU builds on OpenGL's commands and the current context; sin/cos/sqrt of its shared quadric vertices)
   set(WINDOWS_IMPORTS_vulkan-1 gdi32 user32)      # (the D3DKMT services of the kernel-mode Direct3D layer, the window size)
   set(WINDOWS_IMPORTS_crypt32 advapi32 bcrypt)      # (DPAPI: the per-user key in the registry, AES and HMAC of bcrypt)
@@ -2182,7 +2182,7 @@ if(TCOS_ARCH STREQUAL "x86_64")
       if(_library STREQUAL "opengl32")
         # opengl32.dll's entry points are generated with the kernel's opcodes (scripts/gen-opengl.py): a stale DLL would send the old numbers.
         file(GLOB _gl_generated ${CMAKE_SOURCE_DIR}/src/OpenGl/generated/*.inc)
-        list(APPEND _own_depends ${_gl_generated} ${CMAKE_SOURCE_DIR}/src/OpenGl/GlClient.h ${CMAKE_SOURCE_DIR}/src/OpenGl/GlStream.hpp)
+        list(APPEND _own_depends ${_gl_generated} ${CMAKE_SOURCE_DIR}/src/OpenGl/GlClient.h ${CMAKE_SOURCE_DIR}/src/OpenGl/GlStream.hpp ${CMAKE_SOURCE_DIR}/src/OpenGl/GlTransport.h)
       endif()
     endif()
     # <dll>.def: forwarders to other libraries, exports that the C code cannot spell, and the ordinals Windows gives the exports (scripts/sync-ordinals.py: a program may

@@ -1561,11 +1561,10 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   } else {
     console::debug_puts("Proofing: the word list is damaged, spelling and grammar checking are off\n");
   }
-  // The system's OpenGL, for every program (opengl32.dll reaches it with NtTcosOpenGl, Linux's libEGL through /dev/dxg); a process's contexts and surfaces go when
-  // it ends.
+  // The system's OpenGL, for every program (opengl32.dll and Linux's libEGL reach it through the kernel's D3DKMT services); a process's contexts and
+  // surfaces go when it ends.
   static opengl::GlService system_gl(shared_allocator);
-  opengl::install_windows_gl(system_gl);
-  opengl::install_linux_gl(system_gl);
+  opengl::install_gl_dxg(system_gl);
   media::install_windows_cabinet();      // (cabinet.dll's FDI reaches the cabinet reader with NtTcosCabinet)
   desktop::install_linux_builtin_shell();      // (the Linux tree's /bin/sh: launcher scripts run by the OS's own shell)
   webgl::set_accelerator_log([](const char* why, uint32_t stage, uint32_t line, StringView text) {
@@ -1579,7 +1578,6 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
     for (const auto& r : stats.reasons)      // (a line each: a log entry has a length)
       if (r.why) Entry(Level::Info, "OpenGL").text("process ").dec(pid).text(": ").text(what).dec(r.count).text(" because of ").text(r.why);
   });
-  process::win32k::register_process_exit_hook([](uint64_t pid) { opengl::gl_process_exited(pid); });
   // What each accelerated GPU really does with Direct3D 9 / 10 / 11 programs, against the CPU renderer (dxgk::run_conformance): the verdicts are in the log.
   // (on a thread with a real stack, like the OpenGL scenes below: the CPU renderer runs the scenes' shader programs, tens of KiB deep, and this function's own frame
   // leaves little of the firmware's boot stack. Past its end is the firmware's pool: a scene wrote over its protocol list, and the next firmware call faulted.)

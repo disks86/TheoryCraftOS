@@ -28,6 +28,7 @@
 #include "Graphics/Graphics3D/Software/SoftwareDevice.hpp"
 #include "Kernel/Dxgkrnl/CommandStream.hpp"
 #include "Kernel/Dxgkrnl/DxgKernel.hpp"
+#include "OpenGl/GlTransport.h"
 #include "Process/AddressSpace.hpp"
 #include "Process/Win32k/Dxg/DxgInternal.hpp"
 #include "Process/Win32k/Dxg/DxgLayouts.hpp"
@@ -1476,7 +1477,7 @@ void test_not_supported_and_registration() {
   System sys;
   Machine m;
   Win w(m.allocator, 100);
-  for (WN n : {WN::NtGdiDdDDICheckMultiPlaneOverlaySupport, WN::NtGdiDdDDICreateHwQueue, WN::NtGdiDdDDISubmitCommand, WN::NtGdiDdDDIReserveGpuVirtualAddress, WN::NtDxgkCreateDoorbell,
+  for (WN n : {WN::NtGdiDdDDICheckMultiPlaneOverlaySupport, WN::NtGdiDdDDICreateHwQueue, WN::NtGdiDdDDIReserveGpuVirtualAddress, WN::NtDxgkCreateDoorbell,
                WN::NtDxgkVailConnect, WN::NtGdiDdDDICreateProtectedSession, WN::NtGdiDdDDINetDispStartMiracastDisplayDevice, WN::NtDxgkSubmitPresentToHwQueue})
     CHECK(w.call(n, kA) == kNotSupported && w.call(n, 0) == kNotSupported);
   // not implementable here: still NOT_IMPLEMENTED
@@ -1494,6 +1495,201 @@ void test_not_supported_and_registration() {
     for (uint32_t n = lo2; n <= hi2; ++n) if (process::win32k::handler_of(n)) printf("SERVICE %u\n", n);
   }
   win32k::process_exited(100);
+}
+
+// --- OpenGL over the D3D services -------------------------------------------------------------------------------------------------------------------------------
+
+struct GlProbe {
+  std::atomic<uint64_t> creates{0}, destroys{0}, escapes{0}, executes{0}, presents{0}, submits{0};
+  std::atomic<uint64_t> shared{0}, last_token{0}, submit_words{0}, submit_kept{0};
+  uint32_t last_major = 0, last_minor = 0, last_flags = 0, last_window = 0, last_width = 0, last_height = 0;
+  std::atomic<uint64_t> sync_result{0};
+};
+GlProbe* g_gl_probe = nullptr;
+
+uint32_t probe_create(uint64_t, uint32_t major, uint32_t minor, uint32_t flags, uint32_t share_token, uint32_t* gl_token) {
+  GlProbe& p = *g_gl_probe;
+  const uint32_t token = 0x100u + uint32_t(p.creates.fetch_add(1));
+  *gl_token = token;
+  p.last_major = major; p.last_minor = minor; p.last_flags = flags;
+  p.shared.store(share_token); p.last_token.store(token);
+  return 0;
+}
+uint32_t probe_destroy(uint64_t, uint32_t) { g_gl_probe->destroys.fetch_add(1); return 0; }
+uint32_t probe_escape(dx::Session& s, process::win32k::Call& call, uint64_t data, uint32_t size, ConstByteView request) {
+  GlProbe& p = *g_gl_probe;
+  p.escapes.fetch_add(1);
+  if (size < 4) return kInvalidParameter;
+  const uint32_t op = uint32_t(request[0]) | uint32_t(request[1]) << 8 | uint32_t(request[2]) << 16 | uint32_t(request[3]) << 24;
+  if (op == TCOS_GL_OP_EXECUTE) {
+    s.kernel().pump();      // as the OpenGL service's transport does before a synchronous operation
+    p.executes.fetch_add(1);
+    const uint64_t result = 0x1122334455667788ull;
+    p.sync_result.store(result);
+    return call.write_u64(data + offsetof(TcosGlExecute, result), result) ? kOk : kAccessViolation;
+  }
+  return kOk;
+}
+uint32_t probe_present(dx::Session&, process::win32k::Call&, dxgk::Handle, uint32_t, uint64_t window, uint32_t width, uint32_t height, uint32_t* result) {
+  GlProbe& p = *g_gl_probe;
+  p.presents.fetch_add(1);
+  p.last_window = uint32_t(window); p.last_width = width; p.last_height = height;
+  *result = 1;
+  return kOk;
+}
+class ProbeSubmitter final : public dxgk::IGlSubmitter {
+ public:
+  dxgk::NtStatus execute(dxgk::ProcessId, uint32_t gl_token, ConstByteView words, uint64_t kept_base, ConstByteView kept, uint64_t*) override {
+    GlProbe& p = *g_gl_probe;
+    uint64_t sum = 0;
+    for (uint8_t b : words) sum += b;
+    // The words are 4-byte little-endian values 1..{1,2,3}: check the first and the kept bytes, so lost or torn submissions show.
+    uint32_t first = 0;
+    if (words.size() >= 4)
+      first = uint32_t(words[0]) | uint32_t(words[1]) << 8 | uint32_t(words[2]) << 16 | uint32_t(words[3]) << 24;
+    if (kept.size() != 8 || kept_base == 0 || (first & 0xffffu) != (0x100u + gl_token)) return dxgk::status::kInvalidParameter;
+    for (uint64_t i = 0; i < kept.size(); ++i) sum += kept[i];
+    p.submit_words.fetch_add(words.size());
+    p.submit_kept.fetch_add(sum);
+    p.submits.fetch_add(1);
+    return dxgk::status::kSuccess;
+  }
+};
+
+void test_gl_transport() {
+  GlProbe probe;
+  g_gl_probe = &probe;
+  ProbeSubmitter submitter;
+  const dx::GlDxgHooks hooks = {&probe_create, &probe_destroy, &probe_escape, &probe_present, nullptr};
+  dx::set_gl_hooks(&hooks);
+  dxgk::set_gl_submitter(&submitter);
+  {
+    System sys;
+    Machine m;
+    Win w(m.allocator, 100);
+    const uint32_t adapter = enum_first_adapter(w);
+    const uint32_t device = create_device(w, adapter);
+    const uint64_t data = kF;
+    w.zero(data, 16);
+    w.put32(data, 4); w.put32(data + 4, 6); w.put32(data + 8, 4 | 8); w.put32(data + 12, 0);
+    w.zero(kA, lay::sizeof_create_context_virtual);
+    w.put32(kA, device);
+    w.put64(kA + 16, data);
+    w.put32(kA + 24, 16);
+    w.put32(kA + 28, TCOS_GL_CLIENTHINT_OPENGL);
+    CHECK(w.call(WN::NtGdiDdDDICreateContextVirtual, kA) == kOk);
+    const uint32_t gl_ctx = w.get32(kA + 32);
+    CHECK(gl_ctx != 0 && probe.creates.load() == 1 && probe.last_major == 4 && probe.last_minor == 6 && probe.last_flags == (4 | 8));
+    const uint32_t token1 = uint32_t(probe.last_token.load());
+    // A second context shares the first one's objects (private data names the first dxgk context).
+    w.put32(data + 12, gl_ctx);
+    CHECK(w.call(WN::NtGdiDdDDICreateContextVirtual, kA) == kOk);
+    const uint32_t gl_ctx2 = w.get32(kA + 32);
+    CHECK(gl_ctx2 != 0 && probe.creates.load() == 2 && probe.shared.load() == token1);
+    // Hostile private data: wrong size, bad pointer, shared non-GL context; the buffered form has no hint.
+    w.put32(kA + 24, 12);
+    CHECK(w.call(WN::NtGdiDdDDICreateContextVirtual, kA) == kInvalidParameter);
+    w.put32(kA + 24, 16); w.put64(kA + 16, 0x70);
+    CHECK(w.call(WN::NtGdiDdDDICreateContextVirtual, kA) == kAccessViolation);
+    w.put64(kA + 16, data); w.put32(data + 12, 0x9999);
+    CHECK(w.call(WN::NtGdiDdDDICreateContextVirtual, kA) == kInvalidHandle);
+    w.put32(data + 12, 0);
+    w.zero(kA, lay::sizeof_create_context);
+    w.put32(kA, device); w.put32(kA + 28, TCOS_GL_CLIENTHINT_OPENGL);
+    CHECK(w.call(WN::NtGdiDdDDICreateContext, kA) == kInvalidParameter);
+
+    // D3DKMTSubmitCommand queues a GL stream with its kept values for the worker (pumped here by hand).
+    const uint64_t words = kD, kept = kE, block = kC;
+    w.zero(words, 16); w.zero(kept, 8);
+    w.put32(words, 0x100u + token1); w.put32(words + 4, 3); w.put32(words + 8, 9);
+    for (int i = 0; i < 8; ++i) w.put32(kept + 4 * (i & 1), 0);      // (bytes of the kept copy checked below)
+    w.zero(block, TCOS_GL_SUBMIT_BYTES);
+    w.put32(block + TCOS_GL_SUBMIT_HCONTEXT, gl_ctx);
+    w.put64(block + TCOS_GL_SUBMIT_PCOMMANDS, words);
+    w.put32(block + TCOS_GL_SUBMIT_COMMAND_LENGTH, 12);
+    w.put64(block + TCOS_GL_SUBMIT_PKEPT, kept);
+    w.put32(block + TCOS_GL_SUBMIT_KEPT_LENGTH, 8);
+    w.put64(block + TCOS_GL_SUBMIT_KEPT_BASE, kept);
+    CHECK(w.call(WN::NtGdiDdDDISubmitCommand, block) == kOk);
+    // Bad submissions: wrong context, buffered context, length.
+    w.put32(block + TCOS_GL_SUBMIT_HCONTEXT, 0x9999);
+    CHECK(w.call(WN::NtGdiDdDDISubmitCommand, block) == kInvalidHandle);
+    w.put32(block + TCOS_GL_SUBMIT_HCONTEXT, gl_ctx);
+    w.put32(block + TCOS_GL_SUBMIT_COMMAND_LENGTH, 3);
+    CHECK(w.call(WN::NtGdiDdDDISubmitCommand, block) == kInvalidParameter);
+    w.put32(block + TCOS_GL_SUBMIT_COMMAND_LENGTH, 12);
+    // The synchronous stream escape runs what was queued first, then the stream in the call.
+    const uint64_t req = kF + 0x40;
+    w.zero(req, sizeof(TcosGlExecute) + 8);
+    w.put32(req, TCOS_GL_OP_EXECUTE);
+    w.put32(req + 4, gl_ctx);
+    w.put32(req + 8, 8);
+    w.put32(req + 24, 0x200u + token1); w.put32(req + 28, 1);
+    w.zero(kB, 32);
+    w.put32(kB + 4, device); w.put64(kB + 16, req); w.put32(kB + 24, sizeof(TcosGlExecute) + 8);
+    CHECK(w.call(WN::NtGdiDdDDIEscape, kB) == kOk);
+    CHECK(probe.executes.load() == 1 && probe.escapes.load() == 1 && w.get64(req + 16) == 0x1122334455667788ull);
+    // Present on the GL context reaches the GL hook and returns its result in PresentCount.
+    w.zero(kA, 128);
+    w.put32(kA, gl_ctx); w.put64(kA + 8, 0x10010);
+    w.put32(kA + TCOS_GL_PRESENT_WIDTH_OFFSET, 640); w.put32(kA + TCOS_GL_PRESENT_HEIGHT_OFFSET, 480);
+    w.put32(kA + 88, TCOS_GL_PRESENT_FLIP | TCOS_GL_PRESENT_FLAG);
+    CHECK(w.call(WN::NtGdiDdDDIPresent, kA) == kOk);
+    CHECK(probe.presents.load() == 1 && probe.last_window == 0x10010 && probe.last_width == 640 && probe.last_height == 480 && w.get32(kA + TCOS_GL_PRESENT_RESULT_OFFSET) == 1);
+    // Bad present flags/window/size are refused.
+    w.put32(kA + 88, TCOS_GL_PRESENT_FLIP);
+    CHECK(w.call(WN::NtGdiDdDDIPresent, kA) == kInvalidParameter);
+    w.put32(kA + 88, TCOS_GL_PRESENT_FLIP | TCOS_GL_PRESENT_FLAG);
+    w.put64(kA + 8, 0);
+    CHECK(w.call(WN::NtGdiDdDDIPresent, kA) == kInvalidParameter);
+    w.put64(kA + 8, 0x10010);
+    w.put32(kA + TCOS_GL_PRESENT_WIDTH_OFFSET, 20000);
+    CHECK(w.call(WN::NtGdiDdDDIPresent, kA) == kInvalidParameter);
+    // Destroy notifies the GL service; a second destroy is an invalid handle.
+    w.zero(kA, 4);
+    w.put32(kA, gl_ctx2);
+    CHECK(w.call(WN::NtGdiDdDDIDestroyContext, kA) == kOk && probe.destroys.load() == 1);
+    CHECK(w.call(WN::NtGdiDdDDIDestroyContext, kA) == kInvalidHandle && probe.destroys.load() == 1);
+
+    // Several threads submit streams on two processes' contexts at once; the worker runs all of them, none torn or lost.
+    Win other(m.allocator, 200);
+    const uint32_t adapter2 = enum_first_adapter(other);
+    const uint32_t device2 = create_device(other, adapter2);
+    other.put32(data, 3); other.put32(data + 4, 3); other.put32(data + 8, 0); other.put32(data + 12, 0);
+    other.zero(kA, lay::sizeof_create_context_virtual);
+    other.put32(kA, device2); other.put64(kA + 16, data); other.put32(kA + 24, 16); other.put32(kA + 28, TCOS_GL_CLIENTHINT_OPENGL);
+    CHECK(other.call(WN::NtGdiDdDDICreateContextVirtual, kA) == kOk);
+    const uint32_t other_ctx = other.get32(kA + 32), other_token = uint32_t(probe.last_token.load());
+    CHECK(other_ctx != 0);
+    const uint64_t done_before = probe.submits.load();
+    std::atomic<uint64_t> submitted{0};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t) {
+      threads.emplace_back([&, t] {
+        uint32_t cmd[3] = {0x100u + (t & 1 ? other_token : token1), 3, uint32_t(t)};
+        uint8_t keep[8] = {};
+        for (int i = 0; i < 250; ++i) {
+          const uint64_t pid = (t & 1) ? 200 : 100;
+          const uint32_t ctx = (t & 1) ? other_ctx : gl_ctx;
+          const uint64_t base = 0x100000ull + uint64_t(t) * 0x10000ull + uint64_t(i) * 8;
+          if (m.kernel.submit_gl(pid, ctx, ConstByteView(reinterpret_cast<const uint8_t*>(cmd), sizeof(cmd)), base, ConstByteView(keep, sizeof(keep))) == dxgk::status::kSuccess)
+            submitted.fetch_add(1);
+          if ((i & 7) == 0) m.kernel.pump();
+        }
+      });
+    }
+    for (auto& th : threads) th.join();
+    CHECK(submitted.load() == 1000);
+    // The queue is finite, so a submission may be refused while it is full: try again until all 1000 ran.
+    for (int round = 0; round < 2000 && probe.submits.load() < done_before + 1000; ++round) {
+      m.kernel.pump();
+      std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    CHECK(probe.submits.load() == done_before + 1000);
+  }
+  dxgk::set_gl_submitter(nullptr);
+  dx::set_gl_hooks(nullptr);
+  g_gl_probe = nullptr;
 }
 
 // --- Random structures ---------------------------------------------------------------------------------------------------------------------------------------------
@@ -2062,6 +2258,7 @@ int main() {
   test_render_and_present();
   test_synchronization();
   test_escape();
+  test_gl_transport();
   test_teardown();
   test_not_supported_and_registration();
   test_random_structures();

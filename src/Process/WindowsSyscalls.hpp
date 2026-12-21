@@ -496,7 +496,6 @@ enum class WindowsSyscallNumber : uint32_t {
   NtTcosFont = 468,
   NtTcosGamepad = 469,
   NtTcosLinkModules = 470,
-  NtTcosOpenGl = 471,
   NtTcosToken = 472,
   NtTcosVirtGpu = 473,
   NtTerminateEnclave = 474,

@@ -1457,13 +1457,6 @@ EXPORT NTSTATUS NTAPI NtTcosLinkModules(PVOID a0, PVOID a1) {
   return status;
 }
 EXPORT NTSTATUS NTAPI ZwTcosLinkModules(PVOID a0, PVOID a1) { return NtTcosLinkModules(a0, a1); }
-EXPORT NTSTATUS NTAPI NtTcosOpenGl(void * a0) {
-  ULONG64 v[4] = {0};
-  v[0] = (ULONG64)(ULONG_PTR)a0;
-  const NTSTATUS status = (NTSTATUS)wow_service(NT_SERVICE_NtTcosOpenGl, v);
-  return status;
-}
-EXPORT NTSTATUS NTAPI ZwTcosOpenGl(void * a0) { return NtTcosOpenGl(a0); }
 EXPORT NTSTATUS NTAPI NtTcosVirtGpu(ULONG64 * a0) {
   ULONG64 v[4] = {0};
   v[0] = (ULONG64)(ULONG_PTR)a0;

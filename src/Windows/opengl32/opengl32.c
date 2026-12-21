@@ -17,9 +17,10 @@
  */
 
 /* opengl32.dll: OpenGL for Windows programs over the kernel's OpenGL (src/OpenGl). Every GL command is encoded into the calling thread's command buffer by the generated entry
- * points (src/OpenGl/generated/GlEntries.inc) and runs in the kernel (NtTcosOpenGl, src/Process/WindowsOpenGl.hpp); this file adds WGL: contexts (HGLRC = the kernel's context
- * number), making them current on a window's device context, swapping and presenting, pixel formats (gdi32's), wglGetProcAddress over every command the kernel has, the WGL
- * extensions programs look for (ARB_create_context, ARB_pixel_format, EXT_swap_control ...), and font display lists.
+ * points (src/OpenGl/generated/GlEntries.inc) and reaches the kernel through the D3DKMT services of gdi32.dll (CreateContextVirtual with ClientHint OpenGL, Escape,
+ * SubmitCommand, Present; src/OpenGl/GlTransport.h); this file adds WGL: contexts (HGLRC = the kernel's context number), making them current on a window's device context,
+ * swapping and presenting, pixel formats (gdi32's), wglGetProcAddress over every command the kernel has, the WGL extensions programs look for (ARB_create_context,
+ * ARB_pixel_format, EXT_swap_control ...), and font display lists.
  *
  * A frame reaches the window through the kernel when the window is a desktop frame (win32k redirection); otherwise the library reads it back and draws it with SetDIBitsToDevice. */
 #include <windows.h>
@@ -29,24 +30,71 @@
 #define EXPORT __declspec(dllexport)
 #define APIENTRY WINAPI
 #include "../../OpenGl/GlClient.h"
+#include "../../OpenGl/GlTransport.h"
 #define GL_COMPILE 0x1300
 #define GL_UNPACK_ALIGNMENT 0x0CF5
+enum { OP_SWAP = 1, OP_FLUSHED = 2 };
 
-__declspec(dllimport) NTSTATUS NTAPI NtTcosOpenGl(void *request);
+/* The D3DKMT services of gdi32.dll (the adapter, the device, the OpenGL context's virtual context, escapes, submissions and presents). */
+__declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDIEnumAdapters2(void *);
+__declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDICreateDevice(void *);
+__declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDICreateContextVirtual(void *);
+__declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDIDestroyContext(void *);
+__declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDIEscape(void *);
+__declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDIPresent(void *);
+__declspec(dllimport) NTSTATUS __cdecl NtGdiDdDDISubmitCommand(void *);
+#define GL_KMT_ENUM_ADAPTERS2 NtGdiDdDDIEnumAdapters2
+#define GL_KMT_CREATE_DEVICE NtGdiDdDDICreateDevice
+#define GL_KMT_CREATE_CONTEXT_VIRTUAL NtGdiDdDDICreateContextVirtual
+#define GL_KMT_DESTROY_CONTEXT NtGdiDdDDIDestroyContext
+#define GL_KMT_ESCAPE NtGdiDdDDIEscape
+#define GL_KMT_PRESENT NtGdiDdDDIPresent
+#define GL_KMT_SUBMIT_COMMAND NtGdiDdDDISubmitCommand
 
-typedef struct TcosGlRequest {
-  ULONG size, op, context, share;
-  ULONGLONG window, data;
-  ULONG length, width, height, flags;
-  ULONGLONG result;
-  ULONG major, minor;
-} TcosGlRequest;
-typedef char TcosGlRequestSize[sizeof(TcosGlRequest) == 64 ? 1 : -1];
-enum { OP_CREATE = 1, OP_DELETE, OP_MAKE_CURRENT, OP_EXECUTE, OP_SWAP, OP_READ_FRONT, OP_SHARE_LISTS, OP_FLUSHED };
+static void put32(void *block, UINT at, ULONG v) { memcpy((BYTE *)block + at, &v, 4); }
+static void put64(void *block, UINT at, ULONGLONG v) { memcpy((BYTE *)block + at, &v, 8); }
+static ULONG get32(const void *block, UINT at) { ULONG v = 0; memcpy(&v, (const BYTE *)block + at, 4); return v; }
 
-static NTSTATUS gl_call(TcosGlRequest *r) {
-  r->size = sizeof(*r);
-  return NtTcosOpenGl(r);
+static CRITICAL_SECTION g_device_lock;
+static ULONG g_adapter, g_device;
+
+/* The process's adapter and its D3DKMT device on it: made once, on the first context or escape. */
+static int ensure_device(void) {
+  if (g_device) return 1;
+  EnterCriticalSection(&g_device_lock);
+  if (!g_device) {
+    BYTE block[16], infos[16 * 20];
+    memset(block, 0, sizeof(block));
+    memset(infos, 0, sizeof(infos));
+    put32(block, 0, 16);
+    put64(block, 8, (ULONGLONG)(ULONG_PTR)infos);
+    NTSTATUS st = GL_KMT_ENUM_ADAPTERS2(block);
+    ULONG adapter = st >= 0 && get32(block, 0) > 0 ? get32(infos, 0) : 0;
+    if (adapter) {
+      BYTE dev[64];
+      memset(dev, 0, sizeof(dev));
+      put32(dev, 0, adapter);
+      st = GL_KMT_CREATE_DEVICE(dev);
+      if (st >= 0 && get32(dev, 12)) {
+        g_adapter = adapter;
+        g_device = get32(dev, 12);
+      }
+    }
+  }
+  LeaveCriticalSection(&g_device_lock);
+  return g_device != 0;
+}
+
+/* One GL escape (TCOS_GL_OP_*): the driver-private data of D3DKMTEscape is the request structure. */
+static NTSTATUS gl_escape(void *request, ULONG size) {
+  if (!ensure_device()) return (NTSTATUS)0xC00000BB;
+  BYTE block[32];
+  memset(block, 0, sizeof(block));
+  put32(block, 0, g_adapter);
+  put32(block, 4, g_device);
+  put64(block, 16, (ULONGLONG)(ULONG_PTR)request);
+  put32(block, 24, size);
+  return GL_KMT_ESCAPE(block);
 }
 
 /* ---- Per thread: the command buffer, the current context and its device context. */
@@ -56,6 +104,7 @@ typedef struct ThreadGl {
   ULONG context;
   HDC dc, read_dc;
   ULONGLONG drawable;
+  BYTE escape_buf[sizeof(TcosGlExecute) + GL_STREAM_WORDS * 4];      /* the synchronous stream escape's request */
 } ThreadGl;
 
 static DWORD g_tls = TLS_OUT_OF_INDEXES;
@@ -76,36 +125,38 @@ GlStream *gl_stream_current(void) { return &thread_gl()->stream; }
 
 uint64_t gl_stream_submit(const uint32_t *words, uint32_t count) {
   ThreadGl *t = thread_gl();
-  if (!t->context || t == &g_fallback || count == 0) return 0;
-  TcosGlRequest r;
-  memset(&r, 0, sizeof(r));
-  r.op = OP_EXECUTE;
-  r.data = (ULONGLONG)(ULONG_PTR)words;
-  r.length = count * 4;
-  if (gl_call(&r) < 0) return 0;
-  return r.result;
+  if (!t->context || t == &g_fallback || count == 0 || count * 4 > GL_STREAM_WORDS * 4) return 0;
+  TcosGlExecute *r = (TcosGlExecute *)t->escape_buf;
+  r->op = TCOS_GL_OP_EXECUTE;
+  r->context = t->context;
+  r->length = count * 4;
+  r->reserved = 0;
+  r->result = 0;
+  memcpy(r->words, words, (SIZE_T)count * 4);
+  if (gl_escape(r, (ULONG)(sizeof(TcosGlExecute) + count * 4)) < 0) return 0;
+  return r->result;
 }
 
-/* A stream nothing waits for: the kernel's worker runs it (flag 1; with where the kept values are and how many bytes), and the call returns at once. A
- * context whose bindings are not followed any more (GlTrack.unknown) may have commands in it that write the program's memory when they run - a feedback
- * buffer's - or read it - a persistent mapping's: its streams are all waited for. */
+/* A stream nothing waits for: the dxg-worker runs it as a submission of the context (D3DKMTSubmitCommand: the commands and the kept values), and the
+ * call returns at once. A context whose bindings are not followed any more (GlTrack.unknown) may have commands in it that write the program's memory when
+ * they run - a feedback buffer's - or read it - a persistent mapping's: its streams are all waited for. */
 void gl_stream_submit_queued(const uint32_t *words, uint32_t count) {
   ThreadGl *t = thread_gl();
   if (!t->context || t == &g_fallback || count == 0) return;
-  if (!t->track || t->track->unknown) {
+  if (!t->track || t->track->unknown || !ensure_device()) {
     t->stream.handover = 0;      /* (waited for from here on: in whole buffers, as before) */
     (void)gl_stream_submit(words, count);
     return;
   }
-  TcosGlRequest r;
-  memset(&r, 0, sizeof(r));
-  r.op = OP_EXECUTE;
-  r.data = (ULONGLONG)(ULONG_PTR)words;
-  r.length = count * 4;
-  r.flags = 1;
-  r.window = (ULONGLONG)(ULONG_PTR)t->stream.kept;
-  r.width = t->stream.kept_used;
-  (void)gl_call(&r);
+  BYTE block[TCOS_GL_SUBMIT_BYTES] __attribute__((aligned(8)));
+  memset(block, 0, sizeof(block));
+  put32(block, TCOS_GL_SUBMIT_HCONTEXT, t->context);
+  put64(block, TCOS_GL_SUBMIT_PCOMMANDS, (ULONGLONG)(ULONG_PTR)words);
+  put32(block, TCOS_GL_SUBMIT_COMMAND_LENGTH, count * 4);
+  put64(block, TCOS_GL_SUBMIT_PKEPT, (ULONGLONG)(ULONG_PTR)t->stream.kept);
+  put32(block, TCOS_GL_SUBMIT_KEPT_LENGTH, t->stream.kept_used);
+  put64(block, TCOS_GL_SUBMIT_KEPT_BASE, (ULONGLONG)(ULONG_PTR)t->stream.kept);
+  if (GL_KMT_SUBMIT_COMMAND(block) < 0) (void)gl_stream_submit(words, count);      /* (the queue is full, or no GL: runs here) */
 }
 
 /* What each context has bound (GlTrack): kept by the context's number, from when it is first made current - a new context has nothing bound - for as long
@@ -188,21 +239,30 @@ static ULONG create_context(HDC dc, ULONG share, ULONG major, ULONG minor, ULONG
     SetLastError(ERROR_INVALID_PIXEL_FORMAT);
     return 0;
   }
-  TcosGlRequest r;
-  memset(&r, 0, sizeof(r));
-  r.op = OP_CREATE;
-  r.share = share;
-  r.major = major;
-  r.minor = minor;
-  r.flags = flags;
-  if (gl_call(&r) < 0) {
+  if (!ensure_device()) {
     SetLastError(ERROR_INVALID_PARAMETER);
     return 0;
   }
-  GlTrack *track = track_of((ULONG)r.result);      /* (a core profile context refuses names that were not generated: see GlTrack.strict_names) */
+  TcosGlCreateData data;
+  data.major = major;
+  data.minor = minor;
+  data.flags = flags;
+  data.share = share;      /* (the dxgk context handle of the context it shares objects with) */
+  BYTE block[40] __attribute__((aligned(8)));
+  memset(block, 0, sizeof(block));
+  put32(block, 0, g_device);
+  put64(block, 16, (ULONGLONG)(ULONG_PTR)&data);
+  put32(block, 24, sizeof(data));
+  put32(block, 28, TCOS_GL_CLIENTHINT_OPENGL);
+  if (GL_KMT_CREATE_CONTEXT_VIRTUAL(block) < 0 || !get32(block, 32)) {
+    SetLastError(ERROR_INVALID_PARAMETER);
+    return 0;
+  }
+  const ULONG context = get32(block, 32);
+  GlTrack *track = track_of(context);      /* (a core profile context refuses names that were not generated: see GlTrack.strict_names) */
   if (track) track->strict_names = flags & 1;
-  if (share) tracks_share(share, (ULONG)r.result);
-  return (ULONG)r.result;
+  if (share) tracks_share(share, context);
+  return context;
 }
 
 EXPORT HGLRC WINAPI wglCreateContext(HDC dc) { return (HGLRC)(ULONG_PTR)create_context(dc, 0, 3, 3, 0); }
@@ -212,9 +272,9 @@ static BOOL make_current(HDC dc, HDC read_dc, HGLRC rc) {
   ThreadGl *t = thread_gl();
   if (t == &g_fallback) return FALSE;
   gl_stream_flush();
-  TcosGlRequest r;
+  TcosGlMakeCurrent r;
   memset(&r, 0, sizeof(r));
-  r.op = OP_MAKE_CURRENT;
+  r.op = TCOS_GL_OP_MAKE_CURRENT;
   r.context = (ULONG)(ULONG_PTR)rc;
   if (!rc && !t->context) {      /* (releasing when nothing is current: Windows fails that) */
     SetLastError(ERROR_INVALID_HANDLE);
@@ -227,10 +287,13 @@ static BOOL make_current(HDC dc, HDC read_dc, HGLRC rc) {
       return FALSE;
     }
     r.window = drawable;
-    drawable_size(dc, drawable, &r.width, &r.height);
+    ULONG width = 1, height = 1;
+    drawable_size(dc, drawable, &width, &height);
+    r.width = width;
+    r.height = height;
     r.flags = format_flags(dc);
   }
-  const NTSTATUS st = gl_call(&r);
+  const NTSTATUS st = gl_escape(&r, sizeof(r));
   if (st < 0) {
     SetLastError(st == (NTSTATUS)0xC0000708 ? ERROR_BUSY : ERROR_INVALID_HANDLE);
     return FALSE;
@@ -255,11 +318,10 @@ EXPORT BOOL WINAPI wglDeleteContext(HGLRC rc) {
   if (!rc) return FALSE;
   ThreadGl *t = thread_gl();
   if (t->context == (ULONG)(ULONG_PTR)rc) make_current(NULL, NULL, NULL);
-  TcosGlRequest r;
-  memset(&r, 0, sizeof(r));
-  r.op = OP_DELETE;
-  r.context = (ULONG)(ULONG_PTR)rc;
-  if (gl_call(&r) < 0) {
+  BYTE block[4];
+  memset(block, 0, sizeof(block));
+  put32(block, 0, (ULONG)(ULONG_PTR)rc);
+  if (GL_KMT_DESTROY_CONTEXT(block) < 0) {
     SetLastError(ERROR_INVALID_HANDLE);
     return FALSE;
   }
@@ -271,13 +333,13 @@ EXPORT HDC WINAPI wglGetCurrentDC(void) { return thread_gl()->dc; }
 static HDC WINAPI wglGetCurrentReadDCARB(void) { return thread_gl()->read_dc; }
 
 EXPORT BOOL WINAPI wglShareLists(HGLRC source, HGLRC target) {
-  TcosGlRequest r;
+  TcosGlShareLists r;
   memset(&r, 0, sizeof(r));
-  r.op = OP_SHARE_LISTS;
-  r.share = (ULONG)(ULONG_PTR)source;
-  r.context = (ULONG)(ULONG_PTR)target;
-  tracks_share(r.share, r.context);
-  return gl_call(&r) >= 0;
+  r.op = TCOS_GL_OP_SHARE_LISTS;
+  r.source = (ULONG)(ULONG_PTR)source;
+  r.target = (ULONG)(ULONG_PTR)target;
+  tracks_share(r.source, r.target);
+  return gl_escape(&r, sizeof(r)) >= 0;
 }
 
 EXPORT BOOL WINAPI wglCopyContext(HGLRC source, HGLRC target, UINT mask) {
@@ -287,17 +349,17 @@ EXPORT BOOL WINAPI wglCopyContext(HGLRC source, HGLRC target, UINT mask) {
 
 /* ---- Presenting */
 static void blit_front(HDC dc, ULONGLONG drawable) {
-  TcosGlRequest r;
+  TcosGlReadFront r;
   memset(&r, 0, sizeof(r));
-  r.op = OP_READ_FRONT;
+  r.op = TCOS_GL_OP_READ_FRONT;
   r.window = drawable;
-  if (gl_call(&r) < 0 || !r.width || !r.height) return;
+  if (gl_escape(&r, sizeof(r)) < 0 || !r.width || !r.height) return;
   const SIZE_T bytes = (SIZE_T)r.width * r.height * 4;
   void *pixels = HeapAlloc(GetProcessHeap(), 0, bytes);
   if (!pixels) return;
   r.data = (ULONGLONG)(ULONG_PTR)pixels;
   r.length = (ULONG)bytes;
-  if (gl_call(&r) >= 0) {
+  if (gl_escape(&r, sizeof(r)) >= 0) {
     BITMAPINFO bi;
     memset(&bi, 0, sizeof(bi));
     bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
@@ -306,22 +368,39 @@ static void blit_front(HDC dc, ULONGLONG drawable) {
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
-    SetDIBitsToDevice(dc, 0, 0, r.width, r.height, 0, 0, 0, r.height, pixels, &bi, DIB_RGB_COLORS);
+    SetDIBitsToDevice(dc, 0, 0, (UINT)r.width, (UINT)r.height, 0, 0, 0, (UINT)r.height, pixels, &bi, DIB_RGB_COLORS);
   }
   HeapFree(GetProcessHeap(), 0, pixels);
 }
 
 static BOOL present(HDC dc, ULONG op) {
+  ThreadGl *t = thread_gl();
   gl_stream_flush();
   const ULONGLONG drawable = dc_drawable(dc);
   if (!drawable) return FALSE;
-  TcosGlRequest r;
-  memset(&r, 0, sizeof(r));
-  r.op = op;
-  r.window = drawable;
-  drawable_size(dc, drawable, &r.width, &r.height);
-  if (gl_call(&r) < 0) return FALSE;
-  if (r.result == 0) blit_front(dc, drawable);      /* (a bitmap, or a window the kernel does not draw in) */
+  ULONG width = 1, height = 1;
+  drawable_size(dc, drawable, &width, &height);
+  if (op == OP_FLUSHED) {
+    TcosGlFlushed r;
+    memset(&r, 0, sizeof(r));
+    r.op = TCOS_GL_OP_FLUSHED;
+    r.window = drawable;
+    r.width = width;
+    r.height = height;
+    if (gl_escape(&r, sizeof(r)) < 0) return FALSE;
+    if (r.result == 2) return TRUE;      /* (nothing drawn since the last flush) */
+    if (r.result == 0) blit_front(dc, drawable);
+    return TRUE;
+  }
+  BYTE block[92] __attribute__((aligned(8)));
+  memset(block, 0, sizeof(block));
+  put32(block, 0, t->context);
+  put64(block, 8, drawable);
+  put32(block, TCOS_GL_PRESENT_WIDTH_OFFSET, width);
+  put32(block, TCOS_GL_PRESENT_HEIGHT_OFFSET, height);
+  put32(block, 88, TCOS_GL_PRESENT_FLIP | TCOS_GL_PRESENT_FLAG);
+  if (GL_KMT_PRESENT(block) < 0) return FALSE;
+  if (get32(block, TCOS_GL_PRESENT_RESULT_OFFSET) == 0) blit_front(dc, drawable);      /* (a bitmap, or a window the kernel does not draw in) */
   return TRUE;
 }
 
@@ -677,6 +756,7 @@ EXPORT BOOL WINAPI wglUseFontOutlinesW(HDC dc, DWORD first, DWORD count, DWORD b
 
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
   if (reason == DLL_PROCESS_ATTACH) {
+    InitializeCriticalSection(&g_device_lock);
     g_tls = TlsAlloc();
   } else if (reason == DLL_THREAD_DETACH || reason == DLL_PROCESS_DETACH) {
     if (g_tls != TLS_OUT_OF_INDEXES) {

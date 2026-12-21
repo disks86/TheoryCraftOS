@@ -120,6 +120,8 @@ struct ContextRecord {
   dxgk::Handle device = 0;
   uint64_t region_base = 0, region_size = 0;      // 0: no buffers (virtual contexts)
   int32_t priority = 0, in_process_priority = 0;
+  bool gl = false;             // an OpenGL context (ClientHint OpenGL); gl_token is its context in the OpenGL service
+  uint32_t gl_token = 0;
 };
 
 // A synchronization object of the process (dxgk's handle) and what kind it is.
@@ -249,6 +251,18 @@ class Session {
   SharedPointer<ProcessState> state_;
   uint64_t pid_ = 0;
 };
+
+// The OpenGL transport (src/OpenGl/WindowsGl.cpp): the hooks the layer calls for OpenGL contexts (ClientHint OpenGL) and the GL escapes, submits,
+// presents and destroys. Set when the system's OpenGL is installed; without them a GL context or escape is STATUS_NOT_SUPPORTED.
+struct GlDxgHooks {
+  uint32_t (*create_context)(uint64_t pid, uint32_t major, uint32_t minor, uint32_t flags, uint32_t share_token, uint32_t* gl_token);
+  uint32_t (*destroy_context)(uint64_t pid, uint32_t gl_token);
+  uint32_t (*escape)(Session& s, Call& call, uint64_t data, uint32_t size, ConstByteView request);
+  uint32_t (*present)(Session& s, Call& call, dxgk::Handle gl_context, uint32_t gl_token, uint64_t window, uint32_t width, uint32_t height, uint32_t* result);
+  void (*submit_refused)();      // (a GL submission the context's queue refused: the caller then runs the stream itself)
+};
+void set_gl_hooks(const GlDxgHooks* hooks);
+const GlDxgHooks* gl_hooks();
 
 // The registry of the layer: processes that used the driver and the global shares.
 SharedPointer<ProcessState> state_for(Call& call, dxgk::Kernel* kernel, uint32_t* status);

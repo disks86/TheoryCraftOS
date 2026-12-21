@@ -5,12 +5,12 @@ a stream and hands it over. Windows programs use `opengl32.dll` (`src/Windows/op
 `libEGL.so.1` (`src/Linux/libegl`, see [Linux: EGL and OpenGL ES](#linux-egl-and-opengl-es)), with the same client header, generated entry points and service.
 
 ```
-program ── opengl32.dll ─────────── NtTcosOpenGl (509) ──┐
-           GlEntries.inc (generated)  src/Process/WindowsOpenGl.hpp
-           + WGL (opengl32.c)                            ├─ src/OpenGl/WindowsGl.cpp ── GlService ── GlApi ── webgl::GlContext ── rasterizer + shader interpreter
-program ── libEGL.so.1 ──────────── /dev/dxg ioctl ──────┘                             (contexts,   (desktop GL,   (src/WebGl: objects, draws,
-           GlEntries.inc + EGL        TCOS_DXG_IOCTL_GL                                  surfaces)    fixed function, GLSL ES front end)
-           (src/Linux/libegl)         (src/Process/DxgDevice.h)                                       OpenGL ES)
+program ── opengl32.dll ─────────── gdi32 D3DKMT calls ──┐
+           GlEntries.inc (generated)  (CreateContextVirtual ClientHint OpenGL,
+           + WGL (opengl32.c)         Escape, SubmitCommand, Present)├─ src/OpenGl/WindowsGl.cpp ── GlService ── GlApi ── webgl::GlContext ── rasterizer + shader interpreter
+program ── libEGL.so.1 ──────────── /dev/dxg TCOS_DXG_IOCTL_CALL ┘  (hooks + GL submitter)        (contexts,   (desktop GL,   (src/WebGl: objects, draws,
+           GlEntries.inc + EGL        (the same D3DKMT services)                                    surfaces)    fixed function, GLSL ES front end)
+           (src/Linux/libegl)         (src/Process/DxgDevice.h)                                               OpenGL ES)
 ```
 
 ## The pieces
@@ -26,7 +26,8 @@ program ── libEGL.so.1 ──────────── /dev/dxg ioctl �
 | `src/OpenGl/GlslDesktop.cpp` | Desktop GLSL 1.10–3.30 to the GLSL ES dialects the front end compiles, compatibility built-ins (`gl_Vertex`, `gl_ModelViewProjectionMatrix`, `gl_TexCoord[]`, `ftransform()` ...) as declared variables the context fills. |
 | `src/OpenGl/GlSurface.*` | A window or bitmap drawable: front/back colour, depth/stencil, accumulation. |
 | `src/OpenGl/GlService.*` | All processes' contexts, share groups and surfaces; per-process lock; cleaned up at process exit. |
-| `src/OpenGl/WindowsGl.cpp` | `NtTcosOpenGl`: the request layout is in `src/Process/WindowsOpenGl.hpp`. |
+| `src/OpenGl/WindowsGl.cpp` | Connects `GlService` to win32k's D3DKMT services and dxgkrnl: the ClientHint OpenGL context hooks, the GL escapes and presents, and the GL submitter the dxg-worker calls for queued streams. |
+| `src/OpenGl/GlTransport.h` | The shared wire layout of the GL transport: `TcosGlCreateData`, the GL escape operations and structures, and the fixed offsets of `D3DKMTSubmitCommand` and `D3DKMTPresent` for an OpenGL context (`opengl32.dll` and `libEGL` include it). |
 | `src/Windows/opengl32/opengl32.c` | WGL: contexts, `wglMakeCurrent` (windows and memory DCs), swaps and presenting, `wglShareLists`, `wglGetProcAddress`, `WGL_ARB_create_context(_profile)`, `WGL_ARB_pixel_format`, `WGL_ARB_extensions_string`, `WGL_ARB_make_current_read`, `WGL_EXT_swap_control`, font bitmaps. gdi32's `SwapBuffers` calls `wglSwapBuffers` when opengl32 is loaded. |
 | `src/Windows/glu32/glu32.c`, `image.inc`, `quadric.inc`, `tess.inc`, `nurbs.inc` | GLU over `opengl32.dll`: error strings (`gluErrorString`, `gluErrorUnicodeStringEXT`) and `gluGetString`; `gluOrtho2D`, `gluPerspective`, `gluLookAt`, `gluPickMatrix`, `gluProject`, `gluUnProject`; `gluScaleImage` and `gluBuild1DMipmaps`/`gluBuild2DMipmaps` with pixel storage modes, common GL formats/types and area filtering; quadric state, callbacks and `gluSphere`/`gluDisk`/`gluPartialDisk`/`gluCylinder`; the polygon tessellator (all winding rules, boundary-only output, holes, intersections with combine callbacks, edge flags and the GLU 1.0 polygon calls); the NURBS renderer (rational B-spline curves and surfaces, trimming curves and PWL trims, sampling methods, outline modes, culling and the GLU 1.3 tessellator callbacks). |
 
@@ -48,19 +49,20 @@ conditional rendering (the draws are made: the same picture, more work), `glSamp
 `glTexImage2D/3DMultisample` (the storage of one sample a texel: a framebuffer can render into one) and `glTexBuffer` (kept and reported). Sampling a
 multisample or buffer texture (`sampler2DMS`, `samplerBuffer`) is not in GLSL yet. Unigine Heaven's GL renderer looks up all of these.
 
-## The worker
+## Submissions and the dxg-worker
 
-A Windows program's command streams run on a kernel thread of their own (`gl-worker`, `src/OpenGl/WindowsGl.cpp`, queue in `src/OpenGl/GlAsync.hpp`), so the
-program's thread works out its next commands while the last ones are drawn: a program that draws from one thread was held to what that thread could do, most
-of it the kernel's side of its draws.
+An OpenGL context is a virtual `dxgk` context with client hint OpenGL on a `dxgk::Kernel` adapter and device (`src/Kernel/Dxgkrnl`), so the GPU scheduler sees
+and charges its work like any Direct3D or Vulkan entity. A program's queued command streams run on the dxg-worker (`Adapter::pump_one`), so the program's thread
+works out its next commands while the last ones are drawn.
 
-- **What is handed over.** A stream nothing waits for - the library's buffer is full, the context changes, a swap follows - is sent with flag 1 of
-  `kExecute`; the kernel copies its words and the values the library kept for it (`gl_stream_keep`: the request's `window` is where they are in the program,
-  `width` how many bytes), queues the copy and returns. The worker runs the queue in order, each stream under its process's lock in `GlService`, with a memory
-  that is the kept values and nothing else (`KeptMemory`): it never reads the program's address space. At most 256 streams wait (the library hands its commands over every 1024 words, `GL_HANDOVER_WORDS`); a program that fills them
-  faster runs its stream itself, after the others.
-- **What waits.** Every other request of the process - a stream with a result or one that reads or writes the program's memory, a swap, making a context
-  current - first waits until none of its streams is queued or running, so a program's commands run in the order it gave them and a result is the result of
+- **What is handed over.** A stream nothing waits for - the library's buffer is full, the context changes, a swap follows - is sent with `D3DKMTSubmitCommand`:
+  the kernel copies its words and the values the library kept for it (`gl_stream_keep`; the kept base and length are fields of the submission), queues the
+  copy on the context and returns. The scheduler's worker takes it as one GL submission and calls the submitter (`GlService::execute_handle`) under the
+  process's lock in `GlService`, with a memory that is the kept values and nothing else (`KeptMemory`): it never reads the program's address space. When the
+  context's queue is full the service refuses the submission and the library runs the stream itself, after the ones already queued (`gl_work_counts().queue_full`).
+- **What waits.** Every other operation - a stream with a result or one that reads or writes the program's memory, a swap, making a context current, sharing
+  lists - is a `D3DKMTEscape` of the GL op range (`src/OpenGl/GlTransport.h`) or `D3DKMTPresent`, handled by `src/OpenGl/WindowsGl.cpp`. It first runs the
+  queued GL submissions of the process (the kernel's queues are pumped), so a program's commands run in the order it gave them and a result is the result of
   everything before it.
 - **Which draws wait in the stream.** A draw is sent at once when it may read the program's memory - an array set from a pointer with no array buffer bound,
   indices with no element array buffer - and waits in the stream when it does not. The library follows the bindings that decide it for each context
@@ -90,7 +92,7 @@ of it the kernel's side of its draws.
   - `glBufferData`, `glBufferSubData` and `glDrawBuffers` wait in the stream with a copy of their data, like the uniform arrays.
   Unigine Heaven went from about 120 waited-for calls a frame to 13, and then to its own `glGetError` once a frame and a texture upload every few frames.
 - **Counts.** At the end of an autorun the kernel logs `autorun: opengl streams run by the worker N, by the programs' own calls M (K for a full queue)`.
-- Linux programs (`libEGL.so.1`) hand nothing over yet: their library sends every draw at once and waits for every stream.
+- Linux programs (`libEGL.so.1`) hand streams over through the same `D3DKMTSubmitCommand` path; the library follows no bindings (`gl_track_current` is null), so every draw is handed over.
 
 ## Tests
 
@@ -114,12 +116,13 @@ of it the kernel's side of its draws.
 need it, so a program linked against Mesa's (glvnd's) libraries, or one that opens them with `dlopen` and looks commands up with `dlsym` (libepoxy: GTK), reaches
 the one copy of the state in `libEGL.so.1`.
 
-- **Transport.** The 64-byte request of `NtTcosOpenGl` (`src/Process/WindowsOpenGl.hpp`) goes to the kernel with `/dev/dxg`'s `TCOS_DXG_IOCTL_GL`
-  (`src/Process/DxgDevice.h`); `opengl::gl_request` serves both. For a Linux process, memory handed to the program (strings, mapped buffers) comes from its mmap
-  area (`linuxabi::map_user_memory`) and the kernel never shows a window: SWAP answers 0 and the library reads the picture itself. `DESTROY_SURFACE` (9) is new
-  (eglDestroySurface; WGL never needed it), and so is `FRONT_TO_BUFFER` (10, Linux only): the window's front image is copied in the kernel into the GPU image of a
-  dmabuf of `/dev/dxg` (`process::DxgBufferFile::copy_image`, which calls the Direct3D layer's `copy_export`), in that image's channel order and rows, with no
-  copy through the program. It is how frames reach GBM surfaces and Wayland GPU buffers.
+- **Transport.** The library uses `/dev/dxg`'s `TCOS_DXG_IOCTL_CALL` to reach the D3DKMT services (`src/Process/DxgDevice.h`): `EnumAdapters2` and
+  `CreateDevice` for the display's adapter, `CreateContextVirtual` with client hint OpenGL (`TcosGlCreateData`), `Escape` for the GL operations, `SubmitCommand`
+  for queued streams, `Present` for swaps and `DestroyContext` for context deletion (`src/OpenGl/GlTransport.h`). For a Linux process, memory handed to the program
+  (strings, mapped buffers) comes from its mmap area (`linuxabi::map_user_memory`) and the kernel never shows a window: Present's result is 0 and the library
+  reads the picture itself. `DESTROY_SURFACE` and `FRONT_TO_BUFFER` are GL escape operations (the latter Linux only): the window's front image is copied in the
+  kernel into the GPU image of a dmabuf of `/dev/dxg` (`process::DxgBufferFile::copy_image`, which calls the Direct3D layer's `copy_export`), in that image's
+  channel order and rows, with no copy through the program. It is how frames reach GBM surfaces and Wayland GPU buffers.
 - **OpenGL ES.** A context made with the ES flag (8) reports `OpenGL ES 3.0` / `OpenGL ES GLSL ES 3.00`, 3.0 for `GL_MAJOR_VERSION`/`GL_MINOR_VERSION` and a list of
   `GL_OES_*`/`GL_EXT_*` extensions; its shaders are always GLSL ES (one without `#version` is 1.00, not desktop 1.10). Otherwise it is the compatibility context, which
   allows what ES allows (client arrays with the default vertex array). ES 2.0 and 3.0 are given (a 3.0 context for both), not 1.x or 3.1+.

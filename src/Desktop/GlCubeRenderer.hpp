@@ -16,7 +16,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// The 3D test's cube drawn the way an OpenGL program is: through the kernel's GL (src/OpenGl), with the calls opengl32.dll's NtTcosOpenGl makes - a context and a window surface
+// The 3D test's cube drawn the way an OpenGL program is: through the kernel's GL (src/OpenGl), with the calls opengl32.dll's D3DKMT services make - a context and a window surface
 // of the renderer's own process in the GlService, the GL command stream (GlStream.hpp: the words the library's entry points write) run by GlService::execute, the frame
 // shown with a swap and read with read_front (what the window gets). So the kernel side of OpenGL - the stream decoder, GlApi, the GLSL front end, the rasterizer and the
 // surface - is what the frames exercise. The program's memory the stream points into is the renderer's own buffers, reached through ClientMemory (below), never raw addresses.

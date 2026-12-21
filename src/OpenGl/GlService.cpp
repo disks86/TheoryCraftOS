@@ -167,6 +167,19 @@ GlStatus GlService::make_current(uint64_t pid, uint64_t thread, uint32_t context
   return GlStatus::Ok;
 }
 
+GlStatus GlService::execute_in(uint64_t pid, Process& p, Context& c, ConstByteView stream, IClientMemory& memory, uint64_t* result) {
+  *result = 0;
+  if (!c.api) return GlStatus::NoContext;
+  *result = c.api->execute(stream, memory);
+  // (a program whose frames are slow: its statistics every kReportDraws draws too, not only every kReportFrames frames)
+  const webgl::GlContext::HardwareStats& stats = c.api->hardware_stats();
+  if (stats.gpu_draws + stats.cpu_draws >= kReportDraws) {
+    report(pid, c);
+    c.api->reset_hardware_stats();
+  }
+  return GlStatus::Ok;
+}
+
 GlStatus GlService::execute(uint64_t pid, uint64_t thread, ConstByteView stream, IClientMemory& memory, uint64_t* result) {
   *result = 0;
   SharedPointer<Process> p = process(pid, false);
@@ -174,14 +187,17 @@ GlStatus GlService::execute(uint64_t pid, uint64_t thread, ConstByteView stream,
   kernel::ScopedMutex g(p->lock);
   Context* c = p->current(thread);
   if (!c) return GlStatus::NoContext;
-  *result = c->api->execute(stream, memory);
-  // (a program whose frames are slow: its statistics every kReportDraws draws too, not only every kReportFrames frames)
-  const webgl::GlContext::HardwareStats& stats = c->api->hardware_stats();
-  if (stats.gpu_draws + stats.cpu_draws >= kReportDraws) {
-    report(pid, *c);
-    c->api->reset_hardware_stats();
-  }
-  return GlStatus::Ok;
+  return execute_in(pid, *p, *c, stream, memory, result);
+}
+
+GlStatus GlService::execute_handle(uint64_t pid, uint32_t context, ConstByteView stream, IClientMemory& memory, uint64_t* result) {
+  *result = 0;
+  SharedPointer<Process> p = process(pid, false);
+  if (!p) return GlStatus::NoContext;
+  kernel::ScopedMutex g(p->lock);
+  Context* c = p->find(context);
+  if (!c) return GlStatus::NoContext;
+  return execute_in(pid, *p, *c, stream, memory, result);
 }
 
 void GlService::report(uint64_t pid, const Context& c) const {

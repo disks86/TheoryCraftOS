@@ -68,6 +68,7 @@ class IWaitHook {
   ~IWaitHook() = default;
 };
 
+
 // The private driver data of D3DKMTEscape, all little-endian 32-bit words (the user-mode driver and the kernel agree on it; the kernel checks everything):
 //   request:  op, then the operation's words        reply (to the buffer given): the words listed
 //   CreateShader     kind (| constant base << 8, Dxbc only), stage, code_bytes, code (padded to a word)   reply: handle
@@ -229,7 +230,7 @@ class Kernel {
   NtStatus destroy_device(ProcessId pid, Handle device);
   NtStatus get_device_state(ProcessId pid, Handle device, DeviceState* out);
 
-  NtStatus create_context(ProcessId pid, Handle device, ContextPriority priority, Handle* context);
+  NtStatus create_context(ProcessId pid, Handle device, ContextPriority priority, Handle* context, ClientHint hint = ClientHint::None, uint32_t gl_token = 0);
   NtStatus destroy_context(ProcessId pid, Handle context);
 
   // --- GPU scheduling (docs/GpuScheduling.md).
@@ -335,6 +336,8 @@ class Kernel {
   // runs as soon as the context's earlier work and the fences it waits for allow, which is before this call returns when nothing holds it back.
   // (With a work signal the stream is handed over and checked when its turn comes: set_work_signal.)
   NtStatus render(ProcessId pid, Handle context, ConstByteView commands, ArrayView<const Handle> allocation_list);
+  // A GL command stream queued on an OpenGL context (D3DKMTSubmitCommand), run by the worker as one submission of the context.
+  NtStatus submit_gl(ProcessId pid, Handle context, ConstByteView words, uint64_t kept_base, ConstByteView kept);
   NtStatus present(ProcessId pid, Handle context, const PresentArgs& args);
   // Is everything queued on the context done?
   NtStatus context_idle(ProcessId pid, Handle context, bool* idle);
@@ -450,5 +453,6 @@ class Kernel {
 // The system's one kernel-mode Direct3D driver (set by main once the GPUs are known); null before that.
 void set_system_kernel(Kernel* kernel);
 Kernel* system_kernel();
+
 
 }  // namespace dxgk

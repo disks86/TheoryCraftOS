@@ -124,7 +124,8 @@ class Adapter {
 
   // --- Contexts and their queues.
   // `owner`: the process the context's work is charged to.
-  NtStatus create_context(const SharedPointer<DeviceObject>& device, ContextPriority priority, SharedPointer<ContextObject>* out, ProcessId owner = 0);
+  NtStatus create_context(const SharedPointer<DeviceObject>& device, ContextPriority priority, SharedPointer<ContextObject>* out, ProcessId owner = 0,
+                          ClientHint hint = ClientHint::None, uint32_t gl_token = 0);
   // Drops the context from the scheduler. What it has queued is dropped (fence signals are still carried out).
   void destroy_context(const SharedPointer<ContextObject>& context);
 
@@ -136,6 +137,8 @@ class Adapter {
   bool queue_room(const ContextObject& context, uint64_t bytes) const;
   NtStatus queue_signal(ContextObject& context, const SharedPointer<SyncObject>& sync, uint64_t value);
   NtStatus queue_wait(ContextObject& context, const SharedPointer<SyncObject>& sync, uint64_t value);
+  // A GL command stream queued on an OpenGL context: the dxg-worker runs it as one submission of the context (IGlSubmitter).
+  NtStatus queue_gl(ContextObject& context, ConstByteView words, uint64_t kept_base, ConstByteView kept);
   NtStatus queue_present(ContextObject& context, const PresentArgs& args, const SharedPointer<Allocation>& source, const SharedPointer<Allocation>& destination);
 
   // Runs what can run. True if anything did.

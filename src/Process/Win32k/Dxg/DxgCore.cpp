@@ -50,6 +50,7 @@ struct Registry {
 
 kernel::Mutex g_lock;
 UniquePointer<Registry> g_registry;
+const GlDxgHooks* g_gl_hooks = nullptr;
 
 // With g_lock held.
 Registry* registry_locked() {
@@ -66,6 +67,9 @@ uint64_t field_address(uint64_t address, uint64_t offset) {
 }
 
 }  // namespace
+
+void set_gl_hooks(const GlDxgHooks* hooks) { __atomic_store_n(&g_gl_hooks, hooks, __ATOMIC_RELEASE); }
+const GlDxgHooks* gl_hooks() { return __atomic_load_n(&g_gl_hooks, __ATOMIC_ACQUIRE); }
 
 // --- Writing to the caller ----------------------------------------------------------------------------------------------------------------------------------
 
@@ -482,6 +486,10 @@ void forget_device(Session& s, Call& call, dxgk::Handle device) {
     if (ps.locks[i]->device == device) release_lock(s, call, ps.locks[i]->allocation, false);
   for (uint64_t i = ps.contexts.count(); i-- > 0;)
     if (ps.contexts[i].device == device) {
+      if (ps.contexts[i].gl) {
+        const GlDxgHooks* hooks = gl_hooks();
+        if (hooks && hooks->destroy_context) (void)hooks->destroy_context(s.pid(), ps.contexts[i].gl_token);
+      }
       unmap_user_region(call, ps.contexts[i].region_base, ps.contexts[i].region_size);
       ps.contexts.remove_at(i);
     }

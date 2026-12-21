@@ -53,7 +53,7 @@ void register_unsupported() {
       // WDDM 2 scheduling
       N::NtGdiDdDDICreateHwContext, N::NtGdiDdDDIDestroyHwContext, N::NtGdiDdDDICreateHwQueue, N::NtGdiDdDDIDestroyHwQueue, N::NtGdiDdDDISubmitCommandToHwQueue,
       N::NtGdiDdDDISubmitSignalSyncObjectsToHwQueue, N::NtGdiDdDDISubmitWaitForSyncObjectsToHwQueue, N::NtGdiDdDDICreatePagingQueue, N::NtGdiDdDDIDestroyPagingQueue,
-      N::NtGdiDdDDISubmitCommand, N::NtGdiDdDDIReserveGpuVirtualAddress, N::NtGdiDdDDIMapGpuVirtualAddress, N::NtGdiDdDDIFreeGpuVirtualAddress, N::NtGdiDdDDIUpdateGpuVirtualAddress,
+      N::NtGdiDdDDIReserveGpuVirtualAddress, N::NtGdiDdDDIMapGpuVirtualAddress, N::NtGdiDdDDIFreeGpuVirtualAddress, N::NtGdiDdDDIUpdateGpuVirtualAddress,
       N::NtDxgkCreateDoorbell, N::NtDxgkConnectDoorbell, N::NtDxgkDestroyDoorbell, N::NtDxgkNotifyWorkSubmission, N::NtDxgkCreateTrackedWorkload, N::NtDxgkDestroyTrackedWorkload,
       N::NtDxgkUpdateTrackedWorkload, N::NtDxgkGetAvailableTrackedWorkloadIndex, N::NtDxgkGetTrackedWorkloadStatistics, N::NtDxgkResetTrackedWorkloadStatistics,
       N::NtDxgkCreateNativeFence, N::NtDxgkOpenNativeFenceFromNtHandle, N::NtDxgkGetNativeFenceLogDetail, N::NtDxgkSubmitPresentToHwQueue, N::NtDxgkSubmitPresentBltToHwQueue,

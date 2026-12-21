@@ -18,7 +18,7 @@
 
 /* libEGL for Linux programs on TheoryCraftOS: EGL 1.5, OpenGL ES 2.0/3.0 and OpenGL 3.3 over the kernel's OpenGL (src/OpenGl, docs/OpenGL.md), the same GL that
  * opengl32.dll gives Windows programs. Every GL command is encoded into the calling thread's command buffer by the generated entry points
- * (src/OpenGl/generated/GlEntries.inc) and runs in the kernel, reached with /dev/dxg's TCOS_DXG_IOCTL_GL (src/Process/DxgDevice.h) instead of NtTcosOpenGl.
+ * (src/OpenGl/generated/GlEntries.inc) and runs in the kernel, reached through /dev/dxg's D3DKMT services (src/OpenGl/GlTransport.h, DxgDevice.h).
  *
  * Displays: the Wayland platform (EGL_KHR_platform_wayland; also eglGetDisplay of a wl_display), the GBM one (EGL_KHR_platform_gbm, EGL_MESA_platform_gbm;
  * also eglGetDisplay of a gbm_device of libgbm.so.1, src/Linux/libgbm) and the surfaceless one (EGL_MESA_platform_surfaceless, and EGL_DEFAULT_DISPLAY):
@@ -27,7 +27,7 @@
  * A Wayland window surface is a wl_egl_window (libwayland-egl): eglSwapBuffers swaps the kernel's images and copies the new front image into a buffer that it
  * attaches, damages and commits; with a swap interval of 1 it first waits for the frame callback of the frame before. When the compositor has
  * zwp_linux_dmabuf_v1 the buffers are GPU images (gbm buffer objects of /dev/dxg made wl_buffers with create_immed): the kernel copies the front image into
- * the image itself (FRONT_TO_BUFFER, src/Process/WindowsOpenGl.hpp) and the compositor draws it in place. Otherwise (or with TCOS_EGL_SHM=1 in the environment)
+ * the image itself (the GL escape FRONT_TO_BUFFER, src/OpenGl/GlTransport.h) and the compositor draws it in place. Otherwise (or with TCOS_EGL_SHM=1 in the environment)
  * they are wl_shm buffers the front image is read straight into. Each window surface keeps up to three buffers and its own event queue, so the program's own
  * queue and other threads never see its events. The wl_egl_window's resize takes effect at once when the surface is current on the calling thread, else at
  * the next swap.
@@ -60,6 +60,7 @@
 #define GLAPI __attribute__((visibility("default")))
 #define APIENTRY
 #include "../../OpenGl/GlClient.h"
+#include "../../OpenGl/GlTransport.h"
 #include "../../Process/DxgDevice.h"
 
 #define EGLAPI __attribute__((visibility("default")))
@@ -121,16 +122,7 @@ enum { EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT = 1, EGL_CONTEXT_OPENGL_COMPATIBILITY
 enum { EGL_CONTEXT_OPENGL_DEBUG_BIT_KHR = 1, EGL_CONTEXT_OPENGL_FORWARD_COMPATIBLE_BIT_KHR = 2, EGL_CONTEXT_OPENGL_ROBUST_ACCESS_BIT_KHR = 4 };
 enum { EGL_SYNC_FLUSH_COMMANDS_BIT = 1 };
 
-/* ---- The kernel's OpenGL: the 64-byte request of src/Process/WindowsOpenGl.hpp, sent with /dev/dxg's TCOS_DXG_IOCTL_GL */
-typedef struct TcosGlRequest {
-  uint32_t size, op, context, share;
-  uint64_t window, data;
-  uint32_t length, width, height, flags;
-  uint64_t result;
-  uint32_t major, minor;
-} TcosGlRequest;
-typedef char TcosGlRequestSize[sizeof(TcosGlRequest) == 64 ? 1 : -1];
-enum { OP_CREATE = 1, OP_DELETE, OP_MAKE_CURRENT, OP_EXECUTE, OP_SWAP, OP_READ_FRONT, OP_SHARE_LISTS, OP_FLUSHED, OP_DESTROY_SURFACE, OP_FRONT_TO_BUFFER };
+/* ---- The kernel's OpenGL: the D3DKMT services of /dev/dxg (src/OpenGl/GlTransport.h) */
 enum { SURFACE_DOUBLE = 1, SURFACE_DEPTH = 2, SURFACE_STENCIL = 4, SURFACE_ALPHA = 16 };
 enum { CREATE_CORE = 1, CREATE_FORWARD = 2, CREATE_DEBUG = 4, CREATE_ES = 8 };
 #define STATUS_RESOURCE_IN_USE ((int32_t)0xC0000708)
@@ -139,17 +131,26 @@ static int g_dxg = -1;
 static pthread_once_t g_dxg_once = PTHREAD_ONCE_INIT;
 static void open_dxg(void) { g_dxg = open(TCOS_DXG_DEVICE_PATH, O_RDWR | O_CLOEXEC); }
 
-/* The request's NTSTATUS (negative: it failed); -1 (an NTSTATUS failure too) when the kernel has no OpenGL or /dev/dxg cannot be opened. */
-static int32_t gl_call(TcosGlRequest *r) {
-  pthread_once(&g_dxg_once, open_dxg);
-  if (g_dxg < 0) return -1;
-  r->size = sizeof(*r);
-  TcosDxgGl call;
+/* A D3DKMT service through /dev/dxg: its NTSTATUS, or -1 when the ioctl failed. */
+static int32_t kmt(uint32_t service, void *params) {
+  TcosDxgCall call;
   memset(&call, 0, sizeof(call));
-  call.request = (uint64_t)(uintptr_t)r;
-  if (ioctl(g_dxg, TCOS_DXG_IOCTL_GL, &call) != 0) return -1;
+  call.service = service;
+  call.params = (uint64_t)(uintptr_t)params;
+  if (ioctl(g_dxg, TCOS_DXG_IOCTL_CALL, &call) != 0) return -1;
   return call.status;
 }
+static void kmt_put32(void *block, uint32_t at, uint32_t v) { memcpy((uint8_t *)block + at, &v, 4); }
+static void kmt_put64(void *block, uint32_t at, uint64_t v) { memcpy((uint8_t *)block + at, &v, 8); }
+static uint32_t kmt_get32(const void *block, uint32_t at) { uint32_t v = 0; memcpy(&v, (const uint8_t *)block + at, 4); return v; }
+
+typedef struct EglDisplay EglDisplay;
+typedef struct EglContext EglContext;
+
+/* The display's adapter and its D3DKMT device on it: made once, on the first context or escape. */
+static int ensure_gl_device(EglDisplay *d);
+/* One GL escape (TCOS_GL_OP_*): the driver-private data of D3DKMTEscape is the request structure. */
+static int32_t gl_escape(EglDisplay *d, void *request, uint32_t size);
 
 /* ---- Objects. Every handle given out is a pointer to one of these; a handle is checked against its display's lists before it is used, so a stale or made-up
  * handle is an EGL error, never a wild read. Objects are freed when destroyed and no thread has them current (EGL's "marked for deletion"). */
@@ -210,6 +211,7 @@ struct EglContext {
   int destroyed;
   pthread_t thread;
   int current;
+  GlTrack *track;       /* what the context has bound (GlClient.h): its queued streams need not read the program's memory */
 };
 
 struct EglDisplay {
@@ -225,11 +227,56 @@ struct EglDisplay {
   int has_argb, has_xrgb;
   struct wl_proxy *dmabuf;              /* zwp_linux_dmabuf_v1 (version 2 or 3), when the compositor has it and the GPU buffers work */
   uint32_t dmabuf_name, dmabuf_version;
+  uint32_t gl_adapter, gl_device;       /* the D3DKMT adapter and device the kernel's OpenGL contexts of this display run on */
   struct gbm_device *buffers;           /* the device the GPU buffers of window surfaces are made on (a Wayland display's own) */
   struct gbm_device *gbm;               /* the GBM platform's native display */
   EglSurface *surfaces;
   EglContext *contexts;
 };
+
+/* The display's adapter and its D3DKMT device on it: made once, on the first context or escape. */
+static int ensure_gl_device(EglDisplay *d) {
+  if (d->gl_device) return 1;
+  if (g_dxg < 0) return 0;
+  uint8_t infos[16 * 20] __attribute__((aligned(8))) = {0};
+  uint8_t block[16] __attribute__((aligned(8))) = {0};
+  kmt_put32(block, 0, 16);
+  kmt_put64(block, 8, (uint64_t)(uintptr_t)infos);
+  if (kmt(TCOS_DXG_ENUM_ADAPTERS2, block) < 0 || !kmt_get32(block, 0)) return 0;
+  const uint32_t adapter = kmt_get32(infos, 0);
+  if (!adapter) return 0;
+  uint8_t dev[64] __attribute__((aligned(8))) = {0};
+  kmt_put32(dev, 0, adapter);
+  if (kmt(TCOS_DXG_CREATE_DEVICE, dev) < 0) return 0;
+  const uint32_t device = kmt_get32(dev, 12);
+  if (!device) return 0;
+  d->gl_adapter = adapter;
+  d->gl_device = device;
+  return 1;
+}
+
+/* One GL escape (TCOS_GL_OP_*): the driver-private data of D3DKMTEscape is the request structure. */
+static int32_t gl_escape(EglDisplay *d, void *request, uint32_t size) {
+  if (!d || !ensure_gl_device(d)) return -1;
+  uint8_t block[32] __attribute__((aligned(8))) = {0};
+  kmt_put32(block, 0, d->gl_adapter);
+  kmt_put32(block, 4, d->gl_device);
+  kmt_put64(block, 16, (uint64_t)(uintptr_t)request);
+  kmt_put32(block, 24, size);
+  return kmt(TCOS_DXG_ESCAPE, block);
+}
+
+/* D3DKMTPresent on an OpenGL context (the adapter, the device, the client size at 32 and 36, Flags at 88). */
+static int32_t gl_present(EglDisplay *d, uint32_t context, uint64_t window, uint32_t width, uint32_t height) {
+  if (!d || !ensure_gl_device(d)) return -1;
+  uint8_t block[92] __attribute__((aligned(8))) = {0};
+  kmt_put32(block, 0, context);
+  kmt_put64(block, 8, window);
+  kmt_put32(block, TCOS_GL_PRESENT_WIDTH_OFFSET, width);
+  kmt_put32(block, TCOS_GL_PRESENT_HEIGHT_OFFSET, height);
+  kmt_put32(block, 88, TCOS_GL_PRESENT_FLIP | TCOS_GL_PRESENT_FLAG);
+  return kmt(TCOS_DXG_PRESENT, block);
+}
 
 static pthread_mutex_t g_displays_lock = PTHREAD_MUTEX_INITIALIZER;
 static EglDisplay *g_displays;      /* never freed: an EGLDisplay stays valid for the program's life, as EGL says */
@@ -240,8 +287,10 @@ typedef struct ThreadGl {
   EglContext *context;
   EglSurface *draw, *read;
   EglDisplay *display;
+  GlTrack *track;       /* the current context's bindings, or NULL: not followed */
   EGLint error;
   EGLenum api;
+  uint8_t escape_buf[sizeof(TcosGlExecute) + GL_STREAM_WORDS * 4];
 } ThreadGl;
 
 static pthread_key_t g_thread_key;
@@ -276,21 +325,42 @@ GlStream *gl_stream_current(void) { return &thread_gl()->stream; }
 
 uint64_t gl_stream_submit(const uint32_t *words, uint32_t count) {
   ThreadGl *t = thread_gl();
-  if (!t->context || t == &g_fallback || count == 0) return 0;
-  TcosGlRequest r;
-  memset(&r, 0, sizeof(r));
-  r.op = OP_EXECUTE;
-  r.data = (uint64_t)(uintptr_t)words;
-  r.length = count * 4;
-  if (gl_call(&r) < 0) return 0;
-  return r.result;
+  if (!t->context || t == &g_fallback || count == 0 || count * 4 > GL_STREAM_WORDS * 4) return 0;
+  TcosGlExecute *r = (TcosGlExecute *)t->escape_buf;
+  r->op = TCOS_GL_OP_EXECUTE;
+  r->context = t->context->kernel;
+  r->length = count * 4;
+  r->reserved = 0;
+  r->result = 0;
+  memcpy(r->words, words, (size_t)count * 4);
+  if (gl_escape(t->context->display, r, (uint32_t)(sizeof(TcosGlExecute) + count * 4)) < 0) return 0;
+  return r->result;
 }
 
-/* (this library's kernel side runs every stream in the call that sends it, and the library follows no bindings: every draw is sent at once) */
-void gl_stream_submit_queued(const uint32_t *words, uint32_t count) { (void)gl_stream_submit(words, count); }
-GlTrack *gl_track_current(void) { return NULL; }
-void *gl_client_alloc(uint64_t bytes) { (void)bytes; return NULL; }      /* (nothing is followed: no buffer is copied) */
-void gl_client_free(void *memory) { (void)memory; }
+/* A stream nothing waits for: the dxg-worker runs it as a submission of the context (D3DKMTSubmitCommand: the commands and the kept values), and the
+ * call returns at once. A context whose bindings are not followed (GlTrack.unknown) waits for its streams, and so does one whose submission the kernel
+ * refuses; the library follows no bindings itself (gl_track_current is null), so its draws are all handed over. */
+void gl_stream_submit_queued(const uint32_t *words, uint32_t count) {
+  ThreadGl *t = thread_gl();
+  if (!t->context || t == &g_fallback || count == 0) return;
+  EglDisplay *d = t->context->display;
+  if (!d || !t->track || t->track->unknown || !ensure_gl_device(d)) {
+    t->stream.handover = 0;
+    (void)gl_stream_submit(words, count);
+    return;
+  }
+  uint8_t block[TCOS_GL_SUBMIT_BYTES] __attribute__((aligned(8))) = {0};
+  kmt_put32(block, TCOS_GL_SUBMIT_HCONTEXT, t->context->kernel);
+  kmt_put64(block, TCOS_GL_SUBMIT_PCOMMANDS, (uint64_t)(uintptr_t)words);
+  kmt_put32(block, TCOS_GL_SUBMIT_COMMAND_LENGTH, count * 4);
+  kmt_put64(block, TCOS_GL_SUBMIT_PKEPT, (uint64_t)(uintptr_t)t->stream.kept);
+  kmt_put32(block, TCOS_GL_SUBMIT_KEPT_LENGTH, t->stream.kept_used);
+  kmt_put64(block, TCOS_GL_SUBMIT_KEPT_BASE, (uint64_t)(uintptr_t)t->stream.kept);
+  if (kmt(TCOS_DXG_SUBMIT_COMMAND, block) < 0) (void)gl_stream_submit(words, count);
+}
+GlTrack *gl_track_current(void) { return thread_gl()->track; }
+void *gl_client_alloc(uint64_t bytes) { return bytes && bytes <= (uint64_t)(size_t)-1 ? calloc(1, (size_t)bytes) : NULL; }
+void gl_client_free(void *memory) { free(memory); }
 
 #include "../../OpenGl/generated/GlEntries.inc"
 
@@ -459,17 +529,14 @@ static void disconnect_wayland(EglDisplay *d) {
 EGLAPI EGLBoolean eglInitialize(EGLDisplay handle, EGLint *major, EGLint *minor) {
   EglDisplay *d = find_display(handle);
   if (!d) return fail(EGL_BAD_DISPLAY);
-  /* the kernel must have an OpenGL: a request it cannot run (a context of no number) answers, one with no /dev/dxg or no GL does not */
-  TcosGlRequest probe;
-  memset(&probe, 0, sizeof(probe));
-  probe.op = OP_DELETE;
+  /* the kernel must have an OpenGL: a GL escape it cannot run answers with a failure status; no /dev/dxg or no Direct3D layer fails sooner */
   pthread_once(&g_dxg_once, open_dxg);
   if (g_dxg < 0) return fail(EGL_NOT_INITIALIZED);
-  TcosDxgGl call;
-  memset(&call, 0, sizeof(call));
-  probe.size = sizeof(probe);
-  call.request = (uint64_t)(uintptr_t)&probe;
-  if (ioctl(g_dxg, TCOS_DXG_IOCTL_GL, &call) != 0) return fail(EGL_NOT_INITIALIZED);
+  if (!ensure_gl_device(d)) return fail(EGL_NOT_INITIALIZED);
+  TcosGlFlushed probe;
+  memset(&probe, 0, sizeof(probe));
+  probe.op = TCOS_GL_OP_FLUSHED;
+  if (gl_escape(d, &probe, sizeof(probe)) < 0) return fail(EGL_NOT_INITIALIZED);
   pthread_mutex_lock(&d->lock);
   int good = 1;
   if (!d->initialized && d->platform == EGL_PLATFORM_WAYLAND_KHR) {
@@ -719,11 +786,10 @@ static EglContext *find_context(EglDisplay *d, EGLContext handle) {
   return NULL;
 }
 static void free_context(EglContext *c) {
-  TcosGlRequest r;
-  memset(&r, 0, sizeof(r));
-  r.op = OP_DELETE;
-  r.context = c->kernel;
-  gl_call(&r);
+  uint8_t block[4] __attribute__((aligned(8))) = {0};
+  kmt_put32(block, 0, c->kernel);
+  if (c->display && c->display->gl_device) (void)kmt(TCOS_DXG_DESTROY_CONTEXT, block);
+  free(c->track);
   free(c);
 }
 
@@ -791,30 +857,49 @@ EGLAPI EGLContext eglCreateContext(EGLDisplay handle, EGLConfig config, EGLConte
       return EGL_NO_CONTEXT;
     }
   }
-  TcosGlRequest r;
-  memset(&r, 0, sizeof(r));
-  r.op = OP_CREATE;
-  r.share = with ? with->kernel : 0;
-  r.major = (uint32_t)major;
-  r.minor = (uint32_t)minor;
-  r.flags = kflags;
+  uint32_t created = 0;
+  if (ensure_gl_device(d)) {
+    TcosGlCreateData data;
+    data.major = (uint32_t)major;
+    data.minor = (uint32_t)minor;
+    data.flags = kflags;
+    data.share = with ? with->kernel : 0;
+    uint8_t block[40] __attribute__((aligned(8))) = {0};
+    kmt_put32(block, 0, d->gl_device);
+    kmt_put64(block, 16, (uint64_t)(uintptr_t)&data);
+    kmt_put32(block, 24, sizeof(data));
+    kmt_put32(block, 28, TCOS_GL_CLIENTHINT_OPENGL);
+    if (kmt(TCOS_DXG_CREATE_CONTEXT_VIRTUAL, block) >= 0) created = kmt_get32(block, 32);
+  }
   EglContext *c = NULL;
-  if (gl_call(&r) >= 0 && r.result) c = (EglContext *)calloc(1, sizeof(EglContext));
+  if (created) c = (EglContext *)calloc(1, sizeof(EglContext));
   if (c) {
     c->display = d;
     c->config = cfg;
     c->api = api;
     c->major = api == EGL_OPENGL_ES_API ? 3 : major;
     c->minor = api == EGL_OPENGL_ES_API ? 0 : minor;
-    c->kernel = (uint32_t)r.result;
-    c->next = d->contexts;
-    d->contexts = c;
-  } else if (r.result) {
-    TcosGlRequest del;
-    memset(&del, 0, sizeof(del));
-    del.op = OP_DELETE;
-    del.context = (uint32_t)r.result;
-    gl_call(&del);
+    c->kernel = created;
+    c->track = (GlTrack *)calloc(1, sizeof(GlTrack));
+    if (!c->track) {
+      uint8_t del[4] __attribute__((aligned(8))) = {0};
+      kmt_put32(del, 0, created);
+      (void)kmt(TCOS_DXG_DESTROY_CONTEXT, del);
+      free(c);
+      c = NULL;
+    } else {
+      c->track->strict_names = (kflags & CREATE_CORE) != 0;
+      if (with && with->track) {
+        c->track->maps_off = c->track->tex_off = c->track->status_off = 1;
+        with->track->maps_off = with->track->tex_off = with->track->status_off = 1;
+      }
+      c->next = d->contexts;
+      d->contexts = c;
+    }
+  } else if (created) {
+    uint8_t del[4] __attribute__((aligned(8))) = {0};
+    kmt_put32(del, 0, created);
+    (void)kmt(TCOS_DXG_DESTROY_CONTEXT, del);
   }
   pthread_mutex_unlock(&d->lock);
   if (!c) { fail(EGL_BAD_ALLOC); return EGL_NO_CONTEXT; }
@@ -884,11 +969,11 @@ static void free_slot(ShmBuffer *b) {
 }
 
 static void free_surface(EglSurface *s) {
-  TcosGlRequest r;
+  TcosGlDestroySurface r;
   memset(&r, 0, sizeof(r));
-  r.op = OP_DESTROY_SURFACE;
+  r.op = TCOS_GL_OP_DESTROY_SURFACE;
   r.window = s->kernel_window;
-  gl_call(&r);
+  if (s->display && s->display->gl_device) (void)gl_escape(s->display, &r, sizeof(r));
   if (s->window_surface) {
     for (int i = 0; i < BUFFER_SLOTS; ++i) free_slot(&s->slots[i]);
     if (s->frame) wl_callback_destroy(s->frame);
@@ -905,7 +990,7 @@ static void free_surface(EglSurface *s) {
   free(s);
 }
 
-static int make_current_kernel(EglContext *c, EglSurface *draw);
+static int make_current_kernel(EglDisplay *d, EglContext *c, EglSurface *draw);
 
 /* wl_egl_window_resize: the size takes effect at once on the thread that has the surface current, else when it is next made current or swapped. */
 static void window_resized(struct wl_egl_window *window, void *data) {
@@ -916,7 +1001,7 @@ static void window_resized(struct wl_egl_window *window, void *data) {
   ThreadGl *t = thread_gl();
   if (t->draw == s && t->context && (window->width != s->width || window->height != s->height)) {
     gl_stream_flush();
-    make_current_kernel(t->context, s);
+    make_current_kernel(s->display, t->context, s);
   }
 }
 /* wl_egl_window_destroy before eglDestroySurface: the surface has no window any more (a swap is then EGL_BAD_NATIVE_WINDOW). */
@@ -935,10 +1020,10 @@ static EGLint surface_flags(const EglSurface *s) {
 }
 
 /* Makes `c` current on the calling thread with `draw` (null: no drawable), the size of the window as the program last set it. */
-static int make_current_kernel(EglContext *c, EglSurface *draw) {
-  TcosGlRequest r;
+static int make_current_kernel(EglDisplay *d, EglContext *c, EglSurface *draw) {
+  TcosGlMakeCurrent r;
   memset(&r, 0, sizeof(r));
-  r.op = OP_MAKE_CURRENT;
+  r.op = TCOS_GL_OP_MAKE_CURRENT;
   r.context = c ? c->kernel : 0;
   if (c && draw) {
     if (draw->window_surface && draw->native) {
@@ -950,7 +1035,7 @@ static int make_current_kernel(EglContext *c, EglSurface *draw) {
     r.height = (uint32_t)draw->height;
     r.flags = (uint32_t)surface_flags(draw);
   }
-  const int32_t st = gl_call(&r);
+  const int32_t st = gl_escape(d, &r, sizeof(r));
   return st >= 0 ? 0 : st == STATUS_RESOURCE_IN_USE ? EGL_BAD_ACCESS : EGL_BAD_ALLOC;
 }
 
@@ -1179,7 +1264,7 @@ EGLAPI EGLBoolean eglCopyBuffers(EGLDisplay handle, EGLSurface surface, void *pi
 static void release_current(ThreadGl *t) {
   if (!t->context) return;
   gl_stream_flush();
-  make_current_kernel(NULL, NULL);
+  make_current_kernel(t->display, NULL, NULL);
   EglDisplay *d = t->display;
   pthread_mutex_lock(&d->lock);
   EglContext *c = t->context;
@@ -1195,6 +1280,8 @@ static void release_current(ThreadGl *t) {
   t->context = NULL;
   t->draw = t->read = NULL;
   t->display = NULL;
+  t->track = NULL;
+  t->stream.handover = 0;
 }
 
 EGLAPI EGLBoolean eglMakeCurrent(EGLDisplay handle, EGLSurface draw, EGLSurface read, EGLContext context) {
@@ -1223,7 +1310,7 @@ EGLAPI EGLBoolean eglMakeCurrent(EGLDisplay handle, EGLSurface draw, EGLSurface 
   if (t->context == c && t->draw == ds && t->read == rs) return ok();
   gl_stream_flush();
   /* the reading surface is the drawing one: the kernel's contexts read where they draw (a different read surface is taken as the draw surface) */
-  error = make_current_kernel(c, ds);
+  error = make_current_kernel(d, c, ds);
   if (error) return fail(error);
   /* the old one goes (its counts and deferred deletions), the new one is counted */
   EglContext *old_context = t->context;
@@ -1249,6 +1336,8 @@ EGLAPI EGLBoolean eglMakeCurrent(EGLDisplay handle, EGLSurface draw, EGLSurface 
   t->draw = ds;
   t->read = rs;
   t->display = d;
+  t->track = c->track;
+  t->stream.handover = t->track && !t->track->unknown ? GL_HANDOVER_WORDS : 0;
   return ok();
 }
 
@@ -1382,12 +1471,12 @@ static ShmBuffer *free_buffer(EglSurface *s, uint32_t width, uint32_t height) {
  * it is tried again for a while. */
 static int front_to_buffer(const EglSurface *s, int fd) {
   for (int tries = 0; tries < 1000; ++tries) {
-    TcosGlRequest r;
+    TcosGlFrontToBuffer r;
     memset(&r, 0, sizeof(r));
-    r.op = OP_FRONT_TO_BUFFER;
+    r.op = TCOS_GL_OP_FRONT_TO_BUFFER;
     r.window = s->kernel_window;
-    r.data = (uint64_t)fd;
-    const int32_t st = gl_call(&r);
+    r.fd = fd;
+    const int32_t st = gl_escape(s->display, &r, sizeof(r));
     if (st >= 0) return 0;
     if (st != STATUS_RESOURCE_IN_USE) return -1;
     sched_yield();
@@ -1397,13 +1486,8 @@ static int front_to_buffer(const EglSurface *s, int fd) {
 
 /* A swap of a GBM window surface: the new front image into a buffer of the gbm_surface nobody holds. */
 static EGLBoolean swap_gbm(EglSurface *s) {
-  TcosGlRequest r;
-  memset(&r, 0, sizeof(r));
-  r.op = OP_SWAP;
-  r.window = s->kernel_window;
-  r.width = (uint32_t)s->width;
-  r.height = (uint32_t)s->height;
-  if (gl_call(&r) < 0) return fail(EGL_BAD_SURFACE);
+  ThreadGl *t = thread_gl();
+  if (!t->context || gl_present(s->display, t->context->kernel, s->kernel_window, (uint32_t)s->width, (uint32_t)s->height) < 0) return fail(EGL_BAD_SURFACE);
   struct gbm_bo *bo = tcos_gbm_surface_take(s->gbm);
   if (!bo) return fail(tcos_gbm_surface_info(s->gbm, NULL, NULL, NULL) ? EGL_BAD_ALLOC : EGL_BAD_NATIVE_WINDOW);      /* (every buffer held, or the gbm_surface is gone) */
   const int fd = gbm_bo_get_fd(bo);
@@ -1438,18 +1522,13 @@ static EGLBoolean swap(EGLDisplay handle, EGLSurface surface, const EGLint *rect
   wl_display_dispatch_queue_pending(d->wl, s->queue);      /* (releases that came in meanwhile) */
   /* the kernel swaps its images, and the window's new size (if it changed) takes effect for the next frame */
   const EGLint new_width = window->width > 0 ? window->width : 1, new_height = window->height > 0 ? window->height : 1;
-  TcosGlRequest r;
+  if (gl_present(d, t->context->kernel, s->kernel_window, (uint32_t)new_width, (uint32_t)new_height) < 0) return fail(EGL_BAD_SURFACE);
+  TcosGlReadFront r;
   memset(&r, 0, sizeof(r));
-  r.op = OP_SWAP;
+  r.op = TCOS_GL_OP_READ_FRONT;
   r.window = s->kernel_window;
-  r.width = (uint32_t)new_width;
-  r.height = (uint32_t)new_height;
-  if (gl_call(&r) < 0) return fail(EGL_BAD_SURFACE);
-  memset(&r, 0, sizeof(r));
-  r.op = OP_READ_FRONT;
-  r.window = s->kernel_window;
-  if (gl_call(&r) < 0 || !r.width || !r.height) return fail(EGL_BAD_SURFACE);
-  const uint32_t width = r.width, height = r.height;
+  if (gl_escape(d, &r, sizeof(r)) < 0 || !r.width || !r.height) return fail(EGL_BAD_SURFACE);
+  const uint32_t width = (uint32_t)r.width, height = (uint32_t)r.height;
   s->width = new_width;
   s->height = new_height;
   ShmBuffer *b = free_buffer(s, width, height);
@@ -1461,7 +1540,7 @@ static EGLBoolean swap(EGLDisplay handle, EGLSurface surface, const EGLint *rect
     /* the picture, top row first, B G R A bytes: ARGB8888 / XRGB8888 as wl_shm has them */
     r.data = (uint64_t)(uintptr_t)b->data;
     r.length = (uint32_t)b->bytes;
-    if (gl_call(&r) < 0) return fail(EGL_BAD_SURFACE);
+    if (gl_escape(d, &r, sizeof(r)) < 0) return fail(EGL_BAD_SURFACE);
   }
   const uint32_t version = wl_proxy_get_version((struct wl_proxy *)s->surface);
   if (version >= 5) {

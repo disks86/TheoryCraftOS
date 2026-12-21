@@ -376,6 +376,10 @@ struct DeviceState {
 };
 
 enum class ContextPriority : uint8_t { Low = 0, Normal = 1, High = 2 };
+// D3DKMT_CLIENTHINT: what kind of work a context carries (0 none, 1 OpenGL: a virtual context whose streams are GL command streams).
+enum class ClientHint : uint32_t { None = 0, OpenGL = 1 };
+constexpr uint32_t kMaxGlStreamBytes = 65536;      // a GL stream's commands (src/OpenGl/GlStream.hpp kMaxStreamBytes)
+constexpr uint32_t kMaxGlKeptBytes = 1048576;      // the values the library kept for it (src/OpenGl/GlClient.h GL_KEPT_BYTES)
 
 // --- Synchronization ------------------------------------------------------------------
 

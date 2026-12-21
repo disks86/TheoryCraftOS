@@ -26,7 +26,6 @@
 #include "Process/WindowsDebug.hpp"
 #include "Process/WindowsDialogs.hpp"
 #include "Process/WindowsFonts.hpp"
-#include "Process/WindowsOpenGl.hpp"
 #include "Process/WindowsAudio.hpp"
 #include "Process/WindowsCabinet.hpp"
 #include "Process/WindowsGamepad.hpp"
@@ -392,7 +391,6 @@ class WindowsSyscalls final : public ISyscallInterface {
         return kStatusNotImplemented;
       }
       case WindowsSyscallNumber::NtTcosFont: return windowsabi::nt_tcos_font(process, r);
-      case WindowsSyscallNumber::NtTcosOpenGl: return windowsabi::nt_tcos_opengl(process, r);
       case WindowsSyscallNumber::NtTcosAudio: return windowsabi::nt_tcos_audio(process, r);
       case WindowsSyscallNumber::NtTcosCabinet: return windowsabi::nt_tcos_cabinet(process, r);
       case WindowsSyscallNumber::NtTcosGamepad: return windowsabi::nt_tcos_gamepad(process, r);

@@ -16,27 +16,21 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 
-// Connects the kernel's OpenGL to Windows programs (NtTcosOpenGl) and Linux programs (/dev/dxg's TCOS_DXG_IOCTL_GL), one request layout for both
-// (src/Process/WindowsOpenGl.hpp).
+// Connects the kernel's OpenGL to the D3DKMT services (src/Process/Win32k/Dxg): the OpenGL client hint, the GL escapes and submissions, and the dxg-worker
+// running the queued streams (src/OpenGl/GlTransport.h, docs/OpenGLOnDxgkrnl.md section 1). opengl32.dll and libEGL reach it through gdi32 / /dev/dxg.
 #pragma once
 #include "OpenGl/GlService.hpp"
-#include "Process/Process.hpp"
-#include "Process/Syscall.hpp"
 
 namespace opengl {
 
-uint32_t windows_gl_service(process::Process& p, const process::SyscallRequest& r);
-// Runs the request at `request` for the process: memory handed to a Linux program comes from its mmap area, and a Linux window is never shown by the kernel.
-uint32_t gl_request(process::Process& p, uint64_t request, bool linux_process);
-// Makes `service` the system's OpenGL and the one Windows programs reach.
-void install_windows_gl(GlService& service);
-// Who ran the programs' command streams so far: the worker (`handed_over`), or the program's own call - because it waited for the stream (`waited_for`, which
-// counts the next ones too) or because the worker's queue was full (`queue_full`).
+// Makes `service` the system's OpenGL and connects it to the Direct3D layer (win32k's D3DKMT services and dxgkrnl's GL submissions). A process's contexts
+// and surfaces go when it ends.
+void install_gl_dxg(GlService& service);
+// Who ran the programs' command streams so far: the dxg-worker (`handed_over`), or the program's own call (`waited_for`, which counts the next ones too).
+// (`queue_full`: streams whose submission the queue refused and that ran in the call; the same as waited_for from there on.)
 struct GlWorkCounts { uint64_t handed_over = 0, queue_full = 0, waited_for = 0; };
 GlWorkCounts gl_work_counts();
-// A process has ended: the streams it handed to the worker go, and the service drops its contexts and surfaces.
+// A process has ended: the service drops its contexts and surfaces (registered as a win32k exit hook, after the kernel has closed the process).
 void gl_process_exited(uint64_t pid);
-// Makes `service` the system's OpenGL and the one Linux programs reach.
-void install_linux_gl(GlService& service);
 
 }  // namespace opengl

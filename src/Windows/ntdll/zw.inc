@@ -487,7 +487,6 @@ ZW_SERVICE(NtTcosDwm, ZwTcosDwm);
 ZW_SERVICE(NtTcosFont, ZwTcosFont);
 ZW_SERVICE(NtTcosGamepad, ZwTcosGamepad);
 ZW_SERVICE(NtTcosLinkModules, ZwTcosLinkModules);
-ZW_SERVICE(NtTcosOpenGl, ZwTcosOpenGl);
 ZW_SERVICE(NtTcosToken, ZwTcosToken);
 ZW_SERVICE(NtTcosVirtGpu, ZwTcosVirtGpu);
 ZW_SERVICE(NtTerminateEnclave, ZwTerminateEnclave);

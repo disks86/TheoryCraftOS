@@ -85,7 +85,8 @@ build_one() {
         gdiplus) imports="$imports gdi32" ;;      # (bitmap/DC transfers through BitBlt and DIB sections; device caps, clip boxes and the halftone palette)
         d2d1) imports="$imports msvcrt" ;;      # (sin/cos/tan/sqrt/pow of the pure helper functions)
         dxgi) imports="$imports gdi32 user32 win32u" ;;      # (win32u: the Direct3D services with the kernel's layout, src/Windows/dxcommon.h)
-        opengl32|vulkan-1) imports="$imports gdi32 user32" ;;
+        opengl32) imports="$imports gdi32 user32 win32u" ;;      # (win32u: the D3DKMT services with the kernel's layout, src/Windows/dxcommon.h)
+        vulkan-1) imports="$imports gdi32 user32" ;;
         glu32) imports="$imports opengl32 msvcrt" ;;      # (OpenGL's commands and current context; sin/cos/sqrt of quadric vertices)
         d3d12) imports="$imports gdi32 win32u" ;;
         d3d11) imports="$imports gdi32 win32u d3d12 dxgi" ;;

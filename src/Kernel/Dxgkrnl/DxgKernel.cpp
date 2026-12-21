@@ -609,7 +609,7 @@ NtStatus Kernel::get_device_state(ProcessId pid, Handle device, DeviceState* out
   return status::kSuccess;
 }
 
-NtStatus Kernel::create_context(ProcessId pid, Handle device, ContextPriority priority, Handle* context) {
+NtStatus Kernel::create_context(ProcessId pid, Handle device, ContextPriority priority, Handle* context, ClientHint hint, uint32_t gl_token) {
   Entry g(*this);
   Process* p = find_process(pid);
   SharedPointer<DeviceObject> d = p ? p->devices.get(device) : SharedPointer<DeviceObject>();
@@ -617,7 +617,7 @@ NtStatus Kernel::create_context(ProcessId pid, Handle device, ContextPriority pr
   SharedPointer<ContextObject> c;
   // A kernel client's work belongs to the drawing thread (docs/GpuScheduling.md), not to its reserved process id.
   const ProcessId owner = p->kernel_client ? gpusched::caller().client : pid;
-  NtStatus s = d->adapter().create_context(d, priority, &c, owner);
+  NtStatus s = d->adapter().create_context(d, priority, &c, owner, hint, gl_token);
   if (s != status::kSuccess) [[unlikely]] return s;
   SharedPointer<ContextRec> rec = SharedPointer<ContextRec>::make(allocator_);
   if (!rec) [[unlikely]] {
@@ -1573,6 +1573,18 @@ NtStatus Kernel::render_locked(ProcessId pid, Handle context, UniquePointer<Subm
   DeviceLookup lookup(p->pipelines, p->signatures, p->heaps, p->video_decoders, c->device);
   const ArrayView<const SharedPointer<Allocation>> allocations(list.view().data(), list.count());
   const NtStatus st = stream ? adapter.queue_render(*c->context, util::move(stream), allocations, lookup) : adapter.queue_render(*c->context, commands, allocations, lookup);
+  if (st == status::kSuccess) queued_locked();
+  return st;
+}
+
+NtStatus Kernel::submit_gl(ProcessId pid, Handle context, ConstByteView words, uint64_t kept_base, ConstByteView kept) {
+  Entry g(*this);
+  Process* p = find_process(pid);
+  SharedPointer<ContextRec> c = p ? p->contexts.get(context) : SharedPointer<ContextRec>();
+  if (!c) [[unlikely]] return status::kInvalidHandle;
+  if (c->context->hint != ClientHint::OpenGL) [[unlikely]] return status::kNotSupported;
+  Adapter& adapter = c->context->device->adapter();
+  const NtStatus st = adapter.queue_gl(*c->context, words, kept_base, kept);
   if (st == status::kSuccess) queued_locked();
   return st;
 }

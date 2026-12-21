@@ -33,11 +33,14 @@
 namespace dxgk {
 
 namespace {
+IGlSubmitter* g_gl_submitter = nullptr;
 StreamTrace g_stream_trace = nullptr;
 PipelineTrace g_pipeline_trace = nullptr;
 TextureKindTrace g_texture_kind_trace = nullptr;
 }
 void set_stream_trace(StreamTrace trace) { g_stream_trace = trace; }
+void set_gl_submitter(IGlSubmitter* submitter) { __atomic_store_n(&g_gl_submitter, submitter, __ATOMIC_RELEASE); }
+IGlSubmitter* gl_submitter() { return __atomic_load_n(&g_gl_submitter, __ATOMIC_ACQUIRE); }
 namespace {
 uint64_t g_root_argument_walks = 0;
 }
@@ -4284,9 +4287,9 @@ int32_t entity_priority_of(ContextPriority p) { return p == ContextPriority::Hig
 
 void set_scheduler_clock(uint64_t (*clock_ns)()) { g_scheduler_clock = clock_ns; }
 
-NtStatus Adapter::create_context(const SharedPointer<DeviceObject>& device, ContextPriority priority, SharedPointer<ContextObject>* out, ProcessId owner) {
+NtStatus Adapter::create_context(const SharedPointer<DeviceObject>& device, ContextPriority priority, SharedPointer<ContextObject>* out, ProcessId owner, ClientHint hint, uint32_t gl_token) {
   if (static_cast<uint32_t>(priority) > 2) [[unlikely]] return status::kInvalidParameter;
-  SharedPointer<ContextObject> context = SharedPointer<ContextObject>::make(allocator_, allocator_, device, priority);
+  SharedPointer<ContextObject> context = SharedPointer<ContextObject>::make(allocator_, allocator_, device, priority, hint, gl_token);
   if (!context) [[unlikely]] return status::kNoMemory;
   context->owner = owner ? owner : gpusched::kSystemClient;
   context->entity = scheduler_->add_entity(context->owner, scheduler_now());
@@ -4348,7 +4351,7 @@ bool Adapter::queue_room(const ContextObject& context, uint64_t bytes) const {
 
 NtStatus Adapter::queue(ContextObject& context, UniquePointer<Submission> submission) {
   if (context.lost) return status::kDeviceRemoved;
-  const uint64_t bytes = submission->commands.size();
+  const uint64_t bytes = submission->commands.size() + submission->gl_kept.size();
   if (!queue_room(context, bytes)) return status::kGraphicsTryAgainLater;
   Submission* queued = submission.get();
   if (!context.queue.push_back(util::move(submission))) [[unlikely]] return status::kNoMemory;
@@ -4390,6 +4393,20 @@ ContextObject* Adapter::sole_user(const Allocation& a) const {
   for (uint64_t i = 0; queue && i < contexts_.count(); ++i)
     if (contexts_[i].get() == queue) return contexts_[i].get();
   return nullptr;
+}
+
+NtStatus Adapter::queue_gl(ContextObject& context, ConstByteView words, uint64_t kept_base, ConstByteView kept) {
+  if (context.lost) return status::kDeviceRemoved;
+  if (context.hint != ClientHint::OpenGL) [[unlikely]] return status::kNotSupported;
+  if (words.empty() || words.size() > kMaxGlStreamBytes || words.size() % 4 != 0 || kept.size() > kMaxGlKeptBytes) [[unlikely]] return status::kInvalidParameter;
+  UniquePointer<Submission> s = UniquePointer<Submission>::make(allocator_, allocator_);
+  if (!s) [[unlikely]] return status::kNoMemory;
+  if (!s->commands.append(words) || (kept.size() && !s->gl_kept.append(kept))) [[unlikely]] return status::kNoMemory;
+  s->kind = SubmissionKind::GlRender;
+  s->gl_pid = context.owner;
+  s->gl_token = context.gl_token;
+  s->value = kept_base;
+  return queue(context, util::move(s));
 }
 
 NtStatus Adapter::queue_write(ContextObject& context, const SharedPointer<Allocation>& a, uint64_t offset, ConstByteView bytes, const SharedPointer<ByteBuffer>* owner) {
@@ -4640,11 +4657,26 @@ void Adapter::run_head(ContextObject& context) {
     st = run_stream(context, &more);
     if (more) return;   // (it stays at the head of the queue, to go on when the scheduler picks the context again)
   }
+  if (context.queue[0]->kind == SubmissionKind::GlRender) {
+    UniquePointer<Submission> s = util::move(context.queue[0]);
+    context.queue.remove_at(0);
+    context.queued_bytes -= s->commands.size() + s->gl_kept.size();
+    IGlSubmitter* submitter = gl_submitter();
+    if (!submitter) {
+      fault(context, status::kNotSupported);
+      return;
+    }
+    uint64_t result = 0;
+    st = submitter->execute(s->gl_pid, s->gl_token, s->commands.view(), s->value, s->gl_kept.view(), &result);
+    if (st != status::kSuccess) fault(context, st);
+    return;
+  }
   UniquePointer<Submission> s = util::move(context.queue[0]);
   context.queue.remove_at(0);
-  context.queued_bytes -= s->commands.size();
+  context.queued_bytes -= s->commands.size() + s->gl_kept.size();
   switch (s->kind) {
     case SubmissionKind::Render: break;   // (run above)
+    case SubmissionKind::GlRender: break;   // (run above)
     case SubmissionKind::Present: st = execute_present(*s); break;
     case SubmissionKind::Signal: s->sync->signal(s->value); break;
     case SubmissionKind::Wait: s->sync->consume(); break;
@@ -4718,7 +4750,7 @@ bool Adapter::pump_one(bool* held, bool urgent) {
       const SubmissionKind kind = c.queue[0]->kind;
       if (kind == SubmissionKind::Signal || kind == SubmissionKind::Present) {
         if (scheduler_->hardware_pending(c.owner)) ready = false;
-      } else if (kind == SubmissionKind::Render) {
+      } else if (kind == SubmissionKind::Render || kind == SubmissionKind::GlRender) {
         for (uint32_t k = 0; k < draining_count; ++k)
           if (draining[k] == c.owner) ready = false;
       }

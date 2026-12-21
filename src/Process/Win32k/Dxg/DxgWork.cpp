@@ -17,6 +17,7 @@
  */
 #include "Process/Win32k/Dxg/DxgInternal.hpp"
 #include "Process/Win32k/Dxg/DxgLayouts.hpp"
+#include "OpenGl/GlTransport.h"
 #include "Process/WindowsProcess.hpp"
 #include "Process/WindowsTokens.hpp"
 #include "Process/Win32k/Win32kUser.hpp"
@@ -48,6 +49,8 @@ class Locked {
 
 // --- Contexts -------------------------------------------------------------------------------------------------------------------------------------------------
 
+uint32_t le32_at(const uint8_t* p) { return uint32_t{p[0]} | uint32_t{p[1]} << 8 | uint32_t{p[2]} << 16 | uint32_t{p[3]} << 24; }
+
 uint32_t create_context_common(Session& s, Call& call, uint64_t arg, bool with_buffers) {
   UserBlock b;
   if (!b.load(call, arg, with_buffers ? sizeof_create_context : sizeof_create_context_virtual)) [[unlikely]] return load_failure(arg);
@@ -55,6 +58,54 @@ uint32_t create_context_common(Session& s, Call& call, uint64_t arg, bool with_b
   const uint32_t node = b.u32(4), affinity = b.u32(8);
   if (device == 0) return kStatusInvalidParameter;
   if (node != 0 || affinity > 1) return kStatusInvalidParameter;      // (one engine)
+  const uint32_t hint = b.u32(28);
+  if (hint == TCOS_GL_CLIENTHINT_OPENGL) {
+    // An OpenGL context: a virtual context (CreateContextVirtual), the private data TcosGlCreateData. The OpenGL service makes the context, the kernel
+    // records it with ClientHint OpenGL and the service's context handle (gl_token).
+    if (with_buffers) return kStatusInvalidParameter;
+    const uint64_t data = b.u64(16);
+    const uint32_t size = b.u32(24);
+    if (data == 0 || size != sizeof(TcosGlCreateData)) return kStatusInvalidParameter;
+    uint8_t raw[sizeof(TcosGlCreateData)];
+    if (!call.read(data, ByteView(raw, sizeof(raw)))) return kStatusAccessViolation;
+    TcosGlCreateData create_data{};
+    create_data.major = le32_at(raw + 0);
+    create_data.minor = le32_at(raw + 4);
+    create_data.flags = le32_at(raw + 8);
+    create_data.share = le32_at(raw + 12);
+    Locked g(s);
+    ProcessState& ps = s.state();
+    if (!ps.find_device(device)) [[unlikely]] return status::kInvalidHandle;
+    uint32_t share_token = 0;
+    if (create_data.share != 0) {
+      ContextRecord* other = ps.find_context(create_data.share);
+      if (!other || !other->gl) [[unlikely]] return status::kInvalidHandle;
+      share_token = other->gl_token;
+    }
+    const GlDxgHooks* hooks = gl_hooks();
+    if (!hooks || !hooks->create_context) return kStatusNotSupported;
+    uint32_t gl_token = 0;
+    uint32_t st = hooks->create_context(s.pid(), create_data.major, create_data.minor, create_data.flags, share_token, &gl_token);
+    if (st != status::kSuccess) [[unlikely]] return st;
+    dxgk::Handle context = 0;
+    st = s.kernel().create_context(s.pid(), device, dxgk::ContextPriority::Normal, &context, dxgk::ClientHint::OpenGL, gl_token);
+    if (st != status::kSuccess) [[unlikely]] {
+      if (hooks->destroy_context) (void)hooks->destroy_context(s.pid(), gl_token);
+      return st;
+    }
+    ContextRecord rec;
+    rec.context = context;
+    rec.device = device;
+    rec.gl = true;
+    rec.gl_token = gl_token;
+    const bool wrote = put32(call, arg, 32, context);
+    if (!wrote || !ps.contexts.push_back(rec)) {
+      s.kernel().destroy_context(s.pid(), context);
+      if (hooks->destroy_context) (void)hooks->destroy_context(s.pid(), gl_token);
+      return wrote ? status::kNoMemory : kStatusAccessViolation;
+    }
+    return status::kSuccess;
+  }
   Locked g(s);
   ProcessState& ps = s.state();
   if (!ps.find_device(device)) [[unlikely]] return status::kInvalidHandle;
@@ -90,9 +141,19 @@ uint32_t destroy_context(Session& s, Call& call, uint64_t arg) {
   const dxgk::Handle context = b.u32(0);
   if (context == 0) return kStatusInvalidParameter;
   Locked g(s);
+  ProcessState& ps = s.state();
+  bool gl = false;
+  uint32_t gl_token = 0;
+  if (ContextRecord* rec = ps.find_context(context)) {
+    gl = rec->gl;
+    gl_token = rec->gl_token;
+  }
   const uint32_t st = s.kernel().destroy_context(s.pid(), context);
   if (st != status::kSuccess) [[unlikely]] return st;
-  ProcessState& ps = s.state();
+  if (gl) {
+    const GlDxgHooks* hooks = gl_hooks();
+    if (hooks && hooks->destroy_context) (void)hooks->destroy_context(s.pid(), gl_token);
+  }
   for (uint64_t i = 0; i < ps.contexts.count(); ++i)
     if (ps.contexts[i].context == context) {
       unmap_user_region(call, ps.contexts[i].region_base, ps.contexts[i].region_size);
@@ -242,6 +303,32 @@ uint32_t present(Session& s, Call& call, uint64_t arg) {
   const dxgk::Handle first = b.u32(0);
   const dxgk::Handle source = b.u32(20), destination = b.u32(24);
   const uint32_t flags = b.u32(88);
+  // An OpenGL context presents its own frame: swap or flush its window surface (D3DKMTPresent with TCOS_GL_PRESENT_FLAG).
+  if (first != 0) {
+    bool is_gl = false;
+    uint32_t gl_token = 0;
+    {
+      Locked g(s);
+      if (ContextRecord* rec = s.state().find_context(first))
+        if (rec->gl) {
+          is_gl = true;
+          gl_token = rec->gl_token;
+        }
+    }
+    if (is_gl) {
+      const uint64_t window = b.u64(8);
+      const uint32_t width = b.u32(TCOS_GL_PRESENT_WIDTH_OFFSET), height = b.u32(TCOS_GL_PRESENT_HEIGHT_OFFSET);
+      if ((flags & (TCOS_GL_PRESENT_FLIP | TCOS_GL_PRESENT_FLAG)) != (TCOS_GL_PRESENT_FLIP | TCOS_GL_PRESENT_FLAG) || window == 0 || window > 0xFFFFFFFFu ||
+          width > 16384 || height > 16384)
+        return kStatusInvalidParameter;
+      const GlDxgHooks* hooks = gl_hooks();
+      if (!hooks || !hooks->present) return kStatusNotSupported;
+      uint32_t result = 0;
+      const uint32_t st = hooks->present(s, call, first, gl_token, window, width, height, &result);
+      if (st != status::kSuccess) [[unlikely]] return st;
+      return put32(call, arg, TCOS_GL_PRESENT_RESULT_OFFSET, result) ? status::kSuccess : kStatusAccessViolation;
+    }
+  }
   if (first == 0 || source == 0) return kStatusInvalidParameter;
   if (b.u32(16) != 0) return kStatusInvalidParameter;      // VidPnSourceId (one source)
   if (flags & kPresentColorFill) return kStatusNotSupported;
@@ -328,6 +415,16 @@ uint32_t escape(Session& s, Call& call, uint64_t arg) {
   ByteBuffer reply(s.allocator());
   if (!read_blob(call, data, size, &request, kMaxEscapeData)) return kStatusAccessViolation;
   {
+    // The OpenGL escapes (TCOS_GL_OP_*): their own hook runs them, with the process's memory (src/OpenGl/GlTransport.h).
+    ByteReader peek(request.view());
+    const uint32_t gl_op = peek.le32();
+    if (peek.ok() && gl_op >= TCOS_GL_OP_EXECUTE && gl_op <= TCOS_GL_OP_LAST) {
+      const GlDxgHooks* hooks = gl_hooks();
+      if (!hooks || !hooks->escape) return kStatusNotSupported;
+      return hooks->escape(s, call, data, size, request.view());
+    }
+  }
+  {
     // A realtime context puts a process's work before everybody else's: as on Windows (a GLOBAL_REALTIME queue of Direct3D 12), only for a process whose token
     // has SeIncreaseBasePriorityPrivilege, enabled. An administrator's has it, disabled until the program enables it; a Linux process has no token.
     constexpr uint32_t kSeIncreaseBasePriorityPrivilege = 14;
@@ -349,6 +446,36 @@ uint32_t escape(Session& s, Call& call, uint64_t arg) {
   return reply_bytes == 0 || call.write(data, reply.view().first(reply_bytes)) ? status::kSuccess : kStatusAccessViolation;
 }
 
+// D3DKMTSubmitCommand on an OpenGL context (hContext@0, pCommands@8, CommandLength@16, pKept@24, KeptLength@32, KeptBase@40): the stream and the
+// library's kept values copied and queued on the context, for the dxg-worker to run as one GL submission (src/OpenGl/GlTransport.h).
+uint32_t submit_command(Session& s, Call& call, uint64_t arg) {
+  UserBlock b;
+  if (!b.load(call, arg, TCOS_GL_SUBMIT_BYTES)) [[unlikely]] return load_failure(arg);
+  const dxgk::Handle context = b.u32(TCOS_GL_SUBMIT_HCONTEXT);
+  const uint64_t commands = b.u64(TCOS_GL_SUBMIT_PCOMMANDS);
+  const uint32_t length = b.u32(TCOS_GL_SUBMIT_COMMAND_LENGTH);
+  const uint64_t kept_address = b.u64(TCOS_GL_SUBMIT_PKEPT);
+  const uint32_t kept_length = b.u32(TCOS_GL_SUBMIT_KEPT_LENGTH);
+  const uint64_t kept_base = b.u64(TCOS_GL_SUBMIT_KEPT_BASE);
+  if (context == 0) return kStatusInvalidParameter;
+  if (commands == 0 || length == 0 || length % 4 != 0 || length > dxgk::kMaxGlStreamBytes || kept_length > dxgk::kMaxGlKeptBytes) return kStatusInvalidParameter;
+  if (kept_length != 0 && kept_address == 0) return kStatusInvalidParameter;
+  Locked g(s);
+  ContextRecord* rec = s.state().find_context(context);
+  if (!rec) [[unlikely]] return status::kInvalidHandle;
+  if (!rec->gl) [[unlikely]] return kStatusNotSupported;
+  ByteBuffer words(s.allocator());
+  if (!words.put_zeros(length) || !call.read(commands, words.writable_view())) return kStatusAccessViolation;
+  ByteBuffer kept(s.allocator());
+  if (kept_length != 0 && (!kept.put_zeros(kept_length) || !call.read(kept_address, kept.writable_view()))) return kStatusAccessViolation;
+  const uint32_t st = s.kernel().submit_gl(s.pid(), rec->context, words.view(), kept_base, kept.view());
+  if (st == status::kGraphicsTryAgainLater) {
+    if (const GlDxgHooks* hooks = gl_hooks())
+      if (hooks->submit_refused) hooks->submit_refused();
+  }
+  return st;
+}
+
 }  // namespace
 
 void register_work() {
@@ -365,6 +492,7 @@ void register_work() {
   add<render>(N::NtGdiDdDDIRender);
   add<present>(N::NtGdiDdDDIPresent);
   add<escape>(N::NtGdiDdDDIEscape);
+  add<submit_command>(N::NtGdiDdDDISubmitCommand);
 }
 
 }  // namespace process::win32k::dxg

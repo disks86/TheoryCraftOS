@@ -34,7 +34,8 @@ bool g_services[kServiceEnd - kServiceBase] = {};
 // The numbers of /dev/dxg's header are the system call numbers (a Linux library is built without the C++ headers).
 using N = WindowsSyscallNumber;
 static_assert(TCOS_DXG_CLOSE_ADAPTER == uint32_t(N::NtGdiDdDDICloseAdapter) && TCOS_DXG_CREATE_ALLOCATION == uint32_t(N::NtGdiDdDDICreateAllocation) &&
-              TCOS_DXG_CREATE_CONTEXT == uint32_t(N::NtGdiDdDDICreateContext) && TCOS_DXG_CREATE_DEVICE == uint32_t(N::NtGdiDdDDICreateDevice) &&
+              TCOS_DXG_CREATE_CONTEXT == uint32_t(N::NtGdiDdDDICreateContext) && TCOS_DXG_CREATE_CONTEXT_VIRTUAL == uint32_t(N::NtGdiDdDDICreateContextVirtual) &&
+              TCOS_DXG_CREATE_DEVICE == uint32_t(N::NtGdiDdDDICreateDevice) &&
               TCOS_DXG_DESTROY_ALLOCATION == uint32_t(N::NtGdiDdDDIDestroyAllocation) && TCOS_DXG_DESTROY_CONTEXT == uint32_t(N::NtGdiDdDDIDestroyContext) &&
               TCOS_DXG_DESTROY_DEVICE == uint32_t(N::NtGdiDdDDIDestroyDevice) && TCOS_DXG_ENUM_ADAPTERS2 == uint32_t(N::NtGdiDdDDIEnumAdapters2) &&
               TCOS_DXG_ESCAPE == uint32_t(N::NtGdiDdDDIEscape) && TCOS_DXG_GET_DEVICE_STATE == uint32_t(N::NtGdiDdDDIGetDeviceState) &&
@@ -42,6 +43,7 @@ static_assert(TCOS_DXG_CLOSE_ADAPTER == uint32_t(N::NtGdiDdDDICloseAdapter) && T
               TCOS_DXG_OPEN_ADAPTER_FROM_LUID == uint32_t(N::NtGdiDdDDIOpenAdapterFromLuid) && TCOS_DXG_PRESENT == uint32_t(N::NtGdiDdDDIPresent) &&
               TCOS_DXG_QUERY_ADAPTER_INFO == uint32_t(N::NtGdiDdDDIQueryAdapterInfo) && TCOS_DXG_RENDER == uint32_t(N::NtGdiDdDDIRender) &&
               TCOS_DXG_SET_CONTEXT_SCHEDULING_PRIORITY == uint32_t(N::NtGdiDdDDISetContextSchedulingPriority) &&
+              TCOS_DXG_SUBMIT_COMMAND == uint32_t(N::NtGdiDdDDISubmitCommand) &&
               TCOS_DXG_UNLOCK == uint32_t(N::NtGdiDdDDIUnlock) && TCOS_DXG_CREATE_SYNCHRONIZATION_OBJECT2 == uint32_t(N::NtGdiDdDDICreateSynchronizationObject2) &&
               TCOS_DXG_SIGNAL_SYNCHRONIZATION_OBJECT_FROM_CPU == uint32_t(N::NtGdiDdDDISignalSynchronizationObjectFromCpu) &&
               TCOS_DXG_WAIT_FOR_SYNCHRONIZATION_OBJECT_FROM_CPU == uint32_t(N::NtGdiDdDDIWaitForSynchronizationObjectFromCpu),

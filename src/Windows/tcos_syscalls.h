@@ -494,7 +494,6 @@
 #define NT_SERVICE_NtTcosFont 468
 #define NT_SERVICE_NtTcosGamepad 469
 #define NT_SERVICE_NtTcosLinkModules 470
-#define NT_SERVICE_NtTcosOpenGl 471
 #define NT_SERVICE_NtTcosToken 472
 #define NT_SERVICE_NtTcosVirtGpu 473
 #define NT_SERVICE_NtTerminateEnclave 474

@@ -137,7 +137,6 @@ NT_SERVICE(NtTcosCommonDialog);
 NT_SERVICE(NtTcosDwm);
 NT_SERVICE(NtTcosCrypto);
 NT_SERVICE(NtTcosFont);
-NT_SERVICE(NtTcosOpenGl);
 NT_SERVICE(NtTcosAudio);
 NT_SERVICE(NtTcosCabinet);
 NT_SERVICE(NtTcosGamepad);

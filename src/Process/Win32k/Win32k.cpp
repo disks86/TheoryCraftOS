@@ -19,7 +19,7 @@
 #include "Process/Win32k/Win32k.hpp"
 #include "Process/WindowsObjects.hpp"
 #include "Process/WindowsStartup.hpp"
-#include "Process/WindowsOpenGl.hpp"
+#include "Process/GlPresent.hpp"
 #include "Process/Win32k/Win32kUser.hpp"
 #include "Process/Win32k/Win32kUserMisc.hpp"
 
@@ -350,7 +350,7 @@ bool wait_loop(Call& call, uint64_t timeout_ns, bool (*attempt)(void* context), 
 }
 
 namespace {
-// The kernel's OpenGL puts its frames in windows through the window system (see WindowsOpenGl.hpp).
+// The kernel's OpenGL puts its frames in windows through the window system (see GlPresent.hpp).
 bool present_gl_frame(uint64_t window, ConstByteView rgba, uint32_t width, uint32_t height) {
   user_misc::SystemLock system;
   if (window > 0xFFFFFFFFu || !user::window_redirected_locked(static_cast<uint32_t>(window))) return false;

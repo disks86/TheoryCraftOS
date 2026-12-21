@@ -94,4 +94,23 @@ class IClientMemory {
   ~IClientMemory() = default;
 };
 
+// The program's memory as a queued stream sees it (run by the dxg-worker, which reads no program memory): the kept values, and nothing else. A read
+// anywhere else fails, as of memory that is not there; nothing can be written or allocated - commands that would are not queued.
+class KeptMemory final : public IClientMemory {
+ public:
+  KeptMemory(uint64_t base, ConstByteView kept) : base_(base), kept_(kept) {}
+  bool read(uint64_t address, ByteView out) override {
+    ConstByteView from;
+    if (address < base_ || !kept_.try_subview(address - base_, out.size(), &from)) [[unlikely]] return false;
+    return out.copy_from(from);
+  }
+  bool write(uint64_t, ConstByteView) override { return false; }
+  uint64_t allocate(uint64_t) override { return 0; }
+  void release(uint64_t, uint64_t) override {}
+
+ private:
+  uint64_t base_;
+  ConstByteView kept_;
+};
+
 }  // namespace opengl
