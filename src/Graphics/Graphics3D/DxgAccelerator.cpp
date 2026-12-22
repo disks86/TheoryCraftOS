@@ -1,4 +1,5 @@
 // OpenGL on Dxgkrnl, phase 3: an IAccelerator over a Dxgkrnl adapter (docs/OpenGLOnDxgkrnl.md).
+#include <cstring>
 #include "Graphics/Graphics3D/DxgAccelerator.hpp"
 #include "Graphics/Graphics3D/Mipmaps.hpp"
 #include "Kernel/Dxgkrnl/CommandStream.hpp"
@@ -614,6 +615,10 @@ webgl::AccelLimits DxgAccelerator::limits_of(const dxgk::AdapterCaps& caps) {
   l.line_modes = (f2 & graphics::kFeature2LineModes) != 0;
   l.point_size = (caps.features3 & graphics::kFeature3PointSize) != 0;
   l.provoking_last = (caps.features3 & graphics::kFeature3ProvokingVertexLast) != 0;
+  l.polygon_modes = (f2 & graphics::kFeature2RasterizerState) != 0;
+  l.polygon_point = (caps.features3 & graphics::kFeature3PolygonModes) != 0;
+  l.separate_fill_modes = (caps.features3 & graphics::kFeature3SeparateFillModes) != 0;
+  l.blend_constant = l.blend_state && caps.blend_constant;
   l.depth_transfer = false;
   l.sampler_state = (f & graphics::kFeatureAddressModes) && (f2 & graphics::kFeature2SamplerState) && (f2 & graphics::kFeature2SeparateFilters);
   l.max_anisotropy = l.sampler_state ? 16 : 1;
@@ -1054,7 +1059,7 @@ uint32_t DxgAccelerator::create_target(uint32_t w, uint32_t h) {
   t->color_desc = cd;
   t->color = create_allocation(cd);
   cd.flags = dxgk::kAllocDepthStencil;
-  cd.format = dxgk::Format::D32Float;
+  cd.format = limits_.stencil ? dxgk::Format::D24S8 : dxgk::Format::D32Float;
   t->depth_desc = cd;
   t->depth = t->color ? create_allocation(cd) : 0;
   if (!t->color || !t->depth) {
@@ -1474,6 +1479,98 @@ bool DxgAccelerator::write_level(uint32_t handle, uint32_t level, uint32_t layer
 bool DxgAccelerator::write_depth(uint32_t, ConstByteView) { return false; }
 bool DxgAccelerator::read_depth(uint32_t, ByteView) { return false; }
 
+bool DxgAccelerator::copy_stencil(dxgk::Handle image, uint32_t w, uint32_t h, bool to_image, ConstByteView in, ByteView out) {
+  const uint64_t bytes = uint64_t{w} * h;
+  if (!bytes || bytes > dxgk::kMaxBufferBytes || !(caps_.features2 & graphics::kFeature2DepthCopies)) return false;
+  if ((to_image && in.size() != bytes) || (!to_image && out.size() != bytes)) return false;
+  if (!flush_stream()) return false;
+  dxgk::AllocationDesc bd;
+  bd.flags = dxgk::kAllocVertexBuffer;
+  bd.size = bytes;
+  const dxgk::Handle buf = create_allocation(bd);
+  if (!buf) return failed("no staging buffer for the stencil");
+  if (stream_owned_count_ >= 40) {
+    kernel_.destroy_allocation(active_.pid, buf);
+    return failed("too many stream allocations");
+  }
+  bool copy_ok = false;
+  if (to_image) {
+    dxgk::LockResult lr;
+    if (kernel_.lock(active_.pid, buf, dxgk::kLockDiscard, 0, &lr) == dxgk::status::kSuccess) {
+      const uint64_t pitch = lr.pitch ? lr.pitch : bytes;
+      const bool fits = lr.data.size() >= pitch;
+      if (fits) {
+        const uint32_t w_bytes = w;
+        uint8_t* const base = lr.data.data();
+        for (uint32_t y = 0; y < h; ++y)
+          if (pitch >= w_bytes) memcpy(base + uint64_t{y} * pitch, in.data() + uint64_t{y} * w_bytes, w_bytes);
+      }
+      copy_ok = fits && kernel_.unlock(active_.pid, buf) == dxgk::status::kSuccess;
+    }
+  }
+  if (copy_ok || !to_image) {
+    if (ensure_stream_room(2, 64)) {
+      const uint32_t ii = stream_allocs_.add(image), bi = stream_allocs_.add(buf);
+      if (ii != 0xFFFFFFFFu && bi != 0xFFFFFFFFu) {
+        stream_.copy_buffer_image_narrow(to_image ? 0u : 1u, ii, 0, 0, 0, 0, w, h, bi, 0, w, dxgk::NarrowLayout::Stencil8);
+        stream_owned_[stream_owned_count_++] = buf;
+        if (stream_.ok() && flush_stream()) {
+          if (!to_image) {
+            dxgk::LockResult lr;
+            if (kernel_.lock(active_.pid, buf, dxgk::kLockReadOnly, 0, &lr) == dxgk::status::kSuccess) {
+              const uint64_t pitch = lr.pitch ? lr.pitch : bytes;
+              const bool fits = pitch >= w && lr.data.size() >= pitch * h;
+              if (fits) {
+                const uint8_t* const base = lr.data.data();
+                uint8_t* const dst = out.data();
+                for (uint32_t y = 0; y < h; ++y) memcpy(dst + uint64_t{y} * w, base + uint64_t{y} * pitch, w);
+              }
+              copy_ok = fits && kernel_.unlock(active_.pid, buf) == dxgk::status::kSuccess;
+            }
+          }
+          return copy_ok;
+        }
+      }
+    }
+  }
+  kernel_.destroy_allocation(active_.pid, buf);
+  return false;
+}
+
+bool DxgAccelerator::clear_stencil(uint32_t handle, int32_t value, uint8_t write_mask) {
+  kernel::ScopedRecursiveMutex guard(lock_);
+  Target* t = target_at(handle);
+  if (!t || !owned(t->pid, t->device)) return failed("no such target");
+  if (write_mask != 255) return failed("a partial stencil clear");
+  if (!t->depth || !limits_.stencil || t->depth_desc.format != dxgk::Format::D24S8) return false;
+  if (!ensure_stream_room(2, 64)) return false;
+  const uint32_t ci = stream_allocs_.add(t->color);
+  const uint32_t di = stream_allocs_.add(t->depth);
+  if (ci == 0xFFFFFFFFu || di == 0xFFFFFFFFu) return failed("out of memory for the allocation list");
+  stream_.begin_pass(ci, di, dxgk::kPassClearStencil, graphics::Vec4{0, 0, 0, 0}, 0.0f, static_cast<uint8_t>(value & 255));
+  stream_.end_pass();
+  if (!stream_.ok()) return failed("out of memory for the command stream");
+  return true;
+}
+
+bool DxgAccelerator::write_stencil(uint32_t handle, ConstByteView stencil) {
+  kernel::ScopedRecursiveMutex guard(lock_);
+  if (!flush_stream()) return false;
+  Target* t = target_at(handle);
+  if (!t || !owned(t->pid, t->device) || !t->depth || !limits_.stencil || t->depth_desc.format != dxgk::Format::D24S8) return false;
+  if (stencil.size() != uint64_t{t->width} * t->height) return false;
+  return copy_stencil(t->depth, t->width, t->height, true, stencil, {});
+}
+
+bool DxgAccelerator::read_stencil(uint32_t handle, ByteView stencil) {
+  kernel::ScopedRecursiveMutex guard(lock_);
+  if (!flush_stream()) return false;
+  Target* t = target_at(handle);
+  if (!t || !owned(t->pid, t->device) || !t->depth || !limits_.stencil || t->depth_desc.format != dxgk::Format::D24S8) return false;
+  if (stencil.size() != uint64_t{t->width} * t->height) return false;
+  return copy_stencil(t->depth, t->width, t->height, false, {}, stencil);
+}
+
 bool DxgAccelerator::upload_color(dxgk::Handle alloc, uint32_t w, uint32_t h, ConstByteView rgba, bool discard) {
   dxgk::LockResult lr;
   if (kernel_.lock(active_.pid, alloc, discard ? dxgk::kLockDiscard : 0, 0, &lr) != dxgk::status::kSuccess) return false;
@@ -1524,8 +1621,8 @@ bool DxgAccelerator::read_color(uint32_t handle, ByteView rgba) {
 // --- Pipelines and passes -----------------------------------------------------------------------------------------------------------------------------------
 
 namespace {
-bool blend_of(const webgl::AccelState::TargetBlend& t, graphics::BlendState* b) {
-  if (t.src_rgb > 10 || t.dst_rgb > 10 || t.src_alpha > 10 || t.dst_alpha > 10 || t.op_rgb > 4 || t.op_alpha > 4) return false;
+bool blend_of(const webgl::AccelState::TargetBlend& t, const float constant[4], graphics::BlendState* b) {
+  if (t.src_rgb > 14 || t.dst_rgb > 14 || t.src_alpha > 14 || t.dst_alpha > 14 || t.op_rgb > 4 || t.op_alpha > 4) return false;
   b->custom = true;
   b->enable = t.blend;
   b->src_color = static_cast<graphics::BlendFactor>(t.src_rgb);
@@ -1535,6 +1632,7 @@ bool blend_of(const webgl::AccelState::TargetBlend& t, graphics::BlendState* b) 
   b->color_op = static_cast<graphics::BlendOp>(t.op_rgb);
   b->alpha_op = static_cast<graphics::BlendOp>(t.op_alpha);
   b->write_mask = t.color_mask & 15;
+  for (int i = 0; i < 4; ++i) b->constant[i] = constant[i];
   return true;
 }
 }  // namespace
@@ -1558,6 +1656,9 @@ dxgk::Handle DxgAccelerator::pipeline_for(Program& p, const webgl::AccelState& s
   key3 = (key3 ^ (uint64_t{__builtin_bit_cast(uint32_t, s.point_size)} << 10)) * 0x9E3779B97F4A7C15ull;
   key3 = (key3 ^ (uint64_t{__builtin_bit_cast(uint32_t, s.point_min)} << 20)) * 0xBF58476D1CE4E5B9ull;
   key3 = (key3 ^ (uint64_t{__builtin_bit_cast(uint32_t, s.point_max)} << 30)) * 0x94D049BB133111EBull;
+  key3 = (key3 ^ uint64_t{(s.fill_mode & 3) | ((s.back_fill_mode & 3) << 2) | (s.separate_fill ? 1u : 0u) << 4}) * 0x9E3779B97F4A7C15ull;
+  for (int k = 0; k < 4; ++k) key3 = (key3 ^ uint64_t{__builtin_bit_cast(uint32_t, s.blend_constant[k])}) * 0xBF58476D1CE4E5B9ull;
+  key3 ^= key3 >> 31;
   const float bias_slope = s.depth_bias_modes ? s.depth_bias_factor : 0.0f, bias_units = s.depth_bias_modes ? s.depth_bias_units : 0.0f;
   uint64_t layout = 0;
   if (s.use_streams) {
@@ -1637,7 +1738,9 @@ dxgk::Handle DxgAccelerator::pipeline_for(Program& p, const webgl::AccelState& s
   d.depth_test = s.depth_test;
   d.depth_write = s.depth_write;
   if (s.custom_blend) {
-    if (s.src_rgb > 10 || s.dst_rgb > 10 || s.src_alpha > 10 || s.dst_alpha > 10 || s.op_rgb > 4 || s.op_alpha > 4 || s.depth_compare > 7) return 0;
+    if (s.src_rgb > 14 || s.dst_rgb > 14 || s.src_alpha > 14 || s.dst_alpha > 14 || s.op_rgb > 4 || s.op_alpha > 4 || s.depth_compare > 7) return 0;
+    const bool constant = (s.src_rgb >= 11 || s.dst_rgb >= 11 || s.src_alpha >= 11 || s.dst_alpha >= 11);
+    if (constant && !limits_.blend_constant) return 0;
     d.blend.custom = true;
     d.blend.enable = s.blend;
     d.blend.src_color = static_cast<graphics::BlendFactor>(s.src_rgb);
@@ -1654,10 +1757,21 @@ dxgk::Handle DxgAccelerator::pipeline_for(Program& p, const webgl::AccelState& s
   if (s.per_target) {
     if (!s.custom_blend || !limits_.independent_blend) return 0;
     d.independent_blend = true;
-    if (!blend_of(s.targets[0], &d.blend)) return 0;
+    if (!blend_of(s.targets[0], s.blend_constant, &d.blend)) return 0;
     for (uint32_t i = 1; i < color_count && i < graphics::kMaxColorTargets; ++i)
-      if (!blend_of(s.targets[i], &d.target_blend[i - 1])) return 0;
+      if (!blend_of(s.targets[i], s.blend_constant, &d.target_blend[i - 1])) return 0;
   }
+  if (s.fill_mode > 2 || s.back_fill_mode > 2) return 0;
+  if ((s.fill_mode != 0 || s.back_fill_mode != 0) && !limits_.polygon_modes) return 0;
+  if (s.separate_fill && s.fill_mode != s.back_fill_mode && !limits_.separate_fill_modes) return 0;
+  if ((s.fill_mode == 2 || (s.separate_fill && s.back_fill_mode == 2)) && !limits_.polygon_point) return 0;
+  d.fill_mode = static_cast<graphics::FillMode>(s.fill_mode);
+  d.separate_back_fill = s.separate_fill && s.fill_mode != s.back_fill_mode;
+  d.back_fill_mode = static_cast<graphics::FillMode>(d.separate_back_fill ? s.back_fill_mode : s.fill_mode);
+  d.blend.constant[0] = s.blend_constant[0];
+  d.blend.constant[1] = s.blend_constant[1];
+  d.blend.constant[2] = s.blend_constant[2];
+  d.blend.constant[3] = s.blend_constant[3];
   if (s.stencil_test) {
     if (!limits_.stencil || s.stencil_compare > 7 || s.stencil_fail > 7 || s.stencil_depth_fail > 7 || s.stencil_pass > 7) return 0;
     d.stencil.enable = true;
@@ -1726,6 +1840,10 @@ bool DxgAccelerator::draw_checks(const Program& p, const webgl::AccelState& s, C
   if (s.line_mode > 3 || (s.line_mode != 0 && !limits_.line_modes)) return false;
   if (s.points && !limits_.point_size) return false;
   if (s.provoking_last && !limits_.provoking_last) return false;
+  if (s.fill_mode > 2 || s.back_fill_mode > 2) return false;
+  if ((s.fill_mode != 0 || s.back_fill_mode != 0) && !limits_.polygon_modes) return false;
+  if (s.separate_fill && s.fill_mode != s.back_fill_mode && !limits_.separate_fill_modes) return false;
+  if ((s.fill_mode == 2 || (s.separate_fill && s.back_fill_mode == 2)) && !limits_.polygon_point) return false;
   return true;
 }
 

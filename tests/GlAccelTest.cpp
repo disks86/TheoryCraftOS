@@ -2498,6 +2498,100 @@ static void test_device_draw_states() {
   CHECK(a.live == 0);
 }
 
+// Polygon fill modes (front and back apart), constant blend factors and the default framebuffer's stencil on the device.
+static void test_device_new_states() {
+  TestAllocator a;
+  const auto compare = [&](const char* name, bool stencil_attr, auto&& setup) {
+    uint8_t cpu[32 * 32 * 4] = {}, gpu[32 * 32 * 4] = {};
+    for (int device = 1; device >= 0; --device) {
+      TgsiAccel ref;
+      set_accelerator(device ? &ref : nullptr);
+      {
+        GlContext::Attributes attrs = noaa();
+        attrs.stencil = stencil_attr;
+        GlContext gl(a, true, 32, 32, attrs);
+        gl.desktop.active = true;
+        gl.clear_color(0, 0, 0, 1);
+        gl.clear_stencil(0);
+        gl.clear(0x4000 | 0x100 | 0x400);
+        setup(gl, device);
+        uint8_t* dst = device ? gpu : cpu;
+        gl.read_pixels(0, 0, 32, 32, 0x1908, 0x1401, ByteView(dst, sizeof cpu));
+        if (device) {
+          if (gl.hardware_stats().gpu_draws == 0 || gl.hardware_stats().last_refusal)
+            printf("%s: device refused (%s)\n", name, gl.hardware_stats().last_refusal ? gl.hardware_stats().last_refusal : "-");
+          CHECK(gl.hardware_stats().gpu_draws >= 1);
+          CHECK(ref.refused == 0);
+        }
+        CHECK(gl.get_error() == 0);
+      }
+      set_accelerator(nullptr);
+    }
+    if (memcmp(cpu, gpu, sizeof cpu) != 0) {
+      printf("%s: CPU and device differ\n", name);
+      ++g_failed;
+    }
+  };
+  const auto bind = [&](GlContext& gl, uint32_t p, const char* names[], const int sizes[], const uint32_t offsets[], uint32_t stride, const float* verts, size_t bytes) {
+    const uint32_t buf = gl.create_buffer();
+    gl.bind_buffer(0x8892, buf);
+    gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(verts), bytes), 0, 0x88E4);
+    for (int i = 0; names[i]; ++i) {
+      const int32_t l = gl.get_attrib_location(p, StringView(names[i]));
+      if (l < 0) continue;
+      gl.enable_vertex_attrib(static_cast<uint32_t>(l), true);
+      gl.vertex_attrib_pointer(static_cast<uint32_t>(l), sizes[i], 0x1406, false, stride, offsets[i], false);
+    }
+  };
+  static const char* kVs = "#version 150\nin vec2 pos; in vec4 col; out vec4 c; void main(){ c = col; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+  static const char* kFs = "#version 150\nin vec4 c; out vec4 o; void main(){ o = c; }\n";
+  static const char* kNames[] = {"pos", "col", nullptr};
+  static const int kSizes[] = {2, 4};
+  static const uint32_t kOff[] = {0, 8};
+  compare("polygon modes", false, [&](GlContext& gl, int) {
+    const uint32_t p = make_program(gl, kVs, kFs);
+    gl.use_program(p);
+    const float v[] = {-1, -1, 1, 0, 0, 1,  -0.1f, -1, 1, 0, 0, 1,  -0.1f, 1, 1, 0, 0, 1,
+                       0.1f, -1, 0, 1, 0, 1,  1, 1, 0, 1, 0, 1,  0.1f, 1, 0, 1, 0, 1};
+    bind(gl, p, kNames, kSizes, kOff, 24, v, sizeof v);
+    gl.desktop.polygon_mode_front = 0x1B01;   // GL_LINE
+    gl.desktop.polygon_mode_back = 0x1B02;    // GL_FILL
+    gl.draw_arrays(4, 0, 6, 1);
+  });
+  compare("constant blend colour", false, [&](GlContext& gl, int) {
+    const uint32_t p = make_program(gl, kVs, kFs);
+    gl.use_program(p);
+    const float v[] = {-1, -1, 1, 1, 1, 1,  1, -1, 1, 1, 1, 1,  1, 1, 1, 1, 1, 1,
+                       -1, -1, 1, 1, 1, 1,  1, 1, 1, 1, 1, 1, -1, 1, 1, 1, 1, 1};
+    bind(gl, p, kNames, kSizes, kOff, 24, v, sizeof v);
+    gl.enable(0x0BE2, true);   // BLEND
+    gl.blend_color(0.25f, 0.5f, 0.75f, 1.0f);
+    gl.blend_func_separate(0x8001, 0, 0x8001, 0);   // CONSTANT_COLOR, ZERO
+    gl.draw_arrays(4, 0, 6, 1);
+  });
+  compare("default framebuffer stencil", true, [&](GlContext& gl, int) {
+    const uint32_t p = make_program(gl, kVs, kFs);
+    gl.use_program(p);
+    const float red[] = {-1, -1, 1, 0, 0, 1,  1, -1, 1, 0, 0, 1,  1, 1, 1, 0, 0, 1,
+                         -1, -1, 1, 0, 0, 1,  1, 1, 1, 0, 0, 1, -1, 1, 1, 0, 0, 1};
+    bind(gl, p, kNames, kSizes, kOff, 24, red, sizeof red);
+    gl.enable(0x0B90, true);   // STENCIL_TEST
+    for (uint32_t face : {0x0404u, 0x0405u}) {
+      gl.stencil_func_separate(face, 0x0207, 1, 0xFF);   // ALWAYS, ref 1
+      gl.stencil_op_separate(face, 0x1E00, 0x1E00, 0x1E02);   // KEEP, KEEP, REPLACE
+      gl.stencil_mask_separate(face, 0xFF);
+    }
+    gl.draw_arrays(4, 0, 6, 1);
+    const float green[] = {-1, -1, 0, 1, 0, 1,  1, -1, 0, 1, 0, 1,  1, 1, 0, 1, 0, 1,
+                           -1, -1, 0, 1, 0, 1,  1, 1, 0, 1, 0, 1, -1, 1, 0, 1, 0, 1};
+    bind(gl, p, kNames, kSizes, kOff, 24, green, sizeof green);
+    for (uint32_t face : {0x0404u, 0x0405u}) gl.stencil_func_separate(face, 0x0202, 2, 0xFF);   // EQUAL, ref 2: nothing passes
+    gl.draw_arrays(4, 0, 6, 1);
+    if (pixel(gl, 16, 16) != 0xFFFF0000u) { printf("default stencil: pixel %08x\n", pixel(gl, 16, 16)); ++g_failed; }
+  });
+  CHECK(a.live == 0);
+}
+
 int main() {
   test_translate_overloads();
   test_bound_fragment_outputs();
@@ -2541,6 +2635,7 @@ int main() {
   test_webgpu_texture();
   test_webgpu_refusals();
   test_device_draw_states();
+  test_device_new_states();
   if (g_failed) { printf("%d checks failed\n", g_failed); return 1; }
   printf("gl accel tests passed\n");
   return 0;

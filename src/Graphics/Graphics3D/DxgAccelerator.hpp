@@ -54,6 +54,9 @@ class DxgAccelerator final : public webgl::IAccelerator {
   bool wait_fence(uint32_t fence, uint64_t timeout_ns) override;
   bool wait_fence_gpu(uint32_t fence) override;
   bool clear(uint32_t target, bool color, const float rgba[4], bool depth, float depth_value) override;
+  bool clear_stencil(uint32_t target, int32_t value, uint8_t write_mask) override;
+  bool write_stencil(uint32_t target, ConstByteView stencil) override;
+  bool read_stencil(uint32_t target, ByteView stencil) override;
   bool draw(uint32_t target, uint32_t program, const webgl::AccelState& state, ConstByteView vertices, uint32_t vertex_count, ConstByteView constants) override;
   bool read_color(uint32_t target, ByteView rgba) override;
   bool write_color(uint32_t target, ConstByteView rgba) override;
@@ -199,6 +202,7 @@ class DxgAccelerator final : public webgl::IAccelerator {
   bool ensure_fallback_for(const Binding& requested, const char* reason);
   bool migrate_binding(const Binding& old, const Binding& now, const dxgk::AdapterCaps& cpu_caps);
   dxgk::Handle migrate_alloc(dxgk::ProcessId pid, dxgk::Handle old, const dxgk::AllocationDesc& desc);
+  bool copy_stencil(dxgk::Handle image, uint32_t w, uint32_t h, bool to_image, ConstByteView in, ByteView out);
   bool compile_program(Program& p, const char* vs, const char* fs, const char* gs, const char* tcs, const char* tes);
 
   template <class F>

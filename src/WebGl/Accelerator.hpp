@@ -83,6 +83,10 @@ struct AccelLimits {
   bool line_modes = false;        // AccelState::line_mode other than Aliased
   bool point_size = false;        // AccelState::points (sized points and point sprites)
   bool provoking_last = false;    // AccelState::provoking_last (the device respects flat first/last selection)
+  bool polygon_modes = false;     // AccelState::fill_mode other than Solid
+  bool polygon_point = false;     // AccelState::fill_mode Point
+  bool separate_fill_modes = false;   // AccelState::separate_fill (front and back fill modes apart)
+  bool blend_constant = false;    // AccelState::blend_constant with the constant BlendFactor values
   // write_image / read_image of Depth and DepthStencil images, and write_depth / read_depth of a target: the device's depth (and stencil) can be written and read,
   // so a draw the CPU makes in between does not leave the device's depth out of date
   bool depth_transfer = false;
@@ -206,6 +210,10 @@ struct AccelState {
   };
   bool per_target = false;
   TargetBlend targets[kAccelMaxColors] = {};
+  float blend_constant[4] = {0, 0, 0, 0};      // AccelLimits::blend_constant: the Constant* blend factors
+  // AccelLimits::polygon_modes / separate_fill_modes: the fill of front and back faces (graphics::FillMode: 0 Solid, 1 Wireframe, 2 Point)
+  uint8_t fill_mode = 0, back_fill_mode = 0;
+  bool separate_fill = false;
   // AccelLimits::depth_bias: glPolygonOffset's factor and units, applied to the primitives `depth_bias_modes` says (bit 0 filled, 1 lines, 2 points).
   float depth_bias_factor = 0, depth_bias_units = 0;
   uint8_t depth_bias_modes = 0;
@@ -342,6 +350,20 @@ class IAccelerator {
   }
   // Clears color (to rgba) and/or depth (to `depth`).
   virtual bool clear(uint32_t target, bool color, const float rgba[4], bool depth, float depth_value) = 0;
+  // AccelLimits::stencil, a target with a stencil plane: its stencil to `value` through `write_mask`.
+  virtual bool clear_stencil(uint32_t target, int32_t value, uint8_t write_mask) {
+    (void)target, (void)value, (void)write_mask;
+    return false;
+  }
+  // A target's stencil plane as bytes (width * height), for the CPU fallback and uploads.
+  virtual bool write_stencil(uint32_t target, ConstByteView stencil) {
+    (void)target, (void)stencil;
+    return false;
+  }
+  virtual bool read_stencil(uint32_t target, ByteView stencil) {
+    (void)target, (void)stencil;
+    return false;
+  }
   // AccelLimits::kept_vertices: the device's own copy of a draw's vertex data (the bytes draw() takes as `vertices`), for the draws of the same vertices that
   // follow - they name it in AccelState::kept_vertices, and nothing is copied or sent for them. 0: no room for it (the draws send their bytes as before).
   virtual uint32_t keep_vertices(ConstByteView vertices) {

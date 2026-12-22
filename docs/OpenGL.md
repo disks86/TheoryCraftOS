@@ -293,13 +293,15 @@ accumulation images are named allocations of the surface's accelerator target (`
   viewport, lines and points one pixel wide, each draw buffer's own blending and mask (`glBlendFunci`, `glColorMaski`, `glEnablei`: `AccelState::per_target`, the
   device's independent blend), `glPolygonOffset` (`AccelState::depth_bias_*`, virgl's rasterizer offset), instanced draws (`gl_InstanceID` is the INSTANCEID
   system value; attributes with a divisor go after the vertices, one value per instance: `AccelState::instanced`), the stencil test on framebuffer objects
-  (depth-stencil images; the default framebuffer's stencil keeps the draw on the CPU), alpha test (a fragment `KILL_IF` against the constant row
-  `kTgsiAlphaRef`), logic ops (`AccelState::logic_op_enable` / `logic_op`, replacing blending), wide lines (`AccelState::line_mode`: when
+  and on the default framebuffer when it has a stencil plane (`GlSurface` uses a D24S8 target; stencil clears and transfers use the device's stencil copy),
+  alpha test (a fragment `KILL_IF` against the constant row `kTgsiAlphaRef`), logic ops (`AccelState::logic_op_enable` / `logic_op`, replacing blending),
+  polygon fill modes (`AccelState::fill_mode` / `back_fill_mode`, separate front and back through `AccelLimits::separate_fill_modes`, point fill through
+  `AccelLimits::polygon_point`), constant blend colours (`glBlendColor` through `AccelLimits::blend_constant`), wide lines (`AccelState::line_mode`: when
   `AccelLimits::line_modes` is set any width above one pixel becomes the device's 1.4 pixel quadrilateral line), point sizes and point sprites
   (`AccelLimits::point_size`: the vertex `PSIZE` output, fragment `PCOORD` input and the point origin and range in `AccelState`), flat shading with
   last or first provoking vertex (`AccelLimits::provoking_last`, first vertex in the compatibility profile), and fragment `gl_PrimitiveID` (`PRIM_ID`
-  input). What it has not (polygon modes and stipples, two-sided colour, vertex streams, queries, transform feedback, integer or signed textures,
-  constant blend colours ...) keeps the draw on the CPU.
+  input). What it has not (polygon stipples, two-sided colour, vertex streams, queries, transform feedback, integer or signed textures ...) keeps the
+  draw on the CPU.
 - Framebuffer objects draw on the device too (`GlAccel.cpp`). Every texture and renderbuffer image can have a copy on the device (`Image::hw`, an
   `AccelImage`: `IAccelerator::create_image` of RGBA8, sRGB RGBA8, RGBA32F or depth), which draws render into (`draw_images`, up to 8 colour images, fragment
   output n to draw buffer n: the translator puts out `COLOR[n]` by the program's output locations, `TgsiStages::outputs`) and later draws sample - a texture a

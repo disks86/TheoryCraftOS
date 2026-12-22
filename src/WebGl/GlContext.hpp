@@ -1282,6 +1282,9 @@ class GlContext final : public shader::ITextureHost {
   const char* hw_stale_why_ = nullptr;
   bool hw_write_depth(IAccelerator* acc);
   bool hw_read_depth();
+  bool hw_write_stencil(IAccelerator* acc);
+  bool hw_read_stencil();
+  bool hw_stencil_stale_ = false;
   // A whole-buffer clear done on the device alone (see clear()); the CPU's depth and stencil clears it leaves for later.
   bool hw_fast_clear(uint32_t mask);
   void hw_apply_pending_clears();

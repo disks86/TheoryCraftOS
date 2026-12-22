@@ -161,7 +161,7 @@ Not every GL draw maps directly onto a Dxgkrnl stream:
 | Selection and feedback modes | Stay on the CPU, which is what every GL implementation does. They only need vertex shading, so `shader::Machine` and the vertex part of `GlStages` stay for them. No rasterizer. |
 | Accumulation buffer | A pass that blends from a float allocation. |
 | `glDrawPixels`, `glBitmap`, `glCopyPixels` | Textured quads (`glDrawPixels` already borrows two texture units). |
-| Line/polygon stipple, polygon mode `GL_POINT`, wide lines | Shader and geometry-stage emulation; see 5 for what Dxgkrnl must add. |
+| Line/polygon stipple, wide lines | Shader and geometry-stage emulation; wide lines use the device's quadrilateral line mode (polygon `GL_POINT` and front/back fill modes use the device's fill modes). |
 
 ### 5. What Dxgkrnl must gain
 
@@ -174,9 +174,9 @@ others where their hardware can). Each one is also something Direct3D 10/11/12 o
 | **Clip distances**: `PipelineDesc::clip_distances`, `SV_ClipDistance` in the DXBC front end, and `kFeatureClipDistances` on the CPU renderer | `gl_ClipDistance`, user clip planes | virgl already has the device bit. |
 | **Provoking vertex**: a pipeline flag for "last vertex" | GL's flat shading. `ShaderModuleDesc::tgsi_gl` does this only for raw TGSI today. | Implemented in the GL accelerator: `AccelLimits::provoking_last` follows `kFeature3ProvokingVertexLast`; also Vulkan's `VK_EXT_provoking_vertex`. |
 | **Point size**: `SV_PointSize`-style output and point sprites (`gl_PointCoord`) | `gl_PointSize`, `glPointSize`, `GL_POINT_SPRITE` | Implemented in the GL accelerator: `kFeature3PointSize`, vertex `PSIZE` output, fragment `PCOORD` input and `AccelState` point range/origin. |
-| **Fill mode `Point`** | `glPolygonMode(GL_POINT)` | `FillMode` has only Solid and Wireframe. |
+| **Fill mode `Point`, separate front/back fill modes** | `glPolygonMode(GL_POINT)`, `glPolygonMode(GL_FRONT_AND_BACK)` apart | Implemented in the GL accelerator: `FillMode::Point` (`kFeature3PolygonModes`) and `separate_back_fill` (`kFeature3SeparateFillModes`). |
 | **Stream output without a geometry shader** | Transform feedback from the vertex stage | Dxgkrnl can make the pass-through geometry stage itself. |
-| **Depth-clip control, separate front/back polygon modes** | `GL_DEPTH_CLAMP`; GL's per-face modes | Depth clamp is already in 'RST1'. Separate per-face modes need the geometry stage or two draws. |
+| **Depth-clip control** | `GL_DEPTH_CLAMP` | Depth clamp is already in 'RST1'. |
 | **Kernel clients for in-kernel GL** | The browser's WebGL and the 3D Test window are kernel threads | Reserved process ids, as `CubeRenderer` and the self test already use. The scheduler client is the drawing thread (`kThreadClient`). The `query_sync` cache's pid < 2^32 limit applies. |
 
 ### 6. Presentation

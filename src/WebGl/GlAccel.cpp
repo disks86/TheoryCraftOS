@@ -26,6 +26,7 @@
 // hw_depth_ahead_ says the device's is newer), so draws can move between the two without the depth test of either missing what the other drew. Without it def_depth_
 // is only what the CPU draws and clears put there, and a draw with the depth test after hw_upload stays on the CPU until the depth is cleared on the device.
 
+#include <initializer_list>
 #include "WebGl/GlContext.hpp"
 #include "Utility/ByteStream.hpp"
 #include "WebGl/GlAssemble.hpp"
@@ -48,6 +49,10 @@ bool factor(uint32_t f, uint8_t* out) {
     case 0x0304: *out = 8; return true;
     case 0x0305: *out = 9; return true;
     case 0x0308: *out = 10; return true;
+    case 0x8001: *out = 11; return true;
+    case 0x8002: *out = 12; return true;
+    case 0x8003: *out = 13; return true;
+    case 0x8004: *out = 14; return true;
     default: return false;
   }
 }
@@ -1206,6 +1211,7 @@ bool GlContext::hw_upload(IAccelerator* acc) {
   hw_valid_ = true;
   hw_ahead_ = false;
   hw_depth_stale_ = ddepth_->defined() && !hw_write_depth(acc);
+  hw_stencil_stale_ = ddepth_->defined() && attrs_.stencil && !hw_write_stencil(acc);
   hw_depth_ahead_ = false;
   return true;
 }
@@ -1224,6 +1230,36 @@ bool GlContext::hw_write_depth(IAccelerator* acc) {
   const ConstByteView in = ddepth_->px.view();
   for (uint64_t i = 0; i < texels; ++i) out.subview(i * 4, 4).copy_from(in.subview(i * 8, 4));
   return acc->write_depth(hw_target_, depth.view());
+}
+
+bool GlContext::hw_write_stencil(IAccelerator* acc) {
+  if (!attrs_.stencil || !acc->limits().stencil || !ddepth_->defined() || ddepth_->w != hw_w_ || ddepth_->h != hw_h_) return false;
+  const Store store = ddepth_->info->store;
+  if (store != Store::DepthStencil) return false;
+  const uint64_t texels = uint64_t{hw_w_} * hw_h_;
+  if (ddepth_->px.size() != texels * 8) return false;
+  ByteBuffer st(a_);
+  if (!st.put_zeros(texels)) return false;
+  ByteView out = st.writable_view();
+  const ConstByteView in = ddepth_->px.view();
+  for (uint64_t i = 0; i < texels; ++i) out[i] = in[i * 8 + 4];
+  return acc->write_stencil(hw_target_, st.view());
+}
+
+bool GlContext::hw_read_stencil() {
+  if (!hw_owner_ || !hw_target_ || !attrs_.stencil || !hw_owner_->limits().stencil || !ddepth_->defined() || ddepth_->w != hw_w_ || ddepth_->h != hw_h_) return false;
+  const Store store = ddepth_->info->store;
+  if (store != Store::DepthStencil) return false;
+  const uint64_t texels = uint64_t{hw_w_} * hw_h_;
+  if (ddepth_->px.size() != texels * 8) return false;
+  ByteBuffer st(a_);
+  if (!st.put_zeros(texels)) return false;
+  if (!hw_owner_->read_stencil(hw_target_, st.writable_view())) return false;
+  ByteView px = ddepth_->px.writable_view();
+  ddepth_->touched();
+  const ConstByteView in = st.view();
+  for (uint64_t i = 0; i < texels; ++i) px[i * 8 + 4] = in[i];
+  return true;
 }
 
 bool GlContext::hw_read_depth() {
@@ -1248,9 +1284,11 @@ void GlContext::hw_cpu_write(const char* why) {
   hw_sync();
   // (the device's depth is newer than the CPU's: it comes back, so the CPU's depth test sees what the device drew)
   if (hw_valid_ && hw_depth_ahead_ && !hw_depth_stale_ && !hw_read_depth()) hw_stats_.note("depth the device drew that the CPU then needed");
+  if (hw_valid_ && hw_depth_ahead_ && !hw_stencil_stale_ && !hw_read_stencil()) hw_stats_.note("stencil the device drew that the CPU then needed");
   hw_depth_ahead_ = false;
   hw_valid_ = false;
   hw_depth_stale_ = false;
+  hw_stencil_stale_ = false;
 }
 
 bool GlContext::hw_target(IAccelerator* acc) {
@@ -1287,12 +1325,15 @@ bool GlContext::hw_fast_clear(uint32_t mask) {
   // (every channel written: by the mask of draw buffer 0 where each buffer has its own)
   const bool every = desktop.active && desktop.per_buffer_masks ? (desktop.color_mask[0] & 15) == 15 : cmask_[0] && cmask_[1] && cmask_[2] && cmask_[3];
   if (hw_clearing_cpu_ || ((mask & 0x4000) && !every)) return false;
+  const bool stencil_asked = (mask & 0x400) != 0 && ddepth_->defined() && ddepth_->info->store == Store::DepthStencil;
+  const bool stencil_gpu = stencil_asked && attrs_.stencil;
+  if (stencil_gpu && (swmask_[0] & 255) != 255) return false;
   if (draw_fb_ != 0 || !default_draw_back_ || desktop.front_also || desktop.draw_front_and_back || !dcolor_->defined()) return false;
   IAccelerator* acc = hw_accelerator();
   if (!(mask & 0x4000)) {
     // The depth or the stencil alone, of a picture the device has: its depth is cleared there and the colour stays - on the CPU the picture would come back,
     // and go up again, colour and depth, with the next draw. (The device's target has no stencil: that clear is the CPU's alone, owed like the depth's.)
-    if (!acc || !hw_valid_ || hw_depth_stale_ || !hw_owner_ || !hw_owner_->same_device(acc) || !hw_target_) return false;
+    if (!acc || !hw_valid_ || hw_depth_stale_ || hw_stencil_stale_ || !hw_owner_ || !hw_owner_->same_device(acc) || !hw_target_) return false;
     const bool depth_asked = (mask & 0x100) != 0 && dmask_ && ddepth_->defined();
     const float d = clear_depth_ < 0 ? 0 : (clear_depth_ > 1 ? 1 : clear_depth_);
     const float none[4] = {0, 0, 0, 0};
@@ -1302,7 +1343,11 @@ bool GlContext::hw_fast_clear(uint32_t mask) {
       hw_pending_depth_ = true;
       hw_pending_depth_value_ = d;
     }
-    if ((mask & 0x400) && ddepth_->defined() && ddepth_->info->store == Store::DepthStencil) {
+    if (stencil_asked) {
+      if (stencil_gpu) {
+        if (!acc->limits().stencil || !acc->clear_stencil(hw_target_, clear_stencil_, 255)) return false;
+        hw_stencil_stale_ = false;
+      }
       hw_pending_stencil_ = true;
       hw_pending_stencil_value_ = clear_stencil_;
       hw_pending_stencil_mask_ = swmask_[0];
@@ -1324,6 +1369,14 @@ bool GlContext::hw_fast_clear(uint32_t mask) {
   hw_valid_ = true;
   hw_ahead_ = true;
   all_dirty_ = true;
+  if (stencil_asked) {
+    if (stencil_gpu) {
+      if (!acc->limits().stencil || !acc->clear_stencil(hw_target_, clear_stencil_, 255)) hw_stencil_stale_ = true;
+      else hw_stencil_stale_ = false;
+    } else {
+      hw_stencil_stale_ = false;
+    }
+  }
   if (clear_depth) hw_depth_stale_ = false;
   if (clear_depth && !depth_asked) hw_depth_ahead_ = !hw_write_depth(acc);      // (a new picture's depth of 1, which the CPU's depth has not: the CPU's goes up instead)
   if (depth_asked) {
@@ -1391,6 +1444,13 @@ void GlContext::hw_after_clear(uint32_t mask, bool whole) {
   // (a new picture whose depth was not cleared: the CPU's depth goes up where the device takes it, else the device's 1 is newer than the CPU's)
   if (hw_valid_ && clear_depth && !depth_asked) hw_depth_ahead_ = !hw_write_depth(acc);
   if (hw_valid_ && depth_asked) hw_depth_ahead_ = false;
+  const bool stencil_asked = (mask & 0x400) != 0 && ddepth_->defined() && ddepth_->info->store == Store::DepthStencil;
+  if (hw_valid_ && stencil_asked && attrs_.stencil) {
+    if ((swmask_[0] & 255) == 255 && acc->limits().stencil && acc->clear_stencil(hw_target_, clear_stencil_, 255)) hw_stencil_stale_ = false;
+    else hw_stencil_stale_ = true;
+  } else if (hw_valid_ && stencil_asked) {
+    hw_stencil_stale_ = false;
+  }
 }
 
 bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc) {
@@ -1750,14 +1810,13 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     const int32_t pid = p.fsm->find_global("gl_PrimitiveID");
     const bool pid_used = pid >= 0 && p.fsm->globals[static_cast<uint64_t>(pid)]->referenced;
     if (pid_used && desktop.primitive_id_divisor != 1) return no("gl_PrimitiveID");
-    if (desktop.polygon_mode_front != 0x1B02 || desktop.polygon_mode_back != 0x1B02) return no("a polygon mode");
     if (desktop.flat_shade && desktop.flat_count && !limits.provoking_last) return no("flat shading");
     if (desktop.logic_op && !limits.logic_ops) return no("a logic op");
     if (desktop.polygon_stipple && !lines && !points) return no("polygon stipple");
     if (desktop.depth_clamp) return no("depth clamp");
     if ((desktop.per_buffer_masks || desktop.per_buffer_blend) && !(limits.independent_blend && limits.blend_state)) return no("per-buffer blending or masks");
   }
-  if (stencil_test_ && (!fbo || !limits.stencil)) return no("the stencil test");
+  if (stencil_test_ && (!fbo ? !(attrs_.stencil && limits.stencil) : !limits.stencil)) return no("the stencil test");
   const uint8_t bias_modes = static_cast<uint8_t>((offset_fill_ ? 1 : 0) | (desktop.active && desktop.offset_line ? 2 : 0) | (desktop.active && desktop.offset_point ? 4 : 0));
   if (bias_modes && !limits.depth_bias) return no("polygon offset");
   if (alpha_to_coverage_ || sample_coverage_en_) return no("sample coverage");
@@ -1768,10 +1827,13 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   // Blending, the colour mask and the depth function: the device's own state when it has it; else only source over destination, every channel and LEQUAL
   // (LESS is taken as LEQUAL: they differ only for equal depths).
   bool custom = false;
+  bool blend_uses_constant = false;
   uint8_t factors[4] = {1, 0, 1, 0}, ops[2] = {0, 0};
   if (limits.blend_state) {
     if (blend_) {
       if (!factor(blend_sr_, &factors[0]) || !factor(blend_dr_, &factors[1]) || !factor(blend_sa_, &factors[2]) || !factor(blend_da_, &factors[3])) return no("a blend factor");
+      for (uint8_t f : factors) blend_uses_constant |= f >= 11 && f <= 14;
+      if (blend_uses_constant && !limits.blend_constant) return no("a blend factor");
       if (!equation(blend_eq_rgb_, &ops[0]) || !equation(blend_eq_a_, &ops[1])) return no("a blend equation");
       // (a drawing buffer without alpha reads its alpha as 1: the device's image keeps whatever was written there)
       if (!dst_alpha)
@@ -1798,6 +1860,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     // A device picture that is out of date is written up from the CPU's before the draw (hw_upload), but not its depth: a draw with the depth test then stays here.
     // (with AccelLimits::depth_transfer hw_upload writes the depth up too)
     if (depth_test && hw_valid_ && hw_depth_stale_) return no("the device depth is out of date");
+    if (stencil_test_ && hw_valid_ && hw_stencil_stale_) return no("the device stencil is out of date");
     if (depth_test && !hw_valid_ && !limits.depth_transfer) return no("the device picture is out of date");
     if (!hw_valid_ && !acc->limits().color_upload) return no("the device picture is out of date");
   } else {
@@ -2427,6 +2490,16 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   }
   st.cull = cull_ ? (cull_mode_ == 0x404 ? 1 : (cull_mode_ == 0x405 ? 2 : 3)) : 0;
   if (st.cull == 3 && !lines && !points) return true;   // both faces culled: nothing to draw
+  if (!lines && !points && desktop.active) {
+    const uint8_t front_fill = desktop.polygon_mode_front == 0x1B01 ? 1 : (desktop.polygon_mode_front == 0x1B00 ? 2 : 0);
+    const uint8_t back_fill = desktop.polygon_mode_back == 0x1B01 ? 1 : (desktop.polygon_mode_back == 0x1B00 ? 2 : 0);
+    if ((front_fill || back_fill) && !limits.polygon_modes) return no("a polygon fill mode");
+    if ((front_fill == 2 || back_fill == 2) && !limits.polygon_point) return no("a point polygon fill mode");
+    if (front_fill != back_fill && !limits.separate_fill_modes) return no("separate front and back fill modes");
+    st.fill_mode = front_fill;
+    st.back_fill_mode = back_fill;
+    st.separate_fill = front_fill != back_fill;
+  }
   st.front_ccw = front_face_ == 0x0901;
   st.depth_test = depth_test;
   st.depth_write = dmask_ && depth;
@@ -2492,6 +2565,8 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
       if (tb.blend) {
         if (!factor(sr, &tb.src_rgb) || !factor(dr, &tb.dst_rgb) || !factor(sa, &tb.src_alpha) || !factor(da, &tb.dst_alpha)) return no("a blend factor");
         if (!equation(er, &tb.op_rgb) || !equation(ea, &tb.op_alpha)) return no("a blend equation");
+        for (uint8_t f : {tb.src_rgb, tb.dst_rgb, tb.src_alpha, tb.dst_alpha}) blend_uses_constant |= f >= 11 && f <= 14;
+        if (blend_uses_constant && !limits.blend_constant) return no("a blend factor");
       }
       tb.color_mask = t.no_color ? 0 : (desktop.per_buffer_masks ? static_cast<uint8_t>(desktop.color_mask[i] & 15) : color_mask);
     }
@@ -2504,6 +2579,9 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     st.op_rgb = st.targets[0].op_rgb;
     st.op_alpha = st.targets[0].op_alpha;
     st.color_mask = st.targets[0].color_mask;
+  }
+  if (blend_uses_constant) {
+    for (int k = 0; k < 4; ++k) st.blend_constant[k] = blend_color_[k];
   }
   // Flat varyings: the device's provoking_last (or the rotation of the primitives when the device has no first-vertex convention)
   st.provoking_last = !(desktop.active && desktop.first_vertex_convention && limits.provoking_last);
@@ -2551,6 +2629,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   }
   if (!hw_valid_ && !hw_upload(acc)) return no("the device picture is out of date");
   if (depth_test && hw_depth_stale_) return no("the device depth is out of date");      // (the upload's depth was refused)
+  if (stencil_test_ && hw_stencil_stale_) return no("the device stencil is out of date");
   if (!acc->draw(hw_target_, p.accel_program, st, vertex_data, static_cast<uint32_t>(drawn_vertices), constants.view())) {
     hw_valid_ = false;   // the device may have drawn part of it: the caller reads the picture back and goes on on the CPU
     return no(acc->last_failure() ? acc->last_failure() : "the device failed the draw");

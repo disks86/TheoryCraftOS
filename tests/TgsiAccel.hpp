@@ -58,7 +58,7 @@ struct TgsiAccel : IAccelerator {
   bool dxbc = false;         // (true: compile and run the shaders as DXBC through D3d9Program)
   // A texture or a device image (create_image: renderable unless mipmapped; a Depth image keeps its depth in `f`, one float per texel). Mipmapped images keep level 0 only.
   struct Tex { uint32_t w = 0, h = 0; std::vector<uint8_t> rgba; std::vector<float> f; bool floats = false; bool image = false, depth = false; uint32_t levels = 1; uint32_t layers = 0; AccelKind kind = AccelKind::Volume; std::vector<uint8_t> stencil; uint8_t blocks = 0; };
-  struct Tgt { uint32_t w = 0, h = 0; std::vector<uint8_t> rgba; std::vector<float> depth; };
+  struct Tgt { uint32_t w = 0, h = 0; std::vector<uint8_t> rgba; std::vector<float> depth; std::vector<uint8_t> stencil; };
   struct Surfaces;
   std::vector<Prog> progs;
   std::vector<Tex> texs;
@@ -81,6 +81,10 @@ struct TgsiAccel : IAccelerator {
     l.line_modes = true;
     l.point_size = true;
     l.provoking_last = true;
+    l.polygon_modes = true;
+    l.polygon_point = true;
+    l.separate_fill_modes = true;
+    l.blend_constant = true;
     l.depth_transfer = depth_transfer;
     l.layered_depth = depth_transfer;      // (create_image_layers: depth arrays, a layer drawn into at a time)
     l.texture_levels = texture_levels;
@@ -142,6 +146,23 @@ struct TgsiAccel : IAccelerator {
     if (d.size() != t.depth.size() * 4) return false;
     ++depth_writes;
     memcpy(t.depth.data(), d.data(), d.size());
+    return true;
+  }
+  bool clear_stencil(uint32_t target, int32_t value, uint8_t write_mask) override {
+    Tgt& t = tgts.at(target - 1);
+    for (uint8_t& s : t.stencil) s = static_cast<uint8_t>((s & ~write_mask) | (value & write_mask));
+    return true;
+  }
+  bool write_stencil(uint32_t target, ConstByteView stencil) override {
+    Tgt& t = tgts.at(target - 1);
+    if (stencil.size() != t.stencil.size()) return false;
+    memcpy(t.stencil.data(), stencil.data(), stencil.size());
+    return true;
+  }
+  bool read_stencil(uint32_t target, ByteView stencil) override {
+    Tgt& t = tgts.at(target - 1);
+    if (stencil.size() != t.stencil.size()) return false;
+    memcpy(stencil.data(), t.stencil.data(), stencil.size());
     return true;
   }
   bool read_depth(uint32_t target, ByteView d) override {
@@ -403,7 +424,7 @@ struct TgsiAccel : IAccelerator {
     return true;
   }
   uint32_t create_target(uint32_t w, uint32_t h) override {
-    tgts.push_back(Tgt{w, h, std::vector<uint8_t>(uint64_t{w} * h * 4), std::vector<float>(uint64_t{w} * h, 1.0f)});
+    tgts.push_back(Tgt{w, h, std::vector<uint8_t>(uint64_t{w} * h * 4), std::vector<float>(uint64_t{w} * h, 1.0f), std::vector<uint8_t>(uint64_t{w} * h)});
     return static_cast<uint32_t>(tgts.size());
   }
   void destroy_target(uint32_t) override {}
@@ -688,7 +709,12 @@ struct TgsiAccel : IAccelerator {
             case 7: return 1 - dst[k];
             case 8: return dst[3];
             case 9: return 1 - dst[3];
-            default: return k == 3 ? 1.0f : (src[3] < 1 - dst[3] ? src[3] : 1 - dst[3]);
+            case 10: return k == 3 ? 1.0f : (src[3] < 1 - dst[3] ? src[3] : 1 - dst[3]);
+            case 11: return st->blend_constant[k == 3 ? 3 : k];
+            case 12: return 1 - st->blend_constant[k == 3 ? 3 : k];
+            case 13: return st->blend_constant[3];
+            case 14: return 1 - st->blend_constant[3];
+            default: return 1.0f;
           }
         };
         for (int k = 0; k < 4; ++k) {
@@ -948,6 +974,7 @@ struct TgsiAccel : IAccelerator {
     s.n = 1;
     s.rgba8 = tg.rgba.data();
     s.depth = tg.depth.data();
+    s.stencil = tg.stencil.data();
     return render(s, program, st, vertices, count, constants);
   }
   bool render(Surfaces& t, uint32_t program, const AccelState& st, ConstByteView vertices, uint32_t count, ConstByteView constants) {
@@ -1074,6 +1101,32 @@ struct TgsiAccel : IAccelerator {
     px.sampling.acc = this;
     px.sampling.st = &st;
     uint32_t prim_id = 0;
+    const auto draw_triangle_fill = [&](const gpu::RVertex& a, const gpu::RVertex& b, const gpu::RVertex& c) {
+      const auto front_of = [&]() {
+        const float iwa = a.pos[3] != 0 ? 1 / a.pos[3] : 0, iwb = b.pos[3] != 0 ? 1 / b.pos[3] : 0, iwc = c.pos[3] != 0 ? 1 / c.pos[3] : 0;
+        const float ax = a.pos[0] * iwa * rs.vp_w, ay = a.pos[1] * iwa * rs.vp_h, bx = b.pos[0] * iwb * rs.vp_w, by = b.pos[1] * iwb * rs.vp_h,
+                    cx = c.pos[0] * iwc * rs.vp_w, cy = c.pos[1] * iwc * rs.vp_h;
+        const float area = (bx - ax) * (cy - ay) - (cx - ax) * (by - ay);
+        return rs.front_ccw ? area > 0 : area < 0;
+      };
+      const bool front = front_of();
+      const uint8_t mode = st.separate_fill && !front ? st.back_fill_mode : st.fill_mode;
+      if (mode == 0) {
+        gpu::draw_triangle(rs, a, b, c, px);
+        return;
+      }
+      if ((rs.cull & 1) && front) return;
+      if ((rs.cull & 2) && !front) return;
+      if (mode == 1) {
+        if (a.edge) gpu::draw_line(rs, a, b, px);
+        if (b.edge) gpu::draw_line(rs, b, c, px);
+        if (c.edge) gpu::draw_line(rs, c, a, px);
+      } else {
+        if (a.edge) gpu::draw_point(rs, a, px);
+        if (b.edge) gpu::draw_point(rs, b, px);
+        if (c.edge) gpu::draw_point(rs, c, px);
+      }
+    };
     if (staged) {
       for (const std::vector<Vtx>& prim : prims) {
         gpu::RVertex rv[3];
@@ -1084,11 +1137,11 @@ struct TgsiAccel : IAccelerator {
             for (int c = 0; c < 4; ++c) rv[k].var[i * 4 + c] = prim[k].r[1 + i][c];
         }
         px.primitive_id = prim_id++;
-        if (prim.size() == 3) gpu::draw_triangle(rs, rv[0], rv[1], rv[2], px);
+        if (prim.size() == 3) draw_triangle_fill(rv[0], rv[1], rv[2]);
         else if (prim.size() == 2) gpu::draw_line(rs, rv[0], rv[1], px);
         else if (prim.size() == 1) gpu::draw_point(rs, rv[0], px);
       }
-    } else if (st.topology == 0) for (uint32_t v = 0; v + 2 < count; v += 3) { px.primitive_id = prim_id++; gpu::draw_triangle(rs, vs[v], vs[v + 1], vs[v + 2], px); }
+    } else if (st.topology == 0) for (uint32_t v = 0; v + 2 < count; v += 3) { px.primitive_id = prim_id++; draw_triangle_fill(vs[v], vs[v + 1], vs[v + 2]); }
     else if (st.topology == 1) for (uint32_t v = 0; v + 1 < count; v += 2) { px.primitive_id = prim_id++; gpu::draw_line(rs, vs[v], vs[v + 1], px); }
     else for (uint32_t v = 0; v < count; ++v) { px.primitive_id = prim_id++; gpu::draw_point(rs, vs[v], px); }
     if (!px.ok) { if (getenv("TGSI_TRACE")) printf("%s\n", p.fs.c_str()); ++refused; }
