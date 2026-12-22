@@ -59,6 +59,8 @@ constexpr uint8_t kVectorStorageCount = 32;
 // MSI-X and MSI: the Thunderbolt and USB4 host interfaces, two vectors each: the control channel's rings, then the data rings (networking).
 constexpr uint8_t kVectorThunderboltFirst = 0x90;
 constexpr uint8_t kVectorThunderboltCount = 8;
+constexpr uint8_t kVectorDriverUnitFirst = 0xC0; // MSI / MSI-X of the driver units (Hardware/Driver/KernelInterruptLines: handed out one by one at boot)
+constexpr uint8_t kVectorDriverUnitCount = 32;
 constexpr uint8_t kVectorSpurious = 0xFF;
 constexpr uint64_t kRflagsInterrupts = 1u << 9;
 #elif defined(__aarch64__)

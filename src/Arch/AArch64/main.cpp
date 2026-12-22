@@ -32,6 +32,7 @@
 #include "Hardware/GraphicsProcessingUnit/Broadcom/V3dGpuMemory.hpp"
 #include "Hardware/GraphicsProcessingUnit/Broadcom/V3dSelfTest.hpp"
 #include "Hardware/GraphicsProcessingUnit/UEFI/UefiGopGpu.hpp"
+#include "Arch/PlatformDriverUnits.hpp"
 #include "Hardware/Platform/RaspberryPi/IdentityRegisterMapper.hpp"
 #include "Hardware/Platform/RaspberryPi/RaspberryPiDetect.hpp"
 #include "Hardware/Platform/RaspberryPi/RaspberryPiPlatform.hpp"
@@ -325,6 +326,11 @@ extern "C" efi::Status efi_main(efi::Handle image, efi::SystemTable* st) {
 
   PiHandles pi;  // lives as long as efi_main, which never returns
   if (acpi_ok && hardware::acpi_says_raspberry_pi(acpi)) raspberry_pi_bringup(pi, allocator, ram, display);
+
+  // (from the allocator: too large for the firmware's stack; lives as long as efi_main, which never returns)
+  UniquePointer<arch::DriverUnitHandles> driver_units = UniquePointer<arch::DriverUnitHandles>::make(allocator, allocator);
+  if (driver_units) arch::driver_units_bringup(*driver_units, st, allocator, ram);
+  else Entry(Level::Warning, "Driver units").text("out of memory");
 
   Entry(Level::Ok, "Boot").text("AArch64 platform is up (").dec(bootlog::warnings()).text(" warnings)");
   for (uint64_t looked = 0;;) {

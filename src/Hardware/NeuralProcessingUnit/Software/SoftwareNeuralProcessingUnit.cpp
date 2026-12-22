@@ -18,6 +18,7 @@
 
 #include "Hardware/NeuralProcessingUnit/Software/SoftwareNeuralProcessingUnit.hpp"
 #include "Math/FloatMath.hpp"
+#include "Hardware/NeuralProcessingUnit/QuantizedOps.hpp"
 
 namespace hardware {
 
@@ -115,6 +116,64 @@ bool SoftwareNeuralProcessingUnit::softmax(ArrayView<float> data) {
   }
   for (float& x : data) x = static_cast<float>(x / sum);
   return true;
+}
+
+INeuralProcessingUnit::ConvolutionId SoftwareNeuralProcessingUnit::keep_convolution(const NpuConvolution& convolution) {
+  if (!convolution_allocator_ || !quantized::convolution_valid(convolution)) [[unlikely]] return 0;
+  SharedPointer<KeptConvolution> kept = SharedPointer<KeptConvolution>::make(*convolution_allocator_, *convolution_allocator_);
+  if (!kept) [[unlikely]] return 0;
+  const uint64_t weight_bytes = quantized::weight_bytes(convolution);
+  const bool has_bias = !convolution.bias.empty();
+  if (!kept->weights.append(convolution.weights.first(weight_bytes))) [[unlikely]] return 0;
+  if (has_bias && !kept->bias.append(convolution.bias.first(convolution.output_channels))) [[unlikely]] return 0;
+  kept->description = convolution;
+  kept->description.weights = kept->weights.view();
+  kept->description.bias = has_bias ? ArrayView<const int32_t>(kept->bias.view()) : ArrayView<const int32_t>();
+  kernel::ScopedMutex guard(convolutions_mutex_);
+  for (ConvolutionSlot& slot : convolutions_) {
+    if (slot.id != 0) continue;
+    last_convolution_id_ += 1 + (last_convolution_id_ == UINT32_MAX);   // (never 0)
+    slot.id = last_convolution_id_;
+    slot.kept = util::move(kept);
+    return slot.id;
+  }
+  return 0;   // every slot is taken
+}
+
+bool SoftwareNeuralProcessingUnit::run_convolution(ConvolutionId convolution, ArrayView<const uint8_t> input, ArrayView<uint8_t> output) {
+  if (convolution == 0) [[unlikely]] return false;
+  SharedPointer<KeptConvolution> kept;
+  {
+    kernel::ScopedMutex guard(convolutions_mutex_);
+    for (ConvolutionSlot& slot : convolutions_) {
+      if (slot.id == convolution) {
+        kept = slot.kept;
+        break;
+      }
+    }
+  }
+  if (!kept) [[unlikely]] return false;
+  BusyTimer timer(*this);
+  return quantized::convolve(kept->description, input, output);
+}
+
+void SoftwareNeuralProcessingUnit::drop_convolution(ConvolutionId convolution) {
+  if (convolution == 0) return;
+  SharedPointer<KeptConvolution> dropped;   // (freed after the lock is given back)
+  kernel::ScopedMutex guard(convolutions_mutex_);
+  for (ConvolutionSlot& slot : convolutions_) {
+    if (slot.id != convolution) continue;
+    dropped = util::move(slot.kept);
+    slot.kept = SharedPointer<KeptConvolution>();
+    slot.id = 0;
+    return;
+  }
+}
+
+bool SoftwareNeuralProcessingUnit::add_quantized(ArrayView<const uint8_t> a, NpuQuantization qa, ArrayView<const uint8_t> b, NpuQuantization qb, ArrayView<uint8_t> out,
+                                                 NpuQuantization qout) {
+  BusyTimer timer(*this);
+  return quantized::add(a, qa, b, qb, out, qout);
 }
 
 }  // namespace hardware

@@ -26,6 +26,37 @@ namespace hardware {
 
 enum class NpuActivation : uint8_t { Relu, Sigmoid, Tanh };
 
+// How an 8-bit tensor stands for real numbers: real = scale * (value - zero_point). The scale is the bit pattern of an IEEE-754 single, not a float: the
+// kernel is built without floating-point registers on some architectures, so no float crosses this part of the interface by value. It must be finite and
+// above zero.
+struct NpuQuantization {
+  uint32_t scale_bits = 0x3F800000;   // 1.0
+  uint8_t zero_point = 0;
+};
+
+enum class NpuConvolutionKind : uint8_t {
+  Standard,      // every output channel sees every input channel
+  Depthwise,     // one filter per channel, channel multiplier 1 (output channels = input channels)
+  AveragePool,   // the mean over the window, per channel; no weights and no bias
+};
+
+// A 2D convolution over 8-bit tensors in NHWC order (one image: rows, columns, channels; the byte of (row, column, channel) is at
+// (row * width + column) * channels + channel), with one scale and zero point per tensor (no per-channel scales, no dilation).
+// The output shape must be exactly (input + pads - kernel) / stride + 1 in each direction (integer division).
+struct NpuConvolution {
+  NpuConvolutionKind kind = NpuConvolutionKind::Standard;
+  uint32_t input_height = 0, input_width = 0, input_channels = 0;
+  uint32_t output_height = 0, output_width = 0, output_channels = 0;
+  uint32_t kernel_height = 0, kernel_width = 0;
+  uint32_t stride_y = 1, stride_x = 1;
+  uint32_t pad_top = 0, pad_bottom = 0, pad_left = 0, pad_right = 0;   // padded positions read as the input's zero point (real 0)
+  NpuQuantization input, weights_quantization, output;
+  // Standard: [output channel][kernel row][kernel column][input channel]. Depthwise: [kernel row][kernel column][channel]. AveragePool: empty.
+  ArrayView<const uint8_t> weights;
+  // One per output channel, at the scale input.scale * weights.scale (zero point 0). Empty: all zero.
+  ArrayView<const int32_t> bias;
+};
+
 // A neural / tensor accelerator: the primitives neural-network inference is
 // built from. Matrices are dense row-major. Implementations live in subfolders:
 // a CPU one that works anywhere, and per-vendor classes for hardware NPUs.
@@ -67,6 +98,33 @@ class INeuralProcessingUnit : public IHardware {
   // of each strip for each vector, [strips x count].
   virtual bool multiply_matrix(MatrixId /*matrix*/, ArrayView<const int8_t> /*vectors*/, uint32_t /*count*/) { return false; }
   virtual bool matrix_sums(uint32_t /*row*/, ArrayView<int32_t> /*out*/) const { return false; }
+
+  // Quantized 8-bit inference, the form the convolution engines of the SoC NPUs compute in (they produce requantized 8-bit results, not 32-bit sums, so
+  // they cannot serve the kept matrices above). The reference for every result is hardware::quantized (QuantizedOps.hpp):
+  //   sum = bias + the sum over the window of (input - input zero point) * (weight - weight zero point)
+  //   output = saturate to 0..255 (output zero point + sum * input scale * weight scale / output scale, rounded to nearest, halves away from zero)
+  // A unit gives exactly that, or a value one step of the output away from it (hardware multipliers are 15 bits wide where the reference's is 31).
+  //
+  // keep_convolution() checks the description (quantized::convolution_valid), copies the weights and the bias and returns the convolution's number, or 0 if
+  // the unit cannot keep it (the default; also when it is out of memory or the description is wrong): the caller then computes it some other way.
+  // run_convolution() computes one image: `input` and `output` must hold at least the tensors the description names. False if it failed; nothing is lost but
+  // the result. It may be called from several threads at once, also for the same convolution; drop_convolution() must not race with a run of that number.
+  using ConvolutionId = uint32_t;
+  virtual ConvolutionId keep_convolution(const NpuConvolution& /*convolution*/) { return 0; }
+  virtual bool run_convolution(ConvolutionId /*convolution*/, ArrayView<const uint8_t> /*input*/, ArrayView<uint8_t> /*output*/) { return false; }
+  virtual void drop_convolution(ConvolutionId /*convolution*/) {}
+  // out = a + b, element by element over the whole of `out` (`a` and `b` must be at least as long), each tensor with its own quantization:
+  // output = saturate(output zero point + (a scale * (a - a zero point) + b scale * (b - b zero point)) / output scale, rounded to nearest).
+  virtual bool add_quantized(ArrayView<const uint8_t> /*a*/, NpuQuantization /*qa*/, ArrayView<const uint8_t> /*b*/, NpuQuantization /*qb*/, ArrayView<uint8_t> /*out*/,
+                             NpuQuantization /*qout*/) {
+    return false;
+  }
+  // Whether kept convolutions and additions run on a neural unit of the machine's own (as computes_in_hardware() says for the matrices). May become false
+  // when the unit fails.
+  virtual bool quantized_in_hardware() const { return false; }
+  // For a unit that does only part of this interface in hardware: the unit (the CPU's) it asks for the rest. The system sets it once, before the unit is
+  // used; it must outlive this one. A unit that does everything itself ignores it.
+  virtual void set_fallback(INeuralProcessingUnit* /*unit*/) {}
 
   // Element-wise, in place, over the whole view.
   virtual bool activate(ArrayView<float> data, NpuActivation kind) = 0;

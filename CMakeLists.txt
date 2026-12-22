@@ -47,6 +47,7 @@ endif()
 message(STATUS "Kernel optimization: ${TCOS_KERNEL_OPT_FLAG}")
 
 include(cmake/jit.cmake)
+include(cmake/driver-units.cmake)
 
 if(TCOS_ARCH STREQUAL "aarch64")
   include(cmake/aarch64.cmake)
@@ -66,6 +67,9 @@ set(TCOS_DEBUG_WAIT_SECS 0 CACHE STRING
     "Seconds the OS pauses at boot (or until g_debugger_attached=1); 0 disables")
 
 add_executable(BOOTX64
+  ${TCOS_DRIVER_SHARED_SOURCES}
+  ${TCOS_DRIVER_UNIT_SOURCES}
+  ${TCOS_DRIVER_UNIT_LIST_SOURCE}
   src/Kernel/Delay.cpp
   src/Utility/Bounds.cpp
   src/Kernel/Interrupts.cpp

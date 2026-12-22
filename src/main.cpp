@@ -86,6 +86,10 @@
 #include "SmartCard/SmartCardService.hpp"
 #include "Hardware/Printer/SystemPrinters.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuPool.hpp"
+#include "Hardware/Driver/AcpiPlatformBus.hpp"
+#include "Hardware/Driver/DriverRegistry.hpp"
+#include "Hardware/Driver/KernelInterruptLines.hpp"
+#include "Hardware/Driver/KernelTimeSource.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/GpuFunctionPower.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/Acpi/GpuAcpiPower.hpp"
 #include "Hardware/GraphicsProcessingUnit/Multi/AppleGmux.hpp"
@@ -1279,8 +1283,32 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
 
   // Every display controller, not only the one on screen: the driver of each that has a native one is built beside the boot display's, and a discrete
   // GPU beside the CPU's graphics sleeps until something needs it.
+  // The driver units (docs/Hardware/DriverArchitecture.md): every unit in the image says what it drives, and the host builds the instances. The
+  // pool offers the host each adapter its own drivers leave; platform (ACPI) devices and the firmware files follow once ACPI and the volumes are up.
+  static hardware::driver::DriverRegistry driver_registry;
+  hardware::driver::register_all_units(driver_registry);
+  static hardware::driver::KernelInterruptLines driver_interrupts;
+  static hardware::driver::KernelTimeSource driver_time;
+  // Firmware images come from the system volume, which is mounted later: until then (and after the volumes are gone) a read finds nothing.
+  struct DriverFirmware final : hardware::driver::IFirmwareSource {
+    hardware::driver::IFirmwareSource* files = nullptr;
+    bool read(StringView name, ByteBuffer& out) override { return files && files->read(name, out); }
+  };
+  static DriverFirmware driver_firmware;
+  hardware::driver::DriverServices driver_services;
+  driver_services.allocator = &shared_allocator;
+  driver_services.registers = paging_ok ? &register_mapper : nullptr;
+  driver_services.time = &driver_time;
+  driver_services.interrupts = &driver_interrupts;
+  driver_services.firmware = &driver_firmware;
+  driver_services.pci = &pci;
+  driver_services.system_table = st;
+  // (declared before the pool, which keeps pointers to its instances, so it goes after the pool)
+  UniquePointer<hardware::driver::DriverHost> driver_host_storage = UniquePointer<hardware::driver::DriverHost>::make(shared_allocator, driver_registry, driver_services);
+  hardware::driver::DriverHost* const driver_host = driver_host_storage.get();
   hardware::GpuPool gpu_pool(pci, shared_allocator);
   gpu_pool.initialize();
+  gpu_pool.set_unit_drivers(driver_host);
   gpu_pool.bind(st, pci, system_gpu, paging_ok ? &register_mapper : nullptr);
   // A discrete GPU with no driver gets a probe (the chip, its memory and sensors, read while it is awake), and sleeps 5 s after its last use,
   // as Linux's runtime power management does; with a platform power handler (attached once the ACPI tables are loaded) its power is cut too.
@@ -1710,6 +1738,7 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
   // Neural processing unit: a hardware one if the machine has a known NPU,
   // otherwise matrix maths spread over the CPU cores by the scheduler.
   hardware::SystemNeuralProcessingUnit system_npu(pci, cpu, scheduler);
+  system_npu.set_allocator(shared_allocator);   // where the CPU unit keeps quantized convolutions (INeuralProcessingUnit::keep_convolution)
   system_npu.probe_registers(pci, paging_ok ? &register_mapper : nullptr);  // Intel NPU: read the fuses (nothing is powered up)
   hardware::INeuralProcessingUnit& npu = system_npu.npu();
   Entry(Level::Ok, "NPU").text(npu.name()).text(", ").dec(npu.compute_units()).text(" compute units; ").text(system_npu.description());
@@ -5564,6 +5593,41 @@ static efi::Status kernel_main(efi::Handle image, efi::SystemTable* st) {
       }
     }
 #endif
+    // The driver units' second half: firmware files are readable now, so the adapters whose unit could not start without them are offered again, and
+    // the devices ACPI describes (no PCI function: a SoC's GPU, NPU or codec) get their units. Everything a unit was lent here ends with this scope.
+    hardware::driver::SystemFirmwareSource driver_firmware_files(explorer_files.file_system(), shared_allocator);
+    hardware::driver::AcpiPlatformBus driver_platform_bus(shared_allocator);
+    struct DriverUnitsScope {
+      hardware::driver::DriverHost* host;
+      hardware::GpuPool& pool;
+      DriverFirmware& firmware;
+      ~DriverUnitsScope() {
+        pool.drop_unit_drivers();
+        if (host) host->stop_all();
+        firmware.files = nullptr;
+      }
+    } driver_units_scope{driver_host, gpu_pool, driver_firmware};
+    driver_firmware.files = &driver_firmware_files;
+    {
+      hardware::driver::DriverHost::Started driver_units_started;
+      if (driver_host) {
+        (void)gpu_pool.bind_unit_drivers();
+#ifdef TCOS_ACPI_EVENTS
+        if (acpi_events && driver_registry.count() != 0 && driver_platform_bus.build(acpi_events->interpreter())) driver_units_started = driver_host->start_platform_devices(driver_platform_bus);
+#endif
+      }
+      Entry(Level::Info, "Driver units").dec(driver_registry.count()).text(" registered, ").dec(driver_units_started.matched).text(" platform devices matched, ")
+          .dec(driver_host ? driver_host->count() : 0).text(" started");
+      for (uint32_t i = 0; driver_host && i < driver_host->count(); ++i) {
+        if (hardware::driver::IDriverInstance* instance = driver_host->instance(i)) Entry(Level::Info, "Driver unit").text(instance->name()).text(": ").text(instance->status());
+      }
+      // An NPU a unit drives becomes the system's NPU, unless a vendor device (Intel, AMD) was started above; the CPU's unit stays behind it for what it
+      // does not do. (What took a pointer to the NPU before this point keeps the CPU's unit, which stays valid.)
+      if (hardware::INeuralProcessingUnit* unit_npu = driver_host ? driver_host->neural_processing_unit() : nullptr) {
+        const bool taken = system_npu.set_unit_device(unit_npu);
+        Entry(Level::Info, "Driver unit").text("NPU offered: ").text(unit_npu->name()).text(taken ? " (now the system NPU)" : " (a vendor NPU device keeps the work)");
+      }
+    }
 #ifdef TCOS_ACPI_EVENTS
     // The platform's way of cutting a sleeping discrete GPU's power (vga_switcheroo's handlers): Apple's gmux, NVIDIA's Optimus / JT / hybrid
     // _DSM, AMD's ATPX, or the ACPI power resources of the GPU or its root port. The GpuManager uses it once the GPU has been idle and nothing

@@ -20,6 +20,10 @@
 #include "CPUScheduler/ICPUScheduler.hpp"
 #include "Hardware/CentralProcessingUnit/ICentralProcessingUnit.hpp"
 #include "Hardware/NeuralProcessingUnit/INeuralProcessingUnit.hpp"
+#include "Kernel/Sync.hpp"
+#include "ObjectContainer/List.hpp"
+#include "Utility/ByteBuffer.hpp"
+#include "Utility/SharedPointer.hpp"
 
 namespace hardware {
 
@@ -56,6 +60,16 @@ class SoftwareNeuralProcessingUnit : public INeuralProcessingUnit {
   bool activate(ArrayView<float> data, NpuActivation kind) override;
   bool softmax(ArrayView<float> data) override;
 
+  // The quantized 8-bit operations, computed by the reference (QuantizedOps.hpp). Keeping a convolution needs memory for the copies of its weights and
+  // bias: without an allocator keep_convolution() answers 0, as a unit that cannot keep one does. The allocator must outlive the unit.
+  static constexpr uint32_t kMostConvolutions = 64;
+  void set_allocator(allocators::IAllocator* allocator) { convolution_allocator_ = allocator; }
+  ConvolutionId keep_convolution(const NpuConvolution& convolution) override;
+  bool run_convolution(ConvolutionId convolution, ArrayView<const uint8_t> input, ArrayView<uint8_t> output) override;
+  void drop_convolution(ConvolutionId convolution) override;
+  bool add_quantized(ArrayView<const uint8_t> a, NpuQuantization qa, ArrayView<const uint8_t> b, NpuQuantization qb, ArrayView<uint8_t> out,
+                     NpuQuantization qout) override;
+
  private:
   template <class In, class Out>
   struct MatmulJob {
@@ -84,10 +98,27 @@ class SoftwareNeuralProcessingUnit : public INeuralProcessingUnit {
     uint64_t start_;
   };
 
+  // A kept convolution: the description with its views pointing into the copies it owns. Never changed after it is made, so runs on several threads
+  // share it; a run holds a reference, so a drop from another thread frees it only after the run.
+  struct KeptConvolution {
+    explicit KeptConvolution(allocators::IAllocator& allocator) : weights(allocator), bias(allocator) {}
+    NpuConvolution description;
+    ByteBuffer weights;
+    List<int32_t> bias;
+  };
+  struct ConvolutionSlot {
+    ConvolutionId id = 0;   // 0: free
+    SharedPointer<KeptConvolution> kept;
+  };
+
   const IClock* clock_ = nullptr;
   uint64_t busy_us_ = 0;
   ICentralProcessingUnit& cpu_;
   scheduling::ICPUScheduler& scheduler_;
+  allocators::IAllocator* convolution_allocator_ = nullptr;
+  kernel::Mutex convolutions_mutex_;                       // the slot table and the id counter (not held while a convolution is computed)
+  ConvolutionSlot convolutions_[kMostConvolutions];
+  ConvolutionId last_convolution_id_ = 0;                  // ids count up and are not handed out twice (until 2^32 keeps)
 };
 
 }  // namespace hardware

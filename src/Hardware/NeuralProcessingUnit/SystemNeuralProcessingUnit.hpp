@@ -45,6 +45,9 @@ class SystemNeuralProcessingUnit {
   INeuralProcessingUnit& npu() { return *active_; }
   // The CPU's own unit (the one the machine has before a driver runs), to compare a hardware NPU with.
   INeuralProcessingUnit& cpu_npu() { return *resting_; }
+  // Gives the CPU's unit the allocator its kept quantized convolutions copy their weights into (INeuralProcessingUnit::keep_convolution); without the call
+  // it keeps none. The allocator must outlive this object.
+  void set_allocator(allocators::IAllocator& allocator);
   // One line for the boot log: which NPU hardware was found (vendor and platform), what became of it, or that there is none.
   const char* description() const { return description_.c_str(); }
   // Looks at an Intel NPU's fuse and status registers, or an AMD NPU's PSP, SMU and firmware-alive registers (read only; nothing is powered up or
@@ -85,6 +88,11 @@ class SystemNeuralProcessingUnit {
   AmdXdnaDevice* amd_device() { return amd_dev_.get(); }
   AmdXdnaAccelerator* amd_accelerator() { return amd_accel_.get(); }
   IntelNpuAccelerator* intel_accelerator() { return intel_accel_.get(); }
+  // An NPU that a driver unit runs (hardware::driver::DriverHost::neural_processing_unit()): it becomes npu() unless a vendor device above was started
+  // (that one stays). The CPU's unit is given to it as its fallback, so it answers the whole interface. nullptr, before the unit's driver stops: npu() is
+  // the CPU's work again. Nothing may be using npu() during the call. True if the unit is npu() afterwards.
+  bool set_unit_device(INeuralProcessingUnit* unit);
+  INeuralProcessingUnit* unit_device() { return unit_; }
   // Ends the NPU's work and powers it off, before the machine goes off or starts again; npu() is the CPU's work again. Nothing may be using npu().
   void stop_devices();
   // True when a hardware NPU is on the bus. Whether it does the work is npu().computes_in_hardware().
@@ -96,6 +104,7 @@ class SystemNeuralProcessingUnit {
   // Vendor classes add no data, so the software NPU's size covers them all.
   alignas(16) unsigned char storage_[sizeof(SoftwareNeuralProcessingUnit)];
   INeuralProcessingUnit* active_ = nullptr;
+  INeuralProcessingUnit* unit_ = nullptr;     // a driver unit's NPU, while it is npu()
   INeuralProcessingUnit* resting_ = nullptr;  // the one in storage_: what the machine has before a driver runs
   FixedString<256> description_;
   FixedString<96> name_;   // which NPU it is ("AMD NPU (npu5, Strix Halo (Ryzen AI Max))"): a start's report begins again from it, so the line stays short

@@ -1,0 +1,23 @@
+# The RKNN NPU of the Rockchip RK3588 (docs/Hardware/Rockchip/RknnNpu.md; state: docs/Hardware/Status/Rockchip/Rknn.md).
+name: Rknn
+register: hardware::rknn::register_rknn
+arch: aarch64
+
+source: Rk3588Power.cpp
+source: RknnIommu.cpp
+source: RknnQuant.cpp
+source: RknnLayout.cpp
+source: RknnRegcmd.cpp
+source: RknnCompiler.cpp
+source: RknnCore.cpp
+source: RknnDevice.cpp
+source: RknnNpu.cpp
+source: RknnRegistration.cpp
+
+test: RknnPowerTest tests/RknnPowerTest.cpp tests/HostThreads.cpp src/Hardware/NeuralProcessingUnit/Rockchip/Rknn/Rk3588Power.cpp -pthread
+test: RknnIommuTest tests/RknnIommuTest.cpp tests/HostThreads.cpp src/Hardware/NeuralProcessingUnit/Rockchip/Rknn/RknnIommu.cpp src/Hardware/Driver/PageTableBuilder.cpp -pthread
+test: RknnCompilerTest tests/RknnCompilerTest.cpp tests/KernelStubs.cpp src/Hardware/NeuralProcessingUnit/Rockchip/Rknn/RknnQuant.cpp src/Hardware/NeuralProcessingUnit/Rockchip/Rknn/RknnLayout.cpp src/Hardware/NeuralProcessingUnit/Rockchip/Rknn/RknnRegcmd.cpp src/Hardware/NeuralProcessingUnit/Rockchip/Rknn/RknnCompiler.cpp src/Hardware/NeuralProcessingUnit/QuantizedOps.cpp src/Emulation/SoftFloat.cpp
+test: RknnCoreModelTest tests/RknnCoreModelTest.cpp tests/HostThreads.cpp -pthread
+test: RknnDeviceTest tests/RknnDeviceTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/NeuralProcessingUnit/QuantizedOps.cpp src/Emulation/SoftFloat.cpp -pthread
+test: RknnDevicePumpTest tests/RknnDevicePumpTest.cpp tests/KernelStubs.cpp src/Kernel/Sync.cpp @unit @driver src/Hardware/NeuralProcessingUnit/QuantizedOps.cpp src/Emulation/SoftFloat.cpp
+test: RknnRegistrationTest tests/RknnRegistrationTest.cpp tests/HostThreads.cpp @unit @driver src/Hardware/NeuralProcessingUnit/QuantizedOps.cpp src/Emulation/SoftFloat.cpp -pthread

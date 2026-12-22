@@ -72,8 +72,9 @@ uint32_t GpuPool::bind_probes(efi::SystemTable* st, const IPciBus& pci, IRegiste
       manager_.release(i);
     }
     if (n.probe) ++probes;
-    // Nothing on it keeps state that a power cut would lose (a probe reads it again), so its power may go.
-    manager_.allow_cold(i, true);
+    // Nothing on it keeps state that a power cut would lose (a probe reads it again), so its power may go. A driver unit's instance does keep
+    // state, and the pool holds a lease for it: that GPU stays as it is.
+    if (!n.unit) manager_.allow_cold(i, true);
   }
   return probes;
 }

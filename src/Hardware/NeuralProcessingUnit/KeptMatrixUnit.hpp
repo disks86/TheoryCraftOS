@@ -35,7 +35,9 @@ class KeptMatrixUnit : public SoftwareNeuralProcessingUnit {
   bool matmul_i8(ArrayView<const int8_t> a, ArrayView<const int8_t> b, ArrayView<int32_t> c, uint32_t m, uint32_t n, uint32_t k) override;
 
  protected:
-  KeptMatrixUnit(ICentralProcessingUnit& cpu, scheduling::ICPUScheduler& scheduler, allocators::IAllocator& allocator) : SoftwareNeuralProcessingUnit(cpu, scheduler), allocator_(allocator) {}
+  KeptMatrixUnit(ICentralProcessingUnit& cpu, scheduling::ICPUScheduler& scheduler, allocators::IAllocator& allocator) : SoftwareNeuralProcessingUnit(cpu, scheduler), allocator_(allocator) {
+    set_allocator(&allocator);   // (the CPU's quantized convolutions keep their copies there)
+  }
   ~KeptMatrixUnit() = default;
 
   enum class Check : uint8_t { Right, Wrong, NotDone };

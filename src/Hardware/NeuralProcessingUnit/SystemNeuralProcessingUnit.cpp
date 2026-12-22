@@ -73,6 +73,11 @@ SystemNeuralProcessingUnit::SystemNeuralProcessingUnit(const IPciBus& pci, ICent
   resting_ = active_;
 }
 
+void SystemNeuralProcessingUnit::set_allocator(allocators::IAllocator& allocator) {
+  // (resting_ is the SoftwareNeuralProcessingUnit built in storage_ by the constructor)
+  static_cast<SoftwareNeuralProcessingUnit*>(resting_)->set_allocator(&allocator);
+}
+
 namespace {
 // Maps the BARs the model's layout uses (its windows); a BAR that is missing or does not map stays empty, and the hardware layer then refuses its registers.
 void map_amd_bars(const IPciBus& pci, IRegisterMapper& mmio, PciAddress address, const AmdXdnaLayout& layout, MmioRegion (&regions)[6]) {
@@ -209,8 +214,27 @@ void SystemNeuralProcessingUnit::append_status(uint32_t status) {
   description_.append(digits);
 }
 
+bool SystemNeuralProcessingUnit::set_unit_device(INeuralProcessingUnit* unit) {
+  if (!unit) {
+    if (unit_ && active_ == unit_) active_ = resting_;
+    unit_ = nullptr;
+    return false;
+  }
+  // A started vendor device (the Intel or AMD accelerator) keeps the work.
+  if (active_ != resting_ && active_ != unit_) return false;
+  unit->set_fallback(resting_);
+  unit_ = unit;
+  active_ = unit;
+  hardware_present_ = true;
+  description_.append(", ");
+  description_.append(unit->name());
+  description_.append(unit->quantized_in_hardware() ? ": quantized convolutions on the NPU" : ": not working, computation on the CPU");
+  return true;
+}
+
 void SystemNeuralProcessingUnit::stop_devices() {
   active_ = resting_;
+  unit_ = nullptr;
   intel_accel_.reset(), intel_exec_.reset(), intel_dev_.reset();
   amd_accel_.reset(), amd_exec_.reset(), amd_dev_.reset();
 }

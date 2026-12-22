@@ -45,6 +45,9 @@ add_executable(BOOTLOONGARCH64
   src/Hardware/GraphicsProcessingUnit/FramebufferGpu.cpp
   src/Hardware/GraphicsProcessingUnit/Font8x16.cpp
   src/Hardware/GraphicsProcessingUnit/UEFI/UefiGopGpu.cpp
+  ${TCOS_DRIVER_SHARED_SOURCES}
+  ${TCOS_DRIVER_UNIT_SOURCES}
+  ${TCOS_DRIVER_UNIT_LIST_SOURCE}
   ${TCOS_JIT_PORTABLE_SOURCES}
 )
 target_include_directories(BOOTLOONGARCH64 PRIVATE src)

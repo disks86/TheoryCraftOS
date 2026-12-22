@@ -41,6 +41,10 @@ class VmwareSvgaGpu;
 class SystemGpu;
 class IPanelOutput;
 struct GpuNode;
+namespace driver {
+class DriverHost;
+class IDriverInstance;
+}  // namespace driver
 
 // Gives back what a driver built by the pool took. Set by the pool only.
 using GpuDestroyFn = void (*)(GpuNode& node, allocators::IAllocator& allocator);
@@ -53,7 +57,11 @@ struct GpuNode {
   IPanelOutput* panel = nullptr;           // the driver's built-in panel output (Multi/GpuMuxPanel.hpp), for the display mux switch; or none
   GpuDestroyFn destroy = nullptr;          // non-null for a driver the pool built (and so frees)
   bool leased_for_driver = false;          // the pool holds a power lease for the driver
-  IGpuProbe* probe = nullptr;              // for a GPU with no driver: what can be read off it (owned by the pool)
+  IGpuProbe* probe = nullptr;              // for a GPU with no driver: what can be read off it (owned by the pool, or by `unit`)
+  // The driver unit's instance for this GPU (Hardware/Driver/DriverRegistry.hpp), when a unit drives it: `gpu` and `panel` are then its display()
+  // and panel(), or `probe` its probe() when it has no display. Owned by the DriverHost; the pool keeps the GPU awake for it and frees nothing of it.
+  // Ask it for what the node has no field for (graphics_device(), shader_backend(), video_codec()).
+  driver::IDriverInstance* unit = nullptr;
 };
 
 // What GpuPool::refresh_outputs() found.
@@ -82,6 +90,14 @@ class GpuPool {
   uint32_t bind(efi::SystemTable* st, const IPciBus& pci, SystemGpu& boot, IRegisterMapper* registers = nullptr);
   // Builds drivers for the adapters that have none yet, and have a native one.
   uint32_t bind_native_drivers(efi::SystemTable* st, const IPciBus& pci, IRegisterMapper* registers = nullptr);
+  // The driver units (Hardware/Driver/DriverRegistry.hpp): bind_native_drivers() then offers every adapter that the pool's own drivers left without
+  // a driver to `host` (DriverHost::bind_pci). The host must outlive the pool's use of the instances, that is the pool itself. Set before bind().
+  void set_unit_drivers(driver::DriverHost* host) { unit_drivers_ = host; }
+  // Offers the adapters that still have neither a driver nor a unit to the driver units again (after something a unit needs has appeared: the
+  // firmware files). An adapter a unit takes loses the pool's own probe. Returns how many were bound.
+  uint32_t bind_unit_drivers();
+  // Forgets every unit instance (before the DriverHost stops them): those adapters are left without a driver, their leases given back.
+  void drop_unit_drivers();
 
   // Gives every node that has no driver a probe from `factory` (the GPU is woken for it and put back to sleep), and lets each driverless GPU
   // lose its power while it sleeps (a probe sets itself up again after a wake). `registers` maps the GPU's register BAR (nullptr: probes that
@@ -110,6 +126,8 @@ class GpuPool {
  private:
   allocators::IAllocator& allocator_;
   GpuManager manager_;
+  driver::DriverHost* unit_drivers_ = nullptr;
+  bool bind_unit_driver(uint32_t index);   // (GpuNativeDrivers.cpp)
   GpuNode nodes_[GpuTopology::kMaxAdapters];
   UniquePointer<IGpuProbe> probes_[GpuTopology::kMaxAdapters];
   uint32_t probe_wakes_[GpuTopology::kMaxAdapters] = {};   // the manager's wake count the probe last saw (a new wake: resume() it)

@@ -19,6 +19,7 @@
 // The native display drivers a GpuPool can build for a GPU that is not the boot display. Apart from GpuPool.cpp so that what needs no driver code
 // (the pool's bookkeeping) can be built and tested without every driver.
 #include <new>
+#include "Hardware/Driver/DriverRegistry.hpp"
 #include "Hardware/GraphicsProcessingUnit/AMD/AmdSecondaryGpu.hpp"
 #include "Hardware/GraphicsProcessingUnit/GpuContext.hpp"
 #include "Hardware/GraphicsProcessingUnit/Intel/IntelSecondaryGpu.hpp"
@@ -108,7 +109,7 @@ uint32_t GpuPool::bind(efi::SystemTable* st, const IPciBus& pci, SystemGpu& boot
 uint32_t GpuPool::bind_native_drivers(efi::SystemTable* st, const IPciBus& pci, IRegisterMapper* registers) {
   for (uint32_t i = 0; i < manager_.count(); ++i) {
     GpuNode& n = nodes_[i];
-    if (n.gpu) continue;
+    if (n.gpu || n.unit) continue;
     const GpuContext context{st, &pci, n.adapter.device, &allocator_, registers};
     for (const DriverRow& row : kDrivers) {
       if (!row.matches(n.adapter.device)) continue;
@@ -121,8 +122,60 @@ uint32_t GpuPool::bind_native_drivers(efi::SystemTable* st, const IPciBus& pci, 
         manager_.release(i);
       break;
     }
+    // No driver of the pool's own took it (none matched, or the one that did could not start): a driver unit may.
+    if (!n.gpu && unit_drivers_) (void)bind_unit_driver(i);
   }
   return driver_count();
+}
+
+bool GpuPool::bind_unit_driver(uint32_t index) {
+  GpuNode& n = nodes_[index];
+  // Asked first without touching the GPU: most adapters have no unit, and one that sleeps is not woken for nothing.
+  if (!unit_drivers_->registry().match_pci(n.adapter.device)) return false;
+  if (!manager_.acquire(index)) return false;
+  driver::IDriverInstance* instance = unit_drivers_->bind_pci(n.adapter.device);
+  if (!instance) {
+    manager_.release(index);
+    return false;
+  }
+  {
+    // A probe of the pool's own (bound while the unit could not start yet) gives way; the unit keeps state a power cut would lose.
+    kernel::ScopedMutex g(probe_lock_);
+    probes_[index] = UniquePointer<IGpuProbe>();
+    n.probe = nullptr;
+  }
+  manager_.allow_cold(index, false);
+  // The instance has started the device, with or without a display: the lease stays until the unit is dropped.
+  n.unit = instance;
+  n.leased_for_driver = true;
+  n.gpu = instance->display();
+  n.panel = instance->panel();
+  if (!n.gpu) n.probe = instance->probe();   // (not in probes_: the pool neither frees nor replaces it)
+  return true;
+}
+
+uint32_t GpuPool::bind_unit_drivers() {
+  uint32_t bound = 0;
+  if (!unit_drivers_) return 0;
+  for (uint32_t i = 0; i < manager_.count(); ++i) {
+    const GpuNode& n = nodes_[i];
+    if (!n.gpu && !n.unit) bound += bind_unit_driver(i);
+  }
+  return bound;
+}
+
+void GpuPool::drop_unit_drivers() {
+  for (uint32_t i = 0; i < manager_.count(); ++i) {
+    GpuNode& n = nodes_[i];
+    if (!n.unit) continue;
+    n.unit = nullptr;
+    n.gpu = nullptr;
+    n.panel = nullptr;
+    n.probe = nullptr;
+    if (n.leased_for_driver) manager_.release(i);
+    n.leased_for_driver = false;
+  }
+  unit_drivers_ = nullptr;
 }
 
 }  // namespace hardware

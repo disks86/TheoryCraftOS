@@ -1,0 +1,7 @@
+# The driver units built into the kernel and run by the host tests: one unit folder per line, relative to the repository.
+#
+# This is the only shared file a new unit touches, and only the integrator edits it (scripts/driver-unit-integrate.sh <unit> --apply).
+# Everything else comes from the unit's own manifest, <unit folder>/Driver.unit: its sources (added to the kernel images its `arch`
+# line names), its registration function (called from the generated register_all_units()) and its host tests (run by
+# tests/run_host_tests.sh). A unit is listed after the units it needs. See docs/Hardware/DriverArchitecture.md.
+src/Hardware/NeuralProcessingUnit/Rockchip/Rknn

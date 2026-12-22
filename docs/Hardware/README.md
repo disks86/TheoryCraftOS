@@ -145,3 +145,5 @@ Every device document uses these sections, in this order, leaving out only those
 ## Index
 
 See [Index.md](Index.md).
+
+Drivers are written from these documents as described in [DriverArchitecture.md](DriverArchitecture.md).

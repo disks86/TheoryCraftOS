@@ -82,6 +82,9 @@ add_executable(BOOTAA64
   src/Hardware/GraphicsProcessingUnit/Broadcom/V3dGpuMemory.cpp
   src/Hardware/GraphicsProcessingUnit/Broadcom/V3dSelfTest.cpp
   src/Hardware/VideoCodec/Broadcom/RpiHevcBlock.cpp
+  ${TCOS_DRIVER_SHARED_SOURCES}
+  ${TCOS_DRIVER_UNIT_SOURCES}
+  ${TCOS_DRIVER_UNIT_LIST_SOURCE}
   ${TCOS_JIT_PORTABLE_SOURCES}
 )
 target_include_directories(BOOTAA64 PRIVATE src)
