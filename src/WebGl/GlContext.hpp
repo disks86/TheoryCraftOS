@@ -548,6 +548,9 @@ struct ProgramObj {
   const char* accel_why = nullptr;   // why the shaders cannot run on the accelerator (a static string), when they cannot
   uint32_t accel_patch_vertices = 0; // with tessellation: the GL_PATCH_VERTICES the translation was made for (another one translates again)
   bool accel_clip = false;           // the translation puts out clip distances (made again with them when clip planes are first enabled for the program)
+  bool accel_alpha = false;          // the translation was made with the alpha test on
+  uint32_t accel_alpha_func = 0x0207;
+  int32_t accel_alpha_row = -1;
   // The CONST rows of a device draw (GlContext::hw_draw_inner), kept from draw to draw: the same lanes are written each time, the others stay zero. Most of a
   // program's constants are floats taken as they are from a stage's uniform words, in rows and words that follow each other (a matrix, an array, the uniforms
   // in the order they were declared): each such stretch is one copy (`single` < 0: `words` words from `slot` of the stage's words to byte `at` of the rows).
@@ -568,6 +571,9 @@ struct ProgramObj {
     accel_tried = false;
     accel_patch_vertices = 0;
     accel_clip = false;
+    accel_alpha = false;
+    accel_alpha_func = 0x0207;
+    accel_alpha_row = -1;
     tgsi.reset();
   }
 };
@@ -673,6 +679,7 @@ struct DesktopState {
   float point_size = 1;
   float point_min = 0, point_max = 64;
   float point_atten[3] = {1, 0, 0};
+  uint32_t point_origin = 0x8CA2;      // GL_POINT_SPRITE_COORD_ORIGIN: GL_UPPER_LEFT or GL_LOWER_LEFT (0x8CA1)
   bool draw_front_and_back = false;    // the default framebuffer: GL_FRONT_AND_BACK
   Image* front_also = nullptr;         // where the second copy goes
   uint32_t clip_mask = 0;              // glEnable(GL_CLIP_PLANEi) / GL_CLIP_DISTANCEi

@@ -116,6 +116,8 @@ constexpr uint8_t kTgsiSamplerParams = 7;
 constexpr uint8_t kTgsiPatchLevels = 5;
 // ... and of the user clip planes (glClipPlane, eye space) a program with clip distances compares its gl_ClipVertex or gl_Position with: slot 4 i is plane i.
 constexpr uint8_t kTgsiClipPlanes = 6;
+// ... and of the alpha test's reference value (glAlphaFunc): slot 0.
+constexpr uint8_t kTgsiAlphaRef = 8;
 
 // The stages of a desktop GL program between its vertex and fragment shaders (nullptr: not there), and the patch size its draws use (GL_PATCH_VERTICES: what the
 // control stage takes, or the evaluation stage without one).
@@ -127,6 +129,9 @@ struct TgsiStages {
   // The last stage before the rasterizer puts out eight clip distances (CLIPDIST[0], CLIPDIST[1]), as the CPU path has them: its gl_ClipDistance, or the user planes
   // against its gl_ClipVertex, or (compatibility) its gl_Position; +1 (inside) when it has none of them.
   bool clip = false;
+  // The alpha test (glAlphaFunc's function and reference, when GL_ALPHA_TEST is on): the fragment shader kills fragments whose alpha fails (kTgsiAlphaRef row).
+  bool alpha_test = false;
+  uint32_t alpha_func = 0x0207;   // GL_ALWAYS
   // The fragment shader's colour outputs by draw buffer (ProgramObj::outputs). Empty: its first colour output is draw buffer 0 and the others are not written.
   ArrayView<const TgsiOutput> outputs;
 };
@@ -146,6 +151,9 @@ struct TgsiProgram {
   uint32_t fail_line = 0;
   uint8_t fail_stage = 0xFF;
   uint32_t color_outputs = 1;     // the fragment shader's colour outputs: OUT[0 .. color_outputs - 1] are COLOR[0 ..] (draw buffers 0 ..); gl_FragDepth comes after them
+  uint32_t point_size_reg = 0xFFFFFFFFu;   // the last stage's gl_PointSize output register (0xFFFFFFFF: none)
+  int32_t point_coord_in = -1;    // a fragment shader's gl_PointCoord input (PCOORD)
+  int32_t prim_id_in = -1;        // a fragment shader's gl_PrimitiveID input (PRIM_ID)
   // What the device must know of the other stages, as graphics::GeometryPrimitive, GeometryTopology, TessDomain, TessPartitioning and TessOutput numbers.
   uint8_t gs_input = 2, gs_output = 2;
   uint32_t gs_max_vertices = 0, gs_invocations = 1;

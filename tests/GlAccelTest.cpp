@@ -2352,6 +2352,152 @@ static void test_device_compressed_textures() {
   CHECK(a.live == 0);
 }
 
+// The newly supported GPU draw states: alpha test, logic ops, point sizes and sprites, flat first vertex, fragment gl_PrimitiveID, wide lines and multisampled framebuffer objects.
+// Each runs on the TGSI reference device and on the CPU rasterizer and must give the same picture.
+static void test_device_draw_states() {
+  TestAllocator a;
+  auto compare = [&](const char* name, auto&& setup) {
+    uint8_t cpu[32 * 32 * 4] = {}, gpu[32 * 32 * 4] = {};
+    for (int device = 1; device >= 0; --device) {
+      TgsiAccel ref;
+      set_accelerator(device ? &ref : nullptr);
+      {
+        GlContext gl(a, true, 32, 32, noaa());
+        gl.desktop.active = true;
+        gl.clear_color(0, 0, 0, 1);
+        gl.clear(0x4000 | 0x100);
+        setup(gl, device);
+        uint8_t* dst = device ? gpu : cpu;
+        gl.read_pixels(0, 0, 32, 32, 0x1908, 0x1401, ByteView(dst, sizeof cpu));
+        if (device) {
+          if (gl.hardware_stats().gpu_draws == 0 || gl.hardware_stats().last_refusal)
+            printf("%s: device refused (%s)\n", name, gl.hardware_stats().last_refusal ? gl.hardware_stats().last_refusal : "-");
+          CHECK(gl.hardware_stats().gpu_draws >= 1);
+          CHECK(ref.refused == 0);
+        }
+        CHECK(gl.get_error() == 0);
+      }
+      set_accelerator(nullptr);
+    }
+    if (memcmp(cpu, gpu, sizeof cpu) != 0) {
+      printf("%s: CPU and device differ\n", name);
+      ++g_failed;
+    }
+  };
+  const auto bind = [&](GlContext& gl, uint32_t p, const char* names[], const int sizes[], const uint32_t offsets[], uint32_t stride, const float* verts, size_t bytes) {
+    const uint32_t buf = gl.create_buffer();
+    gl.bind_buffer(0x8892, buf);
+    gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(verts), bytes), 0, 0x88E4);
+    for (int i = 0; names[i]; ++i) {
+      const int32_t l = gl.get_attrib_location(p, StringView(names[i]));
+      if (l < 0) continue;
+      gl.enable_vertex_attrib(static_cast<uint32_t>(l), true);
+      gl.vertex_attrib_pointer(static_cast<uint32_t>(l), sizes[i], 0x1406, false, stride, offsets[i], false);
+    }
+  };
+  static const char* kVsCol = "#version 150\nin vec2 pos; in vec4 col; out vec4 c; void main(){ c = col; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+  static const char* kFsCol = "#version 150\nin vec4 c; out vec4 o; void main(){ o = c; }\n";
+  static const char* kQuad[] = {"pos", "col", nullptr};
+  static const int kQuadSizes[] = {2, 4};
+  static const uint32_t kQuadOff[] = {0, 8};
+  compare("alpha test", [&](GlContext& gl, int) {
+    const uint32_t p = make_program(gl, kVsCol, kFsCol);
+    gl.use_program(p);
+    const float v[] = {-1, -1, 1, 0, 0, 0.2f,  1, -1, 1, 0, 0, 0.8f,  1, 1, 1, 0, 0, 0.8f,
+                       -1, -1, 1, 0, 0, 0.2f,  1, 1, 1, 0, 0, 0.8f, -1, 1, 1, 0, 0, 0.2f};
+    bind(gl, p, kQuad, kQuadSizes, kQuadOff, 24, v, sizeof v);
+    gl.desktop.alpha_test = true;
+    gl.desktop.alpha_func = 0x0204;   // GL_GREATER
+    gl.desktop.alpha_ref = 0.5f;
+    gl.draw_arrays(4, 0, 6, 1);
+  });
+  compare("logic op", [&](GlContext& gl, int) {
+    const uint32_t p = make_program(gl, kVsCol, kFsCol);
+    gl.use_program(p);
+    const float v[] = {-1, -1, 0.5f, 0.25f, 0.75f, 1,  1, -1, 0.5f, 0.25f, 0.75f, 1,  1, 1, 0.5f, 0.25f, 0.75f, 1,
+                       -1, -1, 0.5f, 0.25f, 0.75f, 1,  1, 1, 0.5f, 0.25f, 0.75f, 1, -1, 1, 0.5f, 0.25f, 0.75f, 1};
+    bind(gl, p, kQuad, kQuadSizes, kQuadOff, 24, v, sizeof v);
+    gl.clear_color(0.1f, 0.2f, 0.3f, 1.0f);
+    gl.clear(0x4000);
+    gl.desktop.logic_op = true;
+    gl.desktop.logic_mode = 0x1506;   // GL_XOR
+    gl.draw_arrays(4, 0, 6, 1);
+  });
+  compare("point size and point sprite", [&](GlContext& gl, int) {
+    static const char* kVs = "#version 150\nin vec2 pos; void main(){ gl_Position = vec4(pos, 0.0, 1.0); gl_PointSize = 4.0; }\n";
+    static const char* kFs = "#version 150\nout vec4 o; void main(){ o = vec4(gl_PointCoord, 0.5, 1.0); }\n";
+    const uint32_t p = make_program(gl, kVs, kFs);
+    gl.use_program(p);
+    const float v[] = {0, 0};
+    static const char* names[] = {"pos", nullptr};
+    static const int sizes[] = {2};
+    static const uint32_t offs[] = {0};
+    bind(gl, p, names, sizes, offs, 8, v, sizeof v);
+    gl.desktop.point_size_from_program = true;
+    gl.desktop.point_sprite = true;
+    gl.desktop.point_max = 64.0f;
+    gl.draw_arrays(0, 0, 1, 1);
+  });
+  compare("flat first vertex", [&](GlContext& gl, int) {
+    static const char* kVs = "#version 150\nin vec2 pos; in vec4 col; flat out vec4 c; void main(){ c = col; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    static const char* kFs = "#version 150\nflat in vec4 c; out vec4 o; void main(){ o = c; }\n";
+    const uint32_t p = make_program(gl, kVs, kFs);
+    gl.use_program(p);
+    const float v[] = {-1, -1, 1, 0, 0, 1,  1, -1, 0, 1, 0, 1,  0, 1, 0, 0, 1, 1};
+    bind(gl, p, kQuad, kQuadSizes, kQuadOff, 24, v, sizeof v);
+    gl.desktop.first_vertex_convention = true;
+    gl.draw_arrays(4, 0, 3, 1);
+  });
+  compare("fragment primitive id", [&](GlContext& gl, int) {
+    static const char* kVs = "#version 150\nin vec2 pos; void main(){ gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    static const char* kFs = "#version 150\nout vec4 o; void main(){ o = vec4(float(gl_PrimitiveID) * 0.25, 0.5, 0.25, 1.0); }\n";
+    const uint32_t p = make_program(gl, kVs, kFs);
+    gl.use_program(p);
+    const float v[] = {-1, -1, 1, -1, 1, 1,  -1, -1, 1, 1, -1, 1};
+    static const char* names[] = {"pos", nullptr};
+    static const int sizes[] = {2};
+    static const uint32_t offs[] = {0};
+    bind(gl, p, names, sizes, offs, 8, v, sizeof v);
+    gl.draw_arrays(4, 0, 6, 1);
+  });
+  compare("wide lines", [&](GlContext& gl, int) {
+    const uint32_t p = make_program(gl, kVsCol, kFsCol);
+    gl.use_program(p);
+    const float v[] = {-0.5f, -0.5f, 1, 1, 0, 1,  0.5f, 0.5f, 1, 1, 0, 1};
+    bind(gl, p, kQuad, kQuadSizes, kQuadOff, 24, v, sizeof v);
+    gl.line_width(1.4f);
+    gl.draw_arrays(1, 0, 2, 1);
+  });
+  compare("multisampled framebuffer object", [&](GlContext& gl, int) {
+    static const char* kVs = "#version 150\nin vec2 pos; in vec4 col; out vec4 c; void main(){ c = col; gl_Position = vec4(pos, 0.0, 1.0); }\n";
+    static const char* kFs = "#version 150\nin vec4 c; out vec4 o; void main(){ o = c; }\n";
+    const uint32_t p = make_program(gl, kVs, kFs);
+    gl.use_program(p);
+    const uint32_t rb = gl.create_renderbuffer();
+    gl.bind_renderbuffer(rb);
+    gl.renderbuffer_storage(0x8058, 32, 32, 4);
+    const uint32_t drb = gl.create_renderbuffer();
+    gl.bind_renderbuffer(drb);
+    gl.renderbuffer_storage(0x88F0, 32, 32, 4);
+    const uint32_t fb = gl.create_framebuffer();
+    gl.bind_framebuffer(0x8D40, fb);
+    gl.framebuffer_renderbuffer(0x8D40, 0x8CE0, rb);
+    gl.framebuffer_renderbuffer(0x8D40, 0x8D00, drb);
+    gl.framebuffer_renderbuffer(0x8D40, 0x8D20, drb);
+    CHECK(gl.check_framebuffer_status(0x8D40) == 0x8CD5);
+    gl.clear_color(0, 0, 1, 1);
+    gl.clear(0x4000 | 0x100);
+    const float v[] = {-1, -1, 1, 0, 0, 1,  1, -1, 0, 1, 0, 1,  1, 1, 0, 0, 1, 1,
+                       -1, -1, 1, 0, 0, 1,  1, 1, 0, 0, 1, 1, -1, 1, 1, 1, 0, 1};
+    bind(gl, p, kQuad, kQuadSizes, kQuadOff, 24, v, sizeof v);
+    gl.viewport(0, 0, 32, 32);
+    gl.draw_arrays(4, 0, 6, 1);
+    gl.bind_framebuffer(0x8D40, 0);
+    gl.blit_framebuffer(0, 0, 32, 32, 0, 0, 32, 32, 0x4000, 0x2600);
+  });
+  CHECK(a.live == 0);
+}
+
 int main() {
   test_translate_overloads();
   test_bound_fragment_outputs();
@@ -2394,6 +2540,7 @@ int main() {
   test_webgpu_uniforms();
   test_webgpu_texture();
   test_webgpu_refusals();
+  test_device_draw_states();
   if (g_failed) { printf("%d checks failed\n", g_failed); return 1; }
   printf("gl accel tests passed\n");
   return 0;

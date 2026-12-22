@@ -614,7 +614,7 @@ class Gen {
   bool continue_stmt();
   bool convert(const Val& in, uint8_t num, Val* out);
   bool atan2_of(const Val& y, const Val& x, Val* out);
-  bool frag_input(bool face, Val* out);
+  bool frag_input(int32_t builtin, Val* out);
   // what a statement may do that the statements after it must know of: return (from the function it is in) or continue (the loop it is in)
   static constexpr uint32_t kExitReturn = 1, kExitContinue = 2;
   uint32_t exits(int32_t id, bool in_loop) const;
@@ -652,6 +652,8 @@ class Gen {
  public:
   // after run(): what the assembler declares beyond the shader's own registers
   int32_t position_in = -1, face_in = -1;   // a fragment shader's gl_FragCoord / gl_FrontFacing inputs
+  int32_t point_coord_in = -1, prim_id_in = -1;   // a fragment shader's gl_PointCoord / gl_PrimitiveID inputs
+  uint32_t point_size_out = 0xFFFFFFFFu;     // a stage's gl_PointSize output register (after the varyings and clip distances)
   int32_t primitive_in = -1;                 // a geometry shader's gl_PrimitiveIDIn input
   bool clip_out = false;                     // the stage writes CLIPDIST[0], CLIPDIST[1] after its varyings
   bool depth_out = false;                    // a fragment shader writes gl_FragDepth (OUT[color_outs], POSITION: its z)
@@ -686,6 +688,7 @@ class Gen {
   };
   List<StageVar> stage_vars_;
   int32_t clip_row_ = -1;        // the user clip planes' first CONST row (write_clip_distances)
+  int32_t alpha_row_ = -1;       // the alpha test reference's CONST row (fragment epilogue)
   int32_t invocation_gi_ = -1;   // a control stage's gl_InvocationID (always in a variable: its outputs are written by it)
   bool barrier_seen_ = false;    // a control stage has reached barrier()
   uint32_t ntemp_ = 0;
@@ -1121,10 +1124,23 @@ bool Gen::attribute_at(uint32_t key, uint32_t comps, uint32_t* index) {
 
 // gl_FragCoord (TGSI's POSITION: the device's pixel centres, which are GL's window coordinates as the device keeps GL's rows in order, and 1/w) and gl_FrontFacing
 // (FACE, +1 for the triangles the pipeline calls front-facing, which are GL's), declared after the varyings.
-bool Gen::frag_input(bool face, Val* out) {
-  int32_t& idx = face ? face_in : position_in;
-  if (idx < 0) idx = static_cast<int32_t>((entry_ >= 0 ? sh_.var_count : (in_ ? in_->registers : 0)) + (position_in >= 0 || face_in >= 0 ? 1 : 0));
-  if (!face) {
+bool Gen::frag_input(int32_t builtin, Val* out) {
+  int32_t& idx = builtin == kBvFrontFacing ? face_in : (builtin == kBvPointCoord ? point_coord_in : position_in);
+  if (idx < 0) {
+    uint32_t n = 0;
+    if (position_in >= 0) ++n;
+    if (face_in >= 0) ++n;
+    if (point_coord_in >= 0) ++n;
+    if (prim_id_in >= 0) ++n;
+    idx = static_cast<int32_t>((entry_ >= 0 ? sh_.var_count : (in_ ? in_->registers : 0)) + n);
+  }
+  if (builtin == kBvPointCoord) {
+    *out = Val();
+    out->rows = 2;
+    out->c[0] = filled('I', static_cast<uint16_t>(idx), 2);
+    return true;
+  }
+  if (builtin == kBvFragCoord) {
     *out = Val();
     out->rows = 4;
     out->c[0] = filled('I', static_cast<uint16_t>(idx), 4);
@@ -1244,7 +1260,25 @@ bool Gen::global_val(uint64_t gi, Val* out) {
     case GlobalKind::Builtin:
     case GlobalKind::Out:
     case GlobalKind::Private: {
-      if (g.kind == GlobalKind::Builtin && fs_ && (g.builtin == kBvFragCoord || g.builtin == kBvFrontFacing)) return frag_input(g.builtin == kBvFrontFacing, out);
+      if (g.kind == GlobalKind::Builtin && fs_ && (g.builtin == kBvFragCoord || g.builtin == kBvFrontFacing || g.builtin == kBvPointCoord)) return frag_input(g.builtin, out);
+      if (fs_ && g.kind == GlobalKind::Private && g.is_read_only && g.name.view().equals("gl_PrimitiveID")) {
+        if (prim_id_in < 0) {
+          uint32_t n = 0;
+          if (position_in >= 0) ++n;
+          if (face_in >= 0) ++n;
+          if (point_coord_in >= 0) ++n;
+          prim_id_in = static_cast<int32_t>((entry_ >= 0 ? sh_.var_count : (in_ ? in_->registers : 0)) + n);
+        }
+        uint16_t t;
+        if (!new_temp(&t)) return false;
+        const Oper in = filled('I', static_cast<uint16_t>(prim_id_in), 1);
+        inst("I2F", t, "x", &in);
+        *out = Val();
+        out->rows = 1;
+        out->c[0] = filled('T', t, 1);
+        out->num = kNumInt;
+        return true;
+      }
       if (g.kind == GlobalKind::Builtin && vs_ && g.builtin == kBvVertexIndex) {      // gl_VertexID: an attribute the context fills with each vertex's number
         uint32_t k;
         if (!attribute_at(kTgsiVertexId, 1, &k)) return false;
@@ -4307,6 +4341,52 @@ bool Gen::run() {
     out_mov(highest, "z", component(filled('T', v.temp[0], 1), 0));
     depth_out = true;
   }
+  // The alpha test (compatibility): discard the fragment when its alpha fails glAlphaFunc (compare with the reference row kTgsiAlphaRef).
+  if (sh_.stages.alpha_test) {
+    const ColorOut* c0 = nullptr;
+    for (uint32_t k = 0; k < ncolors; ++k)
+      if (colors[k].location == 0) c0 = &colors[k];
+    if (c0 && alpha_row_ < 0) {
+      if (sh_.out->const_rows >= sh_.limits.const_rows) [[unlikely]] return fail("too many uniforms");
+      alpha_row_ = static_cast<int32_t>(sh_.out->const_rows);
+      ++sh_.out->const_rows;
+      if (!sh_.out->constants.push_back(TgsiConstant{kTgsiAlphaRef, static_cast<uint16_t>(alpha_row_), 1, 0})) [[unlikely]] return fail("out of memory");
+    }
+    if (c0) {
+      uint16_t t;
+      Oper one, minusone;
+      if (!new_temp(&t) || !scalar_imm(1.0f, &one) || !scalar_imm(-1.0f, &minusone)) return false;
+      const Oper a = component(filled('T', c0->temp, 4), 3);
+      const Oper ref = component(filled('C', static_cast<uint16_t>(alpha_row_), 1), 0);
+      // pass (1 or 0) by the GL comparison function: GL_NEVER 0x0200 .. GL_ALWAYS 0x0207
+      const uint32_t f = sh_.stages.alpha_func & 7;
+      if (f == 0) {      // GL_NEVER (0x0200)
+        inst("MOV", t, "x", &zero);
+      } else if (f == 7) {      // GL_ALWAYS (0x0207)
+        inst("MOV", t, "x", &one);
+      } else if (f == 1) {      // GL_LESS (0x0201): a < ref
+        inst("SLT", t, "x", &a, &ref);
+      } else if (f == 2) {      // GL_EQUAL (0x0202)
+        inst("SEQ", t, "x", &a, &ref);
+      } else if (f == 3) {      // GL_LEQUAL (0x0203): ref >= a
+        inst("SGE", t, "x", &ref, &a);
+      } else if (f == 4) {      // GL_GREATER (0x0204): ref < a
+        inst("SLT", t, "x", &ref, &a);
+      } else if (f == 5) {      // GL_NOTEQUAL (0x0205)
+        inst("SNE", t, "x", &a, &ref);
+      } else {      // GL_GEQUAL (0x0206): a >= ref
+        inst("SGE", t, "x", &a, &ref);
+      }
+      // fail = pass - 1 (0 keeps, -1 kills): KILL_IF kills when any lane is negative
+      const Oper p = component(filled('T', t, 1), 0);
+      inst("ADD", t, "x", &p, &minusone);
+      begin_inst("KILL_IF");
+      body.append(" TEMP[");
+      body.append_uint(t);
+      body.append("].xxxx");
+      end_inst();
+    }
+  }
   return true;
 }
 
@@ -4669,6 +4749,16 @@ bool Gen::write_vertex_outputs() {
       out_mov(1 + sp.reg, mask_at(sp.chan, cols[k].rows), unwritten ? zero : to_channel(filled('T', cols[k].temp, cols[k].rows), sp.chan), l.saturate);
     }
   }
+  // gl_PointSize: PSIZE after the varyings and clip distances (the device's PointState uses it when the shader writes it)
+  const int32_t psi = m_.find_builtin_global(kBvPointSize);
+  if (psi >= 0 && m_.globals[static_cast<uint64_t>(psi)]->referenced) {
+    Var v;
+    if (!global_var(static_cast<uint64_t>(psi), &v) || v.count || v.is_struct) [[unlikely]] return fail("a point size output the device cannot take");
+    const uint32_t reg = 1 + out_->registers + (last_ && sh_.stages.clip ? 2 : 0);
+    if (reg >= 32) [[unlikely]] return fail("too many outputs");
+    point_size_out = reg;
+    out_mov(reg, "x", component(filled('T', v.temp[0], 1), 0));
+  }
   return true;
 }
 
@@ -4947,6 +5037,7 @@ void stage_header(String& out, const Gen& g, const Shared& sh) {
   for (uint32_t i = 0; i < out_regs; ++i) put_decl(out, "OUT", control, 1 + i, "GENERIC", static_cast<int32_t>(i));
   if (g.clip_out)
     for (uint32_t i = 0; i < 2; ++i) put_decl(out, "OUT", false, 1 + out_regs + i, "CLIPDIST", static_cast<int32_t>(i));
+  if (g.point_size_out != 0xFFFFFFFFu) put_decl(out, "OUT", false, g.point_size_out, "PSIZE");
   if (control && ob) {
     for (uint32_t i = 0; i < ob->patch_registers; ++i) put_decl(out, "OUT", false, 1 + out_regs + i, "PATCH", static_cast<int32_t>(i));
     put_decl(out, "OUT", false, 1 + out_regs + ob->patch_registers, "TESSOUTER");
@@ -4982,6 +5073,16 @@ bool assemble(String& out, const Gen& g, const Shared& sh, uint32_t attributes, 
       out.append_uint(static_cast<uint32_t>(g.face_in));
       out.append("], FACE, CONSTANT\n");
     }
+    if (g.point_coord_in >= 0) {
+      out.append("DCL IN[");
+      out.append_uint(static_cast<uint32_t>(g.point_coord_in));
+      out.append("], PCOORD, LINEAR\n");
+    }
+    if (g.prim_id_in >= 0) {
+      out.append("DCL IN[");
+      out.append_uint(static_cast<uint32_t>(g.prim_id_in));
+      out.append("], PRIM_ID, CONSTANT\n");
+    }
     for (uint32_t k = 0; k < g.color_outs; ++k) {
       out.append("DCL OUT[");
       out.append_uint(k);
@@ -5015,6 +5116,7 @@ bool assemble(String& out, const Gen& g, const Shared& sh, uint32_t attributes, 
     }
     if (g.clip_out)
       for (uint32_t i = 0; i < 2; ++i) put_decl(out, "OUT", false, 1 + varyings + i, "CLIPDIST", static_cast<int32_t>(i));
+    if (g.point_size_out != 0xFFFFFFFFu) put_decl(out, "OUT", false, g.point_size_out, "PSIZE");
   }
   for (uint32_t i = 0; i < g.nsv; ++i) {
     out.append("DCL SV[");
@@ -5405,6 +5507,12 @@ bool translate_program_to_tgsi(allocators::IAllocator& a, const Module& vs, cons
     }
   }
   for (uint32_t i = 0; ok && i < n; ++i) ok = gens[i]->run();
+  if (ok) {
+    for (uint32_t i = 0; i + 1 < n; ++i)
+      if (gens[i]->point_size_out != 0xFFFFFFFFu) out->point_size_reg = gens[i]->point_size_out;
+    out->point_coord_in = gens[n - 1]->point_coord_in;
+    out->prim_id_in = gens[n - 1]->prim_id_in;
+  }
   if (ok && out->attributes.count() == 0 && !out->attributes.push_back(TgsiAttribute{kTgsiNoAttribute, 4})) {      // (a placeholder: see kTgsiNoAttribute)
     ok = false;
     sh.why = "out of memory";

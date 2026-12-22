@@ -123,7 +123,7 @@ AccelImage* GlContext::hw_image(Image& im, AccelFormat format, const char** why)
   im.hw.reset();
   // (several layers: a depth array - a cascade's shadow maps -, where the device draws into a layer of one and samples it: AccelLimits::layered_depth)
   const bool layers = im.d > 1 && im.ss == 1 && format == AccelFormat::Depth && acc->limits().layered_depth;
-  if ((im.d != 1 && !layers) || im.ss != 1) {
+  if (im.d != 1 && !layers) {
     *why = "a layered or multisampled image";
     return nullptr;
   }
@@ -311,7 +311,6 @@ bool GlContext::hw_fbo_clear(uint32_t mask, const Target& t) {
   IAccelerator* acc = hw_accelerator();
   if (!acc || acc->limits().image_colors == 0) return false;
   // (why the CPU clears - its images come back from the device for it - is counted with the draws' reasons)
-  if (t.ss != 1) return hw_stats_.note("a clear of a multisampled framebuffer object (on the CPU)"), false;
   if (t.layered) return hw_stats_.note("a clear of every layer of a layered framebuffer object (on the CPU)"), false;
   const char* why = nullptr;
   const bool color = (mask & 0x4000) != 0;
@@ -1014,7 +1013,7 @@ bool GlContext::hw_plan_constants(ProgramObj& p) {
     if (c.row >= t.const_rows) continue;
     ProgramObj::HwConstRun run;
     run.single = static_cast<int32_t>(k);
-    if (c.stage != kTgsiClipPlanes && c.stage != kTgsiPatchLevels) {
+    if (c.stage != kTgsiClipPlanes && c.stage != kTgsiPatchLevels && c.stage != kTgsiAlphaRef) {
       if (c.stage >= 5 || (c.stage >= 2 && !p.extra[c.stage - 2])) continue;      // (rows the draw writes itself - a sampler's -, or of a stage the program has not)
       const List<uint32_t>& shared = c.stage == 0 ? p.vs_shared : (c.stage == 1 ? p.fs_shared : p.extra[c.stage - 2]->shared);
       const uint32_t comps = c.comps < 4 ? c.comps : 4u;
@@ -1398,7 +1397,9 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc) {
   // (a program with tessellation stages is translated for one patch size: the control stage's input, or the evaluation stage's without one)
   const bool tess = p.extra[kStageTessEval] != nullptr;
   const bool clip = desktop.active && desktop.clip_mask != 0;
-  if (p.accel_tried && ((tess && p.accel_patch_vertices != desktop.patch_vertices) || (clip && !p.accel_clip))) {
+  const bool alpha = desktop.active && desktop.alpha_test;
+  if (p.accel_tried && ((tess && p.accel_patch_vertices != desktop.patch_vertices) || (clip && !p.accel_clip) || p.accel_alpha != alpha ||
+                         (alpha && p.accel_alpha_func != desktop.alpha_func))) {
     const char* why = p.accel_why;
     p.release_accel();
     p.accel_why = why;
@@ -1408,12 +1409,14 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc) {
   p.accel = &acc;
   p.accel_patch_vertices = desktop.patch_vertices;
   p.accel_clip = clip;
+  p.accel_alpha = alpha;
+  p.accel_alpha_func = desktop.alpha_func;
   if (!p.vsm || !p.fsm) return false;
   List<TgsiLink> links(a_);
   for (const VaryingLink& l : p.links) {
     // (a clamped colour is saturated in the shader: built with clamping on, see hw_draw)
     TgsiLink tl{l.vs_slot, l.fs_slot, l.count, l.clamp};
-    tl.flat = l.flat;
+    tl.flat = l.flat || (desktop.active && desktop.flat_shade && l.var_offset >= desktop.flat_first && l.var_offset < desktop.flat_first + desktop.flat_count);
     if (!links.push_back(tl)) [[unlikely]] return false;
   }
   UniquePointer<TgsiProgram> t = UniquePointer<TgsiProgram>::make(a_, a_);
@@ -1438,6 +1441,8 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc) {
   stages.tes = tess ? p.extra[kStageTessEval]->module.get() : nullptr;
   stages.patch_vertices = desktop.patch_vertices;
   stages.clip = clip;
+  stages.alpha_test = alpha;
+  stages.alpha_func = desktop.alpha_func;
   if ((stages.gs && !al.geometry) || (stages.tes && !al.tessellation)) {
     p.accel_why = "geometry or tessellation shaders on a device without them";
     if (acc.ensure_fallback(p.accel_why)) {
@@ -1490,6 +1495,9 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc) {
   as.tess_output = t->tess_output;
   p.accel_program = acc.create_program_stages(t->vs.c_str(), t->fs.c_str(), static_cast<uint32_t>(t->attributes.count()), t->varyings, static_cast<uint32_t>(t->samplers.count()), as);
   if (p.accel_program) {
+    p.accel_alpha_row = -1;
+    for (uint64_t k = 0; k < t->constants.count(); ++k)
+      if (t->constants[k].stage == kTgsiAlphaRef) p.accel_alpha_row = t->constants[k].row;
     p.tgsi = static_cast<UniquePointer<TgsiProgram>&&>(t);
     p.hw_const_planned = false;      // (the rows of the translation before)
     p.accel_why = nullptr;
@@ -1705,7 +1713,6 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     return no("not one default colour buffer");
   if (fbo) {
     if (acc->limits().image_colors == 0) return no("framebuffer objects on a device without images");
-    if (target.ss != 1) return no("a multisampled framebuffer object");
     if (target.layered) return no("a layered framebuffer object");
   }
   if (instances < 1) return no("instancing");
@@ -1719,12 +1726,18 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   else if (tes) raster = tes->module->tes_point_mode ? 0 : (tes->module->tes_mode == 0x8E7A ? 1 : 4);
   const bool lines = raster >= 1 && raster <= 3, points = raster == 0;
   if ((lines || points) && !limits.lines) return no("points or lines");
-  if (lines && (line_width_ > 1.0f || (desktop.active && desktop.line_stipple))) return no("wide or stippled lines");
-  if (points) {      // (one pixel: a size the program or the state sets is the CPU's)
+  if (lines && desktop.active && desktop.line_stipple) return no("wide or stippled lines");
+  if (lines && line_width_ > 1.0f && !limits.line_modes) return no("wide or stippled lines");
+  bool writes_psize = false, point_coord_used = false;
+  if (points) {
     const shader::Module& last = p.last_module();
     const int32_t ps = last.find_builtin_global(shader::kBvPointSize);
-    if (ps >= 0 && last.globals[static_cast<uint64_t>(ps)]->referenced) return no("a point size");
-    if (desktop.active && (desktop.point_size != 1.0f || desktop.point_sprite || desktop.point_atten[1] != 0 || desktop.point_atten[2] != 0)) return no("a point size");
+    writes_psize = ps >= 0 && last.globals[static_cast<uint64_t>(ps)]->referenced;
+    const int32_t pc = p.fsm->find_builtin_global(shader::kBvPointCoord);
+    point_coord_used = pc >= 0 && p.fsm->globals[static_cast<uint64_t>(pc)]->referenced;
+    if ((writes_psize || point_coord_used) && !limits.point_size) return no("a point size");
+    if (desktop.active && (desktop.point_size != 1.0f || desktop.point_sprite || desktop.point_atten[1] != 0 || desktop.point_atten[2] != 0) && !limits.point_size)
+      return no("a point size");
   }
   if (tf_active_ || rasterizer_discard_) return no("transform feedback or rasterizer discard");
   if (desktop.active && desktop.clip_mask && (!limits.clip_distances || !desktop.clip_indexed || (desktop.clip_mask & ~0xFFu))) return no("clip planes");
@@ -1734,12 +1747,12 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   if (!desktop.clamp_vertex_color) for (const VaryingLink& l : p.links) if (l.clamp) return no("unclamped vertex colours");
   if (desktop.two_side_color && p.back_count) return no("two-sided colour");      // (two-sided colour: the CPU picks each triangle's side)
   if (desktop.active) {
-    const int32_t pid = p.fsm->find_global("gl_PrimitiveID");      // (gl_PrimitiveID: counted by the CPU rasterizer)
-    if (pid >= 0 && p.fsm->globals[static_cast<uint64_t>(pid)]->referenced) return no("gl_PrimitiveID");
+    const int32_t pid = p.fsm->find_global("gl_PrimitiveID");
+    const bool pid_used = pid >= 0 && p.fsm->globals[static_cast<uint64_t>(pid)]->referenced;
+    if (pid_used && desktop.primitive_id_divisor != 1) return no("gl_PrimitiveID");
     if (desktop.polygon_mode_front != 0x1B02 || desktop.polygon_mode_back != 0x1B02) return no("a polygon mode");
-    if (desktop.flat_shade && desktop.flat_count) return no("flat shading");
-    if (desktop.alpha_test) return no("the alpha test");
-    if (desktop.logic_op && desktop.logic_mode != 0x1503) return no("a logic op");
+    if (desktop.flat_shade && desktop.flat_count && !limits.provoking_last) return no("flat shading");
+    if (desktop.logic_op && !limits.logic_ops) return no("a logic op");
     if (desktop.polygon_stipple && !lines && !points) return no("polygon stipple");
     if (desktop.depth_clamp) return no("depth clamp");
     if ((desktop.per_buffer_masks || desktop.per_buffer_blend) && !(limits.independent_blend && limits.blend_state)) return no("per-buffer blending or masks");
@@ -1865,7 +1878,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     if (indexed && index_type != 0x1403 && index_type != 0x1405) ok = false;
     if (desktop.base_instance != 0) ok = false;
     for (const VaryingLink& l : p.links)
-      if (l.flat && desktop.active && desktop.first_vertex_convention) ok = false;
+      if (l.flat && desktop.active && desktop.first_vertex_convention && !limits.provoking_last) ok = false;
     if (ok) {
       streams.attr_count = static_cast<uint8_t>(nattr);
       streams.buffer_count = static_cast<uint8_t>(nattr);
@@ -1965,7 +1978,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   // (flat varyings take the last vertex's value on the device; with GL_FIRST_VERTEX_CONVENTION the first vertex is moved to the end, which keeps the winding)
   bool any_flat = false;
   for (const VaryingLink& l : p.links) any_flat = any_flat || l.flat;
-  const bool rotate = any_flat && desktop.active && desktop.first_vertex_convention;
+  const bool rotate = any_flat && desktop.active && desktop.first_vertex_convention && !limits.provoking_last;
   if (rotate && p.has_extra()) return no("flat varyings with the first vertex convention");      // (the provoking vertex is then the last stage's: nothing to rotate)
   auto tri = [&](int32_t i0, int32_t i1, int32_t i2) {
     const int64_t a0 = index_at(i0), a1 = index_at(i1), a2 = index_at(i2);
@@ -2348,6 +2361,8 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
           lanes[i] = f2u(at < 4 ? desktop.patch_outer[at] : (at < 6 ? desktop.patch_inner[at - 4] : 0.0f));
           have[i] = true;
         }
+      } else if (c.stage == kTgsiAlphaRef) {      // (the alpha test's reference value)
+        for (uint32_t i = 0; i < c.comps && i < 4; ++i) lanes[i] = f2u(desktop.alpha_ref), have[i] = true;
       } else {
         const List<uint32_t>& shared = c.stage == 0 ? p.vs_shared : (c.stage == 1 ? p.fs_shared : p.extra[c.stage - 2]->shared);
         for (uint32_t i = 0; i < c.comps && i < 4; ++i) {
@@ -2489,6 +2504,28 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
     st.op_rgb = st.targets[0].op_rgb;
     st.op_alpha = st.targets[0].op_alpha;
     st.color_mask = st.targets[0].color_mask;
+  }
+  // Flat varyings: the device's provoking_last (or the rotation of the primitives when the device has no first-vertex convention)
+  st.provoking_last = !(desktop.active && desktop.first_vertex_convention && limits.provoking_last);
+  // Logic operations replace blending
+  if (desktop.active && desktop.logic_op) {
+    static constexpr uint8_t kLogic[16] = {0, 6, 12, 2, 13, 4, 10, 8, 9, 11, 5, 14, 3, 15, 7, 1};
+    const uint32_t gl = desktop.logic_mode >= 0x1500 && desktop.logic_mode <= 0x150F ? desktop.logic_mode - 0x1500 : 3;
+    st.logic_op_enable = true;
+    st.logic_op = kLogic[gl];
+    st.blend = false;
+    for (uint32_t i = 0; i < kAccelMaxColors; ++i) st.targets[i].blend = false;
+  }
+  if (lines && line_width_ > 1.0f) st.line_mode = 2;      // QuadrilateralWide
+  if (points) {
+    const bool need_points = writes_psize || point_coord_used || (desktop.active && (desktop.point_size != 1.0f || desktop.point_sprite || desktop.point_atten[1] != 0 || desktop.point_atten[2] != 0));
+    if (need_points) {
+      st.points = true;
+      st.point_size = desktop.active ? desktop.point_size : 1.0f;
+      st.point_min = 0.0f;
+      st.point_max = desktop.active && desktop.point_max > 1.0f ? (desktop.point_max > 256.0f ? 256.0f : desktop.point_max) : 1.0f;
+      st.point_lower_left = desktop.active && desktop.point_origin == 0x8CA1;
+    }
   }
   st.kept_vertices = kept_device;
   if (use_streams) {

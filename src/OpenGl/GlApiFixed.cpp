@@ -574,6 +574,7 @@ void GlApi::glTexGeniv(GLenum coord, GLenum pname, UserPtr params) {
 void GlApi::glPointSize(GLfloat size) {
   if (size <= 0) { error(GL_INVALID_VALUE); return; }
   fx_.point_size = size;
+  gl_.desktop.point_size = size;
   ++fx_generation_;
 }
 
@@ -591,6 +592,10 @@ void GlApi::point_value(uint32_t pname, const float* v, uint32_t) {
     }
     default: error(GL_INVALID_ENUM); return;
   }
+  gl_.desktop.point_min = fx_.point_min;
+  gl_.desktop.point_max = fx_.point_max;
+  for (int i = 0; i < 3; ++i) gl_.desktop.point_atten[i] = fx_.point_atten[i];
+  gl_.desktop.point_origin = fx_.point_origin;
   ++fx_generation_;
 }
 

@@ -109,7 +109,7 @@ class DxgAccelerator final : public webgl::IAccelerator {
     bool surface = false, double_buffered = false;
   };
   struct Variant {
-    uint64_t key = 0, key2 = 0, layout = 0;
+    uint64_t key = 0, key2 = 0, key3 = 0, layout = 0;
     float bias_slope = 0, bias_units = 0;
     bool per_target = false;
     webgl::AccelState::TargetBlend targets[webgl::kAccelMaxColors] = {};

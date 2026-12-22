@@ -610,6 +610,10 @@ webgl::AccelLimits DxgAccelerator::limits_of(const dxgk::AdapterCaps& caps) {
   l.depth_bias = false;
   l.layered_textures = (f & graphics::kFeatureTextureKinds) != 0;
   l.stencil = caps.stencil;
+  l.logic_ops = (f2 & graphics::kFeature2LogicOps) != 0;
+  l.line_modes = (f2 & graphics::kFeature2LineModes) != 0;
+  l.point_size = (caps.features3 & graphics::kFeature3PointSize) != 0;
+  l.provoking_last = (caps.features3 & graphics::kFeature3ProvokingVertexLast) != 0;
   l.depth_transfer = false;
   l.sampler_state = (f & graphics::kFeatureAddressModes) && (f2 & graphics::kFeature2SamplerState) && (f2 & graphics::kFeature2SeparateFilters);
   l.max_anisotropy = l.sampler_state ? 16 : 1;
@@ -1549,6 +1553,11 @@ dxgk::Handle DxgAccelerator::pipeline_for(Program& p, const webgl::AccelState& s
     key |= uint64_t{s.op_rgb & 7} << 24 | uint64_t{s.op_alpha & 7} << 27 | uint64_t{s.color_mask & 15} << 30 | uint64_t{s.depth_compare & 7} << 34;
   }
   const uint64_t key2 = uint64_t{s.instanced & 0xFFFF} | uint64_t{s.depth_bias_modes & 7u} << 16 | (s.per_target ? 1ull << 19 : 0) | stencil_key << 20;
+  uint64_t key3 = (s.logic_op_enable ? 1ull : 0ull) | (uint64_t{s.logic_op & 15} << 1) | (uint64_t{s.line_mode & 3} << 5) | (s.provoking_last ? 1ull << 7 : 0) |
+                  (s.points ? 1ull << 8 : 0) | (s.point_lower_left ? 1ull << 9 : 0);
+  key3 = (key3 ^ (uint64_t{__builtin_bit_cast(uint32_t, s.point_size)} << 10)) * 0x9E3779B97F4A7C15ull;
+  key3 = (key3 ^ (uint64_t{__builtin_bit_cast(uint32_t, s.point_min)} << 20)) * 0xBF58476D1CE4E5B9ull;
+  key3 = (key3 ^ (uint64_t{__builtin_bit_cast(uint32_t, s.point_max)} << 30)) * 0x94D049BB133111EBull;
   const float bias_slope = s.depth_bias_modes ? s.depth_bias_factor : 0.0f, bias_units = s.depth_bias_modes ? s.depth_bias_units : 0.0f;
   uint64_t layout = 0;
   if (s.use_streams) {
@@ -1572,7 +1581,7 @@ dxgk::Handle DxgAccelerator::pipeline_for(Program& p, const webgl::AccelState& s
     return true;
   };
   for (const Variant& v : p.variants)
-    if (v.key == key && v.key2 == key2 && v.layout == layout && v.bias_slope == bias_slope && v.bias_units == bias_units && same_targets(v)) return v.pipeline;
+    if (v.key == key && v.key2 == key2 && v.key3 == key3 && v.layout == layout && v.bias_slope == bias_slope && v.bias_units == bias_units && same_targets(v)) return v.pipeline;
   dxgk::PipelineDesc d;
   d.vertex_shader = p.vs;
   d.fragment_shader = p.fs;
@@ -1607,7 +1616,23 @@ dxgk::Handle DxgAccelerator::pipeline_for(Program& p, const webgl::AccelState& s
   d.varying_count = p.varyings;
   d.texture_count = p.textures;
   d.cull_mode = cull == 0 ? graphics::CullMode::None : (cull == 1 ? graphics::CullMode::Front : graphics::CullMode::Back);
-  d.provoking_last = true;      // (GL flat varyings take the last vertex)
+  d.provoking_last = s.provoking_last;
+  if (d.provoking_last && !limits_.provoking_last) return 0;
+  d.logic_op_enable = s.logic_op_enable;
+  if (d.logic_op_enable) {
+    if (!limits_.logic_ops || s.logic_op >= 16) return 0;
+    d.logic_op = static_cast<graphics::LogicOp>(s.logic_op);
+  }
+  if (s.line_mode > 3 || (s.line_mode != 0 && !limits_.line_modes)) return 0;
+  d.line_mode = static_cast<graphics::LineMode>(s.line_mode);
+  if (s.points) {
+    if (!limits_.point_size) return 0;
+    d.points.enable = true;
+    d.points.size = s.point_size;
+    d.points.min_size = s.point_min;
+    d.points.max_size = s.point_max > 0 ? s.point_max : 64.0f;
+    d.points.lower_left = s.point_lower_left;
+  }
   d.front_face = s.front_ccw ? graphics::FrontFace::Clockwise : graphics::FrontFace::CounterClockwise;
   d.depth_test = s.depth_test;
   d.depth_write = s.depth_write;
@@ -1652,6 +1677,7 @@ dxgk::Handle DxgAccelerator::pipeline_for(Program& p, const webgl::AccelState& s
   Variant variant;
   variant.key = key;
   variant.key2 = key2;
+  variant.key3 = key3;
   variant.layout = layout;
   variant.bias_slope = bias_slope;
   variant.bias_units = bias_units;
@@ -1696,6 +1722,10 @@ bool DxgAccelerator::draw_checks(const Program& p, const webgl::AccelState& s, C
   if (s.clip_mask && !limits_.clip_distances) return false;
   if (s.depth_bias_modes && !limits_.depth_bias) return false;
   if (s.stencil_test && !limits_.stencil) return false;
+  if (s.logic_op_enable && (!limits_.logic_ops || s.logic_op >= 16)) return false;
+  if (s.line_mode > 3 || (s.line_mode != 0 && !limits_.line_modes)) return false;
+  if (s.points && !limits_.point_size) return false;
+  if (s.provoking_last && !limits_.provoking_last) return false;
   return true;
 }
 

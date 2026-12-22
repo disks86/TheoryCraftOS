@@ -143,7 +143,7 @@ struct FixedState {
   // GL_POINT_BIT, GL_LINE_BIT, GL_POLYGON_BIT, GL_POLYGON_STIPPLE_BIT
   float point_size = 1, point_min = 0, point_max = 2047, point_fade = 1, point_atten[3] = {1, 0, 0};
   bool point_smooth = false, point_sprite = false, program_point_size = false;
-  uint32_t point_origin = 0x8CA1;      // GL_UPPER_LEFT
+  uint32_t point_origin = 0x8CA2;      // GL_UPPER_LEFT
   bool line_smooth = false, line_stipple = false;
   int32_t line_stipple_factor = 1;
   uint16_t line_stipple_pattern = 0xFFFF;

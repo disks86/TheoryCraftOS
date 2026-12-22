@@ -79,6 +79,10 @@ struct AccelLimits {
   bool layered_textures = false;  // create_layered: 3D, cube and 2D array textures
   bool depth_bias = false;        // AccelState::depth_bias_*
   bool stencil = false;           // AccelFormat::DepthStencil images and AccelState::stencil_*
+  bool logic_ops = false;         // AccelState::logic_op_enable / logic_op
+  bool line_modes = false;        // AccelState::line_mode other than Aliased
+  bool point_size = false;        // AccelState::points (sized points and point sprites)
+  bool provoking_last = false;    // AccelState::provoking_last (the device respects flat first/last selection)
   // write_image / read_image of Depth and DepthStencil images, and write_depth / read_depth of a target: the device's depth (and stencil) can be written and read,
   // so a draw the CPU makes in between does not leave the device's depth out of date
   bool depth_transfer = false;
@@ -209,6 +213,17 @@ struct AccelState {
   bool stencil_test = false;
   uint8_t stencil_compare = 7, stencil_fail = 0, stencil_depth_fail = 0, stencil_pass = 0;
   uint8_t stencil_reference = 0, stencil_read_mask = 0xFF, stencil_write_mask = 0xFF;
+  // AccelLimits::logic_ops: a logic operation in place of blending (graphics::LogicOp number)
+  bool logic_op_enable = false;
+  uint8_t logic_op = 4;      // Noop
+  // AccelLimits::line_modes: graphics::LineMode number (0 aliased, 2 quadrilateral wide)
+  uint8_t line_mode = 0;
+  // AccelLimits::provoking_last: true for the last vertex's flat varyings (GL default), false for the first vertex's
+  bool provoking_last = true;
+  // AccelLimits::point_size: sized points and point sprites (graphics::PointState)
+  bool points = false;
+  float point_size = 1.0f, point_min = 0.0f, point_max = 64.0f;
+  bool point_lower_left = false;
   // AccelLimits::resident_buffers: the draw reads AccelStreams (vertex_count, vertices and the per-attribute layout come from `streams`).
   bool use_streams = false;
   AccelStreams streams;

@@ -172,8 +172,8 @@ others where their hardware can). Each one is also something Direct3D 10/11/12 o
 |---|---|---|
 | **Constant-buffer bindings** (`BindConstantBuffer` op: slot, allocation, offset, size) and per-stage blocks above 128 bytes on every adapter | GL 3.3 requires 1024 default-block components per stage and 12 uniform blocks of 16 KiB. Today the push-constant block is the only constant storage: 4 KiB on the CPU renderer and virgl, 128 B elsewhere. | Direct3D 11 needs the same: 14 buffers of 64 KiB per stage. |
 | **Clip distances**: `PipelineDesc::clip_distances`, `SV_ClipDistance` in the DXBC front end, and `kFeatureClipDistances` on the CPU renderer | `gl_ClipDistance`, user clip planes | virgl already has the device bit. |
-| **Provoking vertex**: a pipeline flag for "last vertex" | GL's flat shading. `ShaderModuleDesc::tgsi_gl` does this only for raw TGSI today. | Also Vulkan's `VK_EXT_provoking_vertex`. |
-| **Point size**: `SV_PointSize`-style output and point sprites (`gl_PointCoord`) | `gl_PointSize`, `glPointSize`, `GL_POINT_SPRITE` | `D3d9Shader.hpp` refuses point-size output today. |
+| **Provoking vertex**: a pipeline flag for "last vertex" | GL's flat shading. `ShaderModuleDesc::tgsi_gl` does this only for raw TGSI today. | Implemented in the GL accelerator: `AccelLimits::provoking_last` follows `kFeature3ProvokingVertexLast`; also Vulkan's `VK_EXT_provoking_vertex`. |
+| **Point size**: `SV_PointSize`-style output and point sprites (`gl_PointCoord`) | `gl_PointSize`, `glPointSize`, `GL_POINT_SPRITE` | Implemented in the GL accelerator: `kFeature3PointSize`, vertex `PSIZE` output, fragment `PCOORD` input and `AccelState` point range/origin. |
 | **Fill mode `Point`** | `glPolygonMode(GL_POINT)` | `FillMode` has only Solid and Wireframe. |
 | **Stream output without a geometry shader** | Transform feedback from the vertex stage | Dxgkrnl can make the pass-through geometry stage itself. |
 | **Depth-clip control, separate front/back polygon modes** | `GL_DEPTH_CLAMP`; GL's per-face modes | Depth clamp is already in 'RST1'. Separate per-face modes need the geometry stage or two draws. |

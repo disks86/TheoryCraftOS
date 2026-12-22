@@ -399,6 +399,8 @@ void GlApi::glPopAttrib() {
     x.point_size = o.point_size; x.point_min = o.point_min; x.point_max = o.point_max; x.point_fade = o.point_fade; x.point_smooth = o.point_smooth; x.point_sprite = o.point_sprite; x.point_origin = o.point_origin;
     for (int i = 0; i < 3; ++i) x.point_atten[i] = o.point_atten[i];
     ds.point_sprite = o.point_sprite;
+    ds.point_size = o.point_size; ds.point_min = o.point_min; ds.point_max = o.point_max; ds.point_origin = o.point_origin;
+    for (int i = 0; i < 3; ++i) ds.point_atten[i] = o.point_atten[i];
   }
   if (m & GL_LINE_BIT) {
     x.line_smooth = o.line_smooth; x.line_stipple = o.line_stipple; x.line_stipple_factor = o.line_stipple_factor; x.line_stipple_pattern = o.line_stipple_pattern; x.line_width = o.line_width;

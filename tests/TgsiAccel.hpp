@@ -46,7 +46,7 @@ struct TgsiAccel : IAccelerator {
     void deallocate(void* p) override { free(p); }
   };
   struct Prog {
-    std::string vs, fs, gs, tcs, tes; uint32_t attributes = 0, varyings = 0, textures = 0; bool flat[16] = {}; int position = -1, face = -1; bool depth_out = false, derivatives = false; int depth_reg = 1; AccelStages st;
+    std::string vs, fs, gs, tcs, tes; uint32_t attributes = 0, varyings = 0, textures = 0; bool flat[16] = {}; int position = -1, face = -1, pcoord = -1, prim_id = -1, psize = -1; bool depth_out = false, derivatives = false; int depth_reg = 1; AccelStages st;
     UniquePointer<dxgk::D3d9Program> vsProgram, fsProgram, gsProgram, tcsProgram, tesProgram;
     Prog() = default;
     Prog(const Prog&) = delete;
@@ -77,6 +77,10 @@ struct TgsiAccel : IAccelerator {
     l.depth_bias = true;
     l.layered_textures = true;
     l.stencil = true;
+    l.logic_ops = true;
+    l.line_modes = true;
+    l.point_size = true;
+    l.provoking_last = true;
     l.depth_transfer = depth_transfer;
     l.layered_depth = depth_transfer;      // (create_image_layers: depth arrays, a layer drawn into at a time)
     l.texture_levels = texture_levels;
@@ -198,8 +202,13 @@ struct TgsiAccel : IAccelerator {
       if (line.find("CONSTANT") != std::string::npos && line.find("GENERIC") != std::string::npos && i < 16) p.flat[i] = true;
       if (line.find("POSITION") != std::string::npos) p.position = i;
       if (line.find("FACE") != std::string::npos) p.face = i;
+      if (line.find("PCOORD") != std::string::npos) p.pcoord = i;
+      if (line.find("PRIM_ID") != std::string::npos) p.prim_id = i;
       at = eol;
     }
+    p.psize = declared(p.vs, "OUT", "PSIZE");
+    if (!p.gs.empty()) p.psize = declared(p.gs, "OUT", "PSIZE");
+    else if (!p.tes.empty()) p.psize = declared(p.tes, "OUT", "PSIZE");
     p.depth_reg = declared(p.fs, "OUT", "POSITION");
     p.depth_out = p.depth_reg >= 0;
     p.derivatives = p.fs.find("DDX") != std::string::npos || p.fs.find("DDY") != std::string::npos || (dxbc && p.fs.find("TXB") != std::string::npos);
@@ -505,6 +514,7 @@ struct TgsiAccel : IAccelerator {
     const AccelState* st;
     const float* constants;
     uint32_t const_rows;
+    uint32_t primitive_id = 0;
     Sampling sampling;
     bool ok = true;
     float dxbc_colors[8][4] = {};
@@ -527,6 +537,9 @@ struct TgsiAccel : IAccelerator {
       graphics::FragmentContext context;
       context.position = {static_cast<float>(f.x) + 0.5f, static_cast<float>(f.y) + 0.5f, f.coord[2], f.coord[3]};
       context.front_facing = f.front;
+      context.primitive_id = primitive_id;
+      context.point_x = f.point_coord[0];
+      context.point_y = st->point_lower_left ? 1.0f - f.point_coord[1] : f.point_coord[1];
       QuadUser user{this, &f, static_cast<uint32_t>((f.x & 1) | ((f.y & 1) << 1))};
       if (p->derivatives) {
         context.quad_fn = &quad_fn;
@@ -565,6 +578,13 @@ struct TgsiAccel : IAccelerator {
           m.in[p->position][1] = static_cast<float>(py) + 0.5f;
         }
         if (p->face >= 0) m.in[p->face][0] = m.in[p->face][1] = m.in[p->face][2] = m.in[p->face][3] = f.front ? 1.0f : -1.0f;
+        if (p->pcoord >= 0) {
+          m.in[p->pcoord][0] = f.point_coord[0];
+          m.in[p->pcoord][1] = st->point_lower_left ? 1.0f - f.point_coord[1] : f.point_coord[1];
+          m.in[p->pcoord][2] = 0.0f;
+          m.in[p->pcoord][3] = 0.0f;
+        }
+        if (p->prim_id >= 0) m.in[p->prim_id][0] = __builtin_bit_cast(float, primitive_id);
         m.textures = &sampling;
         m.derivative_record = record;
         if (!same) return m.run(p->fs);
@@ -632,6 +652,18 @@ struct TgsiAccel : IAccelerator {
         dst[k] = floats ? t->colors[c]->f[at * 4 + k] : bytes[at * 4 + k] / 255.0f;
       }
       float res[4] = {src[0], src[1], src[2], src[3]};
+      if (st->logic_op_enable) {
+        const graphics::LogicOp op = static_cast<graphics::LogicOp>(st->logic_op);   // (a logic operation in place of blending)
+        for (int k = 0; k < 4; ++k) {
+          if (floats) {
+            const uint32_t r = graphics::apply_logic_op(op, __builtin_bit_cast(uint32_t, src[k]), __builtin_bit_cast(uint32_t, dst[k]));
+            res[k] = __builtin_bit_cast(float, r);
+          } else {
+            const uint8_t r = static_cast<uint8_t>(graphics::apply_logic_op(op, to8(src[k]), to8(dst[k])) & 0xFFu);
+            res[k] = r / 255.0f;
+          }
+        }
+      }
       // (per target: its own blending and mask, as AccelState::per_target says)
       AccelState::TargetBlend own;
       own.blend = st->blend;
@@ -643,7 +675,7 @@ struct TgsiAccel : IAccelerator {
       own.op_alpha = st->custom_blend ? st->op_alpha : 0;
       own.color_mask = st->custom_blend ? st->color_mask : 15;
       const AccelState::TargetBlend& tb = st->per_target && c < kAccelMaxColors ? st->targets[c] : own;
-      if (tb.blend) {
+      if (tb.blend && !st->logic_op_enable) {
         const auto factor = [&](uint8_t fct, int k) {
           switch (fct) {
             case 0: return 0.0f;
@@ -748,6 +780,7 @@ struct TgsiAccel : IAccelerator {
         if (go.restart[e]) strip.clear();
         Vtx v;
         v.r[0][0] = go.vertex[e].position.x; v.r[0][1] = -go.vertex[e].position.y; v.r[0][2] = go.vertex[e].position.z; v.r[0][3] = go.vertex[e].position.w;
+        if (p.psize >= 0) v.r[p.psize][0] = go.vertex[e].point_size;
         for (uint32_t i = 0; i < graphics::kMaxVaryings; ++i) {
           const graphics::Vec4 a = go.vertex[e].varying[i];
           v.r[1 + i][0] = a.x; v.r[1 + i][1] = a.y; v.r[1 + i][2] = a.z; v.r[1 + i][3] = a.w;
@@ -795,6 +828,7 @@ struct TgsiAccel : IAccelerator {
         const graphics::Vec4 a = io.varying[i];
         v.r[1 + i][0] = a.x; v.r[1 + i][1] = a.y; v.r[1 + i][2] = a.z; v.r[1 + i][3] = a.w;
       }
+      if (p.psize >= 0) v.r[p.psize][0] = io.point_size;
       made.push_back(v);
     }
     const uint32_t per = p.tcsProgram->tess_output() == graphics::TessOutput::Point ? 1 : p.tcsProgram->tess_output() == graphics::TessOutput::Line ? 2 : 3;
@@ -947,6 +981,7 @@ struct TgsiAccel : IAccelerator {
         vc.instance_id = instance;
         graphics::ShaderIo io = {};
         p.vsProgram->run_vertex_ex(attrs, reinterpret_cast<const uint8_t*>(cf), vc, &io);
+        vs[v].point_size = p.psize >= 0 ? io.point_size : (st.points ? st.point_size : 1.0f);
         vs[v].pos[0] = io.position.x, vs[v].pos[1] = -io.position.y, vs[v].pos[2] = io.position.z, vs[v].pos[3] = io.position.w;
         for (uint32_t i = 0; i < p.varyings && i < graphics::kMaxVaryings; ++i) {
           const graphics::Vec4 a = io.varying[i];
@@ -955,6 +990,7 @@ struct TgsiAccel : IAccelerator {
         for (uint32_t j = 0; j < 8; ++j) vs[v].var[p.varyings * 4 + j] = io.distance[j];
         memcpy(vouts[v].r[0], vs[v].pos, 16);
         for (uint32_t i = 0; i < p.varyings + 2; ++i) memcpy(vouts[v].r[1 + i], &vs[v].var[i * 4], 16);
+        if (p.psize >= 0) vouts[v].r[p.psize][0] = io.point_size;
         continue;
       }
       static Machine m;
@@ -969,6 +1005,7 @@ struct TgsiAccel : IAccelerator {
       set_sv(m, p.vs, "INSTANCEID", instance);
       if (!m.run(p.vs)) { if (getenv("TGSI_TRACE")) printf("%s\n", p.vs.c_str()); ++refused; return false; }
       memcpy(vouts[v].r, m.out, sizeof vouts[v].r);
+      vs[v].point_size = p.psize >= 0 ? m.out[p.psize][0] : (st.points ? st.point_size : 1.0f);
       for (int k = 0; k < 4; ++k) vs[v].pos[k] = m.out[0][k];
       for (uint32_t i = 0; i < p.varyings + 2; ++i)      // (and the clip distances after them)
         for (int k = 0; k < 4; ++k) vs[v].var[i * 4 + k] = m.out[1 + i][k];
@@ -1022,6 +1059,9 @@ struct TgsiAccel : IAccelerator {
     rs.front_ccw = st.front_ccw;
     rs.nvar = (p.varyings + 2) * 4;
     rs.clip_z_zero_to_one = true;
+    rs.flat_first = !st.provoking_last;
+    rs.max_point_size = st.point_max > 1.0f ? st.point_max : 1.0f;
+    rs.line_width = st.line_mode == 2 ? 1.4f : 1.0f;
     for (uint32_t i = 0; i < p.varyings && i < 16; ++i)
       for (int k = 0; k < 4; ++k) rs.flat[i * 4 + k] = p.flat[i];
     Pixels px;
@@ -1033,21 +1073,24 @@ struct TgsiAccel : IAccelerator {
     px.const_rows = rows;
     px.sampling.acc = this;
     px.sampling.st = &st;
+    uint32_t prim_id = 0;
     if (staged) {
       for (const std::vector<Vtx>& prim : prims) {
         gpu::RVertex rv[3];
         for (size_t k = 0; k < prim.size() && k < 3; ++k) {
           for (int c = 0; c < 4; ++c) rv[k].pos[c] = prim[k].r[0][c];
+          rv[k].point_size = p.psize >= 0 ? prim[k].r[p.psize][0] : (st.points ? st.point_size : 1.0f);
           for (uint32_t i = 0; i < p.varyings + 2; ++i)
             for (int c = 0; c < 4; ++c) rv[k].var[i * 4 + c] = prim[k].r[1 + i][c];
         }
+        px.primitive_id = prim_id++;
         if (prim.size() == 3) gpu::draw_triangle(rs, rv[0], rv[1], rv[2], px);
         else if (prim.size() == 2) gpu::draw_line(rs, rv[0], rv[1], px);
         else if (prim.size() == 1) gpu::draw_point(rs, rv[0], px);
       }
-    } else if (st.topology == 0) for (uint32_t v = 0; v + 2 < count; v += 3) gpu::draw_triangle(rs, vs[v], vs[v + 1], vs[v + 2], px);
-    else if (st.topology == 1) for (uint32_t v = 0; v + 1 < count; v += 2) gpu::draw_line(rs, vs[v], vs[v + 1], px);
-    else for (uint32_t v = 0; v < count; ++v) gpu::draw_point(rs, vs[v], px);
+    } else if (st.topology == 0) for (uint32_t v = 0; v + 2 < count; v += 3) { px.primitive_id = prim_id++; gpu::draw_triangle(rs, vs[v], vs[v + 1], vs[v + 2], px); }
+    else if (st.topology == 1) for (uint32_t v = 0; v + 1 < count; v += 2) { px.primitive_id = prim_id++; gpu::draw_line(rs, vs[v], vs[v + 1], px); }
+    else for (uint32_t v = 0; v < count; ++v) { px.primitive_id = prim_id++; gpu::draw_point(rs, vs[v], px); }
     if (!px.ok) { if (getenv("TGSI_TRACE")) printf("%s\n", p.fs.c_str()); ++refused; }
     return px.ok;
   }

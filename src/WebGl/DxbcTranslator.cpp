@@ -146,6 +146,10 @@ class Converter {
       e->name = "SV_ClipDistance";
       e->system = 2;
       e->index = static_cast<uint32_t>(d.semantic_index);
+    } else if (d.semantic == Semantic::Psize) {
+      e->name = "PSIZE";
+      e->system = 0x7C01u;   // kDxbcNamePointSize
+      e->index = 0;
     } else if (d.semantic == Semantic::Layer) {
       e->name = "SV_RenderTargetArrayIndex";
       e->index = 0;
@@ -198,6 +202,12 @@ class Converter {
             posIn_ = static_cast<int>(d.first);
           } else if (d.semantic == Semantic::Face) {
             faceIn_ = static_cast<int>(d.first);
+          } else if (d.semantic == Semantic::Pcoord) {
+            pointCoordIn_ = static_cast<int>(d.first);
+            maxIn = d.first + 1 > maxIn ? d.first + 1 : maxIn;
+          } else if (d.semantic == Semantic::PrimId) {
+            primIdIn_ = static_cast<int>(d.first);
+            maxIn = d.first + 1 > maxIn ? d.first + 1 : maxIn;
           } else {
             return fail("a fragment input the DXBC translator does not support");
           }
@@ -224,7 +234,7 @@ class Converter {
       } else if (d.file == File::Out) {
         if (vertex_) {
           if (d.two_dimensional) return fail("arrays of per-vertex registers are not supported");
-          if (d.semantic == Semantic::Position || d.semantic == Semantic::Generic || d.semantic == Semantic::ClipDist) {
+          if (d.semantic == Semantic::Position || d.semantic == Semantic::Generic || d.semantic == Semantic::ClipDist || d.semantic == Semantic::Psize) {
             for (uint32_t reg = d.first; reg <= d.last; ++reg) {
               if (reg >= 64) return fail("too many vertex outputs");
               maxOut = reg + 1 > maxOut ? reg + 1 : maxOut;
@@ -521,6 +531,8 @@ class Converter {
             e.index = d.semantic_index < 2 ? static_cast<uint32_t>(d.semantic_index) : static_cast<uint32_t>(d.semantic_index - 2);
           } else if (d.semantic == Semantic::ClipDist) {
             e.name = "SV_ClipDistance"; e.system = 2; e.index = static_cast<uint32_t>(d.semantic_index);
+          } else if (d.semantic == Semantic::Psize) {
+            e.name = "PSIZE"; e.system = 0x7C01u; e.index = 0;
           } else {
             return fail("a vertex output the DXBC translator does not support");
           }
@@ -542,6 +554,14 @@ class Converter {
           begin_decl(kDclInputPsSgv | (4u << 24));
           decl_operand_dims1(kOpInput, d.first);
           put(9u);   // SV_IsFrontFace
+        } else if (d.semantic == Semantic::Pcoord) {
+          begin_decl(kDclInputPsSiv | (2u << 11) | (4u << 24));
+          decl_operand_dims1(kOpInput, d.first);
+          put(0x7C02u);   // kDxbcNamePointCoord
+        } else if (d.semantic == Semantic::PrimId) {
+          begin_decl(kDclInputPsSgv | (4u << 24));
+          decl_operand_dims1(kOpInput, d.first);
+          put(7u);   // SV_PrimitiveID
         }
       }
       for (const Declaration& d : p_.declarations.view()) {
@@ -811,7 +831,8 @@ class Converter {
         bool generic = false;
         for (const Declaration& d : p_.declarations.view())
           if (d.file == File::In && d.semantic == Semantic::Generic && d.first == static_cast<uint32_t>(o.index.value)) generic = true;
-        if (!generic && static_cast<int>(o.index.value) != posIn_) return fail("an undeclared fragment input");
+        if (!generic && static_cast<int>(o.index.value) != posIn_ && static_cast<int>(o.index.value) != pointCoordIn_ && static_cast<int>(o.index.value) != primIdIn_)
+          return fail("an undeclared fragment input");
         s->type = kOpInput;
         s->index = static_cast<uint32_t>(o.index.value);
         return true;
@@ -2006,7 +2027,7 @@ class Converter {
   List<SigElement> inSig_, outSig_;
   List<uint32_t> svReg_;
   uint32_t attributes_ = 0;
-  int posIn_ = -1, faceIn_ = -1;
+  int posIn_ = -1, faceIn_ = -1, pointCoordIn_ = -1, primIdIn_ = -1;
   uint32_t maxTempReg_ = 0, maxTempUsed_ = 0, nextTemp_ = 0, scratchBase_ = 0, nextScratch_ = 0;
   uint32_t addrTemp_ = 0xFFFFFFFFu, faceTemp_ = 0xFFFFFFFFu, posTemp_ = 0xFFFFFFFFu;
   bool usesAddr_ = false, usesConst_ = false;
