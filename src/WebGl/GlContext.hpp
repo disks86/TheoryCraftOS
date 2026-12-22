@@ -607,11 +607,13 @@ struct Vao {
 
 struct QueryObj {
   uint32_t target = 0;
-  uint64_t result = 0;
+  uint64_t result = 0;     // (the CPU's samples, or the result of a query that did not run on the device)
   uint64_t start = 0;      // timestamp of GL_TIME_ELAPSED's begin, in nanoseconds
   bool active = false, ended = false;
   uint32_t fence = 0;      // the dxgk sync object (IAccelerator::create_fence) the query's context signals when the query ends
   IAccelerator* fence_owner = nullptr;
+  uint32_t accel_query = 0;      // the device's occlusion query (IAccelerator::begin_query), when it runs there
+  IAccelerator* accel_query_owner = nullptr;
 };
 
 struct TransformFeedbackObj {

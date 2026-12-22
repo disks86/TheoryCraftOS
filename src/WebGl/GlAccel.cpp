@@ -1824,7 +1824,11 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   }
   if (tf_active_ || rasterizer_discard_) return no("transform feedback or rasterizer discard");
   if (desktop.active && desktop.clip_mask && (!limits.clip_distances || !desktop.clip_indexed || (desktop.clip_mask & ~0xFFu))) return no("clip planes");
-  if (query_active_[0] || query_active_[1]) return no("an occlusion query");
+  for (uint32_t slot = 0; slot < 3; ++slot) {
+    if (!query_active_[slot]) continue;
+    const QueryObj* q = query_at(query_active_[slot]);
+    if (!q || !q->accel_query || !q->accel_query_owner) return no("an occlusion query");
+  }
   for (uint32_t q : prim_queries_[0]) if (q) return no("a primitive query");      // (primitives generated: counted on the CPU)
   if (desktop.active) {
     const int32_t pid = p.fsm->find_global("gl_PrimitiveID");

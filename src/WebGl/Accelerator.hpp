@@ -87,6 +87,7 @@ struct AccelLimits {
   bool polygon_point = false;     // AccelState::fill_mode Point
   bool separate_fill_modes = false;   // AccelState::separate_fill (front and back fill modes apart)
   bool blend_constant = false;    // AccelState::blend_constant with the constant BlendFactor values
+  bool occlusion_queries = false; // begin_query/end_query/query_result: occlusion queries drawn on the device
   // write_image / read_image of Depth and DepthStencil images, and write_depth / read_depth of a target: the device's depth (and stencil) can be written and read,
   // so a draw the CPU makes in between does not leave the device's depth out of date
   bool depth_transfer = false;
@@ -282,6 +283,22 @@ class IAccelerator {
     return false;
   }
   virtual const char* fallback_reason() const { return nullptr; }
+
+  // Occlusion queries (AccelLimits::occlusion_queries): begins a query of the draws recorded from now on (`predicate`: 1 if any sample passed,
+  // else 0, instead of the number of samples), ends it, and reads its count once the work has run. 0 from begin_query: not supported.
+  virtual uint32_t begin_query(bool predicate) {
+    (void)predicate;
+    return 0;
+  }
+  virtual bool end_query(uint32_t query) {
+    (void)query;
+    return false;
+  }
+  virtual bool query_result(uint32_t query, uint64_t* value) {
+    (void)query, (void)value;
+    return false;
+  }
+  virtual void destroy_query(uint32_t query) { (void)query; }
 
   // Compiles a TGSI vertex/fragment pair: `attributes` float4 inputs (IN[0..]), `varyings` float4 outputs, and `textures` 2D samplers (SAMP[0..] of the fragment
   // shader, at most limits().textures). 0: the device cannot run it.

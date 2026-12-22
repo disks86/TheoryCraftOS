@@ -48,8 +48,11 @@ GlContext::GlContext(allocators::IAllocator& a, bool es3, uint32_t width, uint32
 }
 
 GlContext::~GlContext() {
-  for (const UniquePointer<QueryObj>& q : queries_)
-    if (q && q->fence && q->fence_owner) q->fence_owner->destroy_fence(q->fence);
+  for (const UniquePointer<QueryObj>& q : queries_) {
+    if (!q) continue;
+    if (q->fence && q->fence_owner) q->fence_owner->destroy_fence(q->fence);
+    if (q->accel_query && q->accel_query_owner) q->accel_query_owner->destroy_query(q->accel_query);
+  }
   hw_drop();
   if (hw_incomplete_owner_)
     for (uint32_t h : hw_incomplete_)
@@ -270,6 +273,9 @@ void GlContext::delete_object(uint32_t kind, uint32_t id) {
         if (q.fence && q.fence_owner) q.fence_owner->destroy_fence(q.fence);
         q.fence = 0;
         q.fence_owner = nullptr;
+        if (q.accel_query && q.accel_query_owner) q.accel_query_owner->destroy_query(q.accel_query);
+        q.accel_query = 0;
+        q.accel_query_owner = nullptr;
         queries_[id - 1].reset();
       }
       break;
@@ -1279,9 +1285,19 @@ void GlContext::begin_query(uint32_t target, uint32_t id, uint32_t index) {
   if (q->fence && q->fence_owner) q->fence_owner->destroy_fence(q->fence);
   q->fence = 0;
   q->fence_owner = nullptr;
-  if (IAccelerator* acc = hw_accelerator()) {
+  if (q->accel_query && q->accel_query_owner) q->accel_query_owner->destroy_query(q->accel_query);
+  q->accel_query = 0;
+  q->accel_query_owner = nullptr;
+  IAccelerator* acc = hw_accelerator();
+  if (acc) {
     q->fence = acc->create_fence();
     if (q->fence) q->fence_owner = acc;
+    // Occlusion queries run on the device when it has them (a draw on the CPU adds its samples to result).
+    const bool occlusion = target == 0x8914 || target == 0x8C2F || target == 0x8D6A;
+    if (occlusion && acc->limits().occlusion_queries) {
+      q->accel_query = acc->begin_query(target != 0x8914);
+      if (q->accel_query) q->accel_query_owner = acc;
+    }
   }
   q->target = target;
   q->active = true;
@@ -1303,6 +1319,7 @@ void GlContext::end_query(uint32_t target, uint32_t index) {
     const uint64_t now = now_ns();
     q->result = now >= q->start ? now - q->start : 0;
   }
+  if (q->accel_query && q->accel_query_owner) (void)q->accel_query_owner->end_query(q->accel_query);
   // (the query's dxgk fence is signalled on the context after the work recorded so far; its result is available when that work has run)
   if (q->fence && q->fence_owner && !q->fence_owner->signal_fence(q->fence)) {
     q->fence_owner->destroy_fence(q->fence);
@@ -1348,7 +1365,14 @@ bool GlContext::query_result(uint32_t id, uint32_t pname, uint64_t* out) {
       uint64_t value = 0;
       if (q->fence_owner->query_fence(q->fence, &value) && value < 1 && q->ended) (void)q->fence_owner->wait_fence(q->fence, ~uint64_t{0});
     }
-    *out = q->result;
+    uint64_t device = 0;
+    if (q->accel_query && q->accel_query_owner && q->accel_query_owner->query_result(q->accel_query, &device)) {
+      // (a draw that ran on the CPU added its samples to result: combine them with the device's count)
+      if (q->target == 0x8914) *out = device + q->result;
+      else *out = (device || q->result) ? 1 : 0;
+    } else {
+      *out = q->result;
+    }
   } else {
     set_error(INVALID_ENUM);
     return false;

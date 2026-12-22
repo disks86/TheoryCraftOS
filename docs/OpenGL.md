@@ -303,8 +303,11 @@ accumulation images are named allocations of the surface's accelerator target (`
   last or first provoking vertex (`AccelLimits::provoking_last`, first vertex in the compatibility profile), polygon stipple (a fragment `KILL_IF` against
   the 32 pattern rows `kTgsiPolygonStipple` and the target scale `kTgsiStippleScale`, translated again when stipple turns on or off), two-sided colour
   (`TgsiBackColor`: the back colours as extra varyings, selected in the fragment stage by `FACE`, translated again when two-sided colour turns on or off),
-  depth clamp (`AccelLimits::depth_clamp`, `AccelState::depth_clamp`: `GL_DEPTH_CLAMP` turns off near/far clipping on the device), and fragment
-  `gl_PrimitiveID` (`PRIM_ID` input). What it has not (vertex streams, queries, transform feedback, integer or signed textures ...) keeps the draw on the CPU.
+  depth clamp (`AccelLimits::depth_clamp`, `AccelState::depth_clamp`: `GL_DEPTH_CLAMP` turns off near/far clipping on the device), fragment
+  `gl_PrimitiveID` (`PRIM_ID` input), and occlusion queries (`GL_SAMPLES_PASSED`, `GL_ANY_SAMPLES_PASSED`, `GL_ANY_SAMPLES_PASSED_CONSERVATIVE`:
+  `AccelLimits::occlusion_queries`, `IAccelerator::begin_query` / `end_query` / `query_result`; DxgAccelerator records Dxgkrnl `BeginQuery` / `EndQuery`
+  commands into the stream, splitting an open query across a flush with `kQueryAccumulate`, and combines its count with samples from any CPU draw).
+  What it has not (vertex streams, primitive and time queries, integer or signed textures ...) keeps the draw on the CPU.
 - Framebuffer objects draw on the device too (`GlAccel.cpp`). Every texture and renderbuffer image can have a copy on the device (`Image::hw`, an
   `AccelImage`: `IAccelerator::create_image` of RGBA8, sRGB RGBA8, RGBA32F or depth), which draws render into (`draw_images`, up to 8 colour images, fragment
   output n to draw buffer n: the translator puts out `COLOR[n]` by the program's output locations, `TgsiStages::outputs`) and later draws sample - a texture a

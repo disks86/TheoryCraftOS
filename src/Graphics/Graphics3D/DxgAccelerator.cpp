@@ -109,6 +109,16 @@ class DxgAccelerator::Bound final : public webgl::IAccelerator {
   }
   bool ensure_fallback(const char* reason) override { return core_.ensure_fallback_for(binding_, reason); }
   const char* fallback_reason() const override { return core_.fallback_reason(); }
+  uint32_t begin_query(bool predicate) override {
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.begin_query(predicate); });
+  }
+  bool end_query(uint32_t query) override {
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.end_query(query); });
+  }
+  bool query_result(uint32_t query, uint64_t* value) override {
+    return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.query_result(query, value); });
+  }
+  void destroy_query(uint32_t query) override { core_.with_binding(binding_, [&](DxgAccelerator& c) { c.destroy_query(query); }); }
   uint32_t create_program(const char* vs, const char* fs, uint32_t a, uint32_t v, uint32_t t) override {
     return core_.with_binding(binding_, [&](DxgAccelerator& c) { return c.create_program(vs, fs, a, v, t); });
   }
@@ -207,7 +217,7 @@ class DxgAccelerator::Bound final : public webgl::IAccelerator {
 
 DxgAccelerator::DxgAccelerator(dxgk::Kernel& kernel, uint32_t adapter_index, allocators::IAllocator& allocator)
     : kernel_(kernel), allocator_(allocator), bound_(allocator), fallbacks_(allocator), programs_(allocator), targets_(allocator), textures_(allocator), blanks_(allocator),
-      buffers_(allocator), fences_(allocator), stream_(allocator) {
+      buffers_(allocator), fences_(allocator), queries_(allocator), stream_(allocator) {
   if (kernel_.open_webgl_client(&pid_) != dxgk::status::kSuccess) {
     pid_ = 0;
     return;
@@ -465,6 +475,23 @@ bool DxgAccelerator::migrate_binding(const Binding& old, const Binding& now, con
     t->pid = active_.pid;
     t->device = active_.device;
   }
+  // queries
+  for (UniquePointer<Query>& qp : queries_) {
+    Query* q = qp.get();
+    if (!q || q->pid != old.pid || q->device != old.device) continue;
+    dxgk::AllocationDesc d;
+    d.flags = dxgk::kAllocQueryResult;
+    d.size = 8;
+    const dxgk::Handle made = migrate_alloc(old.pid, q->alloc, d);
+    if (!made) return false;
+    kernel_.destroy_allocation(old.pid, q->alloc);
+    q->alloc = made;
+    q->pid = active_.pid;
+    q->device = active_.device;
+    q->context = now.context;
+    q->in_stream = false;
+    q->stream_slot = 0xFFFFFFFFu;
+  }
   // buffers
   for (UniquePointer<Buffer>& bp : buffers_) {
     Buffer* b = bp.get();
@@ -545,6 +572,11 @@ bool DxgAccelerator::flush_stream() {
   if (!ok_) return false;
   const Binding saved = active_;
   if (!stream_.ok()) {
+    for (UniquePointer<Query>& qp : queries_)
+      if (qp && qp->in_stream) {
+        qp->in_stream = false;
+        qp->stream_slot = 0xFFFFFFFFu;
+      }
     active_ = stream_binding_;
     for (uint32_t i = 0; i < stream_owned_count_; ++i) kernel_.destroy_allocation(active_.pid, stream_owned_[i]);
     stream_owned_count_ = 0;
@@ -554,6 +586,24 @@ bool DxgAccelerator::flush_stream() {
     return failed("out of memory for the command stream");
   }
   if (stream_.view().size() == 0) return true;
+  // (queries still open are ended in this stream; the next stream begins them again with kQueryAccumulate)
+  for (UniquePointer<Query>& qp : queries_) {
+    if (!qp || !qp->in_stream) continue;
+    stream_.end_query(qp->stream_slot, 0);
+    qp->in_stream = false;
+    qp->stream_slot = 0xFFFFFFFFu;
+  }
+  if (!stream_.ok()) {
+    for (UniquePointer<Query>& qp : queries_)
+      if (qp && qp->open) qp->started = false;
+    active_ = stream_binding_;
+    for (uint32_t i = 0; i < stream_owned_count_; ++i) kernel_.destroy_allocation(active_.pid, stream_owned_[i]);
+    stream_owned_count_ = 0;
+    stream_.clear();
+    stream_allocs_.count = 0;
+    active_ = saved;
+    return failed("out of memory for the command stream");
+  }
   // (the stream was recorded under stream_binding_: it must be submitted on that process's context with that process's allocation handles)
   active_ = stream_binding_;
   const dxgk::NtStatus st = kernel_.render(active_.pid, active_.context, stream_.view(), ArrayView<const dxgk::Handle>(stream_allocs_.handles, stream_allocs_.count));
@@ -567,13 +617,40 @@ bool DxgAccelerator::flush_stream() {
 }
 
 bool DxgAccelerator::ensure_stream_room(uint32_t allocations, uint64_t bytes) {
+  const auto binds = [&](const Query& q) { return q.pid == active_.pid && q.device == active_.device && q.context == active_.context; };
+  const auto count_open = [&](bool in_stream) {
+    uint32_t n = 0;
+    for (const UniquePointer<Query>& qp : queries_)
+      if (qp && qp->open && qp->in_stream == in_stream && binds(*qp)) ++n;
+    return n;
+  };
   if (stream_.view().size() > 0 && (stream_binding_.pid != active_.pid || stream_binding_.device != active_.device || stream_binding_.context != active_.context)) {
     if (!flush_stream()) return false;
   }
-  if (!stream_.ok() || stream_allocs_.count + allocations > 40 || stream_owned_count_ + 1 >= 40 || stream_.view().size() + bytes > (512u << 10)) {
+  const auto room = [&]() {
+    const uint32_t pending = count_open(false), closing = count_open(true);
+    return stream_.ok() && stream_allocs_.count + allocations + pending <= 40 && stream_owned_count_ + 1 < 40 &&
+           stream_.view().size() + bytes + uint64_t{pending + closing} * 16 <= (512u << 10);
+  };
+  if (!room()) {
     if (!flush_stream()) return false;
+    if (!room()) return false;
   }
-  if (stream_.view().size() == 0) stream_binding_ = active_;
+  if (stream_.view().size() == 0) {
+    stream_binding_ = active_;
+    // (queries that were open when the last stream ended begin again here, adding to the count already written)
+    for (UniquePointer<Query>& qp : queries_) {
+      Query* q = qp.get();
+      if (!q || !q->open || q->in_stream || !binds(*q)) continue;
+      const uint32_t slot = stream_allocs_.add(q->alloc);
+      if (slot == 0xFFFFFFFFu) return false;
+      stream_.begin_query(slot, 0, (q->predicate ? 1u : 0u) | (q->started ? dxgk::kQueryAccumulate : 0u));
+      if (!stream_.ok()) return false;
+      q->stream_slot = slot;
+      q->in_stream = true;
+      q->started = true;
+    }
+  }
   return true;
 }
 
@@ -619,6 +696,7 @@ webgl::AccelLimits DxgAccelerator::limits_of(const dxgk::AdapterCaps& caps) {
   l.polygon_point = (caps.features3 & graphics::kFeature3PolygonModes) != 0;
   l.separate_fill_modes = (caps.features3 & graphics::kFeature3SeparateFillModes) != 0;
   l.blend_constant = l.blend_state && caps.blend_constant;
+  l.occlusion_queries = (f & graphics::kFeatureOcclusionQueries) != 0;
   l.depth_clamp = (f2 & graphics::kFeature2RasterizerState) != 0;
   l.depth_transfer = false;
   l.sampler_state = (f & graphics::kFeatureAddressModes) && (f2 & graphics::kFeature2SamplerState) && (f2 & graphics::kFeature2SeparateFilters);
@@ -1264,6 +1342,109 @@ bool DxgAccelerator::read_front(uint32_t handle, ByteView rgba) {
   if (rgba.size() != uint64_t{t->width} * t->height * 4) return false;
   if (!flush_stream()) return false;
   return download_color(t->front, t->width, t->height, rgba);
+}
+
+DxgAccelerator::Query* DxgAccelerator::query_at(uint32_t handle) {
+  return handle && handle <= queries_.count() ? queries_[handle - 1].get() : nullptr;
+}
+
+uint32_t DxgAccelerator::add_query(UniquePointer<Query>&& q) {
+  for (uint64_t i = 0; i < queries_.count(); ++i)
+    if (!queries_[i]) {
+      queries_[i] = static_cast<UniquePointer<Query>&&>(q);
+      return static_cast<uint32_t>(i + 1);
+    }
+  if (!queries_.push_back(static_cast<UniquePointer<Query>&&>(q))) return 0;
+  return static_cast<uint32_t>(queries_.count());
+}
+
+uint32_t DxgAccelerator::begin_query(bool predicate) {
+  kernel::ScopedRecursiveMutex guard(lock_);
+  if (!ok_ || !limits_.occlusion_queries) return 0;
+  dxgk::AllocationDesc d;
+  d.flags = dxgk::kAllocQueryResult;
+  d.size = 8;
+  const dxgk::Handle alloc = create_allocation(d);
+  if (!alloc) return 0;
+  UniquePointer<Query> q = UniquePointer<Query>::make(allocator_);
+  if (!q) {
+    kernel_.destroy_allocation(active_.pid, alloc);
+    return 0;
+  }
+  q->alloc = alloc;
+  q->pid = active_.pid;
+  q->device = active_.device;
+  q->context = active_.context;
+  q->predicate = predicate;
+  const uint32_t handle = add_query(static_cast<UniquePointer<Query>&&>(q));
+  if (!handle) {
+    kernel_.destroy_allocation(active_.pid, alloc);
+    return 0;
+  }
+  Query* rec = queries_[handle - 1].get();
+  const bool room = ensure_stream_room(1, 32);
+  const uint32_t slot = room ? stream_allocs_.add(alloc) : 0xFFFFFFFFu;
+  if (slot == 0xFFFFFFFFu) {
+    destroy_query(handle);
+    return 0;
+  }
+  stream_.begin_query(slot, 0, predicate ? 1u : 0u);
+  if (!stream_.ok()) {
+    destroy_query(handle);
+    return 0;
+  }
+  rec->stream_slot = slot;
+  rec->in_stream = true;
+  rec->open = true;
+  rec->started = true;
+  return handle;
+}
+
+bool DxgAccelerator::end_query(uint32_t handle) {
+  kernel::ScopedRecursiveMutex guard(lock_);
+  Query* q = query_at(handle);
+  if (!q || !q->open || q->pid != active_.pid || q->device != active_.device || q->context != active_.context) return false;
+  if (!ensure_stream_room(0, 16) || !q->in_stream) return false;
+  stream_.end_query(q->stream_slot, 0);
+  if (!stream_.ok()) return false;
+  q->in_stream = false;
+  q->open = false;
+  q->stream_slot = 0xFFFFFFFFu;
+  return true;
+}
+
+bool DxgAccelerator::query_result(uint32_t handle, uint64_t* value) {
+  kernel::ScopedRecursiveMutex guard(lock_);
+  Query* q = query_at(handle);
+  if (!q || q->open || !q->started || !value || q->pid != active_.pid || q->device != active_.device) return false;
+  if (!flush_stream()) return false;
+  dxgk::LockResult lr;
+  if (kernel_.lock(q->pid, q->alloc, dxgk::kLockReadOnly, 0, &lr) != dxgk::status::kSuccess) return false;
+  bool ok = lr.data.size() >= 8;
+  uint64_t result = 0;
+  if (ok) __builtin_memcpy(&result, lr.data.data(), 8);
+  if (kernel_.unlock(q->pid, q->alloc) != dxgk::status::kSuccess) ok = false;
+  if (ok) *value = result;
+  return ok;
+}
+
+void DxgAccelerator::destroy_query(uint32_t handle) {
+  kernel::ScopedRecursiveMutex guard(lock_);
+  Query* q = query_at(handle);
+  if (!q) return;
+  if (q->open) {
+    if (q->pid == active_.pid && q->device == active_.device && q->context == active_.context && ensure_stream_room(0, 16) && q->in_stream) {
+      stream_.end_query(q->stream_slot, 0);
+      q->in_stream = false;
+      q->open = false;
+      q->stream_slot = 0xFFFFFFFFu;
+      (void)flush_stream();
+    } else {
+      q->open = false;
+    }
+  }
+  if (q->alloc) kernel_.destroy_allocation(q->pid, q->alloc);
+  queries_[handle - 1].reset();
 }
 
 uint32_t DxgAccelerator::create_fence() {

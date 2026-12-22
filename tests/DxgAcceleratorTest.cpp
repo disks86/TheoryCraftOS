@@ -107,6 +107,73 @@ void note_accel_log(const char* why, uint32_t stage, uint32_t line, StringView) 
 uint32_t make_program(webgl::GlContext& gl, const char* vs, const char* fs);
 uint32_t pixel(webgl::GlContext& gl, int x, int y);
 
+// Occlusion queries run as Dxgkrnl stream queries and survive a stream flush in the middle of the query (the count carries over with kQueryAccumulate).
+void test_occlusion_queries() {
+  HostAllocator a;
+  {
+    FakeScreen screen(8, 6);
+    graphics::SoftwareDevice device(a, &screen);
+    dxgk::Kernel kernel(a);
+    AdapterConfig cfg;
+    cfg.local_memory_budget = 64ull << 20;
+    cfg.display = &screen;
+    const uint32_t index = kernel.add_adapter(device, cfg);
+    CHECK(index != dxgk::kInvalidIndex);
+    if (index == dxgk::kInvalidIndex) return;
+    {
+      graphics::DxgAccelerator acc(kernel, index, a);
+      CHECK(acc.ok() && acc.limits().occlusion_queries);
+      if (!acc.ok()) return;
+      webgl::set_accelerator(&acc);
+      {
+        webgl::GlContext::Attributes attrs;
+        attrs.antialias = false;
+        webgl::GlContext gl(a, true, 32, 32, attrs);
+        gl.desktop.active = true;
+        const char* vs = "#version 150\nin vec2 pos; void main(){ gl_Position = vec4(pos, 0.0, 1.0); }\n";
+        const char* fs = "#version 150\nout vec4 o; void main(){ o = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+        const uint32_t p = make_program(gl, vs, fs);
+        gl.use_program(p);
+        const float v[] = {-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1};
+        const uint32_t buf = gl.create_buffer();
+        gl.bind_buffer(0x8892, buf);
+        gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(v), sizeof v), 0, 0x88E4);
+        const int32_t pl = gl.get_attrib_location(p, "pos");
+        CHECK(pl >= 0);
+        gl.enable_vertex_attrib(static_cast<uint32_t>(pl), true);
+        gl.vertex_attrib_pointer(static_cast<uint32_t>(pl), 2, 0x1406, false, 8, 0, false);
+        const uint32_t q = gl.create_query();
+        CHECK(q != 0);
+        gl.begin_query(0x8914, q);
+        gl.draw_arrays(4, 0, 6, 1);
+        uint8_t probe[4] = {};
+        gl.read_pixels(0, 0, 1, 1, 0x1908, 0x1401, ByteView(probe, 4));   // (forces a stream flush while the query is open)
+        CHECK(pixel(gl, 0, 0) == 0xFFFF0000u);
+        gl.draw_arrays(4, 0, 6, 1);
+        gl.end_query(0x8914);
+        uint64_t result = 0;
+        CHECK(gl.query_result(q, 0x8866, &result));
+        CHECK(result == 2u * 32u * 32u);
+        CHECK(gl.hardware_stats().cpu_draws == 0);
+        for (uint32_t target : {0x8C2F, 0x8D6A}) {
+          gl.begin_query(target, q);
+          gl.draw_arrays(4, 0, 6, 1);
+          gl.end_query(target);
+          result = 7;
+          CHECK(gl.query_result(q, 0x8866, &result) && result == 1);
+          gl.begin_query(target, q);
+          gl.end_query(target);
+          result = 7;
+          CHECK(gl.query_result(q, 0x8866, &result) && result == 0);
+        }
+        gl.delete_object('q', q);
+        CHECK(gl.get_error() == 0);
+      }
+      webgl::set_accelerator(nullptr);
+    }
+  }
+}
+
 // Phase 7: a pipeline refused by the hardware adapter moves the context to the CPU-renderer adapter; its objects are copied once and the reason is logged.
 void test_cpu_adapter_fallback() {
   HostAllocator a;
@@ -903,6 +970,7 @@ void test_bound_contexts_multithreaded() {
 }  // namespace
 
 int main() {
+  test_occlusion_queries();
   test_cpu_adapter_fallback();
   test_hull_refusal_logging();
   test_kernel_client_binding();

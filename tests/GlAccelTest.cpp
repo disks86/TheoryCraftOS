@@ -2352,6 +2352,91 @@ static void test_device_compressed_textures() {
   CHECK(a.live == 0);
 }
 
+// Occlusion queries run on the device: draws stay on the GPU while a query is active, and the result is the device's sample count (or predicate).
+static void test_occlusion_queries() {
+  TestAllocator a;
+  const uint64_t kPixels = 32 * 32;
+  const char* vs = "#version 150\nin vec2 pos; void main(){ gl_Position = vec4(pos, 0.0, 1.0); }\n";
+  const char* fs = "#version 150\nout vec4 o; void main(){ o = vec4(1.0, 0.0, 0.0, 1.0); }\n";
+  for (int device = 1; device >= 0; --device) {
+    TgsiAccel ref;
+    set_accelerator(device ? &ref : nullptr);
+    {
+      GlContext gl(a, true, 32, 32, noaa());
+      gl.desktop.active = true;
+      const uint32_t p = make_program(gl, vs, fs);
+      gl.use_program(p);
+      const float v[] = {-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1};
+      const uint32_t buf = gl.create_buffer();
+      gl.bind_buffer(0x8892, buf);
+      gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(v), sizeof v), 0, 0x88E4);
+      const int32_t pl = gl.get_attrib_location(p, "pos");
+      CHECK(pl >= 0);
+      gl.enable_vertex_attrib(static_cast<uint32_t>(pl), true);
+      gl.vertex_attrib_pointer(static_cast<uint32_t>(pl), 2, 0x1406, false, 8, 0, false);
+      const uint32_t q = gl.create_query();
+      CHECK(q != 0);
+      gl.begin_query(0x8914, q);
+      gl.draw_arrays(4, 0, 6, 1);
+      gl.end_query(0x8914);
+      uint64_t result = 0, available = 0;
+      CHECK(gl.query_result(q, 0x8866, &result));
+      CHECK(gl.query_result(q, 0x8867, &available) && available == 1);
+      CHECK(result == kPixels);
+      if (device) {
+        CHECK(ref.queries.size() == 1 && ref.queries[0].samples == kPixels);
+        CHECK(gl.hardware_stats().gpu_draws == 1 && gl.hardware_stats().cpu_draws == 0);
+        CHECK(gl.hardware_stats().last_refusal == nullptr);
+      }
+      // The predicate targets are 1 when any sample passed, 0 when none did.
+      for (uint32_t target : {0x8C2F, 0x8D6A}) {
+        gl.begin_query(target, q);
+        gl.draw_arrays(4, 0, 6, 1);
+        gl.end_query(target);
+        result = 7;
+        CHECK(gl.query_result(q, 0x8866, &result) && result == 1);
+        gl.begin_query(target, q);
+        gl.end_query(target);
+        result = 7;
+        CHECK(gl.query_result(q, 0x8866, &result) && result == 0);
+      }
+      if (device) CHECK(gl.hardware_stats().gpu_draws == 3 && gl.hardware_stats().cpu_draws == 0);
+      gl.delete_object('q', q);
+      CHECK(gl.get_error() == 0);
+    }
+    set_accelerator(nullptr);
+  }
+  // A device without occlusion queries keeps the draw on the CPU and counts its samples there.
+  {
+    TgsiAccel ref;
+    ref.query_support = false;
+    set_accelerator(&ref);
+    {
+      GlContext gl(a, true, 32, 32, noaa());
+      gl.desktop.active = true;
+      const uint32_t p = make_program(gl, vs, fs);
+      gl.use_program(p);
+      const float v[] = {-1, -1, 1, -1, 1, 1, -1, -1, 1, 1, -1, 1};
+      const uint32_t buf = gl.create_buffer();
+      gl.bind_buffer(0x8892, buf);
+      gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(v), sizeof v), 0, 0x88E4);
+      const int32_t pl = gl.get_attrib_location(p, "pos");
+      gl.enable_vertex_attrib(static_cast<uint32_t>(pl), true);
+      gl.vertex_attrib_pointer(static_cast<uint32_t>(pl), 2, 0x1406, false, 8, 0, false);
+      const uint32_t q = gl.create_query();
+      gl.begin_query(0x8914, q);
+      gl.draw_arrays(4, 0, 6, 1);
+      gl.end_query(0x8914);
+      uint64_t result = 0;
+      CHECK(gl.query_result(q, 0x8866, &result) && result == kPixels);
+      CHECK(gl.hardware_stats().cpu_draws == 1 && gl.hardware_stats().gpu_draws == 0);
+      gl.delete_object('q', q);
+    }
+    set_accelerator(nullptr);
+  }
+  CHECK(a.live == 0);
+}
+
 // The newly supported GPU draw states: alpha test, logic ops, point sizes and sprites, flat first vertex, fragment gl_PrimitiveID, wide lines and multisampled framebuffer objects.
 // Each runs on the TGSI reference device and on the CPU rasterizer and must give the same picture.
 static void test_device_draw_states() {
@@ -2723,6 +2808,7 @@ int main() {
   test_webgpu_uniforms();
   test_webgpu_texture();
   test_webgpu_refusals();
+  test_occlusion_queries();
   test_device_draw_states();
   test_device_new_states();
   if (g_failed) { printf("%d checks failed\n", g_failed); return 1; }

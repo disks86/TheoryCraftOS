@@ -318,7 +318,6 @@ struct FragmentPipeline final : gpu::IFragmentSink {
     if (c.rasterizer_discard_) return;
     ++samples;
     write_colors(f, x, y);
-    if (occlusion) occlusion->result = 1;
   }
 
   // Stencil and depth tests; performs the buffer updates. False if the fragment is rejected.
@@ -836,7 +835,8 @@ bool GlContext::run_draw(uint32_t mode, int32_t first, int32_t count, uint32_t i
     }
   }
   FragmentPipeline pipe(*this, *p, target, fm, deriv);
-  uint32_t q = query_active_[0] ? query_active_[0] : query_active_[1];
+  uint32_t q = 0;
+  for (int s = 0; s < 3 && !q; ++s) q = query_active_[s];
   if (q) pipe.occlusion = query_at(q);
   if (!pipe.take_initial()) { set_error(0x505); return false; }
   // (the same for the vertex stage)
@@ -1008,7 +1008,10 @@ bool GlContext::run_draw(uint32_t mode, int32_t first, int32_t count, uint32_t i
   // Geometry and tessellation stages, adjacency and patches: GlStages.cpp.
   if (p->has_extra() || mode >= 0xA) {
     ok = draw_through_stages(*p, mode, count, instances, first, idx, index_type, indexed, restart_ok, restart_val, run_vertex, shade_vertex, emit_triangle, emit_line, rs, pipe, tf);
-    if (pipe.occlusion) pipe.occlusion->result = pipe.samples ? 1 : pipe.occlusion->result;
+    if (pipe.occlusion) {
+      if (pipe.occlusion->target == 0x8914) pipe.occlusion->result += pipe.samples;
+      else if (pipe.samples) pipe.occlusion->result = 1;
+    }
 #ifndef TCOS_TEST_GL_CPU_REFERENCE
     if (ok && !tf_hw_raster()) return false;
 #endif
@@ -1116,7 +1119,10 @@ bool GlContext::run_draw(uint32_t mode, int32_t first, int32_t count, uint32_t i
 #ifndef TCOS_TEST_GL_CPU_REFERENCE
   if (ok && !tf_hw_raster()) return false;
 #endif
-  if (pipe.occlusion) pipe.occlusion->result = pipe.samples ? 1 : pipe.occlusion->result;
+  if (pipe.occlusion) {
+    if (pipe.occlusion->target == 0x8914) pipe.occlusion->result += pipe.samples;
+    else if (pipe.samples) pipe.occlusion->result = 1;
+  }
   ++version_;
   return ok;
 }

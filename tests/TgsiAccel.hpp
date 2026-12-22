@@ -64,6 +64,10 @@ struct TgsiAccel : IAccelerator {
   std::vector<Tex> texs;
   std::vector<Tgt> tgts;
   int draws = 0, refused = 0;
+  struct Query { bool predicate = false, open = false; uint64_t samples = 0, result = 0; };
+  std::vector<Query> queries;
+  std::vector<uint32_t> open_queries;
+  bool query_support = true;   // (false: a device without occlusion queries)
   const char* name() const override { return "tgsi reference"; }
   bool stages = true;   // (false: a device without geometry and tessellation stages)
   AccelLimits limits() const override {
@@ -85,6 +89,7 @@ struct TgsiAccel : IAccelerator {
     l.polygon_point = true;
     l.separate_fill_modes = true;
     l.blend_constant = true;
+    l.occlusion_queries = query_support;
     l.depth_clamp = true;
     l.depth_transfer = depth_transfer;
     l.layered_depth = depth_transfer;      // (create_image_layers: depth arrays, a layer drawn into at a time)
@@ -665,6 +670,7 @@ struct TgsiAccel : IAccelerator {
       update_stencil(st->stencil_pass);
       if (st->depth_write && t->depth) t->depth[at] = z;
       for (uint32_t c = 0; c < (t->rgba8 ? 1u : t->n); ++c) color(c, at);
+      if (acc) acc->sample_passed();
     }
     void color(uint32_t c, uint64_t at) {
       static tgsi_test::TgsiMachine& m = machine();
@@ -1157,6 +1163,46 @@ struct TgsiAccel : IAccelerator {
     if (rgba.size() != t.rgba.size()) return false;
     memcpy(rgba.data(), t.rgba.data(), t.rgba.size());
     return true;
+  }
+  uint32_t begin_query(bool predicate) override {
+    if (!query_support) return 0;
+    Query q;
+    q.predicate = predicate;
+    q.open = true;
+    queries.push_back(q);
+    const uint32_t handle = static_cast<uint32_t>(queries.size());
+    open_queries.push_back(handle);
+    return handle;
+  }
+  bool end_query(uint32_t query) override {
+    if (!query || query > queries.size() || !queries[query - 1].open) return false;
+    Query& q = queries[query - 1];
+    q.open = false;
+    q.result = q.predicate ? (q.samples ? 1 : 0) : q.samples;
+    for (uint64_t i = 0; i < open_queries.size(); ++i)
+      if (open_queries[i] == query) {
+        open_queries.erase(open_queries.begin() + static_cast<std::ptrdiff_t>(i));
+        break;
+      }
+    return true;
+  }
+  bool query_result(uint32_t query, uint64_t* value) override {
+    if (!query || query > queries.size() || queries[query - 1].open || !value) return false;
+    *value = queries[query - 1].result;
+    return true;
+  }
+  void destroy_query(uint32_t query) override {
+    if (!query || query > queries.size()) return;
+    queries[query - 1].open = false;
+    for (uint64_t i = 0; i < open_queries.size(); ++i)
+      if (open_queries[i] == query) {
+        open_queries.erase(open_queries.begin() + static_cast<std::ptrdiff_t>(i));
+        break;
+      }
+  }
+  void sample_passed() {
+    for (uint32_t h : open_queries)
+      if (h && h <= queries.size() && queries[h - 1].open) ++queries[h - 1].samples;
   }
 };
 

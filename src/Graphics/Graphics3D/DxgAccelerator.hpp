@@ -31,6 +31,10 @@ class DxgAccelerator final : public webgl::IAccelerator {
   void release_process(uint64_t pid) override;
   bool ensure_fallback(const char* reason) override { return ensure_fallback_for(active_, reason); }
   const char* fallback_reason() const override { return fallback_reason_; }
+  uint32_t begin_query(bool predicate) override;
+  bool end_query(uint32_t query) override;
+  bool query_result(uint32_t query, uint64_t* value) override;
+  void destroy_query(uint32_t query) override;
   uint32_t create_program(const char* vs_tgsi, const char* fs_tgsi, uint32_t attributes, uint32_t varyings, uint32_t textures) override;
   uint32_t create_program_stages(const char* vs_tgsi, const char* fs_tgsi, uint32_t attributes, uint32_t varyings, uint32_t textures, const webgl::AccelStages& stages) override;
   void destroy_program(uint32_t program) override;
@@ -149,6 +153,13 @@ class DxgAccelerator final : public webgl::IAccelerator {
     dxgk::ProcessId pid = 0;
     dxgk::Handle device = 0;
   };
+  struct Query {
+    dxgk::Handle alloc = 0;
+    dxgk::ProcessId pid = 0;
+    dxgk::Handle device = 0, context = 0;
+    uint32_t stream_slot = 0xFFFFFFFFu;
+    bool predicate = false, open = false, in_stream = false, started = false;
+  };
   struct AllocList {
     dxgk::Handle handles[40] = {};
     uint32_t count = 0;
@@ -176,8 +187,10 @@ class DxgAccelerator final : public webgl::IAccelerator {
   Target* target_at(uint32_t handle);
   Buffer* buffer_at(uint32_t handle);
   Fence* fence_at(uint32_t handle);
+  Query* query_at(uint32_t handle);
   uint32_t add_buffer(UniquePointer<Buffer>&& b);
   uint32_t add_fence(UniquePointer<Fence>&& f);
+  uint32_t add_query(UniquePointer<Query>&& q);
   dxgk::Handle create_allocation(const dxgk::AllocationDesc& desc);
   dxgk::Handle blank_for(uint32_t w, uint32_t h);
   void release_program(Program& p);
@@ -240,6 +253,7 @@ class DxgAccelerator final : public webgl::IAccelerator {
   List<Blank> blanks_;
   List<UniquePointer<Buffer>> buffers_;
   List<UniquePointer<Fence>> fences_;
+  List<UniquePointer<Query>> queries_;
   dxgk::Handle vertex_handle_ = 0;
   uint64_t vertex_capacity_ = 0;
   dxgk::CommandWriter stream_;
