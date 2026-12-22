@@ -23,7 +23,8 @@
 // (rsq, rcp), seq / sne (two sge and a multiply), floor / ceil / trunc / round (frc and arithmetic), movc (cmp in a pixel shader, two masks in a vertex shader, which has no
 // cmp), dp2 (multiply and add: dp2add is a pixel shader instruction), discard (texkill of a negative), sin / cos (sincos with its two constants in Shader Model 2). Literals,
 // zero / one / one half and the sincos constants become `def`s after c7. sqrt of a negative gives 0 here (the interpreter's NaN is not expressible), and the vertex shader's movc
-// is not exact for infinities.
+// is not exact for infinities. A pixel shader's fragment depth output becomes oDepth, written with a replicated source swizzle and no write mask (Direct3D 9's rules for it);
+// such a shader is written as ps_3_0, which allows every write and flow control that ps_2_0 restricts.
 #include "Kernel/Dxgkrnl/D3d9Decoded.hpp"
 
 namespace dxgk {
@@ -123,7 +124,7 @@ class D3d9Writer {
     s.modifier = kModAbs;
     return s;
   }
-  // The IR source as a Direct3D 9 one.
+  // The IR source as a Direct3D 9 one (its swizzle replicated to every component while writing oDepth).
   S source(const Instr::Src& in);
   // Its channel `c` (as the source's own swizzle selects it) repeated.
   S channel(const Instr::Src& in, uint32_t c) {
@@ -133,6 +134,7 @@ class D3d9Writer {
   D destination(const Instr::Dst& in);
 
   bool instruction(const Instr& ins);
+  bool emit_instruction(const Instr& ins);
   void scalar_op(uint32_t op, const Instr& ins);
   void select_mask(const S& a, bool nonzero, uint32_t into);   // into = 1 where a != 0 (or == 0)
 
@@ -145,7 +147,7 @@ class D3d9Writer {
   List<uint32_t> defs_;
   List<Const> consts_;
   bool oom_ = false, unsupported_ = false;
-  bool vertex_ = false, sm3_ = false;
+  bool vertex_ = false, sm3_ = false, depth_write_ = false;
   uint32_t temps_ = 0;          // the program's own temporaries
   uint32_t scratch_used_ = 0;
   bool inputs_[16] = {};
@@ -157,6 +159,8 @@ class D3d9Writer {
 D3d9Writer::S D3d9Writer::source(const Instr::Src& in) {
   S s;
   for (uint32_t k = 0; k < 4; ++k) s.swizzle[k] = in.swizzle[k];
+  if (depth_write_)   // (oDepth takes a replicated source swizzle: .x / .y / .z / .w)
+    for (uint32_t k = 1; k < 4; ++k) s.swizzle[k] = s.swizzle[0];
   s.modifier = in.modifier;
   switch (in.type) {
     case kTemp:
@@ -226,6 +230,13 @@ D3d9Writer::D D3d9Writer::destination(const Instr::Dst& in) {
     case kColorOut:
       d.type = kColorOut, d.number = 0;
       break;
+    case kDepthOut:
+      if (vertex_) {
+        unsupported_ = true;
+        break;
+      }
+      d.type = kDepthOut, d.number = 0, d.mask = 0xF;   // (oDepth has no explicit write mask)
+      break;
     default: unsupported_ = true; break;
   }
   return d;
@@ -241,6 +252,14 @@ void D3d9Writer::select_mask(const S& a, bool nonzero, uint32_t into) {
 }
 
 bool D3d9Writer::instruction(const Instr& ins) {
+  if (vertex_ || ins.dst.type != kDepthOut || ins.dst.mask == 0) return emit_instruction(ins);
+  depth_write_ = true;
+  const bool ok = emit_instruction(ins);
+  depth_write_ = false;
+  return ok;
+}
+
+bool D3d9Writer::emit_instruction(const Instr& ins) {
   const uint16_t op = ins.op;
   switch (op) {
     case kNop: return true;
@@ -464,6 +483,7 @@ bool D3d9Writer::instruction(const Instr& ins) {
 NtStatus D3d9Writer::run(List<uint32_t>* out) {
   if (p_.major_ < 4) [[unlikely]] return status::kNotSupported;   // (only programs made from DXBC; a Direct3D 9 program is its own token stream)
   vertex_ = p_.stage_ == graphics::ShaderStage::Vertex;
+  if (p_.writes_depth_) sm3_ = true;   // (ps_3_0 allows the depth writes and flow control that ps_2_0 restricts)
   for (const Instr& ins : p_.code_.view()) {
     if (ins.op == kIfNz || ins.op == kIfZ) sm3_ = true;
     const bool writes = ins.op != kNop && ins.op != kElse && ins.op != kEndIf && ins.op != kIfNz && ins.op != kIfZ && ins.op != kDiscardNz && ins.op != kDiscardZ;

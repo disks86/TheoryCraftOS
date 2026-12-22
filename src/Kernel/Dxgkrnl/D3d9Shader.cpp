@@ -345,6 +345,11 @@ NtStatus D3d9Program::compile(allocators::IAllocator& allocator, ConstByteView b
         if (vertex || d->number != 0) [[unlikely]] return status::kNotSupported;
         d->slot = 0;
         return status::kSuccess;
+      case kDepthOut:
+        if (vertex || d->number != 0 || d->mask != 0xF) [[unlikely]] return status::kNotSupported;   // (oDepth: scalar, no explicit write mask)
+        d->slot = 0;
+        program->writes_depth_ = true;
+        return status::kSuccess;
       default: return status::kNotSupported;
     }
   };

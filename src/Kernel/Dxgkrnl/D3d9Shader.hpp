@@ -28,11 +28,11 @@
 //    the program flips Y for the device (Vulkan's +Y down), so a pipeline made for these shaders uses FrontFace::Clockwise for Direct3D's default winding.
 //  - Constants: c0..c7 are the push constants (8 x float4, set with PushConstants); `def` constants of the shader are its own. A shader using another constant register
 //    (other than through a relative address, which reads 0 there) is refused.
-//  - Pixel shaders write oC0; samplers s0 / s1 are texture units 0 / 1 (2D only).
+//  - Pixel shaders write oC0 and may write oDepth (SV_Depth in DXBC, the scalar in component x); samplers s0 / s1 are texture units 0 / 1 (2D only).
 //  - Supported: the arithmetic, dot-product, matrix, comparison and sincos / pow / exp / log / lit / dst / lrp / cmp / dp2add instructions, texld (with the project flag) and
 //    texkill, if / else / endif (on a def'd boolean or with ifc), relative addressing of constants with a0 in vertex shaders, write masks, swizzles, source modifiers
 //    (negate, bias, sign, complement, x2, abs), result saturate and shift. Not supported (refused when the shader is made): loops, calls, rep, predication, integer and
-//    boolean registers other than defb, ps_1_x, depth output, fog outputs, cube and volume samplers. The point size output (oPts, a Shader Model 3 output of usage PSIZE) is
+//    boolean registers other than defb, ps_1_x, fog outputs, cube and volume samplers. The point size output (oPts, a Shader Model 3 output of usage PSIZE) is
 //    graphics::ShaderIo::point_size (the adapter's kFeature3PointSize).
 #pragma once
 #include "Kernel/Dxgkrnl/DxgTypes.hpp"
@@ -216,7 +216,7 @@ class D3d9Program {
   // +Y comes out right. kNotSupported for what the device cannot run: other models than 2.0 / 3.0, a vertex shader with no temporary left for the position, a `def c31`, a program
   // made from DXBC (write it with emit_d3d9_tokens first).
   NtStatus emit_svga_tokens(ConstByteView original, List<uint32_t>* out) const;
-  // A program made from DXBC as a Direct3D 9 token stream (vs_2_0 / ps_2_0, or the 3.0 versions when it branches on a register), in the contract above - see D3d9Emit.cpp.
+  // A program made from DXBC as a Direct3D 9 token stream (vs_2_0 / ps_2_0, or the 3.0 versions when it branches on a register or writes fragment depth as oDepth), in the contract above - see D3d9Emit.cpp.
   // kNotSupported for a Direct3D 9 program, one that needs more temporaries or constants than the model has, or uses what cannot be written.
   NtStatus emit_d3d9_tokens(List<uint32_t>* out) const;
 

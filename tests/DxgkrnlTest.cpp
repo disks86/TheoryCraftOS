@@ -2481,7 +2481,7 @@ void test_device_teardown() {
 
 // --- Direct3D 9 bytecode ---------------------------------------------------------------------------------------------------------------------------------------------
 
-constexpr uint32_t kRegTemp = 0, kRegInput = 1, kRegConst = 2, kRegTex = 3, kRegRastOut = 4, kRegAttrOut = 5, kRegTexOut = 6, kRegColorOut = 8, kRegSampler = 10, kRegBool = 14;
+constexpr uint32_t kRegTemp = 0, kRegInput = 1, kRegConst = 2, kRegTex = 3, kRegRastOut = 4, kRegAttrOut = 5, kRegTexOut = 6, kRegColorOut = 8, kRegDepthOut = 9, kRegSampler = 10, kRegBool = 14;
 constexpr uint32_t kOpCnd = 80, kOpCmp = 88;
 constexpr uint32_t kOpMov = 1, kOpAdd = 2, kOpMul = 5, kOpM4x4 = 20, kOpLoop = 27, kOpDcl = 31, kOpIf = 40, kOpElse = 42, kOpEndIf = 43, kOpDefB = 47, kOpTexLd = 66, kOpDef = 81;
 constexpr uint32_t kXyzw = 0xE4;
@@ -3265,8 +3265,13 @@ int roundtrip_agrees(HostAllocator& allocator, const D3d9Program& original, cons
       if (!ok) return 2;
     } else {
       graphics::Vec4 x = {}, y = {};
-      const bool alive_x = original.run_fragment(values, constants, textures, &x), alive_y = again->run_fragment(values, constants, textures, &y);
+      graphics::FragmentContext cx = {}, cy = {};
+      float dx = -2.0f, dy = -2.0f;
+      cx.depth_out = &dx, cy.depth_out = &dy;
+      const bool alive_x = original.run_fragment_ex(values, cx, constants, textures, &x), alive_y = again->run_fragment_ex(values, cy, constants, textures, &y);
       if (alive_x != alive_y || (alive_x && !same(x, y))) return 2;
+      if (original.writes_depth() != again->writes_depth()) return 2;
+      if (original.writes_depth() && !near_value(dx, dy)) return 2;
     }
   }
   return 0;
@@ -15093,6 +15098,83 @@ void test_fragment_depth_output() {
   TgsiMachine m;
   CHECK(m.run(tgsi));
   CHECK(fabsf(m.out[1][2] - 0.375f) < 1e-6f);
+
+  // The same shader as Direct3D 9 tokens: ps_3_0 (for unrestricted oDepth writes), compiled again and run beside it.
+  List<uint32_t> tokens(allocator);
+  CHECK(p->emit_d3d9_tokens(&tokens) == status::kSuccess && tokens.count() > 2);
+  if (tokens.count() > 2) {
+    CHECK(tokens[0] == 0xFFFF0300u);
+    bool depth_dst = false, replicated = false;
+    for (uint64_t i = 1; i + 1 < tokens.count(); ++i) {
+      if (tokens[i] != 0x900F0800u) continue;   // (oDepth: type 9, number 0, write mask 0xF)
+      depth_dst = true;
+      replicated = ((tokens[i + 1] >> 16) & 0xFFu) == 0x00u;   // (the identity swizzle becomes .xxxx)
+    }
+    CHECK(depth_dst && replicated);
+  }
+  CHECK(roundtrip_agrees(allocator, *p, nullptr) == 0);
+  {
+    Asm tok(false, 2, 0);
+    tok.t.clear();
+    for (uint64_t i = 0; i < tokens.count(); ++i) tok.t.push_back(tokens[i]);
+    UniquePointer<D3d9Program> t;
+    CHECK(D3d9Program::compile(allocator, tok.bytes(), &t) == status::kSuccess && t && t->writes_depth());
+    if (t) {
+      graphics::Vec4 varyings[graphics::kMaxVaryings] = {}, color[graphics::kMaxColorTargets] = {};
+      graphics::FragmentContext fc;
+      float depth = -1.0f;
+      fc.depth_out = &depth;
+      CHECK(t->run_fragment_ex(varyings, fc, nullptr, nullptr, color));
+      CHECK(fabsf(depth - 0.375f) < 1e-6f && fabsf(color[0].x - 0.25f) < 1e-6f);
+    }
+  }
+
+  // Wine's assembler output for ps_2_0 "mov oDepth, c0.x" (mask 0xF): the interpreter and TGSI both take it.
+  {
+    const uint32_t wine_ps[] = {0xffff0200u, 0x02000001u, 0x900f0800u, 0xa0000000u, 0x0000ffffu};
+    Asm tok(false, 2, 0);
+    tok.t.assign(wine_ps, wine_ps + sizeof wine_ps / sizeof wine_ps[0]);
+    UniquePointer<D3d9Program> q;
+    CHECK(D3d9Program::compile(allocator, tok.bytes(), &q) == status::kSuccess && q && q->stage() == graphics::ShaderStage::Fragment && q->writes_depth());
+    if (q) {
+      uint8_t constants[128] = {};
+      const float wanted = 0.625f;
+      memcpy(constants, &wanted, 4);
+      graphics::Vec4 varyings[graphics::kMaxVaryings] = {}, color[graphics::kMaxColorTargets] = {};
+      graphics::FragmentContext fc;
+      float depth = -1.0f;
+      fc.depth_out = &depth;
+      CHECK(q->run_fragment_ex(varyings, fc, constants, nullptr, color));
+      CHECK(fabsf(depth - wanted) < 1e-6f);
+      String text9(allocator);
+      CHECK(q->emit_tgsi(&text9) == status::kSuccess);
+      const std::string tgsi9(text9.data(), text9.size());
+      CHECK(tgsi9.find("DCL OUT[1], POSITION") != std::string::npos && tgsi9.find("OUT[1].z") != std::string::npos);
+      TgsiMachine tm;
+      tm.cst[0][0] = wanted;
+      CHECK(tm.run(tgsi9));
+      CHECK(fabsf(tm.out[1][2] - wanted) < 1e-6f);
+    }
+  }
+
+  // Refused depth writes: a vertex shader, a non-zero register, or an explicit partial write mask.
+  {
+    UniquePointer<D3d9Program> bad;
+    Asm v(true, 2, 0);
+    v.op(kOpMov, {Asm::dst(kRegRastOut, 0), Asm::src(kRegInput, 0)});
+    v.op(kOpMov, {Asm::dst(kRegDepthOut, 0, 0xF), Asm::src(kRegInput, 0, 0x00)});
+    v.end();
+    CHECK(D3d9Program::compile(allocator, v.bytes(), &bad) == status::kNotSupported);
+    Asm m(false, 3, 0);
+    m.op(kOpMov, {Asm::dst(kRegColorOut, 0), Asm::src(kRegConst, 0)});
+    m.op(kOpMov, {Asm::dst(kRegDepthOut, 0, 0x1), Asm::src(kRegConst, 0, 0x00)});
+    m.end();
+    CHECK(D3d9Program::compile(allocator, m.bytes(), &bad) == status::kNotSupported);
+    Asm n(false, 3, 0);
+    n.op(kOpMov, {Asm::dst(kRegDepthOut, 1, 0xF), Asm::src(kRegConst, 0, 0x00)});
+    n.end();
+    CHECK(D3d9Program::compile(allocator, n.bytes(), &bad) == status::kNotSupported);
+  }
 }
 
 int main() {
