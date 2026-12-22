@@ -301,9 +301,9 @@ accumulation images are named allocations of the surface's accelerator target (`
   (`AccelLimits::point_size`: the vertex `PSIZE` output, fragment `PCOORD` input and the point origin and range in `AccelState`), flat shading with
   last or first provoking vertex (`AccelLimits::provoking_last`, first vertex in the compatibility profile), polygon stipple (a fragment `KILL_IF` against
   the 32 pattern rows `kTgsiPolygonStipple` and the target scale `kTgsiStippleScale`, translated again when stipple turns on or off), two-sided colour
-  (`TgsiBackColor`: the back colours as extra varyings, selected in the fragment stage by `FACE`, translated again when two-sided colour turns on or off), and
-  fragment `gl_PrimitiveID` (`PRIM_ID` input). What it has not (vertex streams, queries, transform feedback, integer or signed textures ...) keeps the draw
-  on the CPU.
+  (`TgsiBackColor`: the back colours as extra varyings, selected in the fragment stage by `FACE`, translated again when two-sided colour turns on or off),
+  depth clamp (`AccelLimits::depth_clamp`, `AccelState::depth_clamp`: `GL_DEPTH_CLAMP` turns off near/far clipping on the device), and fragment
+  `gl_PrimitiveID` (`PRIM_ID` input). What it has not (vertex streams, queries, transform feedback, integer or signed textures ...) keeps the draw on the CPU.
 - Framebuffer objects draw on the device too (`GlAccel.cpp`). Every texture and renderbuffer image can have a copy on the device (`Image::hw`, an
   `AccelImage`: `IAccelerator::create_image` of RGBA8, sRGB RGBA8, RGBA32F or depth), which draws render into (`draw_images`, up to 8 colour images, fragment
   output n to draw buffer n: the translator puts out `COLOR[n]` by the program's output locations, `TgsiStages::outputs`) and later draws sample - a texture a
@@ -409,7 +409,8 @@ The desktop's 3D Test can draw its cube through the kernel GL path (the command 
   inner primitive without a geometry stage.
 - Compatibility varyings in those stages: the desktop translation renames `gl_FrontColor`, `gl_TexCoord[]`, ... to the `tcos_*` names the vertex and fragment stages use, and
   the front end gives `gl_in[]`/`gl_out[]` the matching members (only those a shader names). A compatibility program with such a stage and no fragment shader gets the
-  fixed-function one. The colours the last stage writes are clamped to [0, 1] while `GL_CLAMP_VERTEX_COLOR` is on (`VaryingLink::clamp`; on the 3D device, a saturating move).
+  fixed-function one. The colours the last stage writes are clamped to [0, 1] while `GL_CLAMP_VERTEX_COLOR` is on (`VaryingLink::clamp`; on the 3D device, a
+  saturating move, with the translation made again when clamping turns on or off).
   Two-sided colour (`GL_VERTEX_PROGRAM_TWO_SIDE`): the back colours travel as extra vertex values past the interpolated ones (`ProgramObj::back_colors`), and a
   back-facing triangle's vertices take them in place of the front ones before it is rasterized (the CPU path); the 3D device carries the back colours as extra
   varyings (`TgsiBackColor`) and selects them in the fragment shader by `FACE`.

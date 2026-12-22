@@ -85,6 +85,7 @@ struct TgsiAccel : IAccelerator {
     l.polygon_point = true;
     l.separate_fill_modes = true;
     l.blend_constant = true;
+    l.depth_clamp = true;
     l.depth_transfer = depth_transfer;
     l.layered_depth = depth_transfer;      // (create_image_layers: depth arrays, a layer drawn into at a time)
     l.texture_levels = texture_levels;
@@ -1084,6 +1085,7 @@ struct TgsiAccel : IAccelerator {
     else { rs.sc_x = rs.sc_y = 0; rs.sc_w = static_cast<int32_t>(t.w); rs.sc_h = static_cast<int32_t>(t.h); }
     rs.cull = st.cull;
     rs.front_ccw = st.front_ccw;
+    rs.depth_clip = !st.depth_clamp;
     rs.nvar = (p.varyings + 2) * 4;
     rs.clip_z_zero_to_one = true;
     rs.flat_first = !st.provoking_last;

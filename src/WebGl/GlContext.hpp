@@ -553,6 +553,7 @@ struct ProgramObj {
   int32_t accel_alpha_row = -1;
   bool accel_stipple = false;        // the translation was made with the polygon stipple on
   bool accel_two_side = false;       // the translation was made with two-sided colour on
+  bool accel_clamp_vertex = true;    // the translation was made with compatibility colours clamped (GL_CLAMP_VERTEX_COLOR)
   // The CONST rows of a device draw (GlContext::hw_draw_inner), kept from draw to draw: the same lanes are written each time, the others stay zero. Most of a
   // program's constants are floats taken as they are from a stage's uniform words, in rows and words that follow each other (a matrix, an array, the uniforms
   // in the order they were declared): each such stretch is one copy (`single` < 0: `words` words from `slot` of the stage's words to byte `at` of the rows).
@@ -578,6 +579,7 @@ struct ProgramObj {
     accel_alpha_row = -1;
     accel_stipple = false;
     accel_two_side = false;
+    accel_clamp_vertex = true;
     tgsi.reset();
   }
 };

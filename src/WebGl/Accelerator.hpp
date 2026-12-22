@@ -97,6 +97,7 @@ struct AccelLimits {
   bool kept_vertices = false;   // keep_vertices: vertex data the device holds, drawn again without being sent again (AccelState::kept_vertices)
   bool resident_buffers = false;   // create_buffer / write_buffer / destroy_buffer and AccelState::use_streams (GL buffers used in place)
   uint32_t vertex_buffers = 1;     // vertex buffer slots (AccelStreams)
+  bool depth_clamp = false;        // AccelState::depth_clamp (GL_DEPTH_CLAMP: no near/far clipping, depths clamped to the view depth range)
 };
 
 constexpr uint32_t kAccelMaxStreamBuffers = 8;
@@ -177,6 +178,7 @@ struct AccelState {
   bool front_ccw = true;     // counter-clockwise in GL window coordinates
   bool depth_test = false;   // passes if closer or equal
   bool depth_write = false;
+  bool depth_clamp = false;  // AccelLimits::depth_clamp: clamp depths outside 0 .. 1 instead of clipping the primitive
   bool blend = false;        // source alpha over one minus source alpha (custom_blend false)
   // AccelLimits::blend_state: blending by these factors and equations (enabled by `blend`), the channels written (bit 0 red .. bit 3 alpha) and what the depth test
   // compares with. The numbers are the device's (graphics::BlendFactor, BlendOp, CompareOp in IGraphicsDevice.hpp); custom_blend false is source over destination,

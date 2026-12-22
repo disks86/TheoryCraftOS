@@ -619,6 +619,7 @@ webgl::AccelLimits DxgAccelerator::limits_of(const dxgk::AdapterCaps& caps) {
   l.polygon_point = (caps.features3 & graphics::kFeature3PolygonModes) != 0;
   l.separate_fill_modes = (caps.features3 & graphics::kFeature3SeparateFillModes) != 0;
   l.blend_constant = l.blend_state && caps.blend_constant;
+  l.depth_clamp = (f2 & graphics::kFeature2RasterizerState) != 0;
   l.depth_transfer = false;
   l.sampler_state = (f & graphics::kFeatureAddressModes) && (f2 & graphics::kFeature2SamplerState) && (f2 & graphics::kFeature2SeparateFilters);
   l.max_anisotropy = l.sampler_state ? 16 : 1;
@@ -1652,7 +1653,7 @@ dxgk::Handle DxgAccelerator::pipeline_for(Program& p, const webgl::AccelState& s
   }
   const uint64_t key2 = uint64_t{s.instanced & 0xFFFF} | uint64_t{s.depth_bias_modes & 7u} << 16 | (s.per_target ? 1ull << 19 : 0) | stencil_key << 20;
   uint64_t key3 = (s.logic_op_enable ? 1ull : 0ull) | (uint64_t{s.logic_op & 15} << 1) | (uint64_t{s.line_mode & 3} << 5) | (s.provoking_last ? 1ull << 7 : 0) |
-                  (s.points ? 1ull << 8 : 0) | (s.point_lower_left ? 1ull << 9 : 0);
+                  (s.points ? 1ull << 8 : 0) | (s.point_lower_left ? 1ull << 9 : 0) | (s.depth_clamp ? 1ull << 62 : 0);
   key3 = (key3 ^ (uint64_t{__builtin_bit_cast(uint32_t, s.point_size)} << 10)) * 0x9E3779B97F4A7C15ull;
   key3 = (key3 ^ (uint64_t{__builtin_bit_cast(uint32_t, s.point_min)} << 20)) * 0xBF58476D1CE4E5B9ull;
   key3 = (key3 ^ (uint64_t{__builtin_bit_cast(uint32_t, s.point_max)} << 30)) * 0x94D049BB133111EBull;
@@ -1737,6 +1738,8 @@ dxgk::Handle DxgAccelerator::pipeline_for(Program& p, const webgl::AccelState& s
   d.front_face = s.front_ccw ? graphics::FrontFace::Clockwise : graphics::FrontFace::CounterClockwise;
   d.depth_test = s.depth_test;
   d.depth_write = s.depth_write;
+  if (s.depth_clamp && !limits_.depth_clamp) return 0;
+  d.depth_clip = !s.depth_clamp;
   if (s.custom_blend) {
     if (s.src_rgb > 14 || s.dst_rgb > 14 || s.src_alpha > 14 || s.dst_alpha > 14 || s.op_rgb > 4 || s.op_alpha > 4 || s.depth_compare > 7) return 0;
     const bool constant = (s.src_rgb >= 11 || s.dst_rgb >= 11 || s.src_alpha >= 11 || s.dst_alpha >= 11);
@@ -1842,6 +1845,7 @@ bool DxgAccelerator::draw_checks(const Program& p, const webgl::AccelState& s, C
   if (s.provoking_last && !limits_.provoking_last) return false;
   if (s.fill_mode > 2 || s.back_fill_mode > 2) return false;
   if ((s.fill_mode != 0 || s.back_fill_mode != 0) && !limits_.polygon_modes) return false;
+  if (s.depth_clamp && !limits_.depth_clamp) return false;
   if (s.separate_fill && s.fill_mode != s.back_fill_mode && !limits_.separate_fill_modes) return false;
   if ((s.fill_mode == 2 || (s.separate_fill && s.back_fill_mode == 2)) && !limits_.polygon_point) return false;
   return true;

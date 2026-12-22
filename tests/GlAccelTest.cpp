@@ -2637,6 +2637,47 @@ static void test_device_new_states() {
     CHECK(left == 0xFFFF0000u);
     CHECK(right == 0xFF0000FFu);
   });
+  static const char* kDepthVs = "#version 150\nin vec2 pos; out vec4 c; void main(){ c = vec4(1.0, 0.0, 0.0, 1.0); gl_Position = vec4(pos, 2.0, 1.0); }\n";
+  static const char* kDepthFs = "#version 150\nin vec4 c; out vec4 o; void main(){ o = c; }\n";
+  compare("depth clamp", false, [&](GlContext& gl, int) {
+    const uint32_t p = make_program(gl, kDepthVs, kDepthFs);
+    gl.use_program(p);
+    const float tri[] = {-1, -1,  3, -1,  -1, 3};
+    bind(gl, p, kNamesPos, kSizesPos, kOffPos, 8, tri, sizeof tri);
+    gl.desktop.depth_clamp = false;   // (outside the far plane: clipped away)
+    gl.draw_arrays(4, 0, 3, 1);
+    CHECK(pixel(gl, 16, 16) == 0xFF000000u);
+    gl.desktop.depth_clamp = true;    // (kept: the same pixels draw)
+    gl.draw_arrays(4, 0, 3, 1);
+    CHECK(pixel(gl, 16, 16) == 0xFFFF0000u);
+  });
+  static const char* kColorVs = "#version 150\nin vec2 pos; out vec4 tcos_FrontColor;\n"
+                                "void main(){ tcos_FrontColor = vec4(-1.0, -1.0, -1.0, 1.0); gl_Position = vec4(pos, 0.0, 1.0); }\n";
+  static const char* kColorFs = "#version 150\nin vec4 tcos_FrontColor; out vec4 o; void main(){ o = tcos_FrontColor; }\n";
+  compare("unclamped compatibility colour", false, [&](GlContext& gl, int) {
+    const uint32_t p = make_program(gl, kColorVs, kColorFs);
+    gl.use_program(p);
+    const float tri[] = {-1, -1,  3, -1,  -1, 3};
+    bind(gl, p, kNamesPos, kSizesPos, kOffPos, 8, tri, sizeof tri);
+    // (a float target keeps the colour unclamped: an 8-bit one clamps it to 0 .. 1 before blending)
+    const uint32_t tex = rgba_texture(gl, 32, 32, 0x8814, 0x1908, 0x1406);   // RGBA32F
+    const uint32_t fb = gl.create_framebuffer();
+    gl.bind_framebuffer(0x8D40, fb);
+    gl.framebuffer_texture(0x8D40, 0x8CE0, 0x0DE1, tex, 0, 0);
+    gl.viewport(0, 0, 32, 32);
+    gl.desktop.clamp_vertex_color = true;   // (clamped: the negative colour reads as zero)
+    gl.draw_arrays(4, 0, 3, 1);
+    float f[4] = {};
+    gl.read_pixels(16, 16, 1, 1, 0x1908, 0x1406, ByteView(reinterpret_cast<uint8_t*>(f), sizeof f));
+    if (f[0] != 0.0f || f[1] != 0.0f || f[2] != 0.0f || f[3] != 1.0f) printf("clamped colour: %g %g %g %g\n", f[0], f[1], f[2], f[3]);
+    CHECK(f[0] == 0.0f && f[1] == 0.0f && f[2] == 0.0f && f[3] == 1.0f);
+    gl.desktop.clamp_vertex_color = false;   // (unclamped: the translation is made again and keeps -1)
+    gl.draw_arrays(4, 0, 3, 1);
+    gl.read_pixels(16, 16, 1, 1, 0x1908, 0x1406, ByteView(reinterpret_cast<uint8_t*>(f), sizeof f));
+    if (f[0] != -1.0f || f[1] != -1.0f || f[2] != -1.0f || f[3] != 1.0f) printf("unclamped colour: %g %g %g %g\n", f[0], f[1], f[2], f[3]);
+    CHECK(f[0] == -1.0f && f[1] == -1.0f && f[2] == -1.0f && f[3] == 1.0f);
+    gl.bind_framebuffer(0x8D40, 0);
+  });
   CHECK(a.live == 0);
 }
 

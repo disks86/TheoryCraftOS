@@ -1459,8 +1459,10 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc, bool stipple) {
   const bool clip = desktop.active && desktop.clip_mask != 0;
   const bool alpha = desktop.active && desktop.alpha_test;
   const bool two_side = desktop.active && desktop.two_side_color && p.back_count;
+  const bool clamp_vertex = desktop.clamp_vertex_color;
   if (p.accel_tried && ((tess && p.accel_patch_vertices != desktop.patch_vertices) || (clip && !p.accel_clip) || p.accel_alpha != alpha ||
-                         (alpha && p.accel_alpha_func != desktop.alpha_func) || p.accel_stipple != stipple || p.accel_two_side != two_side)) {
+                         (alpha && p.accel_alpha_func != desktop.alpha_func) || p.accel_stipple != stipple || p.accel_two_side != two_side ||
+                         p.accel_clamp_vertex != clamp_vertex)) {
     const char* why = p.accel_why;
     p.release_accel();
     p.accel_why = why;
@@ -1474,11 +1476,12 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc, bool stipple) {
   p.accel_alpha_func = desktop.alpha_func;
   p.accel_stipple = stipple;
   p.accel_two_side = two_side;
+  p.accel_clamp_vertex = clamp_vertex;
   if (!p.vsm || !p.fsm) return false;
   List<TgsiLink> links(a_);
   for (const VaryingLink& l : p.links) {
     // (a clamped colour is saturated in the shader: built with clamping on, see hw_draw)
-    TgsiLink tl{l.vs_slot, l.fs_slot, l.count, l.clamp};
+    TgsiLink tl{l.vs_slot, l.fs_slot, l.count, l.clamp && clamp_vertex};
     tl.flat = l.flat || (desktop.active && desktop.flat_shade && l.var_offset >= desktop.flat_first && l.var_offset < desktop.flat_first + desktop.flat_count);
     if (!links.push_back(tl)) [[unlikely]] return false;
   }
@@ -1494,7 +1497,7 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc, bool stipple) {
         }
       if (!fl) continue;
       const bool flat = fl->flat || (desktop.flat_shade && fl->var_offset >= desktop.flat_first && fl->var_offset < desktop.flat_first + desktop.flat_count);
-      if (!backs.push_back(TgsiBackColor{fl->vs_slot, bc.src, bc.clamp, flat})) [[unlikely]] return false;
+      if (!backs.push_back(TgsiBackColor{fl->vs_slot, bc.src, bc.clamp && clamp_vertex, flat})) [[unlikely]] return false;
     }
   }
   UniquePointer<TgsiProgram> t = UniquePointer<TgsiProgram>::make(a_, a_);
@@ -1823,15 +1826,13 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   if (desktop.active && desktop.clip_mask && (!limits.clip_distances || !desktop.clip_indexed || (desktop.clip_mask & ~0xFFu))) return no("clip planes");
   if (query_active_[0] || query_active_[1]) return no("an occlusion query");
   for (uint32_t q : prim_queries_[0]) if (q) return no("a primitive query");      // (primitives generated: counted on the CPU)
-  // (the device's shaders saturate the compatibility colours: with clamping turned off, the CPU draws)
-  if (!desktop.clamp_vertex_color) for (const VaryingLink& l : p.links) if (l.clamp) return no("unclamped vertex colours");
   if (desktop.active) {
     const int32_t pid = p.fsm->find_global("gl_PrimitiveID");
     const bool pid_used = pid >= 0 && p.fsm->globals[static_cast<uint64_t>(pid)]->referenced;
     if (pid_used && desktop.primitive_id_divisor != 1) return no("gl_PrimitiveID");
     if (desktop.flat_shade && desktop.flat_count && !limits.provoking_last) return no("flat shading");
     if (desktop.logic_op && !limits.logic_ops) return no("a logic op");
-    if (desktop.depth_clamp) return no("depth clamp");
+    if (desktop.depth_clamp && !limits.depth_clamp) return no("depth clamp");
     if ((desktop.per_buffer_masks || desktop.per_buffer_blend) && !(limits.independent_blend && limits.blend_state)) return no("per-buffer blending or masks");
   }
   if (stencil_test_ && (!fbo ? !(attrs_.stencil && limits.stencil) : !limits.stencil)) return no("the stencil test");
@@ -2528,6 +2529,7 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   st.front_ccw = front_face_ == 0x0901;
   st.depth_test = depth_test;
   st.depth_write = dmask_ && depth;
+  st.depth_clamp = desktop.active && desktop.depth_clamp;
   if (fbo && !dcopy) st.depth_test = st.depth_write = false;
   // the stencil test (a framebuffer object's depth-stencil image on the device: one state for both faces)
   bool stencil_writes = false;
