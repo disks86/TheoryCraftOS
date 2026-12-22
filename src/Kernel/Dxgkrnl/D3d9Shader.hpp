@@ -155,6 +155,7 @@ class D3d9Program {
   uint8_t position_location() const { return position_location_; }
   bool sample_shading() const { return sample_shading_; }
   bool writes_coverage() const { return writes_coverage_; }
+  bool writes_depth() const { return writes_depth_; }
   // Whether it reads the rasterizer's sample count or positions (sampleinfo / samplepos of rasterizer): a TGSI text then reads the count from the device's constants
   // (graphics::ShaderModuleDesc::sampler_constants, CONST[kRasterizerRegister]).
   bool reads_rasterizer() const { return reads_rasterizer_; }
@@ -300,7 +301,7 @@ class D3d9Program {
   uint8_t texture_samples_[graphics::kMaxTextureUnits] = {};   // the sample count a multisampled texture was declared with
   uint8_t interpolation_[graphics::kMaxVaryings] = {};   // (interpolation, position_location, sample_shading, writes_coverage, reads_rasterizer)
   uint8_t position_location_ = 0;
-  bool sample_shading_ = false, writes_coverage_ = false, reads_rasterizer_ = false;
+  bool sample_shading_ = false, writes_coverage_ = false, writes_depth_ = false, reads_rasterizer_ = false;
   static_assert(graphics::kMaxTextureUnits == 16, "the pairs below list every unit");
   uint8_t unit_texture_[graphics::kMaxTextureUnits] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};   // (texture_register / sampler_register)
   uint8_t unit_sampler_[graphics::kMaxTextureUnits] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};

@@ -235,7 +235,7 @@ accumulation images are named allocations of the surface's accelerator target (`
   one, `IoLink::pack`, `spot_of`), written and read at their channels. Between the control and the evaluation stage the device has more room
   (`DeviceLimits::control_varyings`, 30 on a GL 4 virgl host). Structure varyings to the fragment shader take a register per column of each member.
 - Fragment derivatives are DDX and DDY; TGSI's DDY runs down the window (the upper-left origin, as virgl showed), so `dFdy` is its negation. `gl_FragDepth` is
-  the z of a POSITION output. `gl_VertexID` is an attribute the context fills with each vertex's number (`kTgsiVertexId`). Bitwise `&`, `|`, `^` go through the
+  the z of a POSITION output (on DXBC, `SV_Depth` in component x through `D3d9Program::writes_depth`; the software device clamps it to [0, 1] and runs the depth test after shading). `gl_VertexID` is an attribute the context fills with each vertex's number (`kTgsiVertexId`). Bitwise `&`, `|`, `^` go through the
   device's integers (F2I / F2U and back; exact while the values stay below 2^24, as all the translation's integers), `~` of a signed integer is `-x - 1`. A
   uniform array the shader uses whole (passed to a function, compared, copied) is copied into a variable at the start; the item lists that index by a variable
   are on the heap, so arrays of up to 128 elements are taken.

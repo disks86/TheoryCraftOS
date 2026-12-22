@@ -22,12 +22,12 @@
 // The container is checked (magic, size, every chunk inside it); the checksum is not (a driver trusts the runtime to have made it). The SHDR / SHEX chunk is the program, the ISGN /
 // OSGN chunks (ISG1 / OSG1 too) say what the input and output registers mean. Mapping, as for Direct3D 9: a vertex shader's input register vN is vertex attribute location N; its
 // outputs go to the varyings by semantic (COLOR0 / COLOR1 to 0 / 1, TEXCOORDn to 2 + n, up to graphics::kMaxVaryings), SV_Position is the position; a pixel shader reads the same by its input
-// semantics and writes o0 (SV_Target0). cb0[0..7] are the push constants. Literals become constants of the program. Resource t0 / t1 with a 2D texture are texture units 0 / 1.
+// semantics and writes o0..o3 (SV_Target0..3) and its SV_Depth output (D3d9Program::writes_depth). cb0[0..7] are the push constants. Literals become constants of the program. Resource t0 / t1 with a 2D texture are texture units 0 / 1.
 //
 // Taken: the float arithmetic, dot products, comparisons (as 1.0 / 0.0), movc, rounding, sin / cos / sqrt / rsq / exp / log / div, sample, if_z / if_nz / else / endif,
 // discard_z / discard_nz, saturate, negate / abs source modifiers, swizzles and write masks. Refused (kNotSupported): integer and bitwise instructions, loops and switches, calls,
 // ld / sample_l / sample_b / sample_c / sample_d, derivatives, resinfo, relative addressing, constant buffers other than cb0, indexable temps, geometry / hull / domain / compute
-// shaders, SV_Position, vertex or instance id as an input, depth output.
+// shaders, SV_Position, vertex or instance id as an input.
 #include "Kernel/Dxgkrnl/D3d9Decoded.hpp"
 #include "Utility/ByteBuffer.hpp"
 #include "Utility/ByteStream.hpp"
@@ -971,6 +971,18 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
     }
     for (uint32_t r = 0; r < kRegisters; ++r)   // (a register of several streams: the first stream's until the instructions say which)
       if (first_stream[r] >= 0) out_slot[r] = stream_slot[first_stream[r]][r];
+  } else if (pixel && !osgn.empty()) {
+    if (!read_signature(osgn, osgn_size, elements, &count, osgn_streams)) [[unlikely]] return status::kInvalidParameter;
+    int32_t depth_register = -1;
+    for (uint32_t i = 0; i < count; ++i) {
+      if (elements[i].reg >= kRegisters) continue;
+      const bool depth = elements[i].system_value == 65 || names_equal(elements[i].name, "SV_DEPTH");
+      if (!depth) continue;
+      if (depth_register >= 0 && depth_register != static_cast<int32_t>(elements[i].reg)) [[unlikely]] return status::kInvalidParameter;
+      depth_register = static_cast<int32_t>(elements[i].reg);
+      out_slot[elements[i].reg] = kSlotDepth;
+      program->writes_depth_ = true;
+    }
   } else {
     out_slot[0] = 0;
   }
@@ -1253,6 +1265,11 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
           return status::kSuccess;
         }
         if (!vertex && !geometry && !patch_stage) {
+          if (out_slot[o.index[0]] == kSlotDepth) {
+            d->type = kDepthOut, d->slot = 0, d->mask = 1;   // (SV_Depth is scalar, in component x)
+            program->writes_depth_ = true;
+            return status::kSuccess;
+          }
           if (o.index[0] >= graphics::kMaxColorTargets) [[unlikely]] return dxbc_refused(__LINE__);   // (SV_Target0..3)
           d->type = kColorOut, d->slot = static_cast<int8_t>(o.index[0]);
           if (o.index[0] + 1 > color_outputs) color_outputs = o.index[0] + 1;
@@ -1906,12 +1923,17 @@ NtStatus D3d9Program::compile_dxbc(allocators::IAllocator& allocator, ConstByteV
           program->extra_features3_ |= graphics::kFeature3Coverage;
           continue;
         }
-        if (opcode == kDclOutputSiv4 && o.type == kOpOutput && (vertex || geometry || domain)) {
+        if (opcode == kDclOutputSiv4 && o.type == kOpOutput && (vertex || geometry || domain || pixel)) {
           // (an output that is a system value: the private point size - DxgTypes.hpp kDxbcNamePointSize -, which a driver may name here as well as in the output signature; the
           // others take their meaning from the signature)
           const uint32_t name = p.le32() & 0xFFFF;
           if (!p.ok() || o.dims != 1 || o.index[0] >= kRegisters) [[unlikely]] return status::kInvalidParameter;
-          if (name == kDxbcNamePointSize) {
+          if (pixel) {
+            if (name == 65) {
+              out_slot[o.index[0]] = kSlotDepth;
+              program->writes_depth_ = true;
+            }
+          } else if (name == kDxbcNamePointSize) {
             out_slot[o.index[0]] = kSlotPointSize;
             for (auto& slots : stream_slot) slots[o.index[0]] = kSlotPointSize;
           }

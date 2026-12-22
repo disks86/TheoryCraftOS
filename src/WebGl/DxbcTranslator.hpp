@@ -22,7 +22,7 @@
 //
 // The vertex stage writes the GL clip position unchanged (or with Y negated when `flip_y` is set, for a device stage that flips Y itself); the pixel stage reads SV_Position, SV_IsFrontFace
 // (converted to +1/-1) and the generic varyings. Clip distances are SV_ClipDistance. Constant uniforms are cb0. Samplers s0.. map to t0.. and s0... Only the
-// vertex, pixel, geometry, hull and domain stages are taken; fragment depth output and the TGSI operations not listed in DxbcTranslator.cpp are refused with `why`.
+// vertex, pixel, geometry, hull and domain stages are taken; the TGSI operations not listed in DxbcTranslator.cpp are refused with `why`.
 #pragma once
 #include <stdint.h>
 #include "Allocators/IAllocator.hpp"
@@ -79,7 +79,7 @@ struct DxbcProgram {
                                           bool flip_y = false);
 
 // The same pair as translate_program_to_tgsi: the GLSL modules through the TGSI translator, then each stage's TGSI text converted to DXBC (vertex, fragment,
-// geometry, hull and domain). Fragment depth output is still refused.
+// geometry, hull and domain).
 [[nodiscard]] bool translate_to_dxbc(allocators::IAllocator& a, const shader::Module& vs, const shader::Module& fs, const DxbcStages& stages, ArrayView<const TgsiLink> links,
                                      DxbcProgram* out, const char** why = nullptr, const DxbcLimits& limits = DxbcLimits());
 

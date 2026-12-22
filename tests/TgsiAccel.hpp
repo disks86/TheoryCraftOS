@@ -540,6 +540,7 @@ struct TgsiAccel : IAccelerator {
     Sampling sampling;
     bool ok = true;
     float dxbc_colors[8][4] = {};
+    float dxbc_depth = 0.0f;
     struct QuadUser { Pixels* self; const gpu::Fragment* f; uint32_t own; };
     static void quad_fn(const void* u, uint32_t corner, graphics::Vec4* varyings, graphics::Vec4* position) {
       const QuadUser* q = static_cast<const QuadUser*>(u);
@@ -569,6 +570,7 @@ struct TgsiAccel : IAccelerator {
         context.quad_corner = user.own;
       }
       graphics::Vec4 color[graphics::kMaxColorTargets] = {};
+      context.depth_out = &dxbc_depth;
       if (!p->fsProgram->run_fragment_ex(varyings, context, reinterpret_cast<const uint8_t*>(constants), &sampling, color)) return false;   // (discarded, or out of memory)
       for (uint32_t c = 0; c < graphics::kMaxColorTargets; ++c) {
         dxbc_colors[c][0] = color[c].x, dxbc_colors[c][1] = color[c].y, dxbc_colors[c][2] = color[c].z, dxbc_colors[c][3] = color[c].w;
@@ -582,6 +584,7 @@ struct TgsiAccel : IAccelerator {
       float z = f.z;
       if (p->fsProgram) {
         if (!dxbc_fragment(f)) return;
+        if (p->depth_out) z = dxbc_depth < 0 ? 0 : (dxbc_depth > 1 ? 1 : dxbc_depth);
       } else {
       tgsi_test::TgsiMachine& m = machine();
       std::vector<float> vary(p->varyings * 4 + 8), log_x, log_y;

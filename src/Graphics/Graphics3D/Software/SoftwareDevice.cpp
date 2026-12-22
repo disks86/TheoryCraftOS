@@ -480,6 +480,7 @@ class SoftwarePipeline final : public SoftwarePipelineKind {
     bool needs_centroid = false;   // a varying or the position at the centroid
     bool sample_shading = false;
     bool writes_coverage = false;
+    bool writes_depth = false;
   };
   SoftwarePipeline(const GraphicsPipelineDesc& desc, VertexShaderFn vs, FragmentShaderFn fs, TexturedFragmentShaderFn textured, VertexShaderFnEx vs_ex, FragmentShaderFnEx fs_ex,
                    const ShaderModuleDesc& fragment, bool shader_point_size)
@@ -487,6 +488,7 @@ class SoftwarePipeline final : public SoftwarePipelineKind {
     inputs_.position_location = fragment.position_location;
     inputs_.sample_shading = fragment.sample_shading;
     inputs_.writes_coverage = fragment.writes_coverage;
+    inputs_.writes_depth = fragment.writes_depth;
     inputs_.needs_centroid = fragment.position_location == kAtCentroid;
     for (uint32_t i = 0; i < kMaxVaryings; ++i) {
       const uint8_t word = fragment.interpolation[i];
@@ -1770,6 +1772,7 @@ void raster_triangle(const DrawState& s, const ScreenVertex& a, const ScreenVert
   // A forced sample count (target-independent rasterization): above 1, the triangle covers the pixel - every sample of the pass's - when it contains any of the count's sample positions
   // (the standard ones, or those set with set_sample_positions for that count); 1 is the centre's rule for all the pass's samples, as without multisample.
   const uint32_t forced = line ? 0u : pd.forced_samples;
+  const bool shader_depth = s.pipeline->inputs().writes_depth;
   // The barycentrics of the primitive's vertices at a point: perspective-correct from the weights l0 .. l2 of the triangle (scaled by 1 / w as the varyings are), linear ones in the screen.
   auto barycentrics_at = [&](float l0, float l1, float l2, Vec4* out) {
     const float p0 = l0 * inv_area * v0->inv_w, p1 = l1 * inv_area * v1->inv_w, p2 = l2 * inv_area * v2->inv_w;
@@ -1845,11 +1848,16 @@ void raster_triangle(const DrawState& s, const ScreenVertex& a, const ScreenVert
       }
       if (!c->covered) return false;
     }
-    c->depth_pass = c->covered;   // (the samples that pass the depth test)
-    if (pd.depth_test && !depth.empty())
+    c->depth_pass = c->covered;   // (the samples that pass the depth test; a shader that writes depth tests after shading)
+    if (!shader_depth && pd.depth_test && !depth.empty())
       for (uint32_t k = 0; k < sample_count; ++k)
         if ((c->covered >> k & 1) && !depth_passes(pd.depth_compare, c->sample_z[k], depth[index * sample_count + k])) c->depth_pass &= ~(1u << k);
     return true;
+  };
+  auto depth_passes_at = [&](int32_t x, int32_t y, uint32_t k, float z_value) {
+    if (!pd.depth_test || depth.empty()) return true;
+    const uint64_t index = uint64_t{static_cast<uint32_t>(y)} * target_width + static_cast<uint32_t>(x);
+    return depth_passes(pd.depth_compare, z_value, depth[index * sample_count + k]);
   };
 
   // The fragment shader's inputs (ShaderModuleDesc::interpolation): each varying by its kind at a point of the plane - perspective-correct; noperspective, from the linear barycentrics of
@@ -1904,7 +1912,7 @@ void raster_triangle(const DrawState& s, const ScreenVertex& a, const ScreenVert
   // Runs the shader for a pixel - or with coarse shading a coarse pixel, `cw` x `ch` pixels from (bx, by) on the grid of such pixels from the target's origin - at its centre (the inputs
   // at their locations, `at`): the quad of its derivatives and level of detail is the 2 x 2 of those pixels it is in, each corner taken at the same offsets. False when the shader
   // discarded it.
-  auto shade = [&](int32_t bx, int32_t by, uint32_t cw, uint32_t ch, uint32_t rate, const ShadeAt& at, Vec4* color) {
+  auto shade = [&](int32_t bx, int32_t by, uint32_t cw, uint32_t ch, uint32_t rate, const ShadeAt& at, Vec4* color, float* out_depth = nullptr) {
     const float px = static_cast<float>(bx) + 0.5f * static_cast<float>(cw), py = static_cast<float>(by) + 0.5f * static_cast<float>(ch);
     const SamplePosition* positions = pixel_sample_positions(s, bx, by);
     const float sdx = at.sample >= 0 ? static_cast<float>(positions[at.sample].x) * (1.0f / 16.0f) : 0.0f, sdy = at.sample >= 0 ? static_cast<float>(positions[at.sample].y) * (1.0f / 16.0f) : 0.0f;
@@ -1974,6 +1982,8 @@ void raster_triangle(const DrawState& s, const ScreenVertex& a, const ScreenVert
     context.centre_x = px, context.centre_y = py;
     context.centroid_x = at.centroid_dx, context.centroid_y = at.centroid_dy;
     context.coverage_out = at.mask_out;
+    float shader_z = z;
+    context.depth_out = shader_depth ? &shader_z : nullptr;
     // (the corners of the pixel's quad for the derivatives: the inputs, and depth and 1 / w, of the plane of the triangle at the corner's centre and the pixel's offsets; its barycentrics;
     // and the inputs at any point, for the shader's evaluations)
     // (and whether the primitive covers a corner - a sample of one of its pixels, inside the draw's bounds -: the quad's lanes that are helpers for the wave operations)
@@ -2023,7 +2033,12 @@ void raster_triangle(const DrawState& s, const ScreenVertex& a, const ScreenVert
     context.evaluate_user = &quad;
     context.quad_user = &quad;
     context.quad_corner = static_cast<uint32_t>(cx & 1) | static_cast<uint32_t>(cy & 1) << 1;
-    return run_fragment_shader(s, varying, context, color);
+    if (!run_fragment_shader(s, varying, context, color)) return false;
+    if (shader_depth && out_depth) {
+      const float d = shader_z < 0.0f ? 0.0f : shader_z > 1.0f ? 1.0f : shader_z;
+      *out_depth = d;
+    }
+    return true;
   };
   // (alpha to coverage: the first round(alpha * samples) samples of the pixel keep what they covered)
   auto alpha_coverage = [&](const Vec4* color, uint32_t covered) {
@@ -2097,14 +2112,20 @@ void raster_triangle(const DrawState& s, const ScreenVertex& a, const ScreenVert
             uint32_t mask = ~0u;
             ShadeAt at;
             at.coverage = coverage, at.mask_out = &mask;
-            if (!shade(bx, by, cw, ch, rate, at, color)) continue;   // (a discard leaves the whole coarse pixel)
+            float shader_z = 0.0f;
+            if (!shade(bx, by, cw, ch, rate, at, color, &shader_z)) continue;   // (a discard leaves the whole coarse pixel)
             for (uint32_t j = 0; j < ch; ++j)
               for (uint32_t i = 0; i < cw; ++i) {
                 const Coverage& c = pixels[j * cw + i];
                 const uint32_t shift = (j * cw + i) * sample_count;
                 const uint32_t covered = alpha_coverage(color, c.covered) & (shift < 32 ? mask >> shift : 0u);
                 for (uint32_t k = 0; k < sample_count; ++k)
-                  if (covered >> k & 1) write_fragment(s, bx + static_cast<int32_t>(i), by + static_cast<int32_t>(j), c.sample_z[k], (c.depth_pass >> k & 1) != 0, color, k, front);
+                  if (covered >> k & 1) {
+                    const int32_t px = bx + static_cast<int32_t>(i), py = by + static_cast<int32_t>(j);
+                    const float z_value = shader_depth ? shader_z : c.sample_z[k];
+                    const bool depth_ok = shader_depth ? depth_passes_at(px, py, k, z_value) : ((c.depth_pass >> k & 1) != 0);
+                    write_fragment(s, px, py, z_value, depth_ok, color, k, front);
+                  }
               }
           }
         }
@@ -2159,20 +2180,30 @@ void raster_triangle(const DrawState& s, const ScreenVertex& a, const ScreenVert
       Vec4 color[kMaxColorTargets];
       if (!inputs.sample_shading) {
         at.coverage = c.covered;
-        if (!shade(x, y, 1, 1, 0, at, color)) continue;
+        float shader_z = 0.0f;
+        if (!shade(x, y, 1, 1, 0, at, color, &shader_z)) continue;
         const uint32_t covered = alpha_coverage(color, c.covered) & mask;
         for (uint32_t k = 0; k < sample_count; ++k)
-          if (covered >> k & 1) write_fragment(s, x, y, c.sample_z[k], (c.depth_pass >> k & 1) != 0, color, k, front);
+          if (covered >> k & 1) {
+            const float z_value = shader_depth ? shader_z : c.sample_z[k];
+            const bool depth_ok = shader_depth ? depth_passes_at(x, y, k, z_value) : ((c.depth_pass >> k & 1) != 0);
+            write_fragment(s, x, y, z_value, depth_ok, color, k, front);
+          }
         continue;
       }
       // (a shader of sample frequency: a run for each covered sample, at the sample, whose result goes to that sample alone)
       for (uint32_t k = 0; k < sample_count; ++k) {
-        if (!(c.covered >> k & 1) || (!(c.depth_pass >> k & 1) && !stencil_on && !pd.fragment_stores)) continue;
+        if (!(c.covered >> k & 1) || (!shader_depth && !(c.depth_pass >> k & 1) && !stencil_on && !pd.fragment_stores)) continue;
         at.sample = static_cast<int32_t>(k);
         at.coverage = 1u << k;
         mask = ~0u;
-        if (!shade(x, y, 1, 1, 0, at, color)) continue;
-        if ((alpha_coverage(color, c.covered) & mask) >> k & 1) write_fragment(s, x, y, c.sample_z[k], (c.depth_pass >> k & 1) != 0, color, k, front);
+        float shader_z = 0.0f;
+        if (!shade(x, y, 1, 1, 0, at, color, &shader_z)) continue;
+        if ((alpha_coverage(color, c.covered) & mask) >> k & 1) {
+          const float z_value = shader_depth ? shader_z : c.sample_z[k];
+          const bool depth_ok = shader_depth ? depth_passes_at(x, y, k, z_value) : ((c.depth_pass >> k & 1) != 0);
+          write_fragment(s, x, y, z_value, depth_ok, color, k, front);
+        }
       }
     }
   }
@@ -2199,11 +2230,17 @@ void fragment_at(const DrawState& s, int32_t x, int32_t y, float z, float inv_w,
       if (!(stored >= s.depth_min && stored <= s.depth_max)) covered &= ~(1u << k);
     }
   if (!covered) return;
+  const bool shader_depth = s.pipeline->inputs().writes_depth;
   uint32_t depth_pass = covered;
-  if (pd.depth_test && !depth.empty())
+  if (!shader_depth && pd.depth_test && !depth.empty())
     for (uint32_t k = 0; k < sample_count; ++k)
       if (!depth_passes(pd.depth_compare, z, depth[index * sample_count + k])) depth_pass &= ~(1u << k);
-  if (!depth_pass && !(pd.stencil.enable && !s.stencil_plane().empty())) return;
+  if (!shader_depth && !depth_pass && !(pd.stencil.enable && !s.stencil_plane().empty())) return;
+  auto depth_ok = [&](uint32_t k, float z_value) {
+    if (!shader_depth) return (depth_pass >> k & 1) != 0;
+    if (!pd.depth_test || depth.empty()) return true;
+    return depth_passes(pd.depth_compare, z_value, depth[index * sample_count + k]);
+  };
   FragmentContext context;
   context.position = {static_cast<float>(x) + 0.5f, static_cast<float>(y) + 0.5f, z, inv_w};
   context.front_facing = front;
@@ -2235,10 +2272,13 @@ void fragment_at(const DrawState& s, int32_t x, int32_t y, float z, float inv_w,
   Vec4 color[kMaxColorTargets];
   if (!inputs.sample_shading) {
     context.coverage = covered;
+    float shader_z = z;
+    context.depth_out = shader_depth ? &shader_z : nullptr;
     if (!run_fragment_shader(s, varying, context, color)) return;
+    const float z_value = shader_depth ? (shader_z < 0.0f ? 0.0f : shader_z > 1.0f ? 1.0f : shader_z) : z;
     color[0].w *= coverage;   // (an alpha-antialiased line's part of the pixel, into the first target's alpha before blending)
     for (uint32_t k = 0; k < sample_count; ++k)
-      if ((covered & mask) >> k & 1) write_fragment(s, x, y, z, (depth_pass >> k & 1) != 0, color, k, front);
+      if ((covered & mask) >> k & 1) write_fragment(s, x, y, z_value, depth_ok(k, z_value), color, k, front);
     return;
   }
   // (a shader of sample frequency: once for each sample, at the sample - the inputs of a line or point are the same all over its pixel -, its result to that sample)
@@ -2249,9 +2289,12 @@ void fragment_at(const DrawState& s, int32_t x, int32_t y, float z, float inv_w,
     if (inputs.position_location == kAtSample)
       context.position.x = context.centre_x + static_cast<float>(context.sample_positions[k].x) * (1.0f / 16.0f), context.position.y = context.centre_y + static_cast<float>(context.sample_positions[k].y) * (1.0f / 16.0f);
     mask = ~0u;
+    float shader_z = z;
+    context.depth_out = shader_depth ? &shader_z : nullptr;
     if (!run_fragment_shader(s, varying, context, color)) continue;
+    const float z_value = shader_depth ? (shader_z < 0.0f ? 0.0f : shader_z > 1.0f ? 1.0f : shader_z) : z;
     color[0].w *= coverage;
-    if (mask >> k & 1) write_fragment(s, x, y, z, (depth_pass >> k & 1) != 0, color, k, front);
+    if (mask >> k & 1) write_fragment(s, x, y, z_value, depth_ok(k, z_value), color, k, front);
   }
 }
 

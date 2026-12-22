@@ -102,6 +102,7 @@ struct D3d9Program::State {
   Q sys[kSysValueCount] = {};
   Q coverage_out = {{0, 0, 0, 0}};   // a pixel shader's SV_Coverage output (oMask: the integer in x), and whether it wrote it
   bool coverage_written = false;
+  Q depth_out = {{0, 0, 0, 0}};      // a pixel shader's SV_Depth output (the scalar depth in x)
   float eval_dx = 0, eval_dy = 0;    // (a run for a neighbour of the quad: where its pixel is from the one whose context it has, for the evaluations of inputs)
   bool killed = false;
   bool at_barrier = false;     // the run stopped at a barrier ...
@@ -691,6 +692,7 @@ void D3d9Program::execute(State& s, uint64_t begin, uint64_t end) const {
       case kTexCrdOut: target = d.slot == kSlotPosition ? &s.pos : d.slot == kSlotPointSize ? &s.point_size : d.slot >= 0 ? &s.var[d.slot] : nullptr; break;
       case kColorOut: target = d.slot >= 0 && d.slot < static_cast<int8_t>(graphics::kMaxColorTargets) ? &s.color[d.slot] : nullptr; break;
       case kCoverageOut: target = &s.coverage_out, s.coverage_written = true; break;
+      case kDepthOut: target = &s.depth_out; break;
       default: break;
     }
     if (!target) return;
@@ -1841,6 +1843,7 @@ bool D3d9Program::run_fragment_ex(const graphics::Vec4* varyings, const graphics
   execute(s);
   if (s.killed) return false;
   if (s.coverage_written && context.coverage_out && !context.helper) *context.coverage_out = bits_of(s.coverage_out.f[0]);
+  if (writes_depth_ && context.depth_out && !context.helper) *context.depth_out = s.depth_out.f[0];
   for (uint32_t n = 0; n < color_outputs_; ++n) color[n] = {s.color[n].f[0], s.color[n].f[1], s.color[n].f[2], s.color[n].f[3]};
   return true;
 }
@@ -1901,8 +1904,10 @@ bool D3d9Program::run_fragment_wave(const graphics::Vec4* varyings, const graphi
   run_wave(ArrayView<State* const>(lanes, count));
   const State& s = m.lane[own];
   const bool kept = !s.killed;
-  if (kept)
+  if (kept) {
+    if (writes_depth_ && context.depth_out && !context.helper) *context.depth_out = s.depth_out.f[0];
     for (uint32_t n = 0; n < color_outputs_; ++n) color[n] = {s.color[n].f[0], s.color[n].f[1], s.color[n].f[2], s.color[n].f[3]};
+  }
   m.~Memory();
   release_view(allocator_, memory);
   return kept;
@@ -2267,6 +2272,7 @@ NtStatus D3d9Binding::bind(UniquePointer<D3d9Program> program, graphics::ShaderM
     desc->position_location = program->position_location();
     desc->sample_shading = program->sample_shading();
     desc->writes_coverage = program->writes_coverage();
+    desc->writes_depth = program->writes_depth();
   }
   if (kind_ == 0) desc->vertex_function = decltype(kTrampolines)::vertex[slot];
   else if (kind_ == 1) desc->fragment_function = decltype(kTrampolines)::fragment[slot];

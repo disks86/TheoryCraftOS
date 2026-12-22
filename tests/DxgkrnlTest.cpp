@@ -15063,6 +15063,38 @@ void test_stream_output_without_geometry() {
   CHECK(e.kernel.create_pipeline(kPid, e.dev, bad, &refused) == status::kInvalidParameter);
 }
 
+void test_fragment_depth_output() {
+  HostAllocator allocator;
+  DxbcAsm a(false);
+  a.constant_buffer = 0;
+  a.outputs = {{"SV_Target", 0, 0}, {"SV_Depth", 0, 1, 65, 1}};
+  a.ins(104, {{1}});   // dcl_temps 1
+  a.ins(54, {dx_dst(kOpTemp, 0, 0xF), dx_imm(0.25f, 0.5f, 0.75f, 1.0f)});
+  a.ins(54, {dx_dst(kOpTemp, 1, 0x1), dx_imm(0.375f, 0.375f, 0.375f, 0.375f)});
+  a.ins(54, {dx_dst(kOpOut, 0, 0xF), dx_src(kOpTemp, 0)});
+  a.ins(54, {dx_dst(kOpOut, 1, 0x1), dx_src(kOpTemp, 1)});
+  a.ins(62, {});
+  NtStatus st = 0;
+  UniquePointer<D3d9Program> p = compile_dxbc(allocator, a.build(), &st);
+  CHECK(st == status::kSuccess && p && p->stage() == graphics::ShaderStage::Fragment && p->writes_depth() && p->color_output_count() == 1);
+  if (!p) return;
+  graphics::Vec4 varyings[graphics::kMaxVaryings] = {}, color[graphics::kMaxColorTargets] = {};
+  graphics::FragmentContext context;
+  float depth = -1.0f;
+  context.depth_out = &depth;
+  CHECK(p->run_fragment_ex(varyings, context, nullptr, nullptr, color));
+  CHECK(fabsf(depth - 0.375f) < 1e-6f);
+  CHECK(fabsf(color[0].x - 0.25f) < 1e-6f && fabsf(color[0].y - 0.5f) < 1e-6f && fabsf(color[0].z - 0.75f) < 1e-6f);
+  String text(allocator);
+  CHECK(p->emit_tgsi(&text) == status::kSuccess);
+  const std::string tgsi(text.data(), text.size());
+  CHECK(tgsi.find("DCL OUT[1], POSITION") != std::string::npos);
+  CHECK(tgsi.find("OUT[1].z") != std::string::npos);
+  TgsiMachine m;
+  CHECK(m.run(tgsi));
+  CHECK(fabsf(m.out[1][2] - 0.375f) < 1e-6f);
+}
+
 int main() {
   // DXGK_SLICES=1: the whole suite with every command stream run in as many slices as it has places to stop (set_stream_slicing), so that each test also
   // checks that a stream which stops and goes on draws what it draws in one piece.
@@ -15106,6 +15138,7 @@ int main() {
   test_d3d9_tgsi();
   test_d3d9_tgsi_reaches_device();
   test_dxbc();
+  test_fragment_depth_output();
   test_dxbc_real();
   test_packed_varyings();
   test_dxbc_constant_buffers();

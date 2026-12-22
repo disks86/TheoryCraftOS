@@ -128,6 +128,7 @@ constexpr int8_t kSlotPointSize = -6;     // (the point size of a vertex, geomet
 // (a register that holds clip or cull distances and nothing that goes between the stages as a varying: an output a kRastOut register of its own - D3d9Program::distance_registers_ -,
 // an input read only for its distances; see D3d9Program::DistanceComponent)
 constexpr int8_t kSlotDistance = -7;
+constexpr int8_t kSlotDepth = -8;   // (a pixel shader's fragment depth output, SV_Depth)
 
 }  // namespace d3d9
 

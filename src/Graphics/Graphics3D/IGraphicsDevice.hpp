@@ -762,6 +762,8 @@ struct FragmentContext {
   const void* evaluate_user = nullptr;
   // Where a shader that writes SV_Coverage (ShaderModuleDesc::writes_coverage) puts its mask: the samples its result reaches are only those of the coverage that are set in it.
   uint32_t* coverage_out = nullptr;
+  // Where a shader that writes gl_FragDepth / SV_Depth (ShaderModuleDesc::writes_depth) puts its depth; nullptr when the shader does not write depth.
+  float* depth_out = nullptr;
   // The fragment's place in the point being drawn (kFeature3PointSize, a pipeline with points.enable: OpenGL's gl_PointCoord, the DXBC kDxbcNamePointCoord input): x from 0 at the point's
   // left edge to 1 at its right, y from 0 at its top to 1 at its bottom (PointState::lower_left: from 0 at the bottom), at the pixel's centre. (0, 0) for the other primitives.
   float point_x = 0.0f, point_y = 0.0f;
@@ -998,6 +1000,7 @@ struct ShaderModuleDesc {
   uint8_t position_location = kAtCentre;
   bool sample_shading = false;
   bool writes_coverage = false;
+  bool writes_depth = false;   // (the fragment function writes context.depth_out)
   // The module (a vertex, geometry or domain shader) writes ShaderIo::point_size (kFeature3PointSize): with GraphicsPipelineDesc::points.enable, when it is the last stage before the
   // rasterizer, its points are that size (clamped to the pipeline's range) instead of points.size. A device without the feature refuses the module.
   bool writes_point_size = false;

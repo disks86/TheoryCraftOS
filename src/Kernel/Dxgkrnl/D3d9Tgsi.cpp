@@ -71,8 +71,9 @@ class TgsiEmitter {
   const uint32_t kWork = kScratch + 4, kWork2 = kScratch + 5, kWork3 = kScratch + 6;
   const uint32_t kPosition = kScratch + 7, kVarying = kScratch + 8, kColor = kVarying + graphics::kMaxVaryings;   // (kVarying: one for each varying there may be)
   const uint32_t kSys = kColor + 1;     // the system values (SysValue order), copied from where TGSI keeps them into registers of the interpreter's shape (each block of registers after the one before)
-  const uint32_t kColorExtra = kSys + kSysValueCount;   // colour outputs 1..3 (output 0 is kColor)
-  const uint32_t kGsPosition = kColorExtra + graphics::kMaxColorTargets - 1;   // a geometry shader's input positions, up to six vertices, turned back to Direct3D's +Y up
+  const uint32_t kColorExtra = kSys + kSysValueCount;      // colour outputs 1..3 (output 0 is kColor)
+  const uint32_t kDepth = kColorExtra + graphics::kMaxColorTargets - 1;   // a pixel shader's fragment depth (SV_Depth)
+  const uint32_t kGsPosition = kDepth + 1;   // a geometry shader's input positions, up to six vertices, turned back to Direct3D's +Y up
   const uint32_t kPatchBase = kGsPosition + 6;   // a hull shader's patch constant registers (shadows of the tessellation factors)
   const uint32_t kLayer = kPatchBase + graphics::kMaxPatchRegisters;   // a geometry shader's SV_RenderTargetArrayIndex (the integer in x)
   const uint32_t kCompare = kLayer + 1, kCompare2 = kLayer + 2;   // the comparison lookups' own (kTexCompare: a cube's face, the passes)
@@ -85,6 +86,7 @@ class TgsiEmitter {
   const uint32_t kTempCount = kLayer + 11;
   static constexpr uint32_t kViewIdSv = 7;                          // SV[7]: VIEWINDEX in every stage (kFeature2ViewInstancing)
   uint32_t color_register(uint32_t target) const { return target == 0 ? kColor : kColorExtra + target - 1; }
+  uint32_t coverage_output() const { return p_.color_outputs_ + (p_.writes_depth_ ? 1u : 0u); }
   // The first output after the position and the varyings: the position as the shader wrote it (one a stream), or a hull shader's tessellation factors. (With the device's four
   // varyings of old it was OUT[5]; virgl's stream output declaration names the same register: VirglShaderModule.)
   uint32_t extra() const { return varyings_ + 1; }
@@ -970,6 +972,9 @@ String TgsiEmitter::destination(const Instr::Dst& d) {
       if (d.slot >= 0 && d.slot < static_cast<int8_t>(graphics::kMaxVaryings)) return temp(kVarying + static_cast<uint32_t>(d.slot), "");
       break;
     case kColorOut: return temp(color_register(d.slot >= 0 ? static_cast<uint32_t>(d.slot) : 0), "");
+    case kDepthOut:
+      if (vertex_ || geometry_ || hull_ || domain_ || compute_) break;
+      return temp(kDepth, "");
     case kCoverageOut:
       if (vertex_ || geometry_ || hull_ || domain_ || compute_) break;
       return temp(kCoverageMask, "");
@@ -2677,9 +2682,14 @@ void TgsiEmitter::assemble(String* out) {
       add_uint(*out, i);
       add(*out, "]\n");
     }
-    if (coverage_written_) {   // (SV_Coverage: after the colours)
+    if (p_.writes_depth_) {
       add(*out, "DCL OUT[");
       add_uint(*out, p_.color_outputs_);
+      add(*out, "], POSITION\n");
+    }
+    if (coverage_written_) {   // (SV_Coverage: after the colours and the depth)
+      add(*out, "DCL OUT[");
+      add_uint(*out, coverage_output());
       add(*out, "], SAMPLEMASK\n");
     }
   }
@@ -2825,13 +2835,21 @@ if (vertex_ || domain_) {
       const String c = temp(color_register(i));
       line("MOV", &o, &c);
     }
+    if (p_.writes_depth_) {
+      String o = str();
+      add(o, "OUT[");
+      add_uint(o, p_.color_outputs_);
+      add(o, "].z");
+      const String d = temp(kDepth, ".xxxx");
+      line("MOV", &o, &d);
+    }
     if (p_.writes_coverage()) {   // (SV_Coverage in the host's numbering of the samples)
       coverage_written_ = true;
       const String m = temp(kCoverageMask, ".x"), mx = temp(kCoverageMask, ".xxxx"), count = raster_count();
       host_sample_mask(m, mx, count);
       String o = str();
       add(o, "OUT[");
-      add_uint(o, p_.color_outputs_);
+      add_uint(o, coverage_output());
       add(o, "].x");
       line("MOV", &o, &mx);
     }
@@ -3069,6 +3087,10 @@ NtStatus TgsiEmitter::run(String* out) {
     for (uint32_t i = 0; i < p_.color_outputs_; ++i) {
       const String c = temp(color_register(i));
       line("MOV", &c, &z);
+    }
+    if (p_.writes_depth_) {
+      const String d = temp(kDepth);
+      line("MOV", &d, &z);
     }
     if (p_.writes_coverage()) {   // (SV_Coverage starts as every sample)
       const String m = temp(kCoverageMask), all = uimm(~0u);

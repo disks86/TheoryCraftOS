@@ -245,10 +245,14 @@ class Converter {
         } else if (fragment_) {
           if (d.two_dimensional) return fail("arrays of per-vertex registers are not supported");
           if (d.semantic == Semantic::Color || d.semantic == Semantic::None) {
+            if (fragmentDepthReg_ != kNoReg && d.first == fragmentDepthReg_) return fail("two fragment outputs in one register");
             if (d.first >= limits_.colors || d.first >= 4) return fail("too many colour outputs");
             maxOut = d.first + 1 > maxOut ? d.first + 1 : maxOut;
           } else if (d.semantic == Semantic::Position) {
-            return fail("fragment depth output is not supported yet");
+            if (d.first != d.last || d.first >= 32) return fail("a fragment depth output the DXBC translator does not support");
+            if (fragmentDepthReg_ != kNoReg) return fail("two fragment depth outputs");
+            fragmentDepthReg_ = d.first;
+            maxOut = d.first + 1 > maxOut ? d.first + 1 : maxOut;
           } else {
             return fail("a fragment output the DXBC translator does not support");
           }
@@ -445,9 +449,8 @@ class Converter {
   }
 
   // --- entry (face conversion, declarations) -------------------------------------------------------------------------------------------------------------
-  void decl_operand_dims1(uint32_t type, uint32_t reg, uint8_t mask = 0x8) {
-    (void)mask;
-    put((type << 12) | (1u << 20) | 2 | (0xFu << 4));
+  void decl_operand_dims1(uint32_t type, uint32_t reg, uint8_t mask = 0xF) {
+    put((type << 12) | (1u << 20) | 2 | (uint32_t{mask} << 4));
     put(reg);
   }
   void decl_operand_dims2(uint32_t type, uint32_t a, uint32_t b) {
@@ -566,7 +569,15 @@ class Converter {
       }
       for (const Declaration& d : p_.declarations.view()) {
         if (d.file != File::Out) continue;
-        if (d.semantic == Semantic::Position) return fail("fragment depth output is not supported yet");
+        if (d.semantic == Semantic::Position) {
+          if (fragmentDepthReg_ == kNoReg || d.first != fragmentDepthReg_) return fail("a fragment depth output the DXBC translator does not support");
+          begin_decl(kDclOutput | (3u << 24));
+          decl_operand_dims1(kOpOutput, d.first, 0x1);
+          SigElement e;
+          e.name = "SV_Depth"; e.system = 65; e.index = 0; e.reg = d.first; e.mask = 0x1;
+          if (!outSig_.push_back(e)) return fail("out of memory");
+          continue;
+        }
         begin_decl(kDclOutput | (3u << 24));
         decl_operand_dims1(kOpOutput, d.first);
         SigElement e;
@@ -1325,6 +1336,10 @@ class Converter {
           dstOut = false;
           dstTemp = hull1dShadow_[reg];
         }
+      } else if (fragment_ && fragmentDepthReg_ != kNoReg && d.index.value == static_cast<int32_t>(fragmentDepthReg_)) {
+        if (d.two_dimensional || (d.mask & 0xF) != 4) return fail("a fragment depth output in another component");
+        dstOut = true;
+        dstTemp = static_cast<uint32_t>(d.index.value);
       } else {
         dstOut = true;
         dstTemp = static_cast<uint32_t>(d.index.value);
@@ -1343,6 +1358,7 @@ class Converter {
       return fail("a destination register the DXBC translator does not support");
     }
     uint8_t mask = d.mask ? d.mask : 0xF;
+    if (fragment_ && d.file == File::Out && fragmentDepthReg_ != kNoReg && d.index.value == static_cast<int32_t>(fragmentDepthReg_)) mask = 1;
     ConvertCtx ctx;
     ctx.dstTemp = dstTemp;
     ctx.dstOut = dstOut;
@@ -2043,6 +2059,7 @@ class Converter {
   uint32_t tessFactorCount_ = 0, tessOuterCount_ = 0, tessInnerCount_ = 0;
   uint32_t geometryVertices_ = 0, geometryPrimitive_ = 0, geometryTopology_ = 0, geometryMaxVertices_ = 0, geometryInvocations_ = 1;
   uint32_t sysPrimReg_ = kNoReg;
+  uint32_t fragmentDepthReg_ = kNoReg;
   uint32_t start_ = 0, token_ = 0;
 };
 

@@ -234,6 +234,31 @@ void test_derivatives_face_discard() {
   check_same("derivatives, face and discard", 16, [&](GlContext& gl) { setup_fullscreen(gl, vs, fs, true, false); });
 }
 
+void test_fragment_depth() {
+  const char* vs = "#version 300 es\nin vec2 pos; void main() { gl_Position = vec4(pos, 0.0, 1.0); }";
+  const char* fs = "#version 300 es\nprecision highp float; out vec4 o;\n"
+                   "void main() { o = vec4(gl_FragCoord.x / 16.0, gl_FragCoord.y / 16.0, 0.25, 1.0);"
+                   "  gl_FragDepth = gl_FragCoord.x < 5.0 ? -0.25 : gl_FragCoord.x < 11.0 ? 0.4 : 1.25; }";
+  check_same("fragment depth output", 16, [&](GlContext& gl) {
+    const uint32_t prog = make_program(gl, vs, fs);
+    gl.use_program(prog);
+    const float v[] = {-1, -1, 1, -1, -1, 1, 1, 1};
+    const uint32_t buf = gl.create_buffer();
+    gl.bind_buffer(0x8892, buf);
+    gl.buffer_data(0x8892, ConstByteView(reinterpret_cast<const uint8_t*>(v), sizeof v), 0, 0x88E4);
+    const int32_t pl = gl.get_attrib_location(prog, "pos");
+    gl.enable_vertex_attrib(static_cast<uint32_t>(pl), true);
+    gl.vertex_attrib_pointer(static_cast<uint32_t>(pl), 2, 0x1406, false, 8, 0, false);
+    gl.enable(0x0B71, true);   // GL_DEPTH_TEST
+    gl.depth_func(0x0201);     // GL_LESS
+    gl.depth_mask(true);
+    gl.clear_color(0.25f, 0.5f, 0.75f, 1.0f);
+    gl.clear_depth(0.5f);
+    gl.clear(0x4000 | 0x100);
+    gl.draw_arrays(5, 0, 4, 1);   // GL_TRIANGLE_STRIP
+  }, true);
+}
+
 void test_texture_sampling() {
   const char* vs = "attribute vec2 pos; attribute vec3 col; varying vec2 vuv; void main() { vuv = pos * 0.5 + 0.5; gl_Position = vec4(pos, 0.0, 1.0); }";
   const char* fs = "precision mediump float; varying vec2 vuv; uniform sampler2D tex; uniform vec4 bias;"
@@ -288,18 +313,34 @@ void test_translate_metadata() {
     CHECK(!translate_to_dxbc(a, *p->vsm, *p->fsm, staged, links.view(), &dp2, &why_gs));
     CHECK(why_gs != nullptr && why_gs[0] != 0);
   }
-  // Unsupported: fragment depth output is refused with a reason.
+  // Fragment depth output: translated to SV_Depth; compiles and writes context.depth_out.
   {
     GlContext gl(a, true, 16, 16, noaa());
     const char* vs = "#version 300 es\nin vec2 pos; void main() { gl_Position = vec4(pos, 0.0, 1.0); }";
-    const char* fs = "#version 300 es\nprecision highp float; out vec4 o; void main() { o = vec4(1.0); gl_FragDepth = 0.5; }";
+    const char* fs = "#version 300 es\nprecision highp float; out vec4 o; void main() { o = vec4(1.0, 0.5, 0.25, 1.0); gl_FragDepth = 0.25; }";
     const uint32_t prog = make_program(gl, vs, fs);
     const ProgramObj* p = gl.program(prog);
     List<TgsiLink> links(a);
     DxbcProgram dp(a);
     const char* why = nullptr;
-    CHECK(!translate_to_dxbc(a, *p->vsm, *p->fsm, DxbcStages(), links.view(), &dp, &why));
-    CHECK(why != nullptr && why[0] != 0);
+    CHECK(translate_to_dxbc(a, *p->vsm, *p->fsm, DxbcStages(), links.view(), &dp, &why));
+    if (why) printf("depth translate: %s\n", why);
+    CHECK(dp.fs.size() > 32);
+    UniquePointer<dxgk::D3d9Program> fsp;
+    CHECK(dxgk::D3d9Program::compile_dxbc(ka, ConstByteView(dp.fs.view()), &fsp) == status::kSuccess);
+    if (fsp) {
+      CHECK(fsp->stage() == graphics::ShaderStage::Fragment);
+      CHECK(fsp->color_output_count() == 1);
+      CHECK(fsp->writes_depth());
+      graphics::Vec4 varyings[graphics::kMaxVaryings] = {}, color[graphics::kMaxColorTargets] = {};
+      std::vector<uint8_t> constants(fsp->constant_bytes() + 64, 0);
+      graphics::FragmentContext fc;
+      float depth = -1.0f;
+      fc.depth_out = &depth;
+      CHECK(fsp->run_fragment_ex(varyings, fc, constants.data(), nullptr, color));
+      CHECK(fabsf(depth - 0.25f) < 1e-6f);
+      CHECK(fabsf(color[0].x - 1.0f) < 1e-6f && fabsf(color[0].y - 0.5f) < 1e-6f && fabsf(color[0].z - 0.25f) < 1e-6f);
+    }
   }
 }
 
@@ -355,10 +396,26 @@ void test_damaged_containers() {
     if (why) printf("why: %s\n", why);
     const std::vector<uint8_t> vsb(dp.vs.view().data(), dp.vs.view().data() + dp.vs.size());
     const std::vector<uint8_t> fsb(dp.fs.view().data(), dp.fs.view().data() + dp.fs.size());
-    damaged(ka, vsb, true);
+        damaged(ka, vsb, true);
+    damaged(ka, fsb, false);
+  }
+  // A pixel shader with fragment depth: damaged containers compile or are refused without reading outside them.
+  {
+    GlContext gl(a, true, 16, 16, noaa());
+    const char* vs = "#version 300 es\nin vec2 pos; void main() { gl_Position = vec4(pos, 0.0, 1.0); }";
+    const char* fs = "#version 300 es\nprecision highp float; out vec4 o; void main() { o = vec4(0.5, 0.25, 0.75, 1.0); gl_FragDepth = 0.375; }";
+    const uint32_t prog = make_program(gl, vs, fs);
+    const ProgramObj* p = gl.program(prog);
+    List<TgsiLink> links(a);
+    DxbcProgram dp(a);
+    const char* why = nullptr;
+    CHECK(translate_to_dxbc(a, *p->vsm, *p->fsm, DxbcStages(), links.view(), &dp, &why));
+    if (why) printf("depth damaged translate: %s\n", why);
+    const std::vector<uint8_t> fsb(dp.fs.view().data(), dp.fs.view().data() + dp.fs.size());
     damaged(ka, fsb, false);
   }
 }
+
 
 
 uint32_t make_stage_program(GlContext& gl, const char* vs, const char* tcs, const char* tes, const char* gs, const char* fs) {
@@ -566,6 +623,7 @@ void test_stage_pixels() {
 
 int main() {
   test_basic_varying();
+  test_fragment_depth();
   test_arithmetic_control();
   test_array_indexing();
   test_integer_bitwise();
