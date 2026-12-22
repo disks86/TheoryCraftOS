@@ -161,7 +161,7 @@ Not every GL draw maps directly onto a Dxgkrnl stream:
 | Selection and feedback modes | Stay on the CPU, which is what every GL implementation does. They only need vertex shading, so `shader::Machine` and the vertex part of `GlStages` stay for them. No rasterizer. |
 | Accumulation buffer | A pass that blends from a float allocation. |
 | `glDrawPixels`, `glBitmap`, `glCopyPixels` | Textured quads (`glDrawPixels` already borrows two texture units). |
-| Line/polygon stipple, wide lines | Shader and geometry-stage emulation; wide lines use the device's quadrilateral line mode (polygon `GL_POINT` and front/back fill modes use the device's fill modes). |
+| Line stipple | Shader and geometry-stage emulation; polygon stipple is a fragment `KILL_IF` in the GL accelerator, and wide lines use the device's quadrilateral line mode (polygon `GL_POINT` and front/back fill modes use the device's fill modes). |
 
 ### 5. What Dxgkrnl must gain
 

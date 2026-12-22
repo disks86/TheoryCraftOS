@@ -1018,7 +1018,7 @@ bool GlContext::hw_plan_constants(ProgramObj& p) {
     if (c.row >= t.const_rows) continue;
     ProgramObj::HwConstRun run;
     run.single = static_cast<int32_t>(k);
-    if (c.stage != kTgsiClipPlanes && c.stage != kTgsiPatchLevels && c.stage != kTgsiAlphaRef) {
+    if (c.stage != kTgsiClipPlanes && c.stage != kTgsiPatchLevels && c.stage != kTgsiAlphaRef && c.stage != kTgsiPolygonStipple && c.stage != kTgsiStippleScale) {
       if (c.stage >= 5 || (c.stage >= 2 && !p.extra[c.stage - 2])) continue;      // (rows the draw writes itself - a sampler's -, or of a stage the program has not)
       const List<uint32_t>& shared = c.stage == 0 ? p.vs_shared : (c.stage == 1 ? p.fs_shared : p.extra[c.stage - 2]->shared);
       const uint32_t comps = c.comps < 4 ? c.comps : 4u;
@@ -1453,13 +1453,14 @@ void GlContext::hw_after_clear(uint32_t mask, bool whole) {
   }
 }
 
-bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc) {
+bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc, bool stipple) {
   // (a program with tessellation stages is translated for one patch size: the control stage's input, or the evaluation stage's without one)
   const bool tess = p.extra[kStageTessEval] != nullptr;
   const bool clip = desktop.active && desktop.clip_mask != 0;
   const bool alpha = desktop.active && desktop.alpha_test;
+  const bool two_side = desktop.active && desktop.two_side_color && p.back_count;
   if (p.accel_tried && ((tess && p.accel_patch_vertices != desktop.patch_vertices) || (clip && !p.accel_clip) || p.accel_alpha != alpha ||
-                         (alpha && p.accel_alpha_func != desktop.alpha_func))) {
+                         (alpha && p.accel_alpha_func != desktop.alpha_func) || p.accel_stipple != stipple || p.accel_two_side != two_side)) {
     const char* why = p.accel_why;
     p.release_accel();
     p.accel_why = why;
@@ -1471,6 +1472,8 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc) {
   p.accel_clip = clip;
   p.accel_alpha = alpha;
   p.accel_alpha_func = desktop.alpha_func;
+  p.accel_stipple = stipple;
+  p.accel_two_side = two_side;
   if (!p.vsm || !p.fsm) return false;
   List<TgsiLink> links(a_);
   for (const VaryingLink& l : p.links) {
@@ -1478,6 +1481,21 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc) {
     TgsiLink tl{l.vs_slot, l.fs_slot, l.count, l.clamp};
     tl.flat = l.flat || (desktop.active && desktop.flat_shade && l.var_offset >= desktop.flat_first && l.var_offset < desktop.flat_first + desktop.flat_count);
     if (!links.push_back(tl)) [[unlikely]] return false;
+  }
+  List<TgsiBackColor> backs(a_);
+  if (two_side) {
+    for (uint32_t i = 0; i < p.back_count && i < 2; ++i) {
+      const ProgramObj::BackColor& bc = p.back_colors[i];
+      const VaryingLink* fl = nullptr;
+      for (const VaryingLink& l : p.links)
+        if (l.var_offset == bc.front) {
+          fl = &l;
+          break;
+        }
+      if (!fl) continue;
+      const bool flat = fl->flat || (desktop.flat_shade && fl->var_offset >= desktop.flat_first && fl->var_offset < desktop.flat_first + desktop.flat_count);
+      if (!backs.push_back(TgsiBackColor{fl->vs_slot, bc.src, bc.clamp, flat})) [[unlikely]] return false;
+    }
   }
   UniquePointer<TgsiProgram> t = UniquePointer<TgsiProgram>::make(a_, a_);
   if (!t) [[unlikely]] return false;
@@ -1503,11 +1521,13 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc) {
   stages.clip = clip;
   stages.alpha_test = alpha;
   stages.alpha_func = desktop.alpha_func;
+  stages.polygon_stipple = stipple;
+  stages.back_colors = backs.view();
   if ((stages.gs && !al.geometry) || (stages.tes && !al.tessellation)) {
     p.accel_why = "geometry or tessellation shaders on a device without them";
     if (acc.ensure_fallback(p.accel_why)) {
       p.accel_tried = false;
-      return hw_program(p, acc);
+      return hw_program(p, acc, stipple);
     }
     return false;
   }
@@ -1535,7 +1555,7 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc) {
     }
     if (acc.ensure_fallback(p.accel_why ? p.accel_why : "the shader translator refused a shader")) {
       p.accel_tried = false;
-      return hw_program(p, acc);
+      return hw_program(p, acc, stipple);
     }
     return false;
   }
@@ -1573,7 +1593,7 @@ bool GlContext::hw_program(ProgramObj& p, IAccelerator& acc) {
     }
     if (acc.ensure_fallback(p.accel_why ? p.accel_why : "the device refused the shaders")) {
       p.accel_tried = false;
-      return hw_program(p, acc);
+      return hw_program(p, acc, stipple);
     }
   }
   return p.accel_program != 0;
@@ -1805,14 +1825,12 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
   for (uint32_t q : prim_queries_[0]) if (q) return no("a primitive query");      // (primitives generated: counted on the CPU)
   // (the device's shaders saturate the compatibility colours: with clamping turned off, the CPU draws)
   if (!desktop.clamp_vertex_color) for (const VaryingLink& l : p.links) if (l.clamp) return no("unclamped vertex colours");
-  if (desktop.two_side_color && p.back_count) return no("two-sided colour");      // (two-sided colour: the CPU picks each triangle's side)
   if (desktop.active) {
     const int32_t pid = p.fsm->find_global("gl_PrimitiveID");
     const bool pid_used = pid >= 0 && p.fsm->globals[static_cast<uint64_t>(pid)]->referenced;
     if (pid_used && desktop.primitive_id_divisor != 1) return no("gl_PrimitiveID");
     if (desktop.flat_shade && desktop.flat_count && !limits.provoking_last) return no("flat shading");
     if (desktop.logic_op && !limits.logic_ops) return no("a logic op");
-    if (desktop.polygon_stipple && !lines && !points) return no("polygon stipple");
     if (desktop.depth_clamp) return no("depth clamp");
     if ((desktop.per_buffer_masks || desktop.per_buffer_blend) && !(limits.independent_blend && limits.blend_state)) return no("per-buffer blending or masks");
   }
@@ -1850,7 +1868,8 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
       if (!add || !over || (dst_alpha && !alpha_same)) return no("a blend function");
     }
   }
-  if (!hw_program(p, *acc) || !p.tgsi) return no(p.accel_why ? p.accel_why : "the shaders");
+  const bool stipple = desktop.active && desktop.polygon_stipple && !lines && !points && desktop.polygon_mode_front == 0x1B02 && desktop.polygon_mode_back == 0x1B02;
+  if (!hw_program(p, *acc, stipple) || !p.tgsi) return no(p.accel_why ? p.accel_why : "the shaders");
   const TgsiProgram& t = *p.tgsi;
   AccelAttachments att;
   AccelImage* copies[kMaxDrawBuffers] = {};
@@ -2426,6 +2445,12 @@ bool GlContext::hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode
         }
       } else if (c.stage == kTgsiAlphaRef) {      // (the alpha test's reference value)
         for (uint32_t i = 0; i < c.comps && i < 4; ++i) lanes[i] = f2u(desktop.alpha_ref), have[i] = true;
+      } else if (c.stage == kTgsiPolygonStipple) {      // (one pattern row: four 8-bit chunks, low bits first)
+        const uint32_t bits = desktop.polygon_pattern[c.slot < 32 ? c.slot : 0];
+        for (uint32_t i = 0; i < c.comps && i < 4; ++i) lanes[i] = f2u(static_cast<float>((bits >> (8 * i)) & 0xFFu)), have[i] = true;
+      } else if (c.stage == kTgsiStippleScale) {      // (window coordinates to pattern pixels)
+        const float ss = target.ss ? static_cast<float>(target.ss) : 1.0f;
+        for (uint32_t i = 0; i < c.comps && i < 4; ++i) lanes[i] = f2u(1.0f / ss), have[i] = true;
       } else {
         const List<uint32_t>& shared = c.stage == 0 ? p.vs_shared : (c.stage == 1 ? p.fs_shared : p.extra[c.stage - 2]->shared);
         for (uint32_t i = 0; i < c.comps && i < 4; ++i) {

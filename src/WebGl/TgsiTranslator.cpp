@@ -158,8 +158,23 @@ struct Spot {
 Spot spot_of(const IoLink& l, uint32_t k) { return l.pack > 1 ? Spot{l.base + k / l.pack, (k % l.pack) * (4u / l.pack)} : Spot{l.base + k, 0}; }
 struct Boundary {
   explicit Boundary(allocators::IAllocator& a) : links(a) {}
+  struct BackSel {
+    int32_t front_in_gi = -1, back_out_gi = -1;
+  };
   List<IoLink> links;
+  BackSel backs[2];
+  uint32_t nbacks = 0;
   uint32_t registers = 0, patch_registers = 0;
+  // A fragment input's back-side link (two-sided colour), or null when the input has only one side.
+  const IoLink* back_for(int32_t front_in_gi) const {
+    for (uint32_t i = 0; i < nbacks; ++i)
+      if (backs[i].front_in_gi == front_in_gi) return by_out(backs[i].back_out_gi);
+    return nullptr;
+  }
+  const IoLink* by_out(int32_t gi) const {
+    for (const IoLink& l : links) if (l.out_gi == gi) return &l;
+    return nullptr;
+  }
   // Between the control and the evaluation stage, when the evaluation stage reads the tessellation levels: the control stage also writes them as the two PATCH
   // registers after the links' (outer, inner), which the evaluation stage reads (the host cannot take TESSOUTER / TESSINNER as its inputs).
   bool levels = false;
@@ -614,7 +629,9 @@ class Gen {
   bool continue_stmt();
   bool convert(const Val& in, uint8_t num, Val* out);
   bool atan2_of(const Val& y, const Val& x, Val* out);
+  int32_t builtin_in_index(int32_t builtin);
   bool frag_input(int32_t builtin, Val* out);
+  bool stipple_discard();
   // what a statement may do that the statements after it must know of: return (from the function it is in) or continue (the loop it is in)
   static constexpr uint32_t kExitReturn = 1, kExitContinue = 2;
   uint32_t exits(int32_t id, bool in_loop) const;
@@ -1124,7 +1141,7 @@ bool Gen::attribute_at(uint32_t key, uint32_t comps, uint32_t* index) {
 
 // gl_FragCoord (TGSI's POSITION: the device's pixel centres, which are GL's window coordinates as the device keeps GL's rows in order, and 1/w) and gl_FrontFacing
 // (FACE, +1 for the triangles the pipeline calls front-facing, which are GL's), declared after the varyings.
-bool Gen::frag_input(int32_t builtin, Val* out) {
+int32_t Gen::builtin_in_index(int32_t builtin) {
   int32_t& idx = builtin == kBvFrontFacing ? face_in : (builtin == kBvPointCoord ? point_coord_in : position_in);
   if (idx < 0) {
     uint32_t n = 0;
@@ -1134,6 +1151,11 @@ bool Gen::frag_input(int32_t builtin, Val* out) {
     if (prim_id_in >= 0) ++n;
     idx = static_cast<int32_t>((entry_ >= 0 ? sh_.var_count : (in_ ? in_->registers : 0)) + n);
   }
+  return idx;
+}
+
+bool Gen::frag_input(int32_t builtin, Val* out) {
+  const int32_t idx = builtin_in_index(builtin);
   if (builtin == kBvPointCoord) {
     *out = Val();
     out->rows = 2;
@@ -1251,6 +1273,22 @@ bool Gen::global_val(uint64_t gi, Val* out) {
         return true;
       }
       out->cols = g.type.cols;
+      const IoLink* bl = in_->back_for(static_cast<int32_t>(gi));
+      if (bl) {
+        // Two-sided colour: front-facing triangles take the front varying, back-facing ones the back varying (FACE is +1 or -1).
+        const int32_t face = builtin_in_index(kBvFrontFacing);
+        const Oper f = component(filled('I', static_cast<uint16_t>(face), 1), 0);
+        for (uint32_t c = 0; c < g.type.cols; ++c) {
+          uint16_t t;
+          if (!new_temp(&t)) return false;
+          const Spot sf = spot_of(*l, c), sb = spot_of(*bl, c);
+          const Oper front = at_channel('I', static_cast<uint16_t>(sf.reg), sf.chan, g.type.rows);
+          const Oper back = at_channel('I', static_cast<uint16_t>(sb.reg), sb.chan, g.type.rows);
+          inst("CMP", t, mask_of(g.type.rows), &f, &back, &front);
+          out->c[c] = filled('T', t, g.type.rows);
+        }
+        return true;
+      }
       for (uint32_t c = 0; c < g.type.cols; ++c) {
         const Spot sp = spot_of(*l, c);
         out->c[c] = at_channel('I', static_cast<uint16_t>(sp.reg), sp.chan, g.type.rows);
@@ -4387,6 +4425,80 @@ bool Gen::run() {
       end_inst();
     }
   }
+  if (!stipple_discard()) return false;
+  return true;
+}
+
+// The polygon stipple (compatibility): discard the fragment where the 32 x 32 pattern bit at its window pixel is zero.
+// The pattern is 32 CONST rows of four 8-bit chunks (0 .. 255); the coordinates are divided by the target's supersample (kTgsiStippleScale).
+bool Gen::stipple_discard() {
+  if (!sh_.stages.polygon_stipple) return true;
+  if (sh_.out->const_rows + 33 > sh_.limits.const_rows) [[unlikely]] return fail("too many uniforms");
+  const uint32_t base = sh_.out->const_rows;
+  sh_.out->const_rows += 33;
+  for (uint32_t r = 0; r < 32; ++r)
+    if (!sh_.out->constants.push_back(TgsiConstant{kTgsiPolygonStipple, static_cast<uint16_t>(base + r), 4, r})) [[unlikely]] return fail("out of memory");
+  const uint32_t scale_row = base + 32;
+  if (!sh_.out->constants.push_back(TgsiConstant{kTgsiStippleScale, static_cast<uint16_t>(scale_row), 1, 0})) [[unlikely]] return fail("out of memory");
+  const int32_t pos = builtin_in_index(kBvFragCoord);
+  uses_addr = true;
+  auto temp = [&](Oper* o) -> bool {
+    uint16_t t;
+    if (!new_temp(&t)) return false;
+    *o = filled('T', t, 1);
+    return true;
+  };
+  auto immf = [&](float v, Oper* o) -> bool { return scalar_imm(v, o); };
+  auto op1 = [&](const char* op, const Oper& a, Oper* out) -> bool { return temp(out) && (inst(op, out->idx, "x", &a), true); };
+  auto op2 = [&](const char* op, const Oper& a, const Oper& b, Oper* out) -> bool {
+    return temp(out) && (inst(op, out->idx, "x", &a, &b), true);
+  };
+  const Oper inpos = filled('I', static_cast<uint16_t>(pos), 4);
+  const Oper scale = filled('C', static_cast<uint16_t>(scale_row), 1);
+  Oper c32, c1_32, c1_8, c2, c1, c2f, c3f, cmhalf, chalf;
+  if (!immf(32.0f, &c32) || !immf(0.03125f, &c1_32) || !immf(0.125f, &c1_8) || !immf(2.0f, &c2) || !immf(1.0f, &c1) || !immf(2.0f, &c2f) ||
+      !immf(3.0f, &c3f) || !immf(-0.5f, &cmhalf) || !immf(0.5f, &chalf))
+    return false;
+  Oper linx, liny, x, y, px, py, fx, fy, row, col, qx, qy, word, wraw, b8, b, div, q, qf, qhalf, q2, q2d, bit, fail;
+  if (!op2("MUL", component(inpos, 0), scale, &linx) || !op2("MUL", component(inpos, 1), scale, &liny) || !op1("FLR", linx, &x) || !op1("FLR", liny, &y))
+    return false;
+  // row = y mod 32, col = x mod 32
+  if (!op2("MUL", y, c1_32, &qy) || !op1("FLR", qy, &fy) || !op2("MUL", fy, c32, &py) || !op2("SUB", y, py, &row)) return false;
+  if (!op2("MUL", x, c1_32, &qx) || !op1("FLR", qx, &fx) || !op2("MUL", fx, c32, &px) || !op2("SUB", x, px, &col)) return false;
+  // word = floor(col / 8), bit = col - 8 * word
+  if (!op2("MUL", col, c1_8, &wraw) || !op1("FLR", wraw, &word)) return false;
+  Oper c8;
+  if (!immf(8.0f, &c8) || !op2("MUL", word, c8, &b8) || !op2("SUB", col, b8, &b)) return false;
+  // chunk = CONST[ADDR[0].x + base], selected by word 0 .. 3
+  begin_inst("ARL");
+  body.append(" ADDR[0].x, ");
+  put_oper(row);
+  end_inst();
+  uint16_t ct;
+  if (!new_temp(&ct)) return false;
+  begin_inst("MOV");
+  body.append(" TEMP[");
+  body.append_uint(ct);
+  body.append("].xyzw, CONST[ADDR[0].x+");
+  body.append_uint(base);
+  body.append("]");
+  end_inst();
+  const Oper ch = filled('T', ct, 4);
+  Oper s1, s2, s3, d1, d2, d3, t1, t2, t3, sel1, sel2, sel;
+  if (!op2("SGE", word, c1, &s1) || !op2("SGE", word, c2f, &s2) || !op2("SGE", word, c3f, &s3)) return false;
+  if (!op2("SUB", component(ch, 1), component(ch, 0), &d1) || !op2("MUL", s1, d1, &t1) || !op2("ADD", component(ch, 0), t1, &sel1)) return false;
+  if (!op2("SUB", component(ch, 2), component(ch, 1), &d2) || !op2("MUL", s2, d2, &t2) || !op2("ADD", sel1, t2, &sel2)) return false;
+  if (!op2("SUB", component(ch, 3), component(ch, 2), &d3) || !op2("MUL", s3, d3, &t3) || !op2("ADD", sel2, t3, &sel)) return false;
+  // bit = (floor(sel / 2^b)) mod 2
+  if (!op1("EX2", b, &div) || !op2("DIV", sel, div, &q) || !op1("FLR", q, &qf)) return false;
+  if (!op2("MUL", qf, chalf, &qhalf) || !op1("FLR", qhalf, &q2) || !op2("MUL", q2, c2, &q2d) || !op2("SUB", qf, q2d, &bit)) return false;
+  // bit 0: -0.5 (kills); bit 1: +0.5 (keeps)
+  if (!op2("ADD", bit, cmhalf, &fail)) return false;
+  begin_inst("KILL_IF");
+  body.append(" TEMP[");
+  body.append_uint(fail.idx);
+  body.append("].xxxx");
+  end_inst();
   return true;
 }
 
@@ -5273,6 +5385,39 @@ bool final_boundary(Shared& sh, const Module& last, const Module& fs, Boundary& 
     l.flat = link.flat;
     l.saturate = link.saturate;
     b.registers += l.regs;
+    if (!b.links.push_back(l)) [[unlikely]] return refuse(sh, "out of memory");
+  }
+  // Two-sided colour: the back output is carried as a synthetic varying, and the fragment input selects it by gl_FrontFacing.
+  for (const TgsiBackColor& bc : sh.stages.back_colors) {
+    if (b.nbacks >= 2) break;
+    int32_t front_in = -1;
+    for (const IoLink& l : b.links) {
+      if (l.out_gi < 0) continue;
+      const Global& g = *last.globals[static_cast<uint64_t>(l.out_gi)];
+      if (g.slot == bc.front_slot) front_in = l.in_gi;
+    }
+    if (front_in < 0) continue;
+    int32_t out_gi = -1;
+    for (uint64_t gi = 0; gi < last.globals.count(); ++gi) {
+      const Global& c = *last.globals[gi];
+      if (c.kind == GlobalKind::Out && c.builtin == kBvNone && c.slot == bc.back_slot) out_gi = static_cast<int32_t>(gi);
+    }
+    if (out_gi < 0) continue;
+    const Global& g = *last.globals[static_cast<uint64_t>(out_gi)];
+    const uint32_t regs = varying_registers(last, g.type, 0);
+    if (!regs || g.type.array > 32) [[unlikely]] return refuse(sh, "a varying the device cannot take");
+    IoLink l;
+    l.out_gi = out_gi;
+    l.in_gi = -1;
+    l.base = b.registers;
+    l.regs = l.columns = regs;
+    const Type et = g.type.element();
+    l.rows = static_cast<uint8_t>(et.base != Base::Struct && et.rows <= 2 ? et.rows : 0);
+    l.flat = bc.flat;
+    l.saturate = bc.saturate;
+    b.registers += l.regs;
+    b.backs[b.nbacks++] = Boundary::BackSel{front_in, out_gi};
+    if (b.registers > sh.limits.varyings) [[unlikely]] return refuse(sh, "too many varyings");
     if (!b.links.push_back(l)) [[unlikely]] return refuse(sh, "out of memory");
   }
   if (b.registers > sh.limits.varyings) pack_links(b);

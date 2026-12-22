@@ -551,6 +551,8 @@ struct ProgramObj {
   bool accel_alpha = false;          // the translation was made with the alpha test on
   uint32_t accel_alpha_func = 0x0207;
   int32_t accel_alpha_row = -1;
+  bool accel_stipple = false;        // the translation was made with the polygon stipple on
+  bool accel_two_side = false;       // the translation was made with two-sided colour on
   // The CONST rows of a device draw (GlContext::hw_draw_inner), kept from draw to draw: the same lanes are written each time, the others stay zero. Most of a
   // program's constants are floats taken as they are from a stage's uniform words, in rows and words that follow each other (a matrix, an array, the uniforms
   // in the order they were declared): each such stretch is one copy (`single` < 0: `words` words from `slot` of the stage's words to byte `at` of the rows).
@@ -574,6 +576,8 @@ struct ProgramObj {
     accel_alpha = false;
     accel_alpha_func = 0x0207;
     accel_alpha_row = -1;
+    accel_stipple = false;
+    accel_two_side = false;
     tgsi.reset();
   }
 };
@@ -1294,7 +1298,7 @@ class GlContext final : public shader::ITextureHost {
   uint32_t hw_pending_stencil_mask_ = 0xFF;
   void hw_after_clear(uint32_t mask, bool whole);
   bool hw_target(IAccelerator* acc);
-  bool hw_program(ProgramObj& p, IAccelerator& acc);
+  bool hw_program(ProgramObj& p, IAccelerator& acc, bool stipple);
   bool hw_draw(ProgramObj& p, const Target& target, uint32_t mode, int32_t first, int32_t count, uint32_t index_type, const uint8_t* idx, bool indexed, int32_t instances);
   bool hw_draw_inner(ProgramObj& p, const Target& target, uint32_t mode, int32_t first, int32_t count, uint32_t index_type, const uint8_t* idx, bool indexed, int32_t instances,
                      const char** why);

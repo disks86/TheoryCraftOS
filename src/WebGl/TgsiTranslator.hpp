@@ -118,6 +118,16 @@ constexpr uint8_t kTgsiPatchLevels = 5;
 constexpr uint8_t kTgsiClipPlanes = 6;
 // ... and of the alpha test's reference value (glAlphaFunc): slot 0.
 constexpr uint8_t kTgsiAlphaRef = 8;
+// ... and of the polygon stipple's pattern rows (slot: row 0 .. 31, four chunks of 8 bits as float values 0 .. 255).
+constexpr uint8_t kTgsiPolygonStipple = 9;
+// ... and of the polygon stipple's scale (slot 0: 1 / target supersample; fragment window coordinates times it).
+constexpr uint8_t kTgsiStippleScale = 10;
+
+// One two-sided colour pair: the last stage's output slots of the front and back variables, and whether the back colour is saturated.
+struct TgsiBackColor {
+  uint32_t front_slot = 0, back_slot = 0;
+  bool saturate = false, flat = false;
+};
 
 // The stages of a desktop GL program between its vertex and fragment shaders (nullptr: not there), and the patch size its draws use (GL_PATCH_VERTICES: what the
 // control stage takes, or the evaluation stage without one).
@@ -132,6 +142,10 @@ struct TgsiStages {
   // The alpha test (glAlphaFunc's function and reference, when GL_ALPHA_TEST is on): the fragment shader kills fragments whose alpha fails (kTgsiAlphaRef row).
   bool alpha_test = false;
   uint32_t alpha_func = 0x0207;   // GL_ALWAYS
+  // The polygon stipple (compatibility): discard filled polygons where the 32 x 32 pattern has a zero bit.
+  bool polygon_stipple = false;
+  // Two-sided colour (compatibility): the fragment stage selects the back colour for back-facing triangles (gl_FrontFacing).
+  ArrayView<const TgsiBackColor> back_colors;
   // The fragment shader's colour outputs by draw buffer (ProgramObj::outputs). Empty: its first colour output is draw buffer 0 and the others are not written.
   ArrayView<const TgsiOutput> outputs;
 };

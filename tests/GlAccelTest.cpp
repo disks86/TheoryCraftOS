@@ -2589,6 +2589,54 @@ static void test_device_new_states() {
     gl.draw_arrays(4, 0, 6, 1);
     if (pixel(gl, 16, 16) != 0xFFFF0000u) { printf("default stencil: pixel %08x\n", pixel(gl, 16, 16)); ++g_failed; }
   });
+  static const float kQuad[] = {-1, -1, 1, 0, 0, 1,  1, -1, 1, 0, 0, 1,  1, 1, 1, 0, 0, 1,
+                                -1, -1, 1, 0, 0, 1,  1, 1, 1, 0, 0, 1, -1, 1, 1, 0, 0, 1};
+  compare("polygon stipple", false, [&](GlContext& gl, int) {
+    const uint32_t p = make_program(gl, kVs, kFs);
+    gl.use_program(p);
+    bind(gl, p, kNames, kSizes, kOff, 24, kQuad, sizeof kQuad);
+    gl.desktop.polygon_stipple = true;
+    for (uint32_t& row : gl.desktop.polygon_pattern) row = 0xAAAAAAAAu;   // (odd x drawn, even x dropped)
+    gl.draw_arrays(4, 0, 6, 1);
+    if (pixel(gl, 1, 16) != 0xFFFF0000u || pixel(gl, 2, 16) != 0xFF000000u)
+      printf("stipple: pixels %08x %08x\n", pixel(gl, 1, 16), pixel(gl, 2, 16));
+    CHECK(pixel(gl, 1, 16) == 0xFFFF0000u);
+    CHECK(pixel(gl, 2, 16) == 0xFF000000u);
+  });
+  compare("polygon stipple switched off", false, [&](GlContext& gl, int) {
+    const uint32_t p = make_program(gl, kVs, kFs);
+    gl.use_program(p);
+    bind(gl, p, kNames, kSizes, kOff, 24, kQuad, sizeof kQuad);
+    gl.desktop.polygon_stipple = true;
+    for (uint32_t& row : gl.desktop.polygon_pattern) row = 0;   // (drawn fully discarded first)
+    gl.draw_arrays(4, 0, 6, 1);
+    gl.clear(0x4000);
+    gl.desktop.polygon_stipple = false;
+    gl.draw_arrays(4, 0, 6, 1);
+    CHECK(pixel(gl, 2, 16) == 0xFFFF0000u);
+  });
+  static const char* kTwoVs = "#version 150\nin vec2 pos; out vec4 tcos_FrontColor; out vec4 tcos_BackColor;\n"
+                             "void main(){ tcos_FrontColor = vec4(1.0, 0.0, 0.0, 1.0); tcos_BackColor = vec4(0.0, 0.0, 1.0, 1.0); gl_Position = vec4(pos, 0.0, 1.0); }\n";
+  static const char* kTwoFs = "#version 150\nin vec4 tcos_FrontColor; out vec4 o; void main(){ o = tcos_FrontColor; }\n";
+  static const char* kNamesPos[] = {"pos", nullptr};
+  static const int kSizesPos[] = {2};
+  static const uint32_t kOffPos[] = {0};
+  compare("two-sided colour", false, [&](GlContext& gl, int) {
+    const uint32_t p = make_program(gl, kTwoVs, kTwoFs);
+    gl.use_program(p);
+    // (left quad counter-clockwise: front; right quad clockwise: back)
+    const float v[] = {-1, -1,  0, -1,  0, 1,  -1, -1,  0, 1,  -1, 1,   0, -1,  1, 1,  1, -1,  0, -1,  0, 1,  1, 1};
+    bind(gl, p, kNamesPos, kSizesPos, kOffPos, 8, v, sizeof v);
+    gl.desktop.two_side_color = false;   // (first with one colour: the translation must be made again when two-sided turns on)
+    gl.draw_arrays(4, 0, 12, 1);
+    gl.clear(0x4000);
+    gl.desktop.two_side_color = true;
+    gl.draw_arrays(4, 0, 12, 1);
+    const uint32_t left = pixel(gl, 4, 16), right = pixel(gl, 28, 16);
+    if (left != 0xFFFF0000u || right != 0xFF0000FFu) printf("two-sided: pixels %08x %08x\n", left, right);
+    CHECK(left == 0xFFFF0000u);
+    CHECK(right == 0xFF0000FFu);
+  });
   CHECK(a.live == 0);
 }
 
